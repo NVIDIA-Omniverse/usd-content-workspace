@@ -1,7 +1,7 @@
 (auto-discovery-service-deployment-deployment-and-configuration)=
 # Deployment and Configuration
 
-The service is packaged as a non-root container and a Helm chart. The default chart deploys one Pod, a ClusterIP Service with internal port `8080` and external port `8081`, a dedicated service account, and cluster-scoped read permissions for Kubernetes Services and Contour HTTPProxy resources. Ingress and OpenID bootstrap are off by default; version 1 compatibility responses are on by default.
+The service is packaged as a non-root container and a Helm chart. The default chart deploys one Pod, a ClusterIP Service with internal port `8080` and external port `8081`, a dedicated service account, and read permissions for Kubernetes Services and Contour HTTPProxy resources in each watched namespace. Ingress and OpenID bootstrap are off by default; version 1 compatibility responses are on by default.
 
 (auto-discovery-service-deployment-prerequisites)=
 ## Prerequisites
@@ -11,7 +11,17 @@ The service is packaged as a non-root container and a Helm chart. The default ch
 - Contour only when HTTPProxy discovery or ingress is required.
 - cert-manager only when the chart should create a TLS Certificate.
 
-The service needs `get`, `list`, and `watch` access to Kubernetes Services and Contour HTTPProxy resources. The default chart creates a ClusterRole and ClusterRoleBinding. When `rbac.create` is disabled, the selected service account must already have equivalent permissions.
+The service needs `get`, `list`, and `watch` access to Kubernetes Services and Contour HTTPProxy resources in each watched namespace. The default chart creates a Role and RoleBinding in each of those namespaces, so each listed namespace must already exist. Set `rbac.clusterWide=true` to create a single ClusterRole and ClusterRoleBinding instead. When `rbac.create` is disabled, the selected service account must already have equivalent permissions.
+
+The chart names its RBAC objects `<fullname>.<release namespace>`, so the same release name can be installed in several namespaces of one cluster, including with `rbac.clusterWide=true`.
+
+The per-namespace Roles cover exactly the watched namespaces: those in `config.kubeNamespace`, or only the release namespace when it is empty. Set `rbac.clusterWide=true` when that is not enough:
+
+- A namespace in `config.kubeNamespace` does not exist yet at install time, for example one created later by another team. With Roles, the install fails with `namespaces "<name>" not found`.
+- `KUBE_NAMESPACE` is set through `extraVars`, which takes precedence over `config.kubeNamespace`. The Roles do not follow it, and an empty value, which watches all namespaces, needs cluster-wide access. Prefer setting `config.kubeNamespace` instead.
+- `serviceAccount.name` names an existing service account that other workloads share and that relied on the chart's earlier cluster-wide read access.
+
+Changing `config.kubeNamespace` on an upgrade removes the old Pod's access to namespaces that are no longer watched before that Pod exits. Until the new Pod is ready and the old one stops, each reconciliation in the old Pod fails with a `services is forbidden` error and leaves its catalog unchanged, so it keeps answering from the catalog it last built. Its readiness checks still pass. The new Pod is not affected, and the window normally lasts only as long as the rollout.
 
 (auto-discovery-service-deployment-installing-with-helm)=
 ## Installing with Helm
@@ -24,7 +34,7 @@ helm upgrade --install auto-discovery-service \
   --set image.tag=<release-tag>
 ```
 
-The default empty `config.kubeNamespace` is rendered as the Pod namespace. Set it explicitly to watch a different namespace, or several: either a comma-separated string (`--set config.kubeNamespace=storage-api-dev\,usdsearch`) or a YAML list in a values file. The operator then discovers Services and HTTPProxies only in the listed namespaces and logs the list at startup. The service account needs list/watch on Services and HTTPProxies in each listed namespace; the default ClusterRole created by the chart covers that.
+The default empty `config.kubeNamespace` is rendered as the Pod namespace. Set it explicitly to watch a different namespace, or several: either a comma-separated string (`--set config.kubeNamespace=storage-api-dev\,usdsearch`) or a YAML list in a values file. The operator then discovers Services and HTTPProxies only in the listed namespaces and logs the list at startup. The service account needs list/watch on Services and HTTPProxies in each listed namespace; with `rbac.create` enabled the chart creates a Role and RoleBinding in each listed namespace.
 
 Published services are keyed by Service name, so an annotated Service name that exists in more than one listed namespace is published once, from the first-listed namespace, and the operator logs a warning naming both namespaces. List namespaces in the order you want collisions resolved. An HTTPProxy only supplies external URLs for Services in its own namespace.
 
@@ -46,7 +56,8 @@ Published services are keyed by Service name, so an annotated Service name that 
 | Log filter | `observability.logging.level` | `info` | Log level or tracing filter expression. |
 | Service account creation | `serviceAccount.create` | `true` | Creates a service account for the workload. |
 | API credential mount | `serviceAccount.automount` | `true` | Mounts service-account credentials into the Pod. |
-| RBAC creation | `rbac.create` | `true` | Creates the required ClusterRole and binding. |
+| RBAC creation | `rbac.create` | `true` | Creates the required Role and RoleBinding in each watched namespace. |
+| Cluster-wide RBAC | `rbac.clusterWide` | `false` | Creates one ClusterRole and ClusterRoleBinding instead of per-namespace Roles. |
 | Additional environment | `extraVars` | `{}` | Adds deployment-specific environment variables. |
 
 (auto-discovery-service-deployment-configuring-the-helm-chart)=

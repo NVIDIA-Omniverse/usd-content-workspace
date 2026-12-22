@@ -1,0 +1,286 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Kubernetes platform matrix: installs the storage-service and
+# auto-discovery-service Helm charts on kind at the minimum and maximum
+# Kubernetes versions the workspace supports, runs the chart smoke suite under
+# `helm test`, then end-to-end checks (Discovery conformance, a REST write/read
+# round trip, gRPC metadata). Backends are rustfs (S3-compatible, versioned
+# bucket) and PostgreSQL 16. Each cell uploads evidence (evidence.json with the
+# Kubernetes version, image digests and step results, junit.xml, logs) that the
+# platform qualification record cites.
+#
+# Where the images come from:
+#   build     (default) build both images from this commit, the way
+#             docker-image.yml does, and load them into kind.
+#   registry  pull released images and charts from an NGC registry. Set by the
+#             `registry` dispatch input or the repository variable
+#             K8S_MATRIX_REGISTRY (nvcr.io/<org>/<team>); the charts come from
+#             https://helm.ngc.nvidia.com/<org>/<team>. Use this to qualify a
+#             release candidate: dispatch with the candidate's versions.
+#
+# Supported range: edit `kubernetes` in the cell matrix. Node images come from
+# the kind release notes and are pinned by digest; kind itself is pinned below.
+# Not a required check: a red run is triaged by the functional coverage owner
+# named in docs/plc/platform-qualification.md.
+
+name: k8s-matrix
+
+on:
+  schedule:
+    - cron: '23 3 * * *'
+  workflow_dispatch:
+    inputs:
+      registry:
+        description: 'nvcr.io/<org>/<team> to test released artifacts from (empty: K8S_MATRIX_REGISTRY, else build from source)'
+        required: false
+        default: ''
+        type: string
+      storage-service-version:
+        description: 'storage-service chart/image version in registry mode (latest = newest, including pre-releases)'
+        required: false
+        default: latest
+        type: string
+      auto-discovery-service-version:
+        description: 'auto-discovery-service chart/image version in registry mode'
+        required: false
+        default: latest
+        type: string
+  pull_request:
+    paths:
+      - .github/workflows/k8s-matrix.yml
+      - .github/k8s-matrix/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: k8s-matrix-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  KIND_VERSION: v0.33.0
+  KIND_SHA256: aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d
+  GRPCURL_VERSION: 1.9.4
+  GRPCURL_SHA256: 97e13d58d2733a0e62cd2571d1d5f0c02823f0d25282f08bddedf1ad9c5d1736
+  # The storage-service chart's helm test runs its suite in this image.
+  SMOKE_IMAGE: nvcr.io/nvidia/omniverse/smoke-test-base:1.0.9
+
+jobs:
+  plan:
+    name: plan
+    # Not on the public mirror: the run needs NGC_PULL_API_KEY.
+    if: github.repository != 'NVIDIA-Omniverse/usd-content-workspace'
+    runs-on: ubuntu-latest
+    outputs:
+      mode: ${{ steps.plan.outputs.mode }}
+      registry: ${{ steps.plan.outputs.registry }}
+    steps:
+      - id: plan
+        env:
+          INPUT_REGISTRY: ${{ inputs.registry }}
+          VAR_REGISTRY: ${{ vars.K8S_MATRIX_REGISTRY }}
+        run: |
+          registry=${INPUT_REGISTRY:-$VAR_REGISTRY}
+          registry=${registry%/}
+          if [[ -n $registry ]]; then
+            [[ $registry =~ ^nvcr\.io/[A-Za-z0-9_-]+/[A-Za-z0-9_-]+$ ]] || {
+              echo "::error::registry must look like nvcr.io/<org>/<team>"; exit 1; }
+            echo mode=registry >> "$GITHUB_OUTPUT"
+          else
+            echo mode=build >> "$GITHUB_OUTPUT"
+          fi
+          echo "registry=$registry" >> "$GITHUB_OUTPUT"
+
+  images:
+    name: build ${{ matrix.component }}
+    needs: plan
+    if: needs.plan.outputs.mode == 'build'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      matrix:
+        include:
+          - component: storage-service
+            context: .
+            dockerfile: storage/reference/storage-service/Dockerfile
+            cargo-manifest-dir: storage/reference/storage-service
+            build-args: |
+              COMPONENT_DIR=storage/reference/storage-service
+          - component: auto-discovery-service
+            context: discovery/reference/discovery-service/operator
+            dockerfile: discovery/reference/discovery-service/operator/Dockerfile
+            cargo-manifest-dir: ''
+            build-args: ''
+    steps:
+      # Same reclaim as docker-image.yml: a Rust release build does not fit in
+      # the disk a hosted runner leaves free.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" || true
+          sudo docker image prune --all --force >/dev/null 2>&1 || true
+          df -h / | tail -1
+
+      - uses: actions/checkout@v4
+
+      - name: Log in to nvcr.io
+        env:
+          NGC_PULL_API_KEY: ${{ secrets.NGC_PULL_API_KEY }}
+        run: printf '%s' "$NGC_PULL_API_KEY" | docker login nvcr.io --username '$oauthtoken' --password-stdin
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Reconcile the published lockfile
+        if: matrix.cargo-manifest-dir != ''
+        env:
+          MANIFEST_DIR: ${{ matrix.cargo-manifest-dir }}
+        run: cargo metadata --format-version 1 --manifest-path "$MANIFEST_DIR/Cargo.toml" > /dev/null
+
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          build-args: |
+            ${{ matrix.build-args }}
+            GIT_REVISION=${{ github.sha }}
+          push: false
+          tags: k8s-matrix/${{ matrix.component }}:${{ github.sha }}
+          outputs: type=docker,dest=${{ runner.temp }}/${{ matrix.component }}.tar
+          # Read the layer cache docker-image.yml writes; never write to it.
+          cache-from: type=gha,scope=${{ matrix.component }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: k8s-matrix-image-${{ matrix.component }}
+          path: ${{ runner.temp }}/${{ matrix.component }}.tar
+          retention-days: 1
+          compression-level: 0
+
+  cell:
+    name: kind ${{ matrix.cell }} (Kubernetes ${{ matrix.kubernetes }})
+    needs: [plan, images]
+    if: >-
+      always() && needs.plan.result == 'success' &&
+      (needs.images.result == 'success' || needs.images.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - cell: min
+            kubernetes: '1.34'
+            node-image: kindest/node:v1.34.11@sha256:44e222ee2132dab25ff87301682f89eb82c7880ea3a1bf543bfe9708fd08d67d
+          - cell: max
+            kubernetes: '1.37'
+            node-image: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+    env:
+      MODE: ${{ needs.plan.outputs.mode }}
+      REGISTRY: ${{ needs.plan.outputs.registry }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Evidence directory
+        run: echo "OUT=$RUNNER_TEMP/evidence/${{ matrix.cell }}" >> "$GITHUB_ENV"
+
+      - name: Install kind and grpcurl
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/bin"; mkdir -p "$bin"
+          curl -fsSLo "$bin/kind" "https://github.com/kubernetes-sigs/kind/releases/download/$KIND_VERSION/kind-linux-amd64"
+          echo "$KIND_SHA256  $bin/kind" | sha256sum -c -
+          chmod +x "$bin/kind"
+          curl -fsSLo "$RUNNER_TEMP/grpcurl.tgz" "https://github.com/fullstorydev/grpcurl/releases/download/v$GRPCURL_VERSION/grpcurl_${GRPCURL_VERSION}_linux_x86_64.tar.gz"
+          echo "$GRPCURL_SHA256  $RUNNER_TEMP/grpcurl.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/grpcurl.tgz" -C "$bin" grpcurl
+          echo "$bin" >> "$GITHUB_PATH"
+
+      - uses: azure/setup-helm@v4
+
+      - uses: astral-sh/setup-uv@v4
+
+      - name: Log in to nvcr.io
+        env:
+          NGC_PULL_API_KEY: ${{ secrets.NGC_PULL_API_KEY }}
+        run: printf '%s' "$NGC_PULL_API_KEY" | docker login nvcr.io --username '$oauthtoken' --password-stdin
+
+      - name: Fetch built images
+        if: env.MODE == 'build'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: k8s-matrix-image-*
+          path: ${{ runner.temp }}/images
+          merge-multiple: true
+
+      - name: Resolve images and charts
+        env:
+          NGC_PULL_API_KEY: ${{ secrets.NGC_PULL_API_KEY }}
+          STORAGE_VERSION: ${{ inputs.storage-service-version || 'latest' }}
+          DISCOVERY_VERSION: ${{ inputs.auto-discovery-service-version || 'latest' }}
+        run: |
+          set -euo pipefail
+          if [[ $MODE == build ]]; then
+            for tar in "$RUNNER_TEMP"/images/*.tar; do docker load -i "$tar"; done
+            {
+              echo "STORAGE_IMAGE=k8s-matrix/storage-service:$GITHUB_SHA"
+              echo "DISCOVERY_IMAGE=k8s-matrix/auto-discovery-service:$GITHUB_SHA"
+              echo "STORAGE_CHART=storage/reference/storage-service/helm"
+              echo "DISCOVERY_CHART=discovery/reference/discovery-service/operator/helm/auto-discovery-service"
+              echo "SOURCE=build of $GITHUB_SHA"
+            } >> "$GITHUB_ENV"
+            exit 0
+          fi
+          org_team=${REGISTRY#nvcr.io/}
+          # shellcheck disable=SC2016 # $oauthtoken is NGC's literal user name.
+          printf '%s' "$NGC_PULL_API_KEY" | helm repo add matrix "https://helm.ngc.nvidia.com/$org_team" \
+            --username '$oauthtoken' --password-stdin > /dev/null
+          resolve() {
+            local chart=$1 version=$2
+            if [[ $version == latest ]]; then
+              helm search repo "matrix/$chart" --devel --versions -o json | jq -r '.[0].version'
+            else
+              echo "$version"
+            fi
+          }
+          storage=$(resolve storage-service "$STORAGE_VERSION")
+          discovery=$(resolve auto-discovery-service "$DISCOVERY_VERSION")
+          charts="$RUNNER_TEMP/charts"; mkdir -p "$charts"
+          helm pull matrix/storage-service --version "$storage" -d "$charts"
+          helm pull matrix/auto-discovery-service --version "$discovery" -d "$charts"
+          docker pull "$REGISTRY/storage-service:$storage"
+          docker pull "$REGISTRY/auto-discovery-service:$discovery"
+          {
+            echo "STORAGE_IMAGE=$REGISTRY/storage-service:$storage"
+            echo "DISCOVERY_IMAGE=$REGISTRY/auto-discovery-service:$discovery"
+            echo "STORAGE_CHART=$charts/storage-service-$storage.tgz"
+            echo "DISCOVERY_CHART=$charts/auto-discovery-service-$discovery.tgz"
+            echo "SOURCE=registry $REGISTRY: storage-service $storage, auto-discovery-service $discovery"
+          } >> "$GITHUB_ENV"
+
+      - name: Pull smoke-test image
+        run: docker pull "$SMOKE_IMAGE"
+
+      - name: Run cell
+        env:
+          CELL: ${{ matrix.cell }}
+          NODE_IMAGE: ${{ matrix.node-image }}
+        run: bash .github/k8s-matrix/run-cell.sh
+
+      - name: Summary
+        if: always()
+        run: cat "$OUT/summary.md" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || echo "No summary for this cell" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: k8s-matrix-evidence-${{ matrix.cell }}
+          path: ${{ runner.temp }}/evidence/${{ matrix.cell }}
+          retention-days: 90
+          if-no-files-found: warn
+
+      - name: Delete cluster
+        if: always()
+        run: kind delete cluster --name "k8s-matrix-${{ matrix.cell }}" || true

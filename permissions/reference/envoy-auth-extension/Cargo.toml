@@ -20,7 +20,7 @@ members = ["crates/*"]
 exclude = ["vendor"]
 
 [workspace.package]
-version = "2.4.1"
+version = "2.4.3"
 authors = ["NVIDIA"]
 edition = "2021"
 rust-version = "1.97"
@@ -29,7 +29,7 @@ license = "Apache-2.0"
 [workspace.dependencies]
 # dev
 prost-types = "0.14"
-permission-auth = { version = "=0.0.54-rc.3", path = "vendor/permission-auth" }
+permission-auth = { version = "=0.0.54", path = "vendor/permission-auth" }
 # regular
 clap = { version = "4.6" }
 config = { version = "0.15", default-features = false, features = [

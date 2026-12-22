@@ -49,6 +49,7 @@ kubectl --context "$CONTEXT" -n "$CONTOUR_NAMESPACE" rollout status daemonset/en
 kubectl --context "$CONTEXT" create namespace "$NAMESPACE" --dry-run=client -o yaml | \
   kubectl --context "$CONTEXT" apply -f -
 kubectl --context "$CONTEXT" -n "$NAMESPACE" apply -f "$SCRIPT_DIR/mock-capabilities.yaml"
+kubectl --context "$CONTEXT" -n "$NAMESPACE" apply -f "$SCRIPT_DIR/mock-rest-capabilities.yaml"
 
 helm upgrade --install discovery-routing "$ROOT_DIR/helm/auto-discovery-service" \
   --kube-context "$CONTEXT" \
@@ -65,6 +66,8 @@ if [ "${BUILD_IMAGES:-true}" = "true" ]; then
 fi
 
 kubectl --context "$CONTEXT" -n "$NAMESPACE" rollout status deployment/mock-capabilities --timeout=180s
+kubectl --context "$CONTEXT" -n "$NAMESPACE" rollout status deployment/rest-only-mock --timeout=180s
 kubectl --context "$CONTEXT" -n "$NAMESPACE" rollout status deployment/auto-discovery-service --timeout=180s
 
 "$SCRIPT_DIR/test.sh"
+"$SCRIPT_DIR/test-root-service.sh"

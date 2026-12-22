@@ -1,0 +1,28 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+service:
+  annotations:
+    discovery.omniverse.nvidia.com/enabled: "true"
+extraEnvFrom:
+  - secretRef: {name: storage-backend}
+config:
+  storage:
+    s3:
+      endpoints:
+        "https://workspace-demo.s3.us-west-2.amazonaws.com":
+          credentials:
+            accessKey:
+              accessKeyId: "${STORAGE_ACCESS_ID}"
+              secretAccessKey: "${STORAGE_SECRET_KEY}"
+          metadataBackend: projects
+  metadata:
+    projects:
+      postgres:
+        host: metadata-db.example.com
+        dbname: metadata
+        sslMode: require
+        credentials:
+          password:
+            user: workspace_metadata
+            password: "${METADATA_DB_PASSWORD}"

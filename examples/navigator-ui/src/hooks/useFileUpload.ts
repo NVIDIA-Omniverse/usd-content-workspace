@@ -20,6 +20,7 @@ import { FileWithPath } from "@mantine/dropzone";
 import { useAppConfig } from "@/hooks/useAppConfig";
 import { useFileActionNotification } from "@/hooks/useFileActionNotification";
 import { folderContentQueryKey } from "@/hooks/useFolderContentQuery";
+import { invalidateSearchQueries } from "@/hooks/useSearchQuery";
 import { useServiceApi } from "@/hooks/useServiceApi";
 import { getApiOptions } from "@/services/api";
 import { fileObjectService } from "@/services/storage/fileObjectService";
@@ -207,6 +208,7 @@ export function useFileUpload() {
         queryClient.invalidateQueries({
           queryKey: folderContentQueryKey(endpoint, currentFolder),
         }),
+        invalidateSearchQueries(queryClient, endpoint),
       ]);
     },
     [activeConnection, createServiceApi, requestTimeout, createNotification, queryClient, batchSize]

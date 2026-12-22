@@ -10,7 +10,7 @@ from notification_common.errors.errors import ServerError
 
 from app.config import settings
 from app.lib.permissions.storage_permissions import redis_cache
-from app.lib.permissions.storage_permissions.cache_writer import active_writer
+from app.lib.permissions.storage_permissions.cache_writer_registry import writer_for_op
 
 
 class ListingOutcome(StrEnum):
@@ -25,7 +25,8 @@ class ListingOutcome(StrEnum):
     its listing may not have caught up with a write yet. The other three
     outcomes do not authorize the listing.
 
-    The values are the exported ``listing_outcome`` log attribute.
+    The values are the ``listing_outcome`` value of the unauthorized-listing
+    log lines.
     """
 
     LISTED = "listed"
@@ -112,9 +113,10 @@ class DirectoryContents:
         # Paths that the user previously had access to but that
         # are no longer returned by the storage API after a cache
         # refresh. Keyed by path with the value being an expiry
-        # timestamp. Used to authorize in-flight delete events
-        # for files that were already deleted when the cache
-        # was refreshed.
+        # timestamp that follows the same rule as expires_at: it is
+        # the first instant the path is no longer honored. Used to
+        # authorize in-flight delete events for files that were
+        # already deleted when the cache was refreshed.
         self.previously_visible_paths: dict[str, float] = {}
 
         # When None, mutator methods skip per-op Redis enqueue (e.g. test
@@ -272,7 +274,7 @@ class DirectoryContents:
         if expires_at is None:
             return False
 
-        if expires_at < time():
+        if expires_at <= time():
             del self.previously_visible_paths[path]
             self._enqueue_op(
                 lambda writer: redis_cache.del_prev(
@@ -294,20 +296,29 @@ class DirectoryContents:
         return True
 
     def expired(self) -> bool:
-        return self.expires_at < time()
+        """
+        ``expires_at`` is the first instant the entry is stale. The entry
+        is fresh while ``time()`` is below it, so it is honored for exactly
+        its TTL.
+        """
+        return self.expires_at <= time()
 
     def _enqueue_op(self, build_op) -> None:
         """
         Build and enqueue a redis_cache Op via the active CacheWriter.
 
         Silently skipped when ``dir_path is None`` (no directory identity
-        configured for this instance, e.g. tests) or when there is no
-        active writer for the bound context (Redis disabled, no consumer
-        registered, or ContextVar unset).
+        configured for this instance, e.g. tests). Also skipped when there
+        is no active writer for the bound context: silently when Redis is
+        disabled, and otherwise counted in ``cache_writer.skips`` and logged
+        by ``writer_for_op()`` itself (no scope bound, or no writer
+        registered for the bound scope). ``writer_for_op()`` is called here
+        once per Op, immediately before the enqueue, which is what keeps
+        that count exact.
         """
         if self.dir_path is None:
             return
-        writer = active_writer()
+        writer = writer_for_op()
         if writer is None:
             return
         writer.enqueue(build_op(writer))

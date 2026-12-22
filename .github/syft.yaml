@@ -1,0 +1,16 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# syft configuration for the source SBOM (sbom.yml).
+#
+# The source SBOM lists what the components declare and lock: Cargo.lock,
+# package-lock.json, uv.lock, poetry.lock and the manifests next to them.
+# Build output, installed dependency trees and test fixtures are not part of
+# the release, so they are left out.
+exclude:
+  - "./.git/**"
+  - "**/node_modules/**"
+  - "**/target/**"
+  - "**/.venv/**"
+  - "**/tests/fixtures/**"
+  - "**/evals/**"

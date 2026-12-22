@@ -3,7 +3,13 @@
 
 Two standalone test binaries ship with the Thumbnail Service, each with its own job. The **smoke test** proves a deployment came up after an install or upgrade and stops at the first failure; it runs as a Helm test hook from the service image. The **conformance test** certifies a running deployment against the published REST and gRPC contract — every case runs so one invocation reports the full extent of any non-conformance — and is published to NGC as its own image and Helm chart so customers can run it against their own deployments.
 
-Neither test asserts that a requested thumbnail was actually generated. Generation is asynchronous work on the worker, and both tests deliberately stop at the immediate API response.
+Neither test downloads and verifies generated thumbnail bytes. The conformance test checks the immediate
+Create response in both modes; the smoke test does not call Create. For generation acceptance, use a fresh
+source, query associations and download each output through Storage to verify its encoding and dimensions.
+Async callers poll associations up to a stated deadline. Sync callers can read successful outputs as soon
+as Create returns. In both modes, full or partial success returns HTTP `202` / gRPC `OK` with a
+`failed` list. If every output fails during dispatch or inline generation, Create returns HTTP `502` /
+gRPC `INTERNAL`.
 
 (thumbnail-service-conformance-and-smoke-tests-smoke-test)=
 ## Smoke test

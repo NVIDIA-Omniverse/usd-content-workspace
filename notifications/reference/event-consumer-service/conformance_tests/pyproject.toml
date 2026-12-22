@@ -5,12 +5,17 @@
 name = "event-consumer-conformance-tests"
 version = "0.0.0"
 description = "Conformance tests for the Omniverse Event Consumer Service gRPC and REST APIs"
+license = "Apache-2.0"
 requires-python = ">=3.14"
 
+# The grpcio and protobuf floors cover what the gRPC stubs bundled under src/nvidia/
+# need at import: grpcio 1.76.0 or later and protobuf 6.31.1 or later, the versions
+# that the service's grpcio-tools codegen pin (in the service's root pyproject.toml)
+# stamps into them. Never lower a floor below what the stubs stamp; a regeneration
+# that stamps higher must raise the floors with it.
 dependencies = [
-    # Proto runtime (stubs are bundled in src/nvidia/)
-    "grpcio>=1.75.0,<2",
-    "protobuf>=5.0.0",
+    "grpcio>=1.76.0,<2",
+    "protobuf>=6.31.1",
     "googleapis-common-protos>=1.56.0",
     "httpx>=0.28.0",
     "pytest>=8.0.0",
@@ -28,6 +33,29 @@ packages = ["src/conformance_tests", "src/nvidia"]
 
 [tool.uv]
 default-groups = []
+# Every package this suite shares with the service is locked at the version in
+# the service's uv.lock, so the conformance image adds nothing beyond the
+# service image's reviewed dependency set except pytest and its own
+# dependencies (themselves at the service's dev-lock versions). Update these
+# pins and relock this file when the service's uv.lock moves.
+constraint-dependencies = [
+    "anyio==4.15.1",
+    "certifi==2026.10.19",
+    "colorama==0.4.6",
+    "googleapis-common-protos==1.73.0",
+    "grpcio==1.80.0",
+    "h11==0.16.0",
+    "httpcore==1.0.9",
+    "httpx==0.28.1",
+    "idna==3.16",
+    "iniconfig==2.3.0",
+    "packaging==26.3",
+    "pluggy==1.6.0",
+    "protobuf==6.33.6",
+    "pygments==2.20.0",
+    "pytest==9.0.3",
+    "typing-extensions==4.16.0",
+]
 
 # Conformance tests are shipped to external customers, so dependencies
 # must resolve from public PyPI. Declaring PyPI explicitly as the

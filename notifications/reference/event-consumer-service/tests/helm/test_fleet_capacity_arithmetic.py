@@ -53,8 +53,8 @@ response model without a ValidationError.
 
 Verify-only: the OMNI_EVENTS_SCALER_MAX_REPLICAS both-branch pin, the
 X-Via-Proxy retention pin, and the Contour retryPolicy / loadBalancerPolicy
-pins already exist in test_scaler_max_replicas_divisor_template.py and
-test_http_proxy_streaming_template.py; this Task does not duplicate them.
+pins already exist in test_scaler_max_replicas_divisor_template.py and the
+http_proxy_streaming_template/ package; this Task does not duplicate them.
 """
 
 import shutil
@@ -66,7 +66,7 @@ import yaml
 
 from app.lib.rabbitmq import stream_memory_cap
 from app.rest.models.channel_pool_metrics import ChannelPoolMetricsResponse
-from tests.helm.conftest import disable_policy_hook, select_tokenless_auth
+from tests.helm.conftest import disable_policy_hook
 
 CHART_PATH = Path(__file__).resolve().parents[2] / "helm" / "event-consumer-service"
 
@@ -101,7 +101,6 @@ def _render(*extra_set: str, show_only: str | None = None) -> str:
     # Before the caller's own overrides: helm takes the last --set, so an
     # explicit policyHook setting in extra_set still wins.
     disable_policy_hook(args)
-    select_tokenless_auth(args)
     for kv in extra_set:
         args.extend(["--set", kv])
     result = subprocess.run(args, capture_output=True, text=True)

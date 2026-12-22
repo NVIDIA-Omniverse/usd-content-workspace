@@ -15,6 +15,8 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "S
 | `200 OK` | Service lists and auth config | The requested representation is enabled and available. |
 | Configured 3xx status | `/` | Root redirect is enabled; the `Location` header contains the target URL. |
 | `404 Not Found` | `/` | Root redirect is disabled. |
+| Configured 3xx status | Any other GET or HEAD path outside `/api` | Root redirect keeps the request path; the `Location` header contains the target URL followed by the request path and query. |
+| `404 Not Found` | Any other path | No endpoint serves the path, and the root redirect does not keep the request path, the path is under `/api`, or the method is not GET or HEAD. |
 | `404 Not Found` | Version 1 service lists | No version 1 endpoint mappings are configured. |
 | `404 Not Found` | Auth config | Authentication bootstrap is not configured. |
 | `500 Internal Server Error` | Auth config | The configured authentication value is not valid JSON. |
@@ -36,7 +38,8 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "S
 | Field | Type | Required | Description |
 |---|---|---:|---|
 | `name` | string | Yes | Kubernetes Service name or configured static endpoint name. |
-| `capability_source` | string | Yes | Capability source; currently `grpc`. |
+| `version` | string | No | Version of the target service, read from the Service's `app.kubernetes.io/version` label (configurable with `config.labels.serviceVersion`). Omitted when the label is missing, and for static endpoints. |
+| `capability_source` | string | Yes | Capabilities API the entry was built from: `grpc` for gRPC `ListServices`, `openapi` for the REST Capabilities API v1beta, used when the target has no gRPC port. |
 | `rest` | {ref}`RestTransport <auto-discovery-service-service-api-rest-transport>` | No | REST address and advertised resources. Omitted when unresolved or empty. |
 | `grpc` | {ref}`GrpcTransport <auto-discovery-service-service-api-grpc-transport>` | No | gRPC address and advertised services. Omitted when unresolved or empty. |
 
@@ -111,6 +114,7 @@ curl --request GET http://auto-discovery-service:8080/api/v2beta/services
   "services": [
     {
       "name": "storage",
+      "version": "1.2.5",
       "capability_source": "grpc",
       "rest": {
         "url": "http://storage.workloads.svc.cluster.local:8080",
@@ -219,6 +223,17 @@ curl --include https://discovery.example.com/
 ```text
 HTTP/1.1 302 Found
 location: https://docs.example.com/discovery
+```
+
+When `ROOT_REDIRECT_PRESERVE_PATH` is `true` (Helm value `httpProxy.rootRedirect.preservePath`), every GET or HEAD path outside `/api` that no other endpoint serves is redirected too. The `Location` header is the target URL without its trailing slash, followed by the request path and query exactly as received, including percent-encoding. A request for `/`, with or without a query such as `/?tab=details`, still redirects to the target URL unchanged. The target URL must then have no query or fragment: the service refuses to start when `ROOT_REDIRECT_URL` contains `?` or `#`, and the Helm chart fails to render when `httpProxy.rootRedirect.target.path` contains them.
+
+```console
+curl --include 'https://discovery.example.com/guide/intro?tab=details'
+```
+
+```text
+HTTP/1.1 302 Found
+location: https://docs.example.com/discovery/guide/intro?tab=details
 ```
 
 (auto-discovery-service-service-api-see-next)=

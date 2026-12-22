@@ -404,6 +404,84 @@ async fn associate_response_carries_only_its_outcome() {
     assert_eq!(failure.association_target, None);
 }
 
+#[tokio::test]
+async fn associate_reports_unrestorable_snapshot_as_permanent_without_writes() {
+    use thumbnail_common::test_fixtures::mock_storage_server::{
+        mock_storage, unique_test_address, MetadataOp,
+    };
+
+    let service = test_service();
+    let target_address = unique_test_address("grpc-invalid-snapshot-source.usd");
+    let thumbnail_address = unique_test_address("grpc-invalid-snapshot-thumb.png");
+    let mut request = associate_request_with_image_spec(i2i_spec(None, None), None);
+    request.association_target = Some(resource(&target_address, Some("source-id")));
+    request.thumbnail = Some(resource(&thumbnail_address, Some("thumb-id")));
+    let mut canonical = association_request_from_proto(&request).unwrap();
+    canonical.normalize_specification();
+    let (key, previous, _) = association_output_snapshot(&canonical);
+    mock_storage().seed(&target_address, &key, previous.clone());
+    mock_storage().override_metadata_read(&target_address, &key, prost_types::Value { kind: None });
+
+    let response = service
+        .associate_thumbnail(with_auth(request))
+        .await
+        .expect("invalid stored state is an in-band failure")
+        .into_inner();
+
+    assert!(!response.success);
+    assert_eq!(
+        response.failure_kind,
+        Some(proto::AssociationFailureKind::Permanent as i32)
+    );
+    assert_eq!(
+        response.error_message.as_deref(),
+        Some("stored metadata value cannot be restored")
+    );
+    let calls = mock_storage().calls_for(&target_address);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].op, MetadataOp::Get);
+    assert_eq!(calls[0].key.as_deref(), Some(key.as_str()));
+    assert!(mock_storage().calls_for(&thumbnail_address).is_empty());
+    assert_eq!(mock_storage().metadata(&target_address)[&key], previous);
+}
+
+#[tokio::test]
+async fn associate_reports_transient_snapshot_read_failure_as_retryable_without_writes() {
+    use thumbnail_common::test_fixtures::mock_storage_server::{
+        mock_storage, unique_test_address, MetadataOp,
+    };
+
+    let service = test_service();
+    let target_address = unique_test_address("grpc-unavailable-snapshot-source.usd");
+    let thumbnail_address = unique_test_address("grpc-unavailable-snapshot-thumb.png");
+    let mut request = associate_request_with_image_spec(i2i_spec(None, None), None);
+    request.association_target = Some(resource(&target_address, Some("source-id")));
+    request.thumbnail = Some(resource(&thumbnail_address, Some("thumb-id")));
+    mock_storage().fail(
+        MetadataOp::Get,
+        &target_address,
+        None,
+        tonic::Code::Unavailable,
+    );
+
+    let response = service
+        .associate_thumbnail(with_auth(request))
+        .await
+        .expect("an unavailable storage service is an in-band failure")
+        .into_inner();
+
+    assert!(!response.success);
+    assert_eq!(
+        response.failure_kind,
+        Some(proto::AssociationFailureKind::Retryable as i32)
+    );
+    let calls = mock_storage().calls_for(&target_address);
+    assert!(!calls.is_empty());
+    assert!(calls.iter().all(|call| call.op == MetadataOp::Get));
+    assert!(mock_storage().calls_for(&thumbnail_address).is_empty());
+    assert!(mock_storage().metadata(&target_address).is_empty());
+}
+
 // A well-formed token this service accepts can still be rejected downstream, most often
 // because it expired. Associate reports its failures in-band, but this one gets a status
 // so a client handling auth once for every RPC sees it where it already looks.
@@ -1035,7 +1113,7 @@ async fn disassociate_surfaces_enumeration_failure_as_an_error_status() {
     let (target_address, thumbnail_addresses) =
         seed_associated_thumbnails("grpc-enumeration-failure", 1);
     mock_storage().fail(
-        MetadataOp::Get,
+        MetadataOp::Query,
         &target_address,
         None,
         tonic::Code::Internal,
@@ -1547,7 +1625,7 @@ mod create_thumbnails_tests {
     }
 
     /// A storage permission denial is PERMISSION_DENIED, not UNAUTHENTICATED.
-    /// The token was accepted; refreshing it cannot help.
+    /// Storage accepted the token and denied read access to the source.
     #[tokio::test]
     async fn storage_permission_denied_returns_permission_denied() {
         let addr = start_fos(StatResp::Err(tonic::Code::PermissionDenied)).await;
@@ -2109,7 +2187,7 @@ mod get_thumbnails_tests {
         let service = test_service();
         let target = unique_test_address("grpc-get-denied.png");
         mock_storage().fail(
-            MetadataOp::Get,
+            MetadataOp::Query,
             &target,
             None,
             tonic::Code::PermissionDenied,
@@ -2124,7 +2202,7 @@ mod get_thumbnails_tests {
         assert_ne!(
             err.code(),
             tonic::Code::Unauthenticated,
-            "a denial must not invite a token refresh that cannot help"
+            "a caller without read access must receive a permission error"
         );
     }
 
@@ -2136,7 +2214,7 @@ mod get_thumbnails_tests {
 
         let service = test_service();
         let target = unique_test_address("grpc-get-outage.png");
-        mock_storage().fail(MetadataOp::Get, &target, None, tonic::Code::Unavailable);
+        mock_storage().fail(MetadataOp::Query, &target, None, tonic::Code::Unavailable);
 
         let err = service
             .get_thumbnails(with_auth(request_for(&target)))
@@ -2152,18 +2230,264 @@ mod get_thumbnails_tests {
 // ─────────────────────────────────────────────────────────────────────────────
 
 mod reflection_tests {
-    use super::*;
+    use super::reflection_builder;
+    use prost::Message;
+    use prost_types::FileDescriptorProto;
+    use std::collections::HashSet;
+    use std::time::Duration;
+    use tokio_stream::wrappers::TcpListenerStream;
 
-    /// Both reflection services are built during startup, and building fails if a
-    /// registered descriptor set is missing a transitive dependency. Constructing
-    /// them here makes that a test failure rather than a pod that never serves.
-    #[test]
-    fn both_reflection_protocol_versions_construct() {
-        reflection_builder()
-            .build_v1()
-            .expect("v1 reflection should build from the registered descriptor sets");
-        reflection_builder()
-            .build_v1alpha()
-            .expect("v1alpha reflection should build from the registered descriptor sets");
+    fn queue_imports(descriptors: &[FileDescriptorProto], pending: &mut Vec<(String, String)>) {
+        for descriptor in descriptors {
+            let importer = descriptor
+                .name
+                .as_ref()
+                .expect("descriptor must have a filename");
+            pending.extend(
+                descriptor
+                    .dependency
+                    .iter()
+                    .map(|name| (importer.clone(), name.clone())),
+            );
+        }
+    }
+
+    // Construction indexes files and symbols but never resolves their imports.
+    // Exercise both wire protocols: list every advertised service, resolve its
+    // file, and fetch each transitive dependency by name as a client would.
+    macro_rules! reflection_protocol_test {
+        ($test:ident, $version:ident) => {
+            #[tokio::test]
+            async fn $test() {
+                use tonic_reflection::pb::$version::{
+                    server_reflection_client::ServerReflectionClient,
+                    server_reflection_request::MessageRequest,
+                    server_reflection_response::MessageResponse, ServerReflectionRequest,
+                };
+
+                async fn query(
+                    client: &mut ServerReflectionClient<tonic::transport::Channel>,
+                    request: MessageRequest,
+                    context: &str,
+                ) -> MessageResponse {
+                    let mut responses = client
+                        .server_reflection_info(tokio_stream::iter([ServerReflectionRequest {
+                            host: String::new(),
+                            message_request: Some(request),
+                        }]))
+                        .await
+                        .unwrap_or_else(|error| {
+                            panic!("{context}: reflection request failed: {error}")
+                        })
+                        .into_inner();
+                    let response = responses
+                        .message()
+                        .await
+                        .unwrap_or_else(|error| {
+                            panic!("{context}: reflection response failed: {error}")
+                        })
+                        .unwrap_or_else(|| panic!("{context}: reflection returned no response"));
+                    match response.message_response {
+                        Some(MessageResponse::ErrorResponse(error)) => panic!(
+                            "{context}: reflection error {}: {}",
+                            error.error_code, error.error_message
+                        ),
+                        Some(response) => response,
+                        None => panic!("{context}: reflection response has no message"),
+                    }
+                }
+
+                async fn files(
+                    client: &mut ServerReflectionClient<tonic::transport::Channel>,
+                    request: MessageRequest,
+                    context: &str,
+                ) -> Vec<FileDescriptorProto> {
+                    let MessageResponse::FileDescriptorResponse(response) =
+                        query(client, request, context).await
+                    else {
+                        panic!("{context}: expected a file descriptor response");
+                    };
+                    assert!(
+                        !response.file_descriptor_proto.is_empty(),
+                        "{context}: no descriptors returned"
+                    );
+                    response
+                        .file_descriptor_proto
+                        .iter()
+                        .map(|bytes| {
+                            FileDescriptorProto::decode(bytes.as_slice()).unwrap_or_else(|error| {
+                                panic!("{context}: invalid file descriptor: {error}")
+                            })
+                        })
+                        .collect()
+                }
+
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let address = listener.local_addr().unwrap();
+                // Dropping the JoinSet also aborts the server on an assertion failure.
+                let mut server = tokio::task::JoinSet::new();
+                server.spawn(
+                    tonic::transport::Server::builder()
+                        .add_service(reflection_builder().build_v1().unwrap())
+                        .add_service(reflection_builder().build_v1alpha().unwrap())
+                        .serve_with_incoming(TcpListenerStream::new(listener)),
+                );
+
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    let channel =
+                        tonic::transport::Endpoint::from_shared(format!("http://{address}"))
+                            .unwrap()
+                            .connect()
+                            .await
+                            .expect("connect to the bound reflection listener");
+                    let mut client = ServerReflectionClient::new(channel);
+                    let MessageResponse::ListServicesResponse(response) = query(
+                        &mut client,
+                        MessageRequest::ListServices(String::new()),
+                        "list services",
+                    )
+                    .await
+                    else {
+                        panic!("expected a service list");
+                    };
+                    let services: Vec<_> = response
+                        .service
+                        .into_iter()
+                        .map(|service| service.name)
+                        .collect();
+                    for required in [
+                        "nvidia.omniverse.thumbnail.v1alpha.ThumbnailService",
+                        "nvidia.omniverse.discovery.capabilities.v2alpha.CapabilitiesService",
+                        "grpc.health.v1.Health",
+                    ] {
+                        assert!(
+                            services.iter().any(|service| service == required),
+                            "missing hosted service: {required}"
+                        );
+                    }
+
+                    let mut pending = Vec::new();
+                    for service in services {
+                        let descriptors = files(
+                            &mut client,
+                            MessageRequest::FileContainingSymbol(service.clone()),
+                            &format!("service {service}"),
+                        )
+                        .await;
+                        assert!(
+                            descriptors
+                                .iter()
+                                .any(|descriptor| descriptor.service.iter().any(|entry| {
+                                    format!("{}.{}", descriptor.package(), entry.name()) == service
+                                })),
+                            "file response does not contain service {service}"
+                        );
+                        queue_imports(&descriptors, &mut pending);
+                    }
+                    // A descriptor bundled with another response still needs its own
+                    // FileByFilename lookup. Track fetched names, not merely seen files.
+                    let mut fetched = HashSet::new();
+                    while let Some((importer, filename)) = pending.pop() {
+                        if !fetched.insert(filename.clone()) {
+                            continue;
+                        }
+                        let descriptors = files(
+                            &mut client,
+                            MessageRequest::FileByFilename(filename.clone()),
+                            &format!("{importer} imports {filename}"),
+                        )
+                        .await;
+                        assert!(
+                            descriptors
+                                .iter()
+                                .any(|descriptor| descriptor.name() == filename),
+                            "{importer}: response omitted requested import {filename}"
+                        );
+                        queue_imports(&descriptors, &mut pending);
+                    }
+                })
+                .await
+                .expect("reflection dependency walk must finish within 10 seconds");
+
+                server.abort_all();
+                assert!(server
+                    .join_next()
+                    .await
+                    .unwrap()
+                    .unwrap_err()
+                    .is_cancelled());
+            }
+        };
+    }
+
+    reflection_protocol_test!(v1_resolves_every_transitive_import, v1);
+    reflection_protocol_test!(v1alpha_resolves_every_transitive_import, v1alpha);
+}
+
+#[tokio::test]
+async fn duplicate_disassociation_preserves_http_and_grpc_outcome_contracts() {
+    use thumbnail_common::test_fixtures::mock_storage_server::{
+        mock_storage, unique_test_address, MetadataOp,
+    };
+    for http in [false, true] {
+        for fail in [false, true] {
+            let service = test_service();
+            let target = unique_test_address("transport-duplicate-target");
+            let thumbnail = unique_test_address("transport-duplicate-thumbnail");
+            for key in ["thumbnail_a", "thumbnail_b", "thumbnail_c"] {
+                mock_storage().seed(&target,key,serde_json::json!({"thumbnail":{"resource_address":thumbnail,"resource_identity":"identity"},"target_type":"FILE"}));
+            }
+            if fail {
+                mock_storage().fail(
+                    MetadataOp::Delete,
+                    &target,
+                    Some("thumbnail_a"),
+                    tonic::Code::Internal,
+                );
+            }
+            let (succeeded, failed) = if http {
+                let response = crate::http::disassociate_thumbnail(
+                    axum::extract::State(crate::http::tests::test_app_state()),
+                    axum::http::HeaderMap::from_iter([(
+                        axum::http::header::AUTHORIZATION,
+                        "Bearer test-token".parse().unwrap(),
+                    )]),
+                    Ok(axum::extract::Query(
+                        thumbnail_common::storage::association::DisassociateRequest {
+                            target_kind: thumbnail_common::AssociationTargetKind::File,
+                            association_target_resource_address: target.clone(),
+                            association_target_resource_identity: None,
+                            thumbnail_resource_address: thumbnail.clone(),
+                            thumbnail_resource_identity: None,
+                        },
+                    )),
+                )
+                .await;
+                assert_eq!(response.status(), if fail { 502 } else { 200 });
+                let body: serde_json::Value = serde_json::from_slice(
+                    &axum::body::to_bytes(response.into_body(), usize::MAX)
+                        .await
+                        .unwrap(),
+                )
+                .unwrap();
+                (
+                    body["succeeded"].as_array().unwrap().len(),
+                    body["failed"].as_array().unwrap().len(),
+                )
+            } else {
+                let response = service
+                    .disassociate_thumbnail(with_auth(DisassociateThumbnailRequest {
+                        association_target: Some(resource(&target, None)),
+                        thumbnail: Some(resource(&thumbnail, None)),
+                        target_type: Some(TargetType::File as i32),
+                    }))
+                    .await
+                    .expect("partial removal must still be gRPC OK")
+                    .into_inner();
+                (response.succeeded.len(), response.failed.len())
+            };
+            assert_eq!((succeeded, failed), if fail { (0, 1) } else { (1, 0) });
+            assert_eq!(mock_storage().metadata(&target).len(), usize::from(fail));
+        }
     }
 }

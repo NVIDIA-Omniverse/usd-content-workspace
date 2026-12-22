@@ -1,0 +1,29 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Local test fixture only. This inert value is valid only with the lab's
+# unauthenticated backend. Do not install this overlay on a shared cluster.
+image:
+  pullPolicy: Never
+thumbnailPathTemplate: "http://lab-mock.ucw-lab.svc.cluster.local/scenes/previews/{resource_address_md5}/{width}x{height}/{resource_filename}.{output_encoding}"
+thumbnailSizes: "256x256"
+storage:
+  endpoint: storage-service:8011
+notifications:
+  eventConsumer:
+    endpoint: event-consumer-service:50051
+    resourcePrefixes: ["http://lab-mock.ucw-lab.svc.cluster.local/scenes/"]
+    storageEventQueue: {enabled: false}
+  eventAggregation:
+    endpoint: event-aggregation-service:50051
+serviceIdentity:
+  accessTokenFile:
+    enabled: true
+    provisionerSidecar:
+      container:
+        image: busybox:1.37
+        command: ["/bin/sh", "-ec"]
+        args:
+          - |
+            printf '{"access_token":"lab-only","expires_on":"2099-01-01T00:00:00Z"}' > /etc/secrets/access-token/token
+            exec sleep 86400

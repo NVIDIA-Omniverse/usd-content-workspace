@@ -26,25 +26,39 @@ service EventPublishingService {
   // A request that breaks one of the limits documented on Event and
   // EventResource is refused before anything is published: the RPC fails
   // with INVALID_ARGUMENT, and the error message names the field (for example
-  // "event.message").
+  // "event.message"), except for an empty message or a storage event type
+  // without a resource_id (see Event), whose error message names the field
+  // ("message" or "resource_id") without the "event." prefix.
   //
   // The request is also bounded by the server's gRPC inbound message size,
   // 4 MiB by default. A larger request is refused by the transport with
   // RESOURCE_EXHAUSTED before it is processed, and the error names no field.
   rpc PublishEvent(PublishEventRequest) returns (PublishEventResponse) {}
 
-  // A simple RPC for publishing one or more arbitrary events in parallel.
+  // A simple RPC for publishing one or more arbitrary events.
+  //
+  // Once the batch has passed the checks described below, its events are
+  // published one after another, not in parallel. Each event succeeds or fails
+  // on its own: a failed event does not stop the rest from being published.
   //
   // Per-event publish failures are reported in the response, not as an RPC
   // error: each PublishingResult in the batch carries its own success flag and
   // failure_reason, and the RPC itself completes with OK even when some or all
-  // events failed to publish. Clients must inspect every result.
+  // events failed to publish. The results are in the order of the request's
+  // events. Clients must inspect every result.
   //
   // A batch that breaks a limit is refused as a whole before anything is
   // published: the RPC fails with INVALID_ARGUMENT. The limits are the batch
   // size on BatchPublishEventsRequest and the per-event limits on Event and
   // EventResource; for a per-event limit, the error message names the event
-  // and field (for example "events[1].message").
+  // and field (for example "events[1].message"), except for an empty message
+  // or a storage event type without a resource_id (see Event), whose error
+  // message names the field ("message" or "resource_id") but not the event.
+  //
+  // Where the deployment enforces publish permissions, a batch holding an
+  // event type the caller may not publish is also refused as a whole before
+  // anything is published: the RPC fails with PERMISSION_DENIED, and the error
+  // message names such an event type.
   //
   // The request as a whole is also bounded by the server's gRPC inbound
   // message size, 4 MiB by default. A larger request is refused by the
@@ -60,10 +74,9 @@ message PublishEventRequest {
   Event event = 1;
 }
 
-// The request object sent when publishing events.
-// When multiple events are sent they are published
-// into the message broker in parallel for faster
-// performance.
+// The request object sent when publishing events. The events are published
+// into the message broker one after another, not in parallel; see
+// BatchPublishEvents.
 message BatchPublishEventsRequest {
   // the events that should be published: at least 1 and at most 1000. Any
   // other count is refused with INVALID_ARGUMENT and nothing is published.
@@ -77,10 +90,18 @@ message Event {
   // typically define their own event types, so this is
   // not an enum of known values.
   //
-  // At most 256 characters (Unicode code points).
+  // Required: 1 to 256 characters, each an ASCII letter, digit, ".", "_" or
+  // "-", so that the whole value matches "^[a-zA-Z0-9._-]+$" (for example
+  // "storage.file.created"). Any other value, an empty one included, is
+  // refused with INVALID_ARGUMENT and nothing is published; in
+  // BatchPublishEvents, one such event refuses the whole batch.
   string event_type = 1;
 
   // JSON event message.
+  //
+  // Required: an empty Struct, which is also what an unset message reads as,
+  // is refused with INVALID_ARGUMENT and nothing is published; in
+  // BatchPublishEvents, one such event refuses the whole batch.
   //
   // At most 65536 bytes, measured after conversion from Struct (every number
   // is a double, so 1 counts as 1.0) as JSON in Python's json.dumps default
@@ -95,12 +116,19 @@ message Event {
   // is refused with INVALID_ARGUMENT.
   google.protobuf.Timestamp occurred_at = 3;
 
-  // Optional: used to identify a resource that the event is concerned with.
-  // This can be used by consumer clients for filtering of messages, beyond
-  // just filtering by event_type.
+  // Optional, except for the storage event types below: used to identify a
+  // resource that the event is concerned with. This can be used by consumer
+  // clients for filtering of messages, beyond just filtering by event_type.
+  //
+  // Required when event_type is omni.storage.created, omni.storage.deleted,
+  // omni.storage.dir_created or omni.storage.dir_deleted: for those, a missing
+  // resource or an empty resource_id is refused with INVALID_ARGUMENT and
+  // nothing is published; in BatchPublishEvents, one such event refuses the
+  // whole batch.
   //
   // NOTE: if the resource is omitted, then it is the equivalent of
-  // passing a resource with resource_id="". Please see the event-consumer-service's
+  // passing a resource with resource_id="", which is refused for the four
+  // storage event types above. Please see the event-consumer-service's
   // proto file for documentation of filtering messages that have a blank resource_id.
   EventResource resource = 4;
 }

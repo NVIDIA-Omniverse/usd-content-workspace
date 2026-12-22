@@ -232,7 +232,7 @@ pub(crate) fn check_create_event_preconditions(
     // Deliberately a standalone config value, not derived from an existing
     // service_identity (thumbnail-service's own OAuth client ID, or
     // thumbnail-task-queue's): storage does not yet stamp CREATE events with
-    // the actual writer's identity (see ADR 0001), so there is no existing
+    // the actual writer's identity, so there is no existing
     // identity value guaranteed to equal what storage will eventually emit
     // here. Revisit once storage propagates a real writer principal.
     if runtime
@@ -884,7 +884,7 @@ mod tests {
             mock_storage()
                 .calls_for(&resource_address)
                 .iter()
-                .any(|call| call.op == MetadataOp::Get),
+                .any(|call| call.op == MetadataOp::Query),
             "deleted-event handling must invoke the disassociate-all metadata sweep"
         );
     }

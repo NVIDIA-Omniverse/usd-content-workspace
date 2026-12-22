@@ -1,9 +1,9 @@
 (thumbnail-service-authentication-authenticating-with-an-openid-connect-identity-provider)=
 # Authenticating with an OpenID Connect Identity Provider
 
-Thumbnail Service does not mint or validate credentials of its own. Every authenticated call *into* the service
-carries a bearer token that the service forwards to the Storage service, and every call the service and the
-task-worker make *out* to other Omniverse services is backed by a bearer token issued by a separate **OpenID
+Thumbnail Service does not mint or validate credentials of its own. Authenticated calls *into* the service
+carry a bearer token for caller-authorized Storage operations. Generation also uses a configured service
+identity for its own writes and association work. Both tokens are issued by a separate **OpenID
 Connect (OIDC)** identity provider. This page documents both sides of that integration as they are exposed
 through the Helm chart:
 
@@ -23,8 +23,9 @@ storage call carries, see {ref}`Which credential is used <thumbnail-service-asso
 Every REST endpoint under `/v1alpha` and every `ThumbnailService` RPC requires `Authorization: Bearer <token>`
 (as an HTTP header or as gRPC request metadata; the scheme is matched case-insensitively). The service checks
 **presence only** — it never parses the token, validates its signature, or checks its expiry. The token is
-forwarded unchanged on the storage calls the request makes, and the Storage service's permission check is the
-authorization decision.
+forwarded unchanged on caller-authorized Storage calls, and Storage makes the authorization decision.
+For synchronous generation, source `Stat` and `Read` use that caller token, while thumbnail writes and
+association metadata use the service identity. Direct association/query APIs still use caller credentials.
 
 The check runs **before** the request body is parsed, so an unauthenticated caller sending a malformed payload
 is told about the missing token, not handed the schema it got wrong.
@@ -32,11 +33,15 @@ is told about the missing token, not handed the schema it got wrong.
 | Situation | HTTP | gRPC |
 |---|---|---|
 | No `Authorization` header, or not `Bearer <token>` | `401 Unauthorized` | `UNAUTHENTICATED` |
-| Storage rejects the token (expired, revoked, wrong audience) | `401 Unauthorized` | `UNAUTHENTICATED` |
-| Storage accepts the token and denies access to the resource (`CreateThumbnails` source, `GetThumbnails` target) | `403 Forbidden` | `PERMISSION_DENIED` |
+| Storage rejects the token during the initial `CreateThumbnails` source `Stat` or the `GetThumbnails` target lookup | `401 Unauthorized` | `UNAUTHENTICATED` |
+| Storage accepts the token but denies access during either lookup | `403 Forbidden` | `PERMISSION_DENIED` |
+| Storage rejects the caller's token during a direct association or disassociation operation | `401 Unauthorized` | `UNAUTHENTICATED` |
 
-A `401` invites a new token; a `403` does not — a new token will not help. The two are deliberately kept apart
-on the create and read paths.
+After the initial `Stat` succeeds, a synchronous `CreateThumbnails` call reads the source for each
+specification. If Storage rejects the credential or denies access during that `Read`, the specification
+fails. When at least one thumbnail is generated and associated, the call returns HTTP `202` / gRPC
+`OK` and lists unsuccessful specifications in `failed`. When every specification fails, it returns
+HTTP `502` / gRPC `INTERNAL`.
 
 Three surfaces are unauthenticated by design: `GET /health` and `GET /health/live` (Kubernetes probes call them
 without a token), and the gRPC `CapabilitiesService/ListServices` RPC, which the discovery operator dials over a
@@ -205,6 +210,8 @@ builds its outbound clients so `/healthz` answers immediately.
 | Call | Token |
 |---|---|
 | Storage `Stat` resolving the source for `CreateThumbnails` | the **caller's** bearer |
+| Source `Read` during synchronous `CreateThumbnails` | the **caller's** bearer |
+| Thumbnail upload and in-process association during synchronous `CreateThumbnails` | the **service identity** |
 | Storage metadata reads and writes on `POST`/`DELETE /v1alpha/associations` and `GET /v1alpha/thumbnails` (and their RPCs) | the **caller's** bearer |
 | Storage metadata enumeration and removal during `omni.storage.deleted` cleanup | the **service identity** |
 | Storage blob deletion during that cleanup | the **service identity** — the worker wrote the blobs under it, and the original caller may lack delete rights on the thumbnail path |
@@ -215,6 +222,10 @@ builds its outbound clients so `/healthz` answers immediately.
 Because the worker calls `AssociateThumbnail` with the service identity, the association metadata it triggers is
 written to storage under that principal — the service account must therefore hold metadata-write rights on both
 the source and the destination containers.
+
+Synchronous generation uses the same service identity for uploads and association metadata without a worker
+callback. It makes no Notification calls. Notification and source-delete-sweep rows above apply only to
+asynchronous mode.
 
 (thumbnail-service-authentication-permissions-the-service-identity-needs)=
 ## Permissions the service identity needs
@@ -235,6 +246,10 @@ satisfy with their own compatible implementation rather than a specific required
 expects is shown in
 {ref}`Authenticating to the Notification Service <thumbnail-service-notifications-authenticating-to-the-notification-service>`.
 The table below lists what the service identity needs on each system and why:
+
+Notification grants apply only to async mode. For sync, the caller needs source-read access and the service
+identity needs thumbnail-write and association metadata permissions on both resources. Caller-managed blob
+cleanup needs separate delete permission; sync mode does not perform a storage-deleted sweep.
 
 | System | Grant | Why |
 |---|---|---|

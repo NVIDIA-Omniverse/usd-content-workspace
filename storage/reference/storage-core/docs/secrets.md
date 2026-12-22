@@ -267,6 +267,12 @@ The service principal must be assigned the **[Storage Blob Data Contributor](htt
     + Whether this endpoint is read-only. `IsReadOnly` reports it; **nothing enforces it** — writes are not rejected on the strength of this setting. Overrides the backend-wide `azure.read_only` config; when unset, the backend-wide value (or writable) applies. There is no runtime detection.
     + Unlike S3, there is **no environment-variable fallback** for Azure: `READ_ONLY` in the process environment is ignored for Azure addresses, because Azure has no environment-credential path. Use this per-endpoint entry or `azure.read_only`.
 
+**Routes:**
+* `ROUTES_GRANULARITY`
+    + The granularity of the routes `ListRoutes` advertises for this account. Optional; one of:
+        - `account` (default): a single route covering the whole account, `https://<account>.blob.core.windows.net/**`.
+        - `container`: a route per container of the account, `https://<account>.blob.core.windows.net/<container>/**`. `ListRoutes` then lists the account's containers, so it needs credentials that may list them, and it fails if listing them fails.
+
 #### Authentication Priority
 
 When both service principal credentials and an access key are configured for the same account, service principal authentication takes precedence and the access key is ignored (a warning is logged). If only some of the three service principal fields are provided, a warning is logged and the storage service falls back to access key or anonymous authentication.

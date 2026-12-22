@@ -125,9 +125,8 @@ pub struct CreateThumbnailsRequest {
     #[schema(max_length = 2048)]
     pub resource_address: String,
 
-    /// Optional thumbnail specifications. If absent or empty, the service fans out one task per
-    /// configured `THUMBNAIL_SIZES` entry using application defaults (identical to the
-    /// notification-driven path). Only `image_to_image` entries are supported; supplying any
+    /// Optional thumbnail specifications. If absent or empty, the service uses its configured
+    /// default specifications. Only `image_to_image` entries are supported; supplying any
     /// other spec type returns 400. At most 1000 entries.
     // `max_items` must stay in step with
     // `thumbnail_common::work_events::MAX_CREATE_THUMBNAIL_SPECIFICATIONS`, which is what the

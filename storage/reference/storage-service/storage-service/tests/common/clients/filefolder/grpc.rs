@@ -19,7 +19,13 @@ pub mod v1alpha {
     use storage_core_protos::nvidia::omniverse::storage::filefolder::v1alpha::file_folder_service_client::FileFolderServiceClient;
     use tonic::{transport::Channel, Response, Status};
 
-    use crate::common::clients::{filefolder::types::v1alpha::*, utils::grpc::request_with_headers};
+    use crate::common::clients::{
+        filefolder::types::v1alpha::*,
+        utils::{
+            grpc::{into_grpc_request, request_with_headers},
+            Request as ClientRequest,
+        },
+    };
 
     #[derive(Debug, Clone)]
     pub struct Client {
@@ -53,18 +59,24 @@ pub mod v1alpha {
             })
         }
 
-        pub async fn delete_folder(&self, request: DeleteFolderRequest) -> Result<DeleteFolderResponse, Status> {
+        pub async fn delete_folder(
+            &self,
+            request: impl Into<ClientRequest<DeleteFolderRequest>>,
+        ) -> Result<DeleteFolderResponse, Status> {
             self.client
                 .clone()
-                .delete_folder(request_with_headers(request))
+                .delete_folder(into_grpc_request(request))
                 .await
                 .map(Response::into_inner)
         }
 
-        pub async fn create_folder(&self, request: CreateFolderRequest) -> Result<CreateFolderResponse, Status> {
+        pub async fn create_folder(
+            &self,
+            request: impl Into<ClientRequest<CreateFolderRequest>>,
+        ) -> Result<CreateFolderResponse, Status> {
             self.client
                 .clone()
-                .create_folder(request_with_headers(request))
+                .create_folder(into_grpc_request(request))
                 .await
                 .map(Response::into_inner)
         }
@@ -85,7 +97,13 @@ pub mod v1beta {
     use storage_core_protos::nvidia::omniverse::storage::filefolder::v1beta::file_folder_service_client::FileFolderServiceClient;
     use tonic::{transport::Channel, Response, Status};
 
-    use crate::common::clients::{filefolder::types::v1beta::*, utils::grpc::request_with_headers};
+    use crate::common::clients::{
+        filefolder::types::v1beta::*,
+        utils::{
+            grpc::{into_grpc_request, request_with_headers},
+            Request as ClientRequest,
+        },
+    };
 
     #[derive(Debug, Clone)]
     pub struct Client {
@@ -119,10 +137,13 @@ pub mod v1beta {
             })
         }
 
-        pub async fn delete_folder(&self, request: DeleteFolderRequest) -> Result<DeleteFolderResponse, Status> {
+        pub async fn delete_folder(
+            &self,
+            request: impl Into<ClientRequest<DeleteFolderRequest>>,
+        ) -> Result<DeleteFolderResponse, Status> {
             self.client
                 .clone()
-                .delete_folder(request_with_headers(request))
+                .delete_folder(into_grpc_request(request))
                 .await
                 .map(Response::into_inner)
         }

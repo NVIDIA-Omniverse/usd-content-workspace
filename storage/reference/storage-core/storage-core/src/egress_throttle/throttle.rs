@@ -86,9 +86,12 @@ impl TryFrom<&Figment> for Config {
 /// - `v1alpha::Capabilities`
 /// - `v1alpha::Versioning`
 /// - `v1beta::FileObject`
+/// - `v1beta2::FileObject`
 /// - `v1beta::FileFolder`
+/// - `v1beta2::FileFolder`
 /// - `v1beta::Capabilities`
 /// - `v1beta::Versioning`
+/// - `v1beta2::Versioning`
 /// - `v1alpha::Metadata`
 pub struct EgressThrottleLayer {
     pub semaphore: Arc<Semaphore>,

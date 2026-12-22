@@ -3,9 +3,10 @@
 
 **Goal**: Deploy the Thumbnail Service in Kubernetes. One Helm chart renders the **orchestrator**, which serves
 the REST and gRPC APIs and consumes storage events, and — by default — a second **task-worker** Deployment,
-which converts images. Set `thumbnailWorker.enabled: false` to install the orchestrator only. This guide covers
-the prerequisites the Notification Service needs before the first rollout, the values every environment must
-set, installation, the rollout ordering the two components require, and rollback.
+which converts images. This is the default asynchronous mode. Set `synchronousMode: true` to generate images
+inside the API service without a worker or Notifications. Setting `thumbnailWorker.enabled: false` alone
+only removes the worker and leaves generation asynchronous. This guide covers both modes, required values,
+installation, rollout ordering and rollback.
 
 (thumbnail-service-deployment-service-ports)=
 ## Service Ports
@@ -38,6 +39,9 @@ cd thumbnail-service
 (thumbnail-service-deployment-prerequisites-before-the-first-rollout)=
 ## Prerequisites before the first rollout
 
+The following queue prerequisites apply to asynchronous mode. For sync, Storage and service identity
+remain required; follow {ref}`Synchronous deployment <thumbnail-service-deployment-synchronous-deployment>`.
+
 Provision these in order. The ordering is not a nicety: publishing an event to the Notification Service
 succeeds whether or not any queue is bound to its event type, so an orchestrator that dispatches generate
 events into an environment without a worker queue acknowledges every storage event for work that is silently
@@ -67,12 +71,16 @@ Values are split into three groups: **root** keys hold runtime configuration sha
 autoscaling, probes, extra environment variables). There is no `common:` wrapper.
 
 By default the chart renders both Deployments. Set `thumbnailWorker.enabled: false` to render the orchestrator
-only — for example, an orchestrator-only values file with no other `thumbnailWorker.*` overrides.
+only without changing its async behavior; generation still needs an external worker consuming its work.
 `storage.endpoint` and `notifications.eventConsumer.endpoint` default to their canonical in-cluster Service
 names (`storage-service:8011` and `event-consumer-service:50051`); override them only if your cluster names
 those Services differently, or to reach an external endpoint. `notifications.eventConsumer.resourcePrefixes`
 has no usable default: when the worker is enabled (the default), the chart fails at render time until it
 names at least one storage-container prefix to watch.
+
+With `synchronousMode: true`, the chart instead omits every worker-specific Deployment, HPA and
+ServiceAccount, retains a shared ServiceAccount needed by the service, and skips Notification endpoint,
+prefix and worker-only validation. Storage, identity and output-template validation remain required.
 
 Create a `thumbnail-values.yaml` file with the image-pull secret, the dependency endpoints, the storage
 containers to watch, and the thumbnail policy:
@@ -187,20 +195,63 @@ of both modes, see
 (thumbnail-service-deployment-render-time-validation)=
 ### Render-time validation
 
-`helm template` and `helm install` fail before anything reaches the cluster when:
+`helm template` and `helm install` enforce the following requirements before deployment.
 
-- `storage.endpoint`, `notifications.eventConsumer.endpoint`, `thumbnailPathTemplate`, `thumbnailSizes`, or
-  any of the five `thumbnailConfig.*` values is empty (the two endpoints default to their canonical
-  in-cluster Service names, so this only triggers on an explicit blank override);
-- the storage-event consumer or the worker is enabled and `resourcePrefixes` has no non-blank entry;
-- neither or both `serviceIdentity` modes are enabled, client-credentials mode has no `clientSecretRef.name`,
-  or access-token-file mode has no `provisionerSidecar.container`;
-- the worker's `resources.limits.memory` is missing, not an integer `Ki`/`Mi`/`Gi` quantity, or below
-  `workerRuntime.maxConcurrentConversions × workerRuntime.maxTransformPeakBytes + 200Mi` (see
-  {ref}`Scaling <thumbnail-service-deployment-scaling>`);
-- `workerRuntime.maxConcurrentConversions`, `maxDecodedPixels`, or `maxTransformPeakBytes` is zero.
+- Set `storage.endpoint`, `thumbnailPathTemplate`, `thumbnailSizes`, and all five
+  `thumbnailConfig.*` values.
+- In async mode, enabling the storage-event consumer or the worker requires
+  `notifications.eventConsumer.endpoint` and at least one non-blank entry in
+  `notifications.eventConsumer.resourcePrefixes`. Sync mode skips both checks.
+- Enable exactly one `serviceIdentity` mode. Client-credentials mode requires `clientSecretRef.name`.
+  Access-token-file mode requires `provisionerSidecar.container`.
+- Set the converting component's `resources.limits.memory` (enabled worker in async mode, service in
+  sync mode) to an integer `Ki`, `Mi`, or `Gi` quantity that covers
+  `200Mi + maxConcurrentConversions × max(8 × maxDecodedPixels, maxTransformPeakBytes)`.
+  Its `workerRuntime.maxConcurrentConversions`, `maxDecodedPixels`, and `maxTransformPeakBytes` must
+  all be positive. See {ref}`Scaling <thumbnail-service-deployment-scaling>`.
 
 The binaries repeat the identity and template checks at startup as a second line of defense.
+
+(thumbnail-service-deployment-synchronous-deployment)=
+## Synchronous deployment
+
+Overlay these values on an environment's Storage, identity and output-template settings:
+
+```yaml
+synchronousMode: true
+thumbnailService:
+  resources:
+    requests:
+      cpu: 1300m
+      memory: 750Mi
+    limits:
+      cpu: 2500m
+      memory: 2304Mi
+workerRuntime:
+  maxConcurrentConversions: 2
+  maxSourceBytes: 67108864
+  maxDecodedPixels: 64000000
+  maxTransformPeakBytes: 1073741824
+  outboundRequestTimeout: "30s"
+```
+
+The chart applies these five processing settings to the service in sync mode. It checks
+`thumbnailService.resources.limits.memory` using the same formula as the async worker.
+With the settings above, each conversion needs a budget of 1 GiB. Two slots plus 200 MiB
+of headroom require at least `2248Mi`, so the async service's `256Mi` limit fails.
+Measure peak process memory under the intended workload when sizing the service.
+
+No Notification endpoints or prefixes are required. Inherited Notification and consumer settings are
+suppressed, even if `thumbnailWorker.enabled` remains true. Keep exactly one service-identity mode enabled:
+the caller's token authorizes source `Stat` and `Read`, while the service identity authorizes thumbnail
+writes and association metadata. No events are consumed or published, so storage-triggered generation and
+source-delete cleanup do not run. Callers own disassociation and blob deletion.
+
+Create retains HTTP `202` / gRPC `OK` and its failed-only response. In sync mode, successful outputs are
+uploaded and associated before the response, so query and download them immediately. See
+{ref}`Synchronous generation limits <thumbnail-service-generation-pipeline-synchronous-generation-limits>`
+for per-output deadlines and the limits of cancellation, and the Thumbnail API documentation for the contract.
+Use the install commands below with the overlay applied after your environment values.
 
 (thumbnail-service-deployment-install-the-thumbnail-service)=
 ## Install the Thumbnail Service
@@ -225,7 +276,7 @@ helm upgrade --install thumbnail-service . -f thumbnail-values.yaml --namespace 
 kubectl get pods -n storage-apis
 ```
 
-Verify the orchestrator is responding and the worker is consuming:
+Verify the API service is responding. In async mode, also verify the worker is consuming:
 
 ```bash
 # readiness: 200 only once both the HTTP and gRPC listeners are serving
@@ -245,7 +296,7 @@ up as a long `ContainerCreating`/`Running` without `Ready`, not as a crash; a be
 (thumbnail-service-deployment-rollout-ordering-and-upgrades)=
 ## Rollout ordering and upgrades
 
-Complete the **worker** rollout before exposing new **orchestrator** behavior. A single `helm upgrade` of the
+In async mode, complete the **worker** rollout before exposing new **orchestrator** behavior. A single `helm upgrade` of the
 fused chart starts both Deployments together and does not establish this ordering by itself.
 
 1. Upgrade with the worker's new image and confirm WorkerEventQueue exists and is being consumed — the worker
@@ -260,10 +311,15 @@ When `notifications.eventConsumer.resourcePrefixes` changes, **both** queue ids 
 component provisions a fresh queue carrying the new filters, and work held on the superseded queue is not
 consumed. Treat a prefix change as a deliberate one-time cutover.
 
+For a sync deployment, roll the API service and validate Create followed immediately by Get and a Storage
+download. When switching an existing async release to sync, stop new async submissions and settle its
+queued work before removing the worker; the mode switch does not drain or delete existing queues. When
+switching back, restore Notifications and confirm the worker queue is consuming before accepting async work.
+
 (thumbnail-service-deployment-rollback)=
 ## Rollback
 
-Roll the orchestrator back first, then drain the worker:
+For async releases, roll the orchestrator back first, then drain the worker:
 
 ```bash
 # stop new generate work by rolling the orchestrator back
@@ -279,6 +335,9 @@ kubectl scale deployment -n storage-apis thumbnail-service-thumbnail-task-worker
 
 Never delete WorkerEventQueue during a rollback; unacknowledged work is redelivered to the next consumer, and the
 worker re-provisions a queue that went missing without a restart.
+
+A sync release has only the API service to roll back. Restoring an async configuration also requires its
+Notifications settings and ready worker; changing the mode alone cannot recover unassociated output blobs.
 
 (thumbnail-service-deployment-ingress-access)=
 ## Ingress Access
@@ -321,7 +380,9 @@ guide.
 (thumbnail-service-deployment-scaling)=
 ## Scaling
 
-The two Deployments scale on different signals and are sized independently.
+In async mode, the two Deployments scale on different signals and are sized independently. For sync,
+conversion runs in the API service and its resource limits must be sized as described under
+{ref}`Synchronous deployment <thumbnail-service-deployment-synchronous-deployment>`.
 
 | | orchestrator (`thumbnailService`) | task-worker (`thumbnailWorker`) |
 |---|---|---|
@@ -332,17 +393,17 @@ The two Deployments scale on different signals and are sized independently.
 
 `thumbnailWorker.replicaCount` (or the HPA) is the "number of workers" knob: the worker is single-process and
 scales horizontally, one blast radius per pod for image decode. `workerRuntime.maxConcurrentConversions`
-(default `2`) controls how much each replica does at once, and the memory limit is derived from it:
+(default `2`) controls how much each replica does at once. The chart checks the following minimum.
 
 ```text
-limits.memory  ≥  maxConcurrentConversions × maxTransformPeakBytes + ~200 MiB idle
-                  2 × 1 GiB + 200 MiB ≈ 2.2 GiB  →  2304Mi
+bytes per slot = max(8 × maxDecodedPixels, maxTransformPeakBytes)
+minimum limit  = 200 MiB + maxConcurrentConversions × bytes per slot
+defaults       = 200 MiB + 2 × 1 GiB = 2248 MiB
 ```
 
-The chart refuses to render a combination the limit cannot cover, so raising concurrency or
-`maxTransformPeakBytes` without raising the limit is an install error rather than a silent OOM. Anything over the
-budget at runtime is a permanent conversion failure with a clear reason, not a pod restart. For the reasoning
-behind the budget and the CPU figures, see {ref}`Sizing <thumbnail-service-generation-pipeline-sizing>`.
+Before resizing, JPEG alpha flattening may hold a decoded image and an RGBA8 copy at the same time.
+Together they require up to eight bytes per allowed pixel. Rendering fails below this minimum. Measure process
+overhead and peak usage separately. See {ref}`Sizing <thumbnail-service-generation-pipeline-sizing>`.
 
 ```{note}
 In access-token-file mode the provisioner sidecar carries no default resources. Both HPAs use the

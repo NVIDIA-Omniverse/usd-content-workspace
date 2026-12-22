@@ -35,6 +35,13 @@ impl<S: FileObject> FileObject for RequestLimitsService<S> {
         self.inner.is_read_only(request)
     }
 
+    fn get_native_metadata_support<'a: 'b, 'b>(
+        &'a self,
+        request: Request<GetNativeMetadataSupportRequest>,
+    ) -> BoxFuture<'b, Result<GetNativeMetadataSupportResponse>> {
+        self.inner.get_native_metadata_support(request)
+    }
+
     fn read<'a: 'b, 'b>(&'a self, request: Request<ReadRequest>) -> BoxFuture<'b, Result<BoxStream<ReadResponse>>> {
         self.inner.read(request)
     }

@@ -1,19 +1,18 @@
-/*
- * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
- * SPDX-License-Identifier: Apache-2.0
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+// SPDX-FileCopyrightText: Copyright 2026 NVIDIA CORPORATION & AFFILIATES
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 import {
   ActionIcon,
   Alert,
@@ -31,16 +30,19 @@ import { useForm } from "@mantine/form";
 import { notifications } from "@mantine/notifications";
 import { IconCheck, IconQuestionMark } from "@tabler/icons-react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { useCallback } from "react";
+import { type ReactNode, useCallback } from "react";
 import { useAuth } from "react-oidc-context";
 import { Navigate } from "react-router-dom";
-import { List } from "../components/List";
+import { List, ListItemError } from "../components/List";
 import { Page } from "../components/Page";
 import { useConfig } from "../hooks/useConfig";
 import {
   type ResourceInfo,
   type ServiceInfo,
   putService,
+  validateActionName,
+  validateResourceTypeName,
+  validateServiceName,
 } from "../state/metadata";
 
 export interface ServiceFormProps {
@@ -72,26 +74,28 @@ export function ServiceForm({
         if (!value.match(/^[a-zA-Z0-9-_]+$/)) {
           return "Service name must contain only alphanumeric characters, hyphens and underscores.";
         }
+
+        return validateServiceName(value);
       },
 
       idClaim: (value) => {
         if (!value) {
           return "Principal identifier is required.";
         }
+
+        if (value.length > ID_CLAIM_MAX_LENGTH) {
+          return `Principal identifier must be at most ${ID_CLAIM_MAX_LENGTH} characters.`;
+        }
       },
 
       actions: (value) => {
-        for (const action of value) {
-          if (!action.match(/^[a-z0-9-_]+$/)) {
-            return "Action name must contain only lowercased alphanumeric characters, hyphens and underscores.";
-          }
+        if (value.some((action) => validateActionName(action))) {
+          return "Remove the invalid action names highlighted above.";
         }
       },
       resources: (value) => {
-        for (const resource of value) {
-          if (!resource.type.match(/^[a-zA-Z0-9]+$/)) {
-            return "Resource type name must contain only alphanumeric characters.";
-          }
+        if (value.some((resource) => validateResourceTypeName(resource.type))) {
+          return "Remove the invalid resource types highlighted above.";
         }
       },
     },
@@ -159,10 +163,13 @@ export function ServiceForm({
   }, []);
 
   const renderResource = useCallback(
-    (resource: string, index: number) => {
+    (resource: string, index: number, error?: ReactNode) => {
       return (
         <>
-          <Table.Td>{resource}</Table.Td>
+          <Table.Td>
+            {resource}
+            <ListItemError error={error} />
+          </Table.Td>
           <Table.Td>
             <Select
               allowDeselect={false}
@@ -176,7 +183,7 @@ export function ServiceForm({
         </>
       );
     },
-    [form]
+    [form],
   );
 
   if (isSuccess) {
@@ -219,6 +226,7 @@ export function ServiceForm({
               disabled={isPending}
               inputPlaceholder={"New action name..."}
               label={"Actions"}
+              getItemError={(action) => validateActionName(action)}
               {...form.getInputProps("actions")}
             />
           </Fieldset>
@@ -238,17 +246,28 @@ export function ServiceForm({
               inputPlaceholder={"New resource type..."}
               renderHeaders={renderResourceHeaders}
               renderItem={renderResource}
+              getItemError={(resourceType) =>
+                validateResourceTypeName(resourceType)
+              }
               value={form
                 .getValues()
                 .resources.map((resource) => resource.type)}
               error={form.errors.resources}
-              onAdd={(resourceType) =>
-                form.insertListItem("resources", {
-                  type: resourceType,
-                  priority: "forbid",
-                } satisfies ResourceInfo)
-              }
-              onRemove={(_, index) => form.removeListItem("resources", index)}
+              onAdd={(resourceType) => {
+                const exists = form
+                  .getValues()
+                  .resources.some((resource) => resource.type === resourceType);
+                if (!exists) {
+                  form.insertListItem("resources", {
+                    type: resourceType,
+                    priority: "forbid",
+                  } satisfies ResourceInfo);
+                }
+              }}
+              onRemove={(_, index) => {
+                form.removeListItem("resources", index);
+                form.clearFieldError("resources");
+              }}
             />
           </Fieldset>
 
@@ -264,3 +283,5 @@ export function ServiceForm({
     </Page>
   );
 }
+
+const ID_CLAIM_MAX_LENGTH = 255;

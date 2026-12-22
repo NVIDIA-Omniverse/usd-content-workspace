@@ -36,7 +36,6 @@ from notification_common.interceptors import interceptors
 from notification_common.rabbitmq.omni_event import OmniEvent
 
 from app.config import settings as settings_module
-from app.config.settings import settings
 
 
 def reset_env_vars():
@@ -70,6 +69,28 @@ from nvidia.omniverse.notifications.publisher.v1beta.event_publisher_pb2 import 
     Event,
     EventResource,
 )
+
+# Event types both APIs refuse for their grammar alone: each is non-empty and
+# within the length limit, but is not a full match of ``EVENT_TYPE_PATTERN``.
+# The unit tests of the check, of the access-log extractors and the integration
+# tests of both transports share this one table, so a case added here reaches
+# all of them.
+OFF_GRAMMAR_TYPES = [
+    pytest.param("a@b", id="at-sign"),
+    pytest.param("a b", id="space"),
+    pytest.param("é", id="non-ascii"),
+    # notification-common's routing would refuse a "/" per event at publish,
+    # leaving the rest of a batch published; the grammar refuses the whole
+    # request before anything is published.
+    pytest.param("a/b", id="slash"),
+    # Python's ``$`` also matches before a trailing newline, so this catches
+    # ``re.match`` used in place of ``re.fullmatch``.
+    pytest.param("abc\n", id="trailing-newline"),
+]
+
+# An off-grammar type shaped like an email address: caller text that no
+# refusal message, log line or access record may quote.
+EMAIL_SHAPED_TYPE = "user@example.com"
 
 
 @pytest.fixture
@@ -123,38 +144,58 @@ async def before_each(mocked_omni_event, mocker):
     mocker.patch.object(aio_pika, "connect_robust", autospec=True)
 
 
-@pytest.fixture
-def grpc_host():
-    if settings.app_env == "test":
-        return "host.docker.internal"
+def listen(server: grpc.aio.Server) -> str:
+    """Add a listener on a loopback port the kernel picks; return the address
+    to dial.
 
-    return "localhost"
+    The explicit IPv4 address gives one listener. `localhost:0` would give two,
+    the second bound to the first's port by number, and so able to join a
+    listener another process holds on that port.
+    """
+    port = server.add_insecure_port("127.0.0.1:0")
+    return f"127.0.0.1:{port}"
 
 
-@pytest_asyncio.fixture
-async def grpc_server():
+@asynccontextmanager
+async def serving(server_interceptors: list):
+    """Serve the publishing service with the given interceptors; yield the
+    address to dial.
+
+    Several test runs share one host's loopback, so the server listens on a
+    port the kernel picks rather than a fixed one, and `grpc.so_reuseport=0`
+    keeps any other socket off that port. gRPC otherwise binds with
+    SO_REUSEPORT, and a second server on the same port silently takes a share
+    of its connections, so a test's calls could reach another run's server.
+    Dial the yielded address: it is the only one the server listens on. The
+    server is stopped on the way out.
+    """
     from app.grpc.event_aggregation_servicer import EventAggregationServicer
 
-    server = grpc.aio.server(interceptors=await interceptors.get_interceptors())
+    server = grpc.aio.server(
+        interceptors=server_interceptors, options=[("grpc.so_reuseport", 0)]
+    )
 
     event_publisher_pb2_grpc.add_EventPublishingServiceServicer_to_server(
         EventAggregationServicer(), server
     )
 
-    server.add_insecure_port("localhost:50055")
+    address = listen(server)
 
     await server.start()
-    yield server
-    await server.stop(None)
-
-
-@asynccontextmanager
-async def channel(grpc_host):
-    async with insecure_channel(f"{grpc_host}:50055") as c:
-        yield c
+    try:
+        yield address
+    finally:
+        await server.stop(None)
 
 
 @pytest_asyncio.fixture
-async def event_aggregation_stub(grpc_server, grpc_host):
-    async with channel(grpc_host) as c:
+async def grpc_server():
+    """Serve the publishing service; yield the address to dial."""
+    async with serving(await interceptors.get_interceptors()) as address:
+        yield address
+
+
+@pytest_asyncio.fixture
+async def event_aggregation_stub(grpc_server):
+    async with insecure_channel(grpc_server) as c:
         yield event_publisher_pb2_grpc.EventPublishingServiceStub(c)

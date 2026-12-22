@@ -4,6 +4,7 @@
 import aio_pika
 import grpc
 import pytest
+import pytest_asyncio
 from grpc.aio import AioRpcError
 
 from app.lib.limits import (
@@ -18,6 +19,7 @@ from nvidia.omniverse.notifications.publisher.v1beta.event_publisher_pb2 import 
     BatchPublishEventsResponse,
     PublishingResult,
 )
+from tests.conftest import OFF_GRAMMAR_TYPES
 
 pytestmark = pytest.mark.asyncio
 
@@ -231,6 +233,41 @@ class TestBatchPublishEvents:
                     over_length_request, metadata=metadata
                 )
 
+            publisher.batch_publish.assert_not_called()
+
+    @pytest.mark.parametrize("event_type", OFF_GRAMMAR_TYPES)
+    class TestWhenAnEventTypeIsOffTheGrammar:
+        """One event type outside the grammar refuses the whole batch, valid
+        events included, as REST validation does."""
+
+        @pytest.fixture
+        def off_grammar_request(
+            self, batch_of, mocked_event, event_with, event_type
+        ) -> BatchPublishEventsRequest:
+            off_grammar = event_with(event_type=event_type)
+            return batch_of(events=[mocked_event, mocked_event, off_grammar])
+
+        @pytest_asyncio.fixture
+        async def refusal(
+            self, event_aggregation_stub, metadata, off_grammar_request
+        ) -> AioRpcError:
+            with pytest.raises(AioRpcError) as exc_info:
+                await event_aggregation_stub.BatchPublishEvents(
+                    off_grammar_request, metadata=metadata
+                )
+            return exc_info.value
+
+        async def test_returns_invalid_argument(self, refusal):
+            assert refusal.code() == grpc.StatusCode.INVALID_ARGUMENT
+
+        async def test_names_the_offending_event_and_the_rule(self, refusal):
+            assert refusal.details() == (
+                "events[2].event_type must match ^[a-zA-Z0-9._-]+$"
+            )
+
+        async def test_does_not_publish(self, refusal):
+            # Not even the valid events: the batch is refused before anything
+            # is published, rather than failing the one event at publish.
             publisher.batch_publish.assert_not_called()
 
 

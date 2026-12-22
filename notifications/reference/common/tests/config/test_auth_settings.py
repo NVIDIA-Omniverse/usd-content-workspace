@@ -21,7 +21,6 @@ _MANAGED_ENV_VARS = (
     "OMNI_EVENTS_USER_INFO_SERVICE_URI",
     "OMNI_EVENTS_JWT_AUDIENCES",
     "OMNI_EVENTS_OPENID_CONFIGURATION_URI",
-    "OMNI_EVENTS_ALLOW_UNVERIFIED_JWT",
 )
 
 
@@ -29,15 +28,11 @@ _MANAGED_ENV_VARS = (
 def before():
     originals = {var: os.environ.get(var) for var in _MANAGED_ENV_VARS}
 
-    # Start each test from a clean, fully-defaulted baseline. The default
-    # principal_source (jwtUnverified) is refused without the
-    # allow_unverified_jwt opt-in, and the module-level singleton is built on
-    # reload, so the baseline selects the tokenless source instead.
+    # Start each test from a clean, fully-defaulted baseline.
     for var in _MANAGED_ENV_VARS:
         os.environ.pop(var, None)
     os.environ["OMNI_EVENTS_PERMISSIONS_ENDPOINT"] = ""
     os.environ["OMNI_EVENTS_PERMISSIONS_ENABLED"] = "false"
-    os.environ["OMNI_EVENTS_PRINCIPAL_SOURCE"] = "disabled"
     importlib.reload(common_settings)
     importlib.reload(auth_settings)
 
@@ -53,25 +48,13 @@ def before():
     importlib.reload(auth_settings)
 
 
-@pytest.fixture
-def default_auth_env():
-    """Leave every auth setting at its default, as an unconfigured deploy does."""
-    os.environ.pop("OMNI_EVENTS_PRINCIPAL_SOURCE", None)
-    os.environ.pop("OMNI_EVENTS_ALLOW_UNVERIFIED_JWT", None)
-
-
 class TestPrincipalSource:
-    def test_field_default_is_jwt_unverified(self):
-        field = auth_settings.AuthSettings.model_fields["principal_source"]
-        assert field.default == PrincipalSource.JWT_UNVERIFIED
+    def test_defaults_to_jwt_unverified_when_unset(self):
+        os.environ.pop("OMNI_EVENTS_PRINCIPAL_SOURCE", None)
+        importlib.reload(auth_settings)
 
-    def test_default_settings_raise_server_error(self, default_auth_env):
-        with pytest.raises(ServerError, match="allow_unverified_jwt"):
-            auth_settings.AuthSettings()
-
-    def test_default_settings_fail_the_module_import(self, default_auth_env):
-        with pytest.raises(ServerError, match="allow_unverified_jwt"):
-            importlib.reload(auth_settings)
+        settings = auth_settings.AuthSettings()
+        assert settings.principal_source == PrincipalSource.JWT_UNVERIFIED
 
     def test_populated_from_env(self):
         os.environ["OMNI_EVENTS_PRINCIPAL_SOURCE"] = "disabled"
@@ -90,29 +73,6 @@ class TestPrincipalSource:
         ):
             os.environ["OMNI_EVENTS_PRINCIPAL_SOURCE"] = "not-a-mode"
             importlib.reload(auth_settings)
-
-
-class TestAllowUnverifiedJwt:
-    def test_defaults_to_false(self):
-        settings = auth_settings.AuthSettings()
-        assert settings.allow_unverified_jwt is False
-
-    def test_populated_from_env(self):
-        os.environ["OMNI_EVENTS_PRINCIPAL_SOURCE"] = "jwtUnverified"
-        os.environ["OMNI_EVENTS_ALLOW_UNVERIFIED_JWT"] = "true"
-        importlib.reload(auth_settings)
-
-        assert auth_settings.auth_settings.allow_unverified_jwt is True
-
-    def test_module_imports_with_jwt_unverified_and_opt_in(self):
-        os.environ["OMNI_EVENTS_PRINCIPAL_SOURCE"] = "jwtUnverified"
-        os.environ["OMNI_EVENTS_ALLOW_UNVERIFIED_JWT"] = "true"
-        importlib.reload(auth_settings)
-
-        assert (
-            auth_settings.auth_settings.principal_source
-            == PrincipalSource.JWT_UNVERIFIED
-        )
 
 
 class TestUserInfoServiceUri:
@@ -142,7 +102,6 @@ class TestAuthenticationEnabled:
             openid_configuration_uri="test_endpoint",
             jwt_audiences="test_audience",
             user_info_service_uri="https://uis.example",
-            allow_unverified_jwt=True,
         )
         assert settings.authentication_enabled() is expected
 
@@ -156,12 +115,6 @@ class TestValidateTokenSettingsNegative:
             {"permissions_enabled": True},
             {},
             "permissions_enabled requires authentication",
-        ),
-        (
-            PrincipalSource.JWT_UNVERIFIED,
-            {},
-            {"allow_unverified_jwt": False},
-            "Set principal_source to jwt with openid_configuration_uri",
         ),
         (
             PrincipalSource.JWT,
@@ -195,19 +148,14 @@ class TestValidateTokenSettingsNegative:
         negative_cases,
     )
     def test_raises_server_error(
-        self, mocker, principal_source, common_overrides, auth_kwargs, expected_match
+        self, principal_source, common_overrides, auth_kwargs, expected_match
     ):
         permissions_enabled = common_overrides.get("permissions_enabled", False)
         os.environ["OMNI_EVENTS_PERMISSIONS_ENABLED"] = (
             "true" if permissions_enabled else "false"
         )
         importlib.reload(common_settings)
-        # Hand the validator the reloaded common settings without reloading
-        # auth_settings, whose module-level singleton would itself be refused
-        # under some of these combinations.
-        mocker.patch.object(
-            auth_settings, "common_settings", common_settings.common_settings
-        )
+        importlib.reload(auth_settings)
 
         with pytest.raises(ServerError, match=expected_match):
             auth_settings.AuthSettings(principal_source=principal_source, **auth_kwargs)
@@ -233,10 +181,9 @@ class TestValidateTokenSettingsPositive:
             user_info_service_uri="https://uis.example",
         )
 
-    def test_jwt_unverified_passes_with_opt_in_and_no_oidc_config(self):
+    def test_jwt_unverified_passes_with_no_oidc_config(self):
         settings = auth_settings.AuthSettings(
             principal_source=PrincipalSource.JWT_UNVERIFIED,
-            allow_unverified_jwt=True,
             openid_configuration_uri="",
             jwt_audiences="",
             user_info_service_uri="",

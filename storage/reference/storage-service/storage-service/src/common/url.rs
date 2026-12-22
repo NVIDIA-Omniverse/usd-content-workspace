@@ -53,11 +53,6 @@ pub fn parse_checkpoint_number(query: &str) -> Option<u64> {
     }
 }
 
-/// Get the value of the etag query parameter in a query string.
-pub fn get_etag_query_parameter(query: &str) -> Option<&str> {
-    query.split('&').filter_map(|param| param.strip_prefix("etag=")).next()
-}
-
 /// Create a PercentTranscode helper for the specified source string and the desired escape character set.
 pub fn percent_transcode<'a>(source: &'a str, desired_set: &'static AsciiSet) -> Cow<'a, str> {
     let decoded: Cow<'a, [u8]> = percent_decode_str(source).into();

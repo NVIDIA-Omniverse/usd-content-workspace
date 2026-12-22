@@ -13,7 +13,7 @@ The service does not own the directory. It serves a continuously synchronized re
 (userinfo-service-index-table-of-contents)=
 ## Table of Contents
 
-- {ref}`User Info Service Configuration <userinfo-service-deployment-configuration>`
+- {ref}`User Info Service Configuration <userinfo-service-deployment-user-info-service-configuration>`
 - {ref}`Database Configuration <userinfo-service-database-database-configuration>`
 - {ref}`Directory Synchronization and Data Freshness <userinfo-service-directory-synchronization-directory-synchronization-and-data-freshness>`
 - {ref}`Microsoft Entra ID Integration <userinfo-service-identity-provider-microsoft-entra-id-integration>`
@@ -70,6 +70,8 @@ Calling services integrate through either API:
 
 Both APIs accept the same inputs and return the same information, so behavior is identical regardless of which one a caller uses. The current-user request takes the caller's identity from their access token and returns the matching directory record.
 
+The service serves two API versions side by side: `v1beta`, the current version (REST under `/api/v1beta/`, gRPC package `nvidia.omniverse.userinfo.v1beta`), and `v1alpha` (REST under `/api/v1alpha/`, gRPC package `nvidia.omniverse.userinfo.v1alpha`), kept for callers that have not moved to `v1beta` yet. The two versions are identical in inputs, results, and authorization, and the service's discovery endpoint advertises both. New integrations should use `v1beta`.
+
 (userinfo-service-index-what-user-info-service-interacts-with)=
 ### What User Info Service Interacts With
 
@@ -89,7 +91,7 @@ The writer keeps the replica current using the identity provider's incremental-c
 
 By default the service replicates the whole tenant directory. It can instead be scoped to just the users and groups assigned to a specific enterprise application, so that the data it serves matches what downstream consumers expect to see. Operators can also overlay additional users, groups, and memberships that do not come from the identity provider — for example, service accounts — which are served alongside the synchronized data.
 
-For the settings that configure the identity-provider integration, the required directory permissions, and the deployment options above, see {ref}`User Info Service Configuration <userinfo-service-deployment-configuration>`.
+For the settings that configure the identity-provider integration, the required directory permissions, and the deployment options above, see {ref}`User Info Service Configuration <userinfo-service-deployment-user-info-service-configuration>`.
 
 (userinfo-service-index-technologies)=
 ## Technologies
@@ -120,10 +122,18 @@ access-logs
 troubleshooting
 ```
 
+(userinfo-service-index-references)=
+## References
+
+- [Microsoft identity platform client credentials flow](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-client-creds-grant-flow) — how an application reads Microsoft Graph with its own credentials, without a signed-in user.
+- [Use delta query to track changes in Microsoft Graph data](https://learn.microsoft.com/en-us/graph/delta-query-overview) — the incremental-change mechanism the writer uses.
+- [Microsoft Graph throttling guidance](https://learn.microsoft.com/en-us/graph/throttling) — the provider's rate limits and the `Retry-After` retry timing it returns.
+- [OpenTelemetry Protocol Exporter](https://opentelemetry.io/docs/specs/otel/protocol/exporter/) — the standard OpenTelemetry exporter configuration used to export metrics and traces.
+
 (userinfo-service-index-see-next)=
 ## See next
 
-- {ref}`User Info Service Configuration <userinfo-service-deployment-configuration>`
+- {ref}`User Info Service Configuration <userinfo-service-deployment-user-info-service-configuration>`
 
 (userinfo-service-index-see-also)=
 ## See also

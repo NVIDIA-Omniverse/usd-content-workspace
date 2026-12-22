@@ -28,7 +28,7 @@ COPY LICENSE.txt .
 RUN cargo build --release --bin mock-capabilities
 
 
-FROM nvcr.io/nvidia/distroless/cc:v4.1.6
+FROM nvcr.io/nvidia/distroless/cc:v4.2.6
 
 WORKDIR /app
 COPY --from=builder /usr/src/app/target/release/mock-capabilities /app/mock-capabilities

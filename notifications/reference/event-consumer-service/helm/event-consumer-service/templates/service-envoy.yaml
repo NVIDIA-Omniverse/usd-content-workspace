@@ -22,12 +22,13 @@
 # (rabbitmq.max_re_routable_streams_per_pod), which is what reserves
 # the upper band for pinned traffic. Every streaming route — the two
 # SSE prefixes and all four streaming gRPC RPCs — carries a
-# retryPolicy that retries a capacity refusal by making a fresh
-# load-balancer selection that can land on another pod. (The
+# retryPolicy that retries a capacity refusal, or a stream open that
+# never reached a pod (connect-failure, refused-stream), by making a
+# fresh load-balancer selection that can land on another pod. (The
 # non-streaming catch-all route carries a retryPolicy too, but a
-# different and much narrower one — httpProxy.unary, connect-failure
-# and refused-stream only — which is about undeliverable requests
-# during a rollout, not about capacity refusals.) A stamped,
+# narrower one — httpProxy.unary, connect-failure and refused-stream
+# only — which is about undeliverable requests during a rollout,
+# never about capacity refusals.) A stamped,
 # non-durable stream's refusal comes from that shed threshold; a
 # durable-pool stream's comes from the durable pool's own capacity
 # check. Either way it leaves as a trailers-only RESOURCE_EXHAUSTED

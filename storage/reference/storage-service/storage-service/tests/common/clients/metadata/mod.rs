@@ -182,6 +182,43 @@ pub mod types {
             }
         }
     }
+
+    pub mod v1beta2 {
+        pub use storage_service_protos::nvidia::omniverse::metadata::v1beta2::*;
+
+        pub trait ResourceLocationExt {
+            fn resource_address(uri: impl Into<String>) -> Self;
+
+            fn content_at_resource_address(uri: impl Into<String>, etag: impl Into<String>) -> Self;
+
+            fn folder_address(uri: impl Into<String>) -> Self;
+        }
+
+        impl ResourceLocationExt for ResourceLocation {
+            fn resource_address(uri: impl Into<String>) -> Self {
+                Self {
+                    location: Some(resource_location::Location::ResourceAddress(uri.into())),
+                }
+            }
+
+            fn content_at_resource_address(uri: impl Into<String>, etag: impl Into<String>) -> Self {
+                Self {
+                    location: Some(resource_location::Location::ContentAtResourceAddress(
+                        ContentAtResourceAddress {
+                            resource_address: uri.into(),
+                            resource_etag: etag.into(),
+                        },
+                    )),
+                }
+            }
+
+            fn folder_address(uri: impl Into<String>) -> Self {
+                Self {
+                    location: Some(resource_location::Location::FolderAddress(uri.into())),
+                }
+            }
+        }
+    }
 }
 
 pub mod v1alpha {
@@ -584,6 +621,135 @@ pub mod v1beta {
             let etag = self.set_metadata_value(location, key, value.clone()).await?;
 
             Ok((value, etag))
+        }
+
+        pub async fn get_metadata_batch_sorted(
+            &self,
+            request: GetMetadataBatchRequest,
+        ) -> Result<GetMetadataBatchResponse, Status> {
+            let requests_len = request.requests.len();
+
+            let mut stream = self.get_metadata_batch(request);
+            let mut results = Vec::new();
+            while let Some(mut page) = stream.try_next().await? {
+                results.append(&mut page.results);
+            }
+
+            results.sort_unstable_by_key(|e| e.request_index);
+
+            assert_eq!(results.len(), requests_len);
+            assert!(results.iter().enumerate().all(|(idx, e)| e.request_index == idx as u32));
+
+            Ok(GetMetadataBatchResponse { results })
+        }
+
+        pub async fn query_metadata_sorted(
+            &self,
+            request: QueryMetadataRequest,
+        ) -> Result<QueryMetadataResponse, Status> {
+            let mut stream = self.query_metadata(request);
+            let mut results = Vec::new();
+            while let Some(mut page) = stream.try_next().await? {
+                results.append(&mut page.results);
+            }
+
+            results.sort_unstable_by(|a, b| a.user_metadata_key.cmp(&b.user_metadata_key));
+
+            Ok(QueryMetadataResponse { results })
+        }
+
+        pub async fn update_metadata_batch_sorted(
+            &self,
+            request: UpdateMetadataBatchRequest,
+        ) -> Result<UpdateMetadataBatchResponse, Status> {
+            let requests_len = request.requests.len();
+
+            let mut stream = self.update_metadata_batch(request);
+            let mut results = Vec::new();
+            while let Some(mut page) = stream.try_next().await? {
+                results.append(&mut page.results);
+            }
+
+            results.sort_unstable_by_key(|e| e.request_index);
+
+            assert_eq!(results.len(), requests_len);
+            assert!(results.iter().enumerate().all(|(idx, e)| e.request_index == idx as u32));
+
+            Ok(UpdateMetadataBatchResponse { results })
+        }
+
+        pub async fn delete_metadata_batch_sorted(
+            &self,
+            request: DeleteMetadataBatchRequest,
+        ) -> Result<DeleteMetadataBatchResponse, Status> {
+            let requests_len = request.requests.len();
+
+            let mut stream = self.delete_metadata_batch(request);
+            let mut results = Vec::new();
+            while let Some(mut page) = stream.try_next().await? {
+                results.append(&mut page.results);
+            }
+
+            results.sort_unstable_by_key(|e| e.request_index);
+
+            assert_eq!(results.len(), requests_len);
+            assert!(results.iter().enumerate().all(|(idx, e)| e.request_index == idx as u32));
+
+            Ok(DeleteMetadataBatchResponse { results })
+        }
+    }
+}
+
+pub mod v1beta2 {
+    use crate::common::clients::metadata::types::v1beta2::*;
+    use futures::{stream::BoxStream, TryStreamExt};
+    use tonic::Status;
+
+    #[derive(Debug, Clone)]
+    pub enum Client {
+        Grpc(super::grpc::v1beta2::Client),
+        Rest(super::rest::v1beta2::Client),
+    }
+
+    impl Client {
+        pub fn get_metadata_batch(
+            &self,
+            request: GetMetadataBatchRequest,
+        ) -> BoxStream<'static, Result<GetMetadataBatchResponse, Status>> {
+            match self {
+                Self::Grpc(client) => client.get_metadata_batch(request),
+                Self::Rest(client) => client.get_metadata_batch(request),
+            }
+        }
+
+        pub fn query_metadata(
+            &self,
+            request: QueryMetadataRequest,
+        ) -> BoxStream<'static, Result<QueryMetadataResponse, Status>> {
+            match self {
+                Self::Grpc(client) => client.query_metadata(request),
+                Self::Rest(client) => client.query_metadata(request, None),
+            }
+        }
+
+        pub fn update_metadata_batch(
+            &self,
+            request: UpdateMetadataBatchRequest,
+        ) -> BoxStream<'static, Result<UpdateMetadataBatchResponse, Status>> {
+            match self {
+                Self::Grpc(client) => client.update_metadata_batch(request),
+                Self::Rest(client) => client.update_metadata_batch(request),
+            }
+        }
+
+        pub fn delete_metadata_batch(
+            &self,
+            request: DeleteMetadataBatchRequest,
+        ) -> BoxStream<'static, Result<DeleteMetadataBatchResponse, Status>> {
+            match self {
+                Self::Grpc(client) => client.delete_metadata_batch(request),
+                Self::Rest(client) => client.delete_metadata_batch(request),
+            }
         }
 
         pub async fn get_metadata_batch_sorted(

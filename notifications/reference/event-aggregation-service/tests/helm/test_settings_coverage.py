@@ -38,9 +38,7 @@ import pytest
 
 from app.config.settings import Settings
 from notification_common.config.common_settings import CommonSettings
-from tests.helm.conftest import render, requires_helm, single_document
-
-SETTINGS_CONFIGMAP_TEMPLATE = "templates/settings-configmap.yaml"
+from tests.helm.conftest import ENV_PREFIX, requires_helm
 
 # `Settings` subclasses `CommonSettings`, so its model_fields is a SUPERSET of
 # the library's -- scanning the subclass therefore catches library field growth
@@ -50,19 +48,20 @@ SETTINGS_CONFIGMAP_TEMPLATE = "templates/settings-configmap.yaml"
 # rests on.
 SETTINGS_MODEL = Settings
 
-# Read the env-var prefix off the model rather than hardcoding "OMNI_EVENTS_",
-# so a prefix change in notification-common surfaces here instead of turning
-# every presence assertion below into a comparison against a stale literal.
-ENV_PREFIX = SETTINGS_MODEL.model_config["env_prefix"]
-
 # The scan is scoped to the settings families this publisher is actually
 # governed by: the non-durable channel pool it publishes through, the durable
 # pool it does not (kept in scope so a new durable field still forces a
 # decision), the SIGTERM drain sequence, and the REST surface -- whose
 # `rest_max_request_bytes` is the same hazard in miniature, a bound that
 # silently becomes every pod's setting if the chart never templates it.
-# Settings outside these families (auth, telemetry, the gRPC port) are covered
-# by their own chart surfaces and tests.
+# Settings outside these families are covered elsewhere. The observability
+# family (the log level and format, the service name, traces with their
+# sampling ratio, metrics, the deprecated telemetry switch, the API access
+# records with their header map and operation filter, and the forwarded
+# headers) has its own two-way guard in test_observability_values.py, which
+# fails on an observability value that reaches no setting and on an
+# observability setting that no value exposes. Auth and the gRPC port are
+# covered by their own chart surfaces and tests.
 PREFIXES = (
     "rabbitmq_channel_",
     "rabbitmq_durable_channel_",
@@ -116,13 +115,6 @@ def _env_name(field: str) -> str:
 def _publisher_relevant_fields() -> set[str]:
     """The settings-model fields in scope, read off the model, never hardcoded."""
     return {n for n in SETTINGS_MODEL.model_fields if n.startswith(PREFIXES)}
-
-
-@pytest.fixture(scope="module")
-def default_data() -> dict:
-    """The settings ConfigMap data of a stock render. Read-only; shared."""
-    out = render(show_only=SETTINGS_CONFIGMAP_TEMPLATE)
-    return single_document(out, "ConfigMap")["data"]
 
 
 class TestEffectiveSettingsModel:

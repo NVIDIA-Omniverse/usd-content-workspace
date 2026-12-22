@@ -38,7 +38,7 @@ tokio = { version = "1.53.1", features = ["full"] }
 tonic = "0.14.6"
 tonic-prost = "0.14.6"
 tracing = "0.1.44"
-utoipa = "5.5.0"
+utoipa = "6.0.0"
 
 [build-dependencies]
 protoc-bin-vendored = "3.2.0"

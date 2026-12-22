@@ -14,6 +14,12 @@
 # limitations under the License.
 
 import pytest
+from conformance_tests.steps.common_setup_steps import (
+    assert_etag_reported as _assert_etag_reported,
+)
+from conformance_tests.steps.utils.address_assertions import (
+    assert_plain_and_versioned_addresses,
+)
 from pytest_bdd import (
     parsers,
     then,
@@ -26,6 +32,17 @@ from pytest_bdd import (
 def check_result_items_size(expected_size, scenario_state):
     assert hasattr(scenario_state.last_enumerate_versions_response, "counter"), "Expected ListResultFixture"
     assert expected_size == scenario_state.last_enumerate_versions_response.counter
+
+
+@then("no EnumerateVersions item reports a resource address")
+def check_no_item_reports_a_resource_address(scenario_state):
+    """VersionInfo.resource_address names a version the storage keeps: on storage without versions it stays empty
+    (gRPC) or absent / null (REST), because the plain resource address already names the only instance."""
+    entries = scenario_state.last_enumerate_versions_response.value
+    assert isinstance(entries, list) and entries, "Expected a non-empty EnumerateVersions result"
+    for entry in entries:
+        address = entry.get("resource_address") if isinstance(entry, dict) else entry.resource_address
+        assert not address, f"storage without versions must not report a version resource address, got {address!r}"
 
 
 @then(parsers.parse("the latest item returned by EnumerateVersions has size '{size:d}'"))
@@ -139,3 +156,31 @@ def check_all_expected_sizes_present(scenario_state):
         )
 
         pytest.fail("\n".join(errors) + summary)
+
+
+@when("every version returned by EnumerateVersions reports a strong etag and a plain resource address")
+@then("every version returned by EnumerateVersions reports a strong etag and a plain resource address")
+def verify_versions_report_etag_and_plain_address(scenario_state):
+    """VersionInfo reports its version through a fileobject ResourceInfo, so the same split applies.
+
+    A version's resource_address must be the plain address a later write/delete/move can take, with
+    the exact instance in versioned_resource_address -- otherwise a caller walking the version list
+    cannot act on any of the entries it is given.
+    """
+    entries = scenario_state.last_enumerate_versions_response.value
+    assert isinstance(entries, list), "Expected ListResultFixture for EnumerateVersions to be a list"
+    assert entries, "Expected at least one item returned by a previous EnumerateVersions call"
+    version_info = scenario_state.sapi_test_client.versioning_pb2(scenario_state.version_under_test["versioning"]).VersionInfo
+    for entry in entries:
+        if isinstance(entry, version_info):
+            info = entry.resource_info
+            etag = info.etag
+            plain = info.resource_address
+            versioned = info.versioned_resource_address if info.HasField("versioned_resource_address") else None
+        else:
+            info = entry["resource_info"]
+            etag = info.get("etag")
+            plain = info["resource_address"]
+            versioned = info.get("versioned_resource_address")
+        _assert_etag_reported(etag, plain, "EnumerateVersions")
+        assert_plain_and_versioned_addresses(plain, versioned, "a version returned by EnumerateVersions")

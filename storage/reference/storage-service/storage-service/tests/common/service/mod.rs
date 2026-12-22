@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::fmt::Display;
+use std::{fmt::Display, process::Output, time::Duration};
 
 use bytes::Bytes;
 use serde_json::{json, Value};
@@ -21,9 +21,11 @@ use tonic::transport::{Channel, Endpoint};
 
 use crate::common::{
     clients::{
-        capabilities, discovery, filefolder, fileobject, metadata, utils::grpc::connect_with_retries, versioning,
+        capabilities, discovery, filefolder, fileobject, metadata,
+        utils::{grpc::connect_with_retries, USER_ID_HEADER},
+        versioning,
     },
-    env::get_env,
+    env::{get_env, S3BackendEnv},
     metrics,
     service::handle::ServiceHandle,
     types::Interface,
@@ -47,11 +49,16 @@ pub struct Builder {
     permissions_config: Value,
     synthetic_dir_events_config: Value,
     metadata_config: Option<Value>,
+    metadata_namespace_permissions_config: Option<Value>,
     s3_base_url: Option<String>,
     az_base_url: Option<String>,
     remapper_mapped_base_url: Option<String>,
     remapper_original_base_url: Option<String>,
     redis_config: Value,
+    access_log_config: Value,
+    resource_attribution_config: Value,
+    structured_logging_enabled: bool,
+    trace_export_enabled: bool,
 }
 
 impl Builder {
@@ -69,6 +76,7 @@ impl Builder {
             list_cache_config: disabled(),
             metadata_cache_config: disabled(),
             metadata_config: None,
+            metadata_namespace_permissions_config: None,
             permissions_config: disabled(),
             // Disabled by default — tests opt in via `enable_synthetic_dir_events(...)`. Without
             // this the service's own serde default would enable the feature with a 6s flush
@@ -79,6 +87,10 @@ impl Builder {
             remapper_mapped_base_url: None,
             remapper_original_base_url: None,
             redis_config: json!(null),
+            access_log_config: disabled(),
+            resource_attribution_config: disabled(),
+            structured_logging_enabled: false,
+            trace_export_enabled: false,
         }
     }
 
@@ -112,9 +124,17 @@ impl Builder {
     }
 
     pub fn enable_s3(self, enable_metadata: bool) -> Self {
+        self.enable_s3_bucket(get_env().unwrap_s3(), enable_metadata)
+    }
+
+    /// Serve the S3 bucket that has no versions instead of the versioned one.
+    pub fn enable_s3_unversioned(self, enable_metadata: bool) -> Self {
+        self.enable_s3_bucket(get_env().unwrap_s3_unversioned(), enable_metadata)
+    }
+
+    fn enable_s3_bucket(self, env: &S3BackendEnv, enable_metadata: bool) -> Self {
         let metadata_backend = if enable_metadata { json!("default") } else { json!(null) };
 
-        let env = get_env().unwrap_s3();
         Self {
             s3_config: json!({
                 "endpoints": {
@@ -136,6 +156,42 @@ impl Builder {
         }
     }
 
+    pub fn enable_access_log(self) -> Self {
+        Self {
+            access_log_config: json!({
+                "enabled": true,
+                "structured": true,
+            }),
+            ..self
+        }
+    }
+
+    pub fn enable_resource_attribution(self) -> Self {
+        Self {
+            resource_attribution_config: json!({
+                "enabled": true,
+                "user_id_header": USER_ID_HEADER,
+            }),
+            ..self
+        }
+    }
+
+    pub fn enable_structured_logging(self) -> Self {
+        Self {
+            structured_logging_enabled: true,
+            ..self
+        }
+    }
+
+    /// Export traces over OTLP, so the service records spans and propagates trace context. No
+    /// collector listens on the endpoint; the exports fail and are dropped.
+    pub fn enable_trace_export(self) -> Self {
+        Self {
+            trace_export_enabled: true,
+            ..self
+        }
+    }
+
     pub fn enable_url_remapper(self, mapped_url: impl Into<String>, original_url: impl Into<String>) -> Self {
         let mapped_url = mapped_url.into();
         let original_url = original_url.into();
@@ -150,6 +206,18 @@ impl Builder {
             remapper_original_base_url: Some(original_url),
             ..self
         }
+    }
+
+    /// Replace the S3 backend configuration, for endpoint layouts that `enable_s3` does not cover.
+    pub fn with_access_log_config(self, access_log_config: Value) -> Self {
+        Self {
+            access_log_config,
+            ..self
+        }
+    }
+
+    pub fn with_s3_config(self, s3_config: Value) -> Self {
+        Self { s3_config, ..self }
     }
 
     pub fn with_url_remapper_config(self, url_remapper_config: Value) -> Self {
@@ -280,6 +348,28 @@ impl Builder {
         }
     }
 
+    /// Require metadata namespace permissions on the metadata backend, except for the exempt namespaces.
+    pub fn enable_metadata_namespace_permissions(
+        self,
+        exempt_namespaces: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        let exempt_namespaces = exempt_namespaces.into_iter().map(Into::into).collect::<Vec<String>>();
+
+        Self {
+            metadata_namespace_permissions_config: Some(json!({
+                "namespace_permissions_enabled": true,
+                "namespace_permissions_exempt_namespaces": exempt_namespaces,
+            })),
+            ..self
+        }
+    }
+
+    /// Override the permission action names, keyed by storage service action.
+    pub fn action_names(mut self, action_names: Value) -> Self {
+        self.permissions_config["action_names"] = action_names;
+        self
+    }
+
     /// Forward the named incoming request headers to the permission service.
     pub fn forward_headers(mut self, names: impl IntoIterator<Item = impl Into<String>>) -> Self {
         let names = names.into_iter().map(Into::into).collect::<Vec<String>>();
@@ -376,6 +466,15 @@ impl Builder {
         }
     }
 
+    pub fn enable_postgres_metadata_in_schema(self, schema: &str) -> Self {
+        let mut service = self.enable_postgres_metadata();
+        if let Some(config) = service.metadata_config.as_mut() {
+            config["postgres"]["schema"] = schema.into();
+        }
+
+        service
+    }
+
     pub fn enable_redis(self) -> Self {
         let redis_env = get_env().unwrap_redis();
         Self {
@@ -388,7 +487,45 @@ impl Builder {
     }
 
     pub fn start(self) -> Service {
-        let metadata_config = if let Some(config) = self.metadata_config {
+        let (config_json, process_env) = self.create_config_json();
+        let service = ServiceHandle::spawn(
+            env!("CARGO_BIN_EXE_storage-service"),
+            ["--config-json", &config_json],
+            process_env,
+        );
+
+        Service {
+            handle: service,
+            s3_base_url: self.s3_base_url,
+            az_base_url: self.az_base_url,
+            remapper_mapped_base_url: self.remapper_mapped_base_url,
+            remapper_original_base_url: self.remapper_original_base_url,
+        }
+    }
+
+    /// Run a service that is expected to fail at startup and return its output once it exits.
+    pub fn run_until_exit(self, timeout: Duration) -> Output {
+        let (config_json, process_env) = self.create_config_json();
+
+        ServiceHandle::run_until_exit(
+            env!("CARGO_BIN_EXE_storage-service"),
+            ["--config-json", &config_json],
+            process_env,
+            timeout,
+        )
+    }
+
+    fn create_config_json(&self) -> (String, Vec<(&'static str, &'static str)>) {
+        let metadata_config = if let Some(mut config) = self.metadata_config.clone() {
+            if let Some(Value::Object(namespace_permissions_config)) =
+                self.metadata_namespace_permissions_config.clone()
+            {
+                config
+                    .as_object_mut()
+                    .expect("metadata backend config must be an object")
+                    .extend(namespace_permissions_config);
+            }
+
             json!({
                 "default": config,
             })
@@ -398,7 +535,7 @@ impl Builder {
 
         let storage_events_config = {
             let mut config = serde_json::Map::new();
-            if let Some(service_bus_config) = self.service_bus_config {
+            if let Some(service_bus_config) = self.service_bus_config.clone() {
                 config.insert(
                     "azure-service-bus-0".into(),
                     json!({
@@ -407,7 +544,7 @@ impl Builder {
                 );
             }
 
-            if let Some(sqs_config) = self.sqs_config {
+            if let Some(sqs_config) = self.sqs_config.clone() {
                 config.insert(
                     "sqs-0".into(),
                     json!({
@@ -419,7 +556,19 @@ impl Builder {
             config
         };
 
+        let mut process_env = Vec::new();
+        if self.structured_logging_enabled {
+            process_env.push(("STRUCTURED_LOGGING", "true"));
+        }
+        if self.trace_export_enabled {
+            process_env.extend([
+                ("OTEL_TRACES_EXPORTER", "otlp"),
+                ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://127.0.0.1:9"),
+            ]);
+        }
         let config_json = json!({
+            "access_log": self.access_log_config,
+            "resource_attribution": self.resource_attribution_config,
             "storage": {
                 "azure_blob": self.az_config,
                 "s3": self.s3_config,
@@ -446,19 +595,7 @@ impl Builder {
         })
         .to_string();
 
-        let service = ServiceHandle::spawn(
-            env!("CARGO_BIN_EXE_storage-service"),
-            ["--config-json", &config_json],
-            Vec::<(String, String)>::default(),
-        );
-
-        Service {
-            handle: service,
-            s3_base_url: self.s3_base_url,
-            az_base_url: self.az_base_url,
-            remapper_mapped_base_url: self.remapper_mapped_base_url,
-            remapper_original_base_url: self.remapper_original_base_url,
-        }
+        (config_json, process_env)
     }
 }
 
@@ -564,6 +701,15 @@ impl Service {
         }
     }
 
+    pub async fn metadata_v1beta2_client(&self, interface: Interface) -> metadata::v1beta2::Client {
+        use metadata::{grpc::v1beta2::Client as GrpcClient, rest::v1beta2::Client as RestClient, v1beta2::Client};
+
+        match interface {
+            Interface::Rest => Client::Rest(RestClient::new(Default::default(), self.handle.rest_endpoint())),
+            Interface::Grpc => Client::Grpc(GrpcClient::new(self.create_grpc_client().await)),
+        }
+    }
+
     pub async fn capabilities_v1alpha_client(&self, interface: Interface) -> capabilities::v1alpha::Client {
         use capabilities::{grpc::v1alpha::Client as GrpcClient, rest::v1alpha::Client as RestClient, v1alpha::Client};
 
@@ -595,6 +741,21 @@ impl Service {
     /// advertised path resolves).
     pub fn rest_endpoint(&self) -> String {
         self.handle.rest_endpoint()
+    }
+
+    pub fn read_json_access_log_entries(self) -> Vec<Value> {
+        let stderr_path = self.handle.stderr_log_path().to_path_buf();
+        // Joining the output readers on shutdown makes the log file complete before validation.
+        drop(self);
+
+        let stderr = std::fs::read_to_string(stderr_path).expect("failed to read service stderr");
+
+        stderr
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|entry| entry["type"] == "access")
+            .map(|mut entry| entry.get_mut("access").expect("access envelope is missing").take())
+            .collect()
     }
 
     /// A connected gRPC channel to the service, for tests that construct their own

@@ -16,10 +16,10 @@
 //! REST conformance tests for the user-related endpoints.
 //!
 //! Endpoints covered:
-//! - `GET /api/v1alpha/users`
-//! - `GET /api/v1alpha/users/{userId}`
-//! - `GET /api/v1alpha/users/{userId}/groups`
-//! - `GET /api/v1alpha/users/{userId}/groups/{groupId}`
+//! - `GET /api/v1beta/users`
+//! - `GET /api/v1beta/users/{userId}`
+//! - `GET /api/v1beta/users/{userId}/groups`
+//! - `GET /api/v1beta/users/{userId}/groups/{groupId}`
 
 use crate::fixtures::SampledFixtures;
 use crate::rest::groups::validate_group_object;
@@ -48,6 +48,7 @@ pub(crate) async fn run_tests(
     test_list_users_pagination(runner, client, rest_url, auth_header).await;
     test_list_users_invalid_cursor(runner, client, rest_url, auth_header).await;
     test_list_user_groups(runner, client, rest_url, auth_header, data).await;
+    test_list_non_existent_user_groups(runner, client, rest_url, auth_header, data).await;
     test_get_user_group(runner, client, rest_url, auth_header, data).await;
     test_get_user_non_existent_group(runner, client, rest_url, auth_header, data).await;
 }
@@ -182,7 +183,7 @@ pub(crate) fn validate_user_object(value: &Value) -> Result<(), TestError> {
                 format!("User object contains unexpected field '{key}'"),
                 format!(
                     "{HINT}   * Allowed User fields per spec: {known:?}\n\
-                     {HINT}   * Implementations MUST NOT add fields outside the spec at the alpha API",
+                     {HINT}   * Implementations MUST NOT add fields outside the spec at the v1beta API",
                 ),
             ));
         }
@@ -262,8 +263,8 @@ async fn test_get_user_by_id(
     auth_header: Option<&str>,
     data: &SampledFixtures,
 ) {
-    let name = "GET /api/v1alpha/users/{userId} returns the requested user";
-    let path = format!("/api/v1alpha/users/{}", urlencoding(&data.user_id));
+    let name = "GET /api/v1beta/users/{userId} returns the requested user";
+    let path = format!("/api/v1beta/users/{}", urlencoding(&data.user_id));
     let start = Instant::now();
     let (status, body, request_str) =
         match rest_get_json(client, rest_url, &path, auth_header).await {
@@ -301,9 +302,9 @@ async fn test_get_non_existent_user(
     auth_header: Option<&str>,
     data: &SampledFixtures,
 ) {
-    let name = "GET /api/v1alpha/users/{userId} returns 404 for unknown user";
+    let name = "GET /api/v1beta/users/{userId} returns 404 for unknown user";
     let path = format!(
-        "/api/v1alpha/users/{}",
+        "/api/v1beta/users/{}",
         urlencoding(&data.nonexistent_user_id)
     );
     let start = Instant::now();
@@ -321,10 +322,10 @@ async fn test_list_users_by_email(
     auth_header: Option<&str>,
     data: &SampledFixtures,
 ) {
-    let name = "GET /api/v1alpha/users?email= filters by exact email";
+    let name = "GET /api/v1beta/users?email= filters by exact email";
     let target = &data.user_with_email;
     let path = format!(
-        "/api/v1alpha/users?email={}&limit=100",
+        "/api/v1beta/users?email={}&limit=100",
         urlencoding(&target.email),
     );
     let start = Instant::now();
@@ -356,7 +357,7 @@ async fn test_list_users_by_email(
                 ),
                 format!(
                     "{HINT}   * The 'email' parameter must match exactly\n\
-                     {HINT}   * Filter must return the user that fixture sampling just observed via GET /api/v1alpha/users"
+                     {HINT}   * Filter must return the user that fixture sampling just observed via GET /api/v1beta/users"
                 ),
             )
             .with_request(request_str)
@@ -395,11 +396,11 @@ async fn test_list_users_by_display_name_prefix(
     auth_header: Option<&str>,
     data: &SampledFixtures,
 ) {
-    let name = "GET /api/v1alpha/users?display_name=<prefix>* filters by display name prefix";
+    let name = "GET /api/v1beta/users?display_name=<prefix>* filters by display name prefix";
     let prefix = data.user_display_name.as_str();
     let prefix_query = format!("{prefix}*");
     let path = format!(
-        "/api/v1alpha/users?display_name={}&limit=100",
+        "/api/v1beta/users?display_name={}&limit=100",
         urlencoding(&prefix_query),
     );
     let start = Instant::now();
@@ -469,8 +470,8 @@ async fn test_list_users_pagination(
     rest_url: &str,
     auth_header: Option<&str>,
 ) {
-    let name = "GET /api/v1alpha/users?limit=1 returns at most one item";
-    let path = "/api/v1alpha/users?limit=1";
+    let name = "GET /api/v1beta/users?limit=1 returns at most one item";
+    let path = "/api/v1beta/users?limit=1";
     let start = Instant::now();
     let (status, body, request_str) = match rest_get_json(client, rest_url, path, auth_header).await
     {
@@ -507,8 +508,8 @@ async fn test_list_users_invalid_cursor(
     rest_url: &str,
     auth_header: Option<&str>,
 ) {
-    let name = "GET /api/v1alpha/users?cursor=<malformed> returns 400";
-    let path = format!("/api/v1alpha/users?cursor={}", urlencoding("!!!invalid!!!"));
+    let name = "GET /api/v1beta/users?cursor=<malformed> returns 400";
+    let path = format!("/api/v1beta/users?cursor={}", urlencoding("!!!invalid!!!"));
     let start = Instant::now();
     if let Err(e) = rest_get_expect_status(client, rest_url, &path, auth_header, 400).await {
         runner.record_fail(name, start.elapsed().as_millis(), &e);
@@ -524,10 +525,10 @@ async fn test_list_user_groups(
     auth_header: Option<&str>,
     data: &SampledFixtures,
 ) {
-    let name = "GET /api/v1alpha/users/{userId}/groups lists the user's direct group memberships";
+    let name = "GET /api/v1beta/users/{userId}/groups lists the user's direct group memberships";
     let membership = &data.membership;
     let path = format!(
-        "/api/v1alpha/users/{}/groups?limit=100",
+        "/api/v1beta/users/{}/groups?limit=100",
         urlencoding(&membership.user_id),
     );
     let start = Instant::now();
@@ -554,16 +555,36 @@ async fn test_list_user_groups(
             start.elapsed().as_millis(),
             &TestError::new(
                 format!(
-                    "Group '{}' not present in groups for user '{}', though fixture sampling just observed this membership via GET /api/v1alpha/users/{}/groups?limit=1",
+                    "Group '{}' not present in groups for user '{}', though fixture sampling just observed this membership via GET /api/v1beta/users/{}/groups?limit=1",
                     membership.group_id, membership.user_id, membership.user_id
                 ),
                 format!(
-                    "{HINT}   * GET /api/v1alpha/users/{{userId}}/groups MUST return the same memberships consistently between calls"
+                    "{HINT}   * GET /api/v1beta/users/{{userId}}/groups MUST return the same memberships consistently between calls"
                 ),
             )
             .with_request(request_str)
             .with_response(response_str),
         );
+    }
+    runner.record_pass(name, start.elapsed().as_millis());
+}
+
+async fn test_list_non_existent_user_groups(
+    runner: &mut TestRunner,
+    client: &reqwest::Client,
+    rest_url: &str,
+    auth_header: Option<&str>,
+    data: &SampledFixtures,
+) {
+    let name = "GET /api/v1beta/users/{userId}/groups returns 404 for unknown user";
+    let path = format!(
+        "/api/v1beta/users/{}/groups",
+        urlencoding(&data.nonexistent_user_id)
+    );
+    let start = Instant::now();
+    if let Err(e) = rest_get_expect_status(client, rest_url, &path, auth_header, 404).await {
+        runner.record_fail(name, start.elapsed().as_millis(), &e);
+        return;
     }
     runner.record_pass(name, start.elapsed().as_millis());
 }
@@ -575,10 +596,11 @@ async fn test_get_user_group(
     auth_header: Option<&str>,
     data: &SampledFixtures,
 ) {
-    let name = "GET /api/v1alpha/users/{userId}/groups/{groupId} confirms membership and returns the group";
+    let name =
+        "GET /api/v1beta/users/{userId}/groups/{groupId} confirms membership and returns the group";
     let membership = &data.membership;
     let path = format!(
-        "/api/v1alpha/users/{}/groups/{}",
+        "/api/v1beta/users/{}/groups/{}",
         urlencoding(&membership.user_id),
         urlencoding(&membership.group_id)
     );
@@ -623,9 +645,9 @@ async fn test_get_user_non_existent_group(
     data: &SampledFixtures,
 ) {
     let name =
-        "GET /api/v1alpha/users/{userId}/groups/{groupId} returns 404 when group is not a member";
+        "GET /api/v1beta/users/{userId}/groups/{groupId} returns 404 when group is not a member";
     let path = format!(
-        "/api/v1alpha/users/{}/groups/{}",
+        "/api/v1beta/users/{}/groups/{}",
         urlencoding(&data.user_id),
         urlencoding(&data.nonexistent_group_id)
     );

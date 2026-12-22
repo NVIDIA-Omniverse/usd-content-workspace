@@ -7,13 +7,14 @@ import pytest
 from notification_common.errors.errors import ServerError
 
 from app.config import settings as _settings_module
+from app.lib.permissions.storage_permissions import cache_writer_registry
 from app.lib.permissions.storage_permissions import directory_contents as dc_module
 from app.lib.permissions.storage_permissions import redis_cache
 from app.lib.permissions.storage_permissions.directory_contents import (
     DirectoryContents,
     ListingOutcome,
 )
-from tests.fixtures.cache_scope import CACHE_SCOPE_KEY
+from tests.fixtures.cache_scope import CACHE_SCOPE, CACHE_SCOPE_KEY
 
 #: What addresses a stream's cache: the broker queue name plus the
 #: presenting principal's reference. The mutators build Ops from the
@@ -54,13 +55,13 @@ def writer():
 
 
 @pytest.fixture
-def patch_active_writer(mocker, writer):
+def patch_writer_for_op(mocker, writer):
     """
-    Patch ``active_writer`` on the directory_contents module (the
+    Patch ``writer_for_op`` on the directory_contents module (the
     name-bound import site) to return our fake. Tests that want
     "no active writer" patch it to ``None`` themselves.
     """
-    mocker.patch.object(dc_module, "active_writer", return_value=writer)
+    mocker.patch.object(dc_module, "writer_for_op", return_value=writer)
     return writer
 
 
@@ -77,35 +78,37 @@ class TestAddFilePath:
             dir_contents.add_file_path("b")
 
     def test_enqueues_add_file_op_when_writer_active(
-        self, dir_contents_with_path, patch_active_writer
+        self, dir_contents_with_path, patch_writer_for_op
     ):
         dir_contents_with_path.add_file_path("b")
 
-        assert patch_active_writer.ops == [
+        assert patch_writer_for_op.ops == [
             redis_cache.add_file(scope_key=SCOPE_KEY, dir_path=DIR_PATH, path="b")
         ]
 
     def test_no_op_enqueued_when_dir_path_is_none(
-        self, dir_contents, patch_active_writer
+        self, dir_contents, patch_writer_for_op
     ):
         dir_contents.add_file_path("b")
 
-        assert patch_active_writer.ops == []
+        assert patch_writer_for_op.ops == []
 
-    def test_no_op_enqueued_when_no_active_writer(self, dir_contents_with_path, mocker):
-        mocker.patch.object(dc_module, "active_writer", return_value=None)
+    def test_no_op_enqueued_when_writer_for_op_returns_none(
+        self, dir_contents_with_path, mocker
+    ):
+        mocker.patch.object(dc_module, "writer_for_op", return_value=None)
 
         dir_contents_with_path.add_file_path("b")
 
     def test_no_op_enqueued_when_unauthorized_raises(
-        self, dir_contents_with_path, patch_active_writer
+        self, dir_contents_with_path, patch_writer_for_op
     ):
         dir_contents_with_path.authorized = False
 
         with pytest.raises(ServerError):
             dir_contents_with_path.add_file_path("b")
 
-        assert patch_active_writer.ops == []
+        assert patch_writer_for_op.ops == []
 
 
 class TestAddFolderPath:
@@ -121,30 +124,30 @@ class TestAddFolderPath:
             dir_contents.add_folder_path("dir_b")
 
     def test_enqueues_add_folder_op_when_writer_active(
-        self, dir_contents_with_path, patch_active_writer
+        self, dir_contents_with_path, patch_writer_for_op
     ):
         dir_contents_with_path.add_folder_path("dir_b")
 
-        assert patch_active_writer.ops == [
+        assert patch_writer_for_op.ops == [
             redis_cache.add_folder(scope_key=SCOPE_KEY, dir_path=DIR_PATH, path="dir_b")
         ]
 
     def test_no_op_enqueued_when_dir_path_is_none(
-        self, dir_contents, patch_active_writer
+        self, dir_contents, patch_writer_for_op
     ):
         dir_contents.add_folder_path("dir_b")
 
-        assert patch_active_writer.ops == []
+        assert patch_writer_for_op.ops == []
 
     def test_no_op_enqueued_when_unauthorized_raises(
-        self, dir_contents_with_path, patch_active_writer
+        self, dir_contents_with_path, patch_writer_for_op
     ):
         dir_contents_with_path.authorized = False
 
         with pytest.raises(ServerError):
             dir_contents_with_path.add_folder_path("dir_b")
 
-        assert patch_active_writer.ops == []
+        assert patch_writer_for_op.ops == []
 
 
 class TestRemoveFolderPath:
@@ -161,45 +164,45 @@ class TestRemoveFolderPath:
             dir_contents.remove_folder_path("dir_a")
 
     def test_enqueues_remove_folder_op_when_writer_active(
-        self, dir_contents_with_path, patch_active_writer
+        self, dir_contents_with_path, patch_writer_for_op
     ):
         dir_contents_with_path.remove_folder_path("dir_a")
 
-        assert patch_active_writer.ops == [
+        assert patch_writer_for_op.ops == [
             redis_cache.remove_folder(
                 scope_key=SCOPE_KEY, dir_path=DIR_PATH, path="dir_a"
             )
         ]
 
     def test_enqueues_remove_folder_op_even_when_path_was_already_gone(
-        self, dir_contents_with_path, patch_active_writer
+        self, dir_contents_with_path, patch_writer_for_op
     ):
         # SREM is idempotent; the convergence Op must still emit so
         # Redis matches in-memory even if we lost a race in another pod.
         dir_contents_with_path.remove_folder_path("not_present")
 
-        assert patch_active_writer.ops == [
+        assert patch_writer_for_op.ops == [
             redis_cache.remove_folder(
                 scope_key=SCOPE_KEY, dir_path=DIR_PATH, path="not_present"
             )
         ]
 
     def test_no_op_enqueued_when_dir_path_is_none(
-        self, dir_contents, patch_active_writer
+        self, dir_contents, patch_writer_for_op
     ):
         dir_contents.remove_folder_path("dir_a")
 
-        assert patch_active_writer.ops == []
+        assert patch_writer_for_op.ops == []
 
     def test_no_op_enqueued_when_unauthorized_raises(
-        self, dir_contents_with_path, patch_active_writer
+        self, dir_contents_with_path, patch_writer_for_op
     ):
         dir_contents_with_path.authorized = False
 
         with pytest.raises(ServerError):
             dir_contents_with_path.remove_folder_path("dir_a")
 
-        assert patch_active_writer.ops == []
+        assert patch_writer_for_op.ops == []
 
 
 class TestRemoveFilePath:
@@ -216,41 +219,41 @@ class TestRemoveFilePath:
             dir_contents.remove_file_path("a")
 
     def test_enqueues_remove_file_op_when_writer_active(
-        self, dir_contents_with_path, patch_active_writer
+        self, dir_contents_with_path, patch_writer_for_op
     ):
         dir_contents_with_path.remove_file_path("a")
 
-        assert patch_active_writer.ops == [
+        assert patch_writer_for_op.ops == [
             redis_cache.remove_file(scope_key=SCOPE_KEY, dir_path=DIR_PATH, path="a")
         ]
 
     def test_enqueues_remove_file_op_even_when_path_was_already_gone(
-        self, dir_contents_with_path, patch_active_writer
+        self, dir_contents_with_path, patch_writer_for_op
     ):
         dir_contents_with_path.remove_file_path("not_present")
 
-        assert patch_active_writer.ops == [
+        assert patch_writer_for_op.ops == [
             redis_cache.remove_file(
                 scope_key=SCOPE_KEY, dir_path=DIR_PATH, path="not_present"
             )
         ]
 
     def test_no_op_enqueued_when_dir_path_is_none(
-        self, dir_contents, patch_active_writer
+        self, dir_contents, patch_writer_for_op
     ):
         dir_contents.remove_file_path("a")
 
-        assert patch_active_writer.ops == []
+        assert patch_writer_for_op.ops == []
 
     def test_no_op_enqueued_when_unauthorized_raises(
-        self, dir_contents_with_path, patch_active_writer
+        self, dir_contents_with_path, patch_writer_for_op
     ):
         dir_contents_with_path.authorized = False
 
         with pytest.raises(ServerError):
             dir_contents_with_path.remove_file_path("a")
 
-        assert patch_active_writer.ops == []
+        assert patch_writer_for_op.ops == []
 
 
 class TestAbsorbDisappearedPaths:
@@ -298,6 +301,17 @@ class TestAbsorbDisappearedPaths:
 
         assert "x" not in new.previously_visible_paths
 
+    def test_drops_previously_visible_path_expiring_now(self, freezer):
+        # The expiry is the first instant the path is no longer honored, so a
+        # path whose expiry equals the frozen clock is already stale.
+        old = DirectoryContents(file_paths=["a"], folder_paths=[])
+        old.previously_visible_paths = {"x": time.time()}
+
+        new = DirectoryContents(file_paths=["a"], folder_paths=[])
+        new.absorb_disappeared_paths(old)
+
+        assert "x" not in new.previously_visible_paths
+
     def test_does_not_carry_forward_paths_now_in_resource_paths(self, freezer):
         old = DirectoryContents(file_paths=[], folder_paths=[])
         old.previously_visible_paths = {"a": time.time() + 100}
@@ -331,7 +345,7 @@ class TestAbsorbDisappearedPaths:
         assert new.previously_visible_paths == {}
 
     def test_enqueues_single_set_prev_op_with_union_of_added_entries(
-        self, freezer, mocker, patch_active_writer
+        self, freezer, mocker, patch_writer_for_op
     ):
         mocker.patch.object(
             _settings_module.settings,
@@ -346,7 +360,7 @@ class TestAbsorbDisappearedPaths:
         new.absorb_disappeared_paths(old)
 
         fresh_expiry = time.time() + 42
-        assert patch_active_writer.ops == [
+        assert patch_writer_for_op.ops == [
             redis_cache.set_prev(
                 scope_key=SCOPE_KEY,
                 dir_path=DIR_PATH,
@@ -358,7 +372,7 @@ class TestAbsorbDisappearedPaths:
             )
         ]
 
-    def test_no_op_enqueued_when_nothing_added(self, freezer, patch_active_writer):
+    def test_no_op_enqueued_when_nothing_added(self, freezer, patch_writer_for_op):
         # Old has resource_paths == {"a"} and new also has {"a"} —
         # nothing disappears and there are no carried-forward prev paths.
         old = DirectoryContents(file_paths=["a"], folder_paths=[])
@@ -366,15 +380,15 @@ class TestAbsorbDisappearedPaths:
 
         new.absorb_disappeared_paths(old)
 
-        assert patch_active_writer.ops == []
+        assert patch_writer_for_op.ops == []
 
-    def test_no_op_enqueued_when_dir_path_is_none(self, freezer, patch_active_writer):
+    def test_no_op_enqueued_when_dir_path_is_none(self, freezer, patch_writer_for_op):
         old = DirectoryContents(file_paths=["a", "b"], folder_paths=[])
         new = DirectoryContents(file_paths=[], folder_paths=[])  # no dir_path
 
         new.absorb_disappeared_paths(old)
 
-        assert patch_active_writer.ops == []
+        assert patch_writer_for_op.ops == []
 
 
 class TestConsumePreviouslyVisiblePath:
@@ -391,6 +405,14 @@ class TestConsumePreviouslyVisiblePath:
 
         assert dc.consume_previously_visible_path("a") is False
         assert "a" not in dc.previously_visible_paths
+
+    def test_returns_false_for_path_expiring_now(self, freezer):
+        # The expiry is the first instant the path is no longer honored, so a
+        # path whose expiry equals the frozen clock no longer authorizes.
+        dc = DirectoryContents(file_paths=[], folder_paths=[])
+        dc.previously_visible_paths = {"a": time.time()}
+
+        assert dc.consume_previously_visible_path("a") is False
 
     def test_returns_false_for_unknown_path(self, freezer):
         dc = DirectoryContents(file_paths=[], folder_paths=[])
@@ -409,40 +431,40 @@ class TestConsumePreviouslyVisiblePath:
 
         assert "b" in dc.previously_visible_paths
 
-    def test_enqueues_del_prev_op_on_consumed_path(self, freezer, patch_active_writer):
+    def test_enqueues_del_prev_op_on_consumed_path(self, freezer, patch_writer_for_op):
         dc = DirectoryContents(file_paths=[], folder_paths=[], dir_path=DIR_PATH)
         dc.previously_visible_paths = {"a": time.time() + 100}
 
         dc.consume_previously_visible_path("a")
 
-        assert patch_active_writer.ops == [
+        assert patch_writer_for_op.ops == [
             redis_cache.del_prev(scope_key=SCOPE_KEY, dir_path=DIR_PATH, path="a")
         ]
 
-    def test_enqueues_del_prev_op_on_expired_path(self, freezer, patch_active_writer):
+    def test_enqueues_del_prev_op_on_expired_path(self, freezer, patch_writer_for_op):
         dc = DirectoryContents(file_paths=[], folder_paths=[], dir_path=DIR_PATH)
         dc.previously_visible_paths = {"a": time.time() - 1}
 
         dc.consume_previously_visible_path("a")
 
-        assert patch_active_writer.ops == [
+        assert patch_writer_for_op.ops == [
             redis_cache.del_prev(scope_key=SCOPE_KEY, dir_path=DIR_PATH, path="a")
         ]
 
-    def test_no_op_enqueued_for_path_not_in_dict(self, freezer, patch_active_writer):
+    def test_no_op_enqueued_for_path_not_in_dict(self, freezer, patch_writer_for_op):
         dc = DirectoryContents(file_paths=[], folder_paths=[], dir_path=DIR_PATH)
 
         dc.consume_previously_visible_path("nope")
 
-        assert patch_active_writer.ops == []
+        assert patch_writer_for_op.ops == []
 
-    def test_no_op_enqueued_when_dir_path_is_none(self, freezer, patch_active_writer):
+    def test_no_op_enqueued_when_dir_path_is_none(self, freezer, patch_writer_for_op):
         dc = DirectoryContents(file_paths=[], folder_paths=[])
         dc.previously_visible_paths = {"a": time.time() + 100}
 
         dc.consume_previously_visible_path("a")
 
-        assert patch_active_writer.ops == []
+        assert patch_writer_for_op.ops == []
 
 
 class TestExpiresAt:
@@ -489,3 +511,88 @@ class TestExpired:
     def test_returns_false_if_not_expired(self, dir_contents):
         dir_contents.expires_at = time.time() + 1
         assert dir_contents.expired() is False
+
+    def test_returns_true_when_expires_at_is_now(self, freezer, dir_contents):
+        # expires_at is the first stale instant, so an entry is expired at it.
+        dir_contents.expires_at = time.time()
+        assert dir_contents.expired() is True
+
+
+@pytest.mark.usefixtures("isolated_registry", "unwarned")
+class TestEnqueueSkipIsCounted:
+    """
+    A mutator whose Op finds no active writer is counted as a skip in
+    ``cache_writer.skips``, through the REAL ``writer_for_op()`` -- the
+    ``patch_writer_for_op`` helper above replaces exactly the function that
+    does the counting, so it is not used here. Only the metrics singleton
+    is faked, and the ContextVar and writer registry are isolated per test
+    (the binding fixtures are in this directory's conftest.py).
+    """
+
+    @pytest.fixture
+    def bound_registered(self, bound_unregistered, writer):
+        cache_writer_registry._writer_registry[CACHE_SCOPE_KEY] = writer
+        return writer
+
+    def test_unbound_mutation_records_one_unbound_skip(
+        self, dir_contents_with_path, redis_enabled, unbound, skip_metrics
+    ):
+        dir_contents_with_path.add_file_path("b")
+
+        skip_metrics.record_skip.assert_called_once_with("unbound", None)
+
+    def test_unregistered_mutation_records_one_skip_naming_the_queue_ref(
+        self, dir_contents_with_path, redis_enabled, bound_unregistered, skip_metrics
+    ):
+        dir_contents_with_path.add_file_path("b")
+
+        skip_metrics.record_skip.assert_called_once_with(
+            "unregistered", CACHE_SCOPE.queue_ref
+        )
+
+    def test_registered_writer_receives_the_op(
+        self, dir_contents_with_path, redis_enabled, bound_registered, skip_metrics
+    ):
+        dir_contents_with_path.add_file_path("b")
+
+        assert bound_registered.ops == [
+            redis_cache.add_file(scope_key=SCOPE_KEY, dir_path=DIR_PATH, path="b")
+        ]
+
+    def test_registered_writer_records_no_skip(
+        self, dir_contents_with_path, redis_enabled, bound_registered, skip_metrics
+    ):
+        dir_contents_with_path.add_file_path("b")
+
+        skip_metrics.record_skip.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "binding", ["unbound", "bound_unregistered"], indirect=True
+    )
+    def test_redis_disabled_records_no_skip(
+        self, dir_contents_with_path, redis_disabled, binding, skip_metrics
+    ):
+        dir_contents_with_path.add_file_path("b")
+
+        skip_metrics.record_skip.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "binding", ["unbound", "bound_unregistered"], indirect=True
+    )
+    def test_no_dir_path_records_no_skip(
+        self, dir_contents, redis_enabled, binding, skip_metrics
+    ):
+        # A DirectoryContents with no directory identity never builds an
+        # Op, so it never asks for a writer and there is nothing to skip.
+        dir_contents.add_file_path("b")
+
+        skip_metrics.record_skip.assert_not_called()
+
+    def test_each_skipped_op_is_counted(
+        self, dir_contents_with_path, redis_enabled, bound_unregistered, skip_metrics
+    ):
+        # One Op per mutation, so two mutations count as two skips.
+        dir_contents_with_path.add_file_path("b")
+        dir_contents_with_path.add_folder_path("dir_b")
+
+        assert skip_metrics.record_skip.call_count == 2

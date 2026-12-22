@@ -20,12 +20,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for service in [
         "fileobject-v1alpha",
         "fileobject-v1beta",
+        "fileobject-v1beta2",
         "filefolder-v1alpha",
         "filefolder-v1beta",
+        "filefolder-v1beta2",
         "capabilities-v1alpha",
         "capabilities-v1beta",
         "versioning-v1alpha",
         "versioning-v1beta",
+        "versioning-v1beta2",
         "metadata-v1alpha",
     ] {
         std::fs::create_dir_all(out_dir.join(service))?;
@@ -225,6 +228,84 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &["proto/storage-protos"],
         )?;
 
+    // Fileobject V1Beta2
+    tonic_prost_build::configure()
+        .build_client(true)
+        .build_server(true)
+        .build_transport(true)
+        .compile_well_known_types(true)
+        .bytes(".")
+        .out_dir(out_dir.join("fileobject-v1beta2"))
+        .type_attribute(
+            "nvidia.omniverse.storage.fileobject.v1beta2.Metadata",
+            "#[derive(utoipa::ToSchema, get_size2::GetSize)]",
+        )
+        .type_attribute("google.protobuf.Timestamp", "#[derive(utoipa::ToSchema)]")
+        .type_attribute(
+            "nvidia.omniverse.storage.fileobject.v1beta2.DownloadPreference",
+            "#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]",
+        )
+        .type_attribute(
+            "nvidia.omniverse.storage.fileobject.v1beta2.DownloadPreference",
+            "#[serde(rename_all = \"lowercase\")]",
+        )
+        .type_attribute(
+            "nvidia.omniverse.storage.fileobject.v1beta2.UploadPreference",
+            "#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]",
+        )
+        .type_attribute(
+            "nvidia.omniverse.storage.fileobject.v1beta2.UploadPreference",
+            "#[serde(rename_all = \"lowercase\")]",
+        )
+        .type_attribute(
+            "nvidia.omniverse.storage.fileobject.v1beta2.Redirect",
+            "#[derive(utoipa::ToSchema)]",
+        )
+        .type_attribute(
+            "nvidia.omniverse.storage.fileobject.v1beta2.Header",
+            "#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]",
+        )
+        .type_attribute(
+            "nvidia.omniverse.storage.fileobject.v1beta2.ResourceInfo",
+            "#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema, get_size2::GetSize)]",
+        )
+        .type_attribute(
+            "nvidia.omniverse.storage.fileobject.v1beta2.WriteRedirectProperties",
+            "#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]",
+        )
+        .type_attribute(
+            "nvidia.omniverse.storage.fileobject.v1beta2.CreateMultipartUploadResponse",
+            "#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]",
+        )
+        .type_attribute(
+            "nvidia.omniverse.storage.fileobject.v1beta2.UploadPartResponse",
+            "#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]",
+        )
+        .type_attribute(
+            "nvidia.omniverse.storage.fileobject.v1beta2.FetchWriteTypeInfoResponse",
+            "#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]",
+        )
+        .type_attribute(
+            "nvidia.omniverse.storage.fileobject.v1beta2.WriteTypeForSizeInterval",
+            "#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]",
+        )
+        .type_attribute(
+            "nvidia.omniverse.storage.fileobject.v1beta2.CopyResponse",
+            "#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]",
+        )
+        .type_attribute(
+            "nvidia.omniverse.storage.fileobject.v1beta2.MoveResponse",
+            "#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]",
+        )
+        .file_descriptor_set_path(out_dir.join("fileobject-v1beta2").join("v1beta2.bin"))
+        .compile_protos(
+            &[
+                "proto/storage-protos/nvidia/omniverse/storage/fileobject/v1beta2/fileobject.proto",
+                "proto/storage-protos/nvidia/omniverse/storage/fileobject/v1beta2/fileobject_service.proto",
+            ],
+            &["proto/storage-protos"],
+        )?;
+
     // Filefolder V1Alpha
     tonic_prost_build::configure()
         .build_client(true)
@@ -269,6 +350,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .file_descriptor_set_path(out_dir.join("filefolder-v1beta").join("v1beta.bin"))
         .compile_protos(
             &["proto/storage-protos/nvidia/omniverse/storage/filefolder/v1beta/filefolder_service.proto"],
+            &["proto/storage-protos"],
+        )?;
+
+    // Filefolder V1Beta2
+    tonic_prost_build::configure()
+        .build_client(true)
+        .build_server(true)
+        .build_transport(true)
+        .compile_well_known_types(true)
+        .bytes(".")
+        .out_dir(out_dir.join("filefolder-v1beta2"))
+        .type_attribute(
+            "nvidia.omniverse.storage.filefolder.v1beta2.FolderAddress",
+            "#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema, get_size2::GetSize)]",
+        )
+        .type_attribute(
+            "nvidia.omniverse.storage.filefolder.v1beta2.ListItem",
+            "#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema, get_size2::GetSize)]",
+        )
+        .type_attribute(
+            "nvidia.omniverse.storage.filefolder.v1beta2.GetFolderModeResponse",
+            "#[derive(utoipa::ToSchema)]",
+        )
+        .file_descriptor_set_path(out_dir.join("filefolder-v1beta2").join("v1beta2.bin"))
+        .compile_protos(
+            &["proto/storage-protos/nvidia/omniverse/storage/filefolder/v1beta2/filefolder_service.proto"],
             &["proto/storage-protos"],
         )?;
 
@@ -409,6 +516,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .file_descriptor_set_path(out_dir.join("versioning-v1beta").join("v1beta.bin"))
         .compile_protos(
             &["proto/storage-protos/nvidia/omniverse/storage/versioning/v1beta/versioning.proto"],
+            &["proto/storage-protos"],
+        )?;
+
+    // Versioning V1Beta2
+    tonic_prost_build::configure()
+        .build_client(true)
+        .build_server(true)
+        .build_transport(true)
+        .compile_well_known_types(true)
+        .bytes(".")
+        .out_dir(out_dir.join("versioning-v1beta2"))
+        .type_attribute(
+            "nvidia.omniverse.storage.versioning.v1beta2.VersionInfo",
+            "#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema, get_size2::GetSize)]",
+        )
+        .file_descriptor_set_path(out_dir.join("versioning-v1beta2").join("v1beta2.bin"))
+        .compile_protos(
+            &["proto/storage-protos/nvidia/omniverse/storage/versioning/v1beta2/versioning.proto"],
             &["proto/storage-protos"],
         )?;
 

@@ -1,6 +1,11 @@
 (thumbnail-service-event-consumption-storage-event-consumption)=
 # Storage event consumption
 
+This page describes asynchronous mode. `SYNCHRONOUS_MODE=true` (Helm `synchronousMode: true`) disables
+the consumer and queue provisioning regardless of inherited consumer settings. Automatic generation and
+source-delete cleanup do not run in that mode; see
+{ref}`Synchronous deployment <thumbnail-service-deployment-synchronous-deployment>`.
+
 Thumbnail Service generates thumbnails automatically when files land in storage. It holds a durable subscription — **StorageEventQueue** — to the Notification Service and consumes two storage lifecycle events: `omni.storage.created`, which drives thumbnail generation, and `omni.storage.deleted`, which drives cleanup of every association the deleted source carried. Each delivery decides its own acknowledgement, and the two event types never share an outcome.
 
 This page covers when the consumer runs, how it provisions and identifies its queue, which CREATE events are eligible, what an acknowledgement means, how retryable failures are returned to the queue, how the consume stream is kept alive, and what the DELETE handler does. The work it publishes — one `omni.thumbnail.generate` event per thumbnail — is consumed by the worker on a second, separate queue; see {ref}`Thumbnail generation worker <thumbnail-service-generation-pipeline-thumbnail-generation-worker>`.
@@ -8,7 +13,7 @@ This page covers when the consumer runs, how it provisions and identifies its qu
 (thumbnail-service-event-consumption-when-the-consumer-runs)=
 ## When the consumer runs
 
-Thumbnail Service runs the consumer in the same process that serves REST and gRPC — there is no separate consumer container. Two settings gate it:
+In async mode, Thumbnail Service runs the consumer in the same process that serves REST and gRPC — there is no separate consumer container. Two settings then gate it:
 
 | Setting | Values | Effect |
 |---|---|---|

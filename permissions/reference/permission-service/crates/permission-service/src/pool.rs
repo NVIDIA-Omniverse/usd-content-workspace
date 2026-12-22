@@ -163,6 +163,10 @@ impl PolicyStorage for InstrumentedPolicyStorage {
         result
     }
 
+    fn supports_writes(&self) -> bool {
+        self.inner.supports_writes()
+    }
+
     async fn set_system_policies(
         &self,
         policies: Vec<PolicyDbBatch>,
@@ -182,6 +186,7 @@ impl PolicyStorage for InstrumentedPolicyStorage {
         resource: Option<&Resource>,
         resource_prefix: Option<&Resource>,
         order: i32,
+        expected_order: Option<i32>,
         created_by: &str,
         comment: Option<&str>,
     ) -> Result<PolicyUpsertResult, StorageErr> {
@@ -196,6 +201,7 @@ impl PolicyStorage for InstrumentedPolicyStorage {
                 resource,
                 resource_prefix,
                 order,
+                expected_order,
                 created_by,
                 comment,
             )
@@ -207,9 +213,10 @@ impl PolicyStorage for InstrumentedPolicyStorage {
     async fn add_policy_batch(
         &self,
         batches: Vec<PolicyDbBatch>,
+        expected_orders: &[Option<i32>],
     ) -> Result<Vec<PolicyUpsertResult>, StorageErr> {
         let start = Instant::now();
-        let result = self.inner.add_policy_batch(batches).await;
+        let result = self.inner.add_policy_batch(batches, expected_orders).await;
         self.record("add_policy_batch", start, &result);
         result
     }
@@ -288,6 +295,7 @@ impl PolicyStorage for InstrumentedPolicyStorage {
         resource: Option<&Resource>,
         resource_prefixes: &[Resource],
         order: Option<i32>,
+        created_by: Option<&str>,
         page: i64,
         limit: i64,
     ) -> Result<PageResult<Policy>, StorageErr> {
@@ -301,6 +309,7 @@ impl PolicyStorage for InstrumentedPolicyStorage {
                 resource,
                 resource_prefixes,
                 order,
+                created_by,
                 page,
                 limit,
             )
@@ -316,9 +325,20 @@ impl PolicyStorage for InstrumentedPolicyStorage {
         result
     }
 
-    async fn remove_policy(&self, policy_id: &PolicyId) -> Result<(), StorageErr> {
+    async fn get_policies_by_hashes(&self, hashes: &[String]) -> Result<Vec<Policy>, StorageErr> {
         let start = Instant::now();
-        let result = self.inner.remove_policy(policy_id).await;
+        let result = self.inner.get_policies_by_hashes(hashes).await;
+        self.record("get_policies_by_hashes", start, &result);
+        result
+    }
+
+    async fn remove_policy(
+        &self,
+        policy_id: &PolicyId,
+        expected_order: i32,
+    ) -> Result<(), StorageErr> {
+        let start = Instant::now();
+        let result = self.inner.remove_policy(policy_id, expected_order).await;
         self.record("remove_policy", start, &result);
         result
     }

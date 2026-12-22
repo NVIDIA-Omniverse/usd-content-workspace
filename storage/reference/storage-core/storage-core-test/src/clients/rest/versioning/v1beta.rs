@@ -70,7 +70,7 @@ impl Versioning for VersioningClient {
                                 }),
                             }),
                             sorting_key: item.sorting_key,
-                            resource_address: None, // v1beta doesn't have this field
+                            resource_address: Some(item.resource_address).filter(|a| !a.is_empty()),
                         }
                     })
                     .collect();

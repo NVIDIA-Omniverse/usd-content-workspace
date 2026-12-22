@@ -1,19 +1,18 @@
-/*
- * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
- * SPDX-License-Identifier: Apache-2.0
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+// SPDX-FileCopyrightText: Copyright 2026 NVIDIA CORPORATION & AFFILIATES
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 import { CodeHighlight } from "@mantine/code-highlight";
 import {
   ActionIcon,
@@ -63,7 +62,12 @@ import {
   type DiagnosticsBatchResult,
   type DiagnosticsPolicy,
 } from "../state/diagnostics";
-import type { Policy } from "../state/policies";
+import {
+  validateActionName,
+  validateResourceTypeName,
+  validateServiceName,
+} from "../state/metadata";
+import { formatPolicyResource, type Policy } from "../state/policies";
 
 export function Diagnostics() {
   const config = useConfig();
@@ -84,11 +88,13 @@ export function Diagnostics() {
         if (!value.trim()) {
           return "Service is required.";
         }
+        return validateServiceName(value.trim());
       },
       action: (value) => {
         if (!value.trim()) {
           return "Action is required.";
         }
+        return validateActionName(value.trim());
       },
       context: (value) => {
         if (!value.trim()) return;
@@ -104,6 +110,9 @@ export function Diagnostics() {
           const id = values.resources[index]?.id?.trim();
           if (id && !value.trim()) {
             return "Resource type is required.";
+          }
+          if (id) {
+            return validateResourceTypeName(value.trim());
           }
         },
       },
@@ -256,9 +265,7 @@ export function Diagnostics() {
                       size="lg"
                       color="red"
                       aria-label={`Remove resource ${index + 1}`}
-                      disabled={
-                        isPending || form.values.resources.length === 1
-                      }
+                      disabled={isPending || form.values.resources.length === 1}
                       onClick={() => form.removeListItem("resources", index)}
                     >
                       <IconTrash />
@@ -473,10 +480,6 @@ function DiagnosticsResultGroup({
           )}
         </Stack>
 
-        <DiagnosticsField label="Evaluation priority">
-          {result.evaluation_priority}
-        </DiagnosticsField>
-
         {result.actions.map((actionGroup) => {
           const ids = actionGroup.policies.map((policy) => policy.id);
           const allSelected =
@@ -484,11 +487,20 @@ function DiagnosticsResultGroup({
           const someSelected = ids.some((id) => selectedIds.has(id));
 
           return (
-            <Stack key={`${actionGroup.service}:${actionGroup.action}`} gap="xs">
+            <Stack
+              key={`${actionGroup.service}:${actionGroup.action}`}
+              gap="xs"
+            >
               <Group justify="space-between" align="flex-end" wrap="nowrap">
-                <DiagnosticsField label="Action">
-                  {actionGroup.service}:{actionGroup.action}
-                </DiagnosticsField>
+                <Group gap="xl" align="flex-end" wrap="nowrap">
+                  <DiagnosticsField label="Action">
+                    {actionGroup.service}:{actionGroup.action}
+                  </DiagnosticsField>
+                  <DiagnosticsField label="Evaluation priority">
+                    {actionGroup.evaluation_priority ??
+                      result.evaluation_priority}
+                  </DiagnosticsField>
+                </Group>
                 <Text size="sm" c="dimmed">
                   {actionGroup.policies.length}{" "}
                   {actionGroup.policies.length === 1 ? "policy" : "policies"}
@@ -519,6 +531,7 @@ function DiagnosticsResultGroup({
                       <Table.Th w={80}>Order</Table.Th>
                       <Table.Th w={80}>ID</Table.Th>
                       <Table.Th>Principal</Table.Th>
+                      <Table.Th>Resource</Table.Th>
                       <Table.Th>Policy</Table.Th>
                     </Table.Tr>
                   </Table.Thead>
@@ -546,6 +559,9 @@ function DiagnosticsResultGroup({
                         </Table.Td>
                         <Table.Td>
                           <PolicyBadge.Principal policy={toPolicy(policy)} />
+                        </Table.Td>
+                        <Table.Td style={{ wordBreak: "break-all" }}>
+                          {formatPolicyResource(toPolicy(policy))}
                         </Table.Td>
                         <Table.Td>
                           <CodeHighlight
@@ -594,6 +610,7 @@ function toPolicy(policy: DiagnosticsPolicy): Policy {
     group: policy.group ?? null,
     action: policy.action ?? null,
     resource: policy.resource ?? null,
+    resource_prefix: policy.resource_prefix ?? null,
     order: policy.order,
     created_at: null,
     created_by: null,

@@ -44,6 +44,10 @@ For an unauthenticated local gRPC fixture, use `--plaintext-grpc` explicitly.
   an empty service inventory is valid. Use `--expect-service` to test presence.
 - REST Capabilities: the existing repository OpenAPI 3.0.3 v1beta contract.
   Its permissive schema is honored; missing optional fields are not failures.
+  The response must be HTTP 200 with an `application/json` body (redirects are
+  not followed). The contract has no pagination, so a valid response is
+  reported as the complete inventory (`capabilities-rest.inventory`), matching
+  the gRPC check's `capabilities.grpc.inventory`.
 - gRPC Capabilities: the pinned protobuf v2beta `ListServices` operation.
   Backends that implement only the deprecated v2alpha API fail with
   `UNIMPLEMENTED`.
@@ -79,7 +83,11 @@ spec review and release automation. Dependencies are pinned by `uv.lock`;
 run `uv lock --project conformance` when intentionally updating them.
 
 The bundled REST Capabilities schema is an unchanged copy of
-`openapi/capabilities_clean.openapi.yaml`; tests detect drift. Refresh this copy
+`openapi/capabilities_clean.openapi.yaml`; tests detect drift. The bundled
+catalog profile is a hand-written transcription of
+`docs/api/docs/discovery-openapi.yaml`, so tests instead check that both reach
+the same verdict on a set of valid and invalid catalogs; extend that set when
+the catalog contract changes. Refresh this copy
 and provenance when updating the contract. Regenerate protobuf clients with
 `conformance/scripts/generate-protos.sh`; it runs through uv with the locked
 `generate` extra. Override the uv executable with `UV` if needed.

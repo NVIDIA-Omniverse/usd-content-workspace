@@ -49,6 +49,7 @@ use std::time::{Duration, Instant};
 use futures_util::StreamExt;
 use notifications_proto::nvidia::omniverse::notifications::consumer::v1beta::event_consumer_service_client::EventConsumerServiceClient;
 use notifications_proto::nvidia::omniverse::notifications::consumer::v1beta::Event;
+use thumbnail_common::access_log_config::redact_address_for_log;
 use thumbnail_common::auth::TokenGate;
 use thumbnail_common::notifications::provisioning::{ensure_durable_queue, EnsureQueueOutcome};
 use thumbnail_common::notifications::redelivery::NackReason;
@@ -378,7 +379,9 @@ impl Consumer {
         // Admission control: reading pauses at the bound rather than letting the
         // unacknowledged set grow until the queue hits its maximum length and
         // the platform dead-letters the overflow.
-        let permits = Arc::new(Semaphore::new(self.args.max_concurrent_conversions));
+        let permits = Arc::new(Semaphore::new(
+            self.args.processing.max_concurrent_conversions,
+        ));
         let mut conversions: JoinSet<()> = JoinSet::new();
 
         // Conversion tasks signal the main loop to recycle when their NACK
@@ -541,7 +544,7 @@ impl Consumer {
                                     drop(t);
                                     if count >= early_limit {
                                         error!(
-                                            delivery_key = %key,
+                                            delivery_key = %redact_address_for_log(key),
                                             consecutive_early_redeliveries = count,
                                             limit = early_limit,
                                             "Delivery key redelivered early past the limit; \
@@ -829,7 +832,7 @@ async fn process_delivery(
                 // permanent rejection never reaches the dead-letter queue, so
                 // this line is the only durable trace it happened.
                 error!(
-                    destination = %destination,
+                    destination = %redact_address_for_log(destination),
                     failure_class = %class,
                     detail = %detail,
                     "Permanently rejecting a generate message"
@@ -841,7 +844,7 @@ async fn process_delivery(
                 detail,
             } => {
                 warn!(
-                    destination = %destination,
+                    destination = %redact_address_for_log(destination),
                     failure_class = %class,
                     detail = %detail,
                     "Retryable failure; withholding the acknowledgement"

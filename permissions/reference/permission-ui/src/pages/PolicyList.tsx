@@ -1,19 +1,18 @@
-/*
- * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
- * SPDX-License-Identifier: Apache-2.0
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+// SPDX-FileCopyrightText: Copyright 2026 NVIDIA CORPORATION & AFFILIATES
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 import {
   Accordion,
   ActionIcon,
@@ -67,7 +66,11 @@ import { useConfig } from "../hooks/useConfig";
 import { useServiceActionsAutocomplete } from "../hooks/useServiceActionsAutocomplete";
 import { useServiceAutocomplete } from "../hooks/useServiceAutocomplete";
 import { useServiceResourceTypesAutocomplete } from "../hooks/useServiceResourceTypesAutocomplete";
-import { fetchPolicies, type Policy } from "../state/policies";
+import {
+  fetchPolicies,
+  type Policy,
+  validateResourceId,
+} from "../state/policies";
 
 interface PolicyFilterForm {
   principal: string;
@@ -77,6 +80,7 @@ interface PolicyFilterForm {
   resourceType: string;
   resourceId: string;
   order: string;
+  createdBy: string;
 }
 
 type PolicyColumnKey =
@@ -185,6 +189,7 @@ export function PolicyList() {
       resourceType: searchParams.get("resourceType") ?? "",
       resourceId: searchParams.get("resourceId") ?? "",
       order: searchParams.get("order") ?? "",
+      createdBy: searchParams.get("createdBy") ?? "",
     },
 
     validate: {
@@ -193,20 +198,30 @@ export function PolicyList() {
           return "Order must be a non-negative integer.";
         }
       },
+      createdBy: (value) => {
+        if (value.trim().length > 255) {
+          return "Created by must be at most 255 characters.";
+        }
+      },
       service: (value, values) => {
         if (!value && values.action && values.action !== "NULL") {
           return "Service is required if action is specified.";
         }
       },
-      resourceType: (value, values) => {
-        if (!value && values.resourceId && values.resourceId !== "NULL") {
-          return "Resource type is required if resource ID is specified.";
-        }
-      },
+      resourceType: (value, values) =>
+        validateResourceTypeRequired(value, values.resourceId),
+      resourceId: (value) => validateResourceId(value),
     },
   });
 
+  const urlResourceType = searchParams.get("resourceType") ?? "";
+  const urlResourceId = searchParams.get("resourceId") ?? "";
+  const resourceIdError =
+    validateResourceId(urlResourceId) ??
+    validateResourceTypeRequired(urlResourceType, urlResourceId);
+
   const { isLoading, isError, error, isSuccess, data, refetch } = useQuery({
+    enabled: !resourceIdError,
     queryKey: ["policies", searchParams.toString()],
     queryFn: async () => {
       return fetchPolicies({
@@ -221,6 +236,7 @@ export function PolicyList() {
           action: getActionFilter(form.values),
           resource: getResourceFilter(form.values),
           order: form.values.order,
+          createdBy: form.values.createdBy,
         },
       });
     },
@@ -301,6 +317,7 @@ export function PolicyList() {
                 values.resourceId = values.resourceId.trim();
                 values.principal = values.principal.trim();
                 values.order = values.order.trim();
+                values.createdBy = values.createdBy.trim();
 
                 if (values.service === "NULL" && values.action !== "NULL") {
                   values.action = "";
@@ -348,6 +365,15 @@ export function PolicyList() {
                     }}
                     {...form.getInputProps("principal")}
                   />
+                  <PrincipalAutocomplete
+                    label={"Created by"}
+                    placeholder={"User ID or email"}
+                    name={"createdBy"}
+                    hidePrincipalType
+                    unscoped={<PolicyBadge.CreatedBy />}
+                    system={<PolicyBadge.System />}
+                    {...form.getInputProps("createdBy")}
+                  />
                   <NumberInput
                     allowDecimal={false}
                     allowNegative={false}
@@ -367,7 +393,7 @@ export function PolicyList() {
                   />
                 </Stack>
 
-                <Stack justify={"space-between"}>
+                <Stack justify={"flex-start"}>
                   <FilterInput
                     data={serviceAutocomplete}
                     label={"Service"}
@@ -386,7 +412,7 @@ export function PolicyList() {
                   />
                 </Stack>
 
-                <Stack justify={"space-between"}>
+                <Stack justify={"flex-start"}>
                   <FilterInput
                     data={resourceTypeAutocomplete}
                     label={"Resource type"}
@@ -503,7 +529,9 @@ export function PolicyList() {
         </Popover>
       </Group>
 
-      {isLoading ? (
+      {resourceIdError ? (
+        <Alert color={"red"}>{resourceIdError}</Alert>
+      ) : isLoading ? (
         <Loader />
       ) : isError ? (
         <Alert color={"red"}>{error.message}</Alert>
@@ -651,7 +679,12 @@ const POLICY_COLUMNS: PolicyColumn[] = [
   {
     key: "created_by",
     label: "Created by",
-    render: (policy) => <PrincipalName sub={policy.created_by ?? undefined} />,
+    render: (policy) =>
+      policy.created_by === "SYSTEM" ? (
+        <PolicyBadge.System />
+      ) : (
+        <PrincipalName sub={policy.created_by ?? undefined} />
+      ),
   },
   {
     key: "comment",
@@ -706,6 +739,15 @@ function reconcileOrder(order: PolicyColumnKey[]): PolicyColumnKey[] {
   return [...known, ...missing];
 }
 
+function validateResourceTypeRequired(
+  resourceType: string,
+  resourceId: string,
+): string | undefined {
+  if (!resourceType && resourceId && resourceId !== "NULL") {
+    return "Resource type is required if resource ID is specified.";
+  }
+}
+
 function getActionFilter(form: PolicyFilterForm): string {
   if (form.action === "NULL" || form.service === "NULL") {
     return "NULL";
@@ -721,7 +763,7 @@ function getResourceFilter(form: PolicyFilterForm): string {
     return "NULL";
   }
   if (form.resourceType) {
-    return `${form.resourceType}::${form.resourceId || "*"}`;
+    return `${form.resourceType}::"${form.resourceId || "*"}"`;
   }
   return "";
 }

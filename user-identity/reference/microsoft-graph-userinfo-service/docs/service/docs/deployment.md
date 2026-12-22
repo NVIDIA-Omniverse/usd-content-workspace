@@ -1,4 +1,4 @@
-(userinfo-service-deployment-configuration)=
+(userinfo-service-deployment-user-info-service-configuration)=
 # User Info Service Configuration
 
 **Goal**: Deploy the Microsoft Graph User Info Service in Kubernetes. The recommended deployment uses a
@@ -34,7 +34,7 @@ The service uses the OAuth 2.0 client credentials flow and requests
 `https://graph.microsoft.com/.default`. Configure application permissions, rather than delegated permissions,
 because no signed-in user participates in this flow.
 
-(userinfo-service-deployment-pulling-the-helm-chart)=
+(userinfo-service-deployment-pulling-the-user-info-service-helm-chart)=
 ## Pulling the User Info Service Helm Chart
 
 Pull and unpack the User Info Service Helm chart from the NGC catalog. Replace `{NGC_API_KEY}` and `{VERSION}`
@@ -46,7 +46,7 @@ tar -xvf microsoft-graph-userinfo-service-{VERSION}.tgz
 cd microsoft-graph-userinfo-service
 ```
 
-(userinfo-service-deployment-create-namespace)=
+(userinfo-service-deployment-creating-the-namespace)=
 ## Creating the Namespace
 
 This guide uses the `storage-apis` namespace.
@@ -57,7 +57,7 @@ kubectl create namespace storage-apis
 
 Ensure that an image-pull secret named `ngcpull-secret` exists in this namespace before installing the chart.
 
-(userinfo-service-deployment-entra-credentials)=
+(userinfo-service-deployment-preparing-microsoft-entra-credentials)=
 ## Preparing Microsoft Entra Credentials
 
 For client-secret authentication, create a Kubernetes Secret containing the app registration's client secret:
@@ -71,18 +71,22 @@ kubectl create secret generic microsoft-graph-userinfo-service-az-credentials \
 Keep the tenant ID and client ID for the Helm values file. The chart reads the client secret from the Secret and
 does not require it to be stored in the values file.
 
-For Azure Workload Identity, set `providers.entra.authMode` to `workload-identity`, annotate the chart's service
-account for the federated identity, and omit the client-secret Secret. The workload identity setup itself depends
-on the Kubernetes cluster and Entra tenant configuration.
+For Azure Workload Identity, set `providers.entra.authMode` to `workload-identity` and omit the client-secret
+Secret. The chart then annotates the service account it creates with `azure.workload.identity/client-id` set to
+`providers.entra.clientId`, so no manual annotation is needed. If you supply your own service account instead
+(`serviceAccount.create: false` with `serviceAccount.name`), annotate that account yourself. Creating the federated
+credential that links the Kubernetes service account to the Entra identity depends on the Kubernetes cluster and
+Entra tenant configuration; see
+{ref}`Workload-Identity Mode <userinfo-service-identity-provider-workload-identity-mode>`.
 
-(userinfo-service-deployment-postgresql)=
+(userinfo-service-deployment-setting-up-postgresql)=
 ## Setting Up PostgreSQL
 
 The synchronized directory deployment requires a PostgreSQL snapshot store shared by the writer and all readers.
 The writer synchronizes directory data into the store, and readers periodically reload the stored snapshot into
 memory.
 
-(userinfo-service-deployment-azure-postgresql)=
+(userinfo-service-deployment-recommended-azure-database-for-postgresql)=
 ### Recommended: Azure Database for PostgreSQL
 
 For production deployments on Azure, use
@@ -102,7 +106,7 @@ password: the service reads a rotating token from a file that a token-provider s
 long-lived password is stored. The static-password setup shown below is a simpler starting point. The
 Database Configuration page in the User Info Service documentation covers both credential options and the
 Azure-specific guidance. When using a static password, store it in the Kubernetes Secret described in
-{ref}`userinfo-service-deployment-postgresql-secret`.
+{ref}`userinfo-service-deployment-preparing-the-postgresql-secret`.
 
 Choose a networking configuration that allows the Kubernetes cluster to reach the database. For an Azure-hosted
 production cluster, prefer private access through virtual network integration. See
@@ -131,12 +135,12 @@ Azure Database for PostgreSQL requires TLS for client connections. See Microsoft
 [TLS documentation](https://learn.microsoft.com/en-us/azure/postgresql/flexible-server/security-tls) for
 supported protocol versions and certificate guidance.
 
-(userinfo-service-deployment-cloudnativepg)=
+(userinfo-service-deployment-alternative-in-cluster-postgresql-with-cloudnativepg)=
 ### Alternative: In-Cluster PostgreSQL with CloudNativePG
 
 [CloudNativePG](https://cloudnative-pg.io/) is a Kubernetes operator that manages PostgreSQL clusters.
 
-(userinfo-service-deployment-install-cloudnativepg)=
+(userinfo-service-deployment-install-the-cloudnativepg-operator)=
 #### Install the CloudNativePG Operator
 
 ```bash
@@ -147,7 +151,7 @@ helm upgrade --install cnpg-operator cnpg/cloudnative-pg \
 kubectl get pods -n cnpg-system
 ```
 
-(userinfo-service-deployment-create-postgresql-cluster)=
+(userinfo-service-deployment-create-a-postgresql-cluster)=
 #### Create a PostgreSQL Cluster
 
 Save the following manifest as `userinfo-pg-cluster.yaml`:
@@ -180,7 +184,7 @@ kubectl get cluster userinfo-pg -n storage-apis
 CloudNativePG creates the `userinfo-pg-app` Secret containing the generated application credentials and the
 `userinfo-pg-rw` Service for read-write database connections.
 
-(userinfo-service-deployment-postgresql-secret)=
+(userinfo-service-deployment-preparing-the-postgresql-secret)=
 ### Preparing the PostgreSQL Secret
 
 The Helm chart expects a Secret key containing the PostgreSQL password. Copy the generated password into the
@@ -204,7 +208,7 @@ kubectl create secret generic microsoft-graph-userinfo-service-pg-credentials \
 Any PostgreSQL-compatible deployment can be used. Set its host, port, database, user, and TLS mode in the Helm
 values.
 
-(userinfo-service-deployment-synchronized-directory)=
+(userinfo-service-deployment-synchronized-directory-deployment)=
 ## Synchronized Directory Deployment
 
 Create `userinfo-values.yaml` with the Entra and PostgreSQL configuration. Replace the tenant and client IDs with
@@ -274,7 +278,7 @@ providers:
 
 Increase `writer.resources` and `reader.resources` when synchronizing a large directory.
 
-(userinfo-service-deployment-install-synchronized-directory)=
+(userinfo-service-deployment-install-the-synchronized-directory-deployment)=
 ### Install the Synchronized Directory Deployment
 
 Validate and dry-run the chart:
@@ -303,7 +307,7 @@ whatever PostgreSQL holds, without waiting for the writer, so right after a firs
 empty or partial directory until the writer has saved a complete one and the readers reload it. The Kubernetes
 Service routes API traffic only to reader pods.
 
-(userinfo-service-deployment-live-mode)=
+(userinfo-service-deployment-reader-only-live-graph-mode)=
 ## Reader-Only Live Graph Mode
 
 For initial testing without PostgreSQL, disable the writer and cache. The reader sends each directory request to
@@ -342,7 +346,7 @@ Install this mode with the same validation and `helm upgrade --install` commands
 directory deployment. This mode removes the PostgreSQL dependency but makes API availability and latency
 dependent on Microsoft Graph.
 
-(userinfo-service-deployment-verification)=
+(userinfo-service-deployment-verifying-the-deployment)=
 ## Verifying the Deployment
 
 Check the workloads and probe the in-cluster service:
@@ -367,10 +371,10 @@ A successful `/healthz` response confirms that the process is running. A success
 that a reader is serving. In the synchronized directory deployment it does not confirm that the directory is
 populated: a reader may serve an empty or partial directory until the writer's first synchronization has been
 saved. Confirm that the writer pod is ready and that a user listing returns the expected users; see
-{ref}`Readiness and Health Signals <userinfo-service-observability-readiness>` for the metrics that show how
+{ref}`Readiness and Health Signals <userinfo-service-observability-readiness-and-health-signals>` for the metrics that show how
 much data each reader holds.
 
-(userinfo-service-deployment-smoke-test)=
+(userinfo-service-deployment-running-the-helm-smoke-test)=
 ### Running the Helm Smoke Test
 
 The chart includes an optional Helm test that exercises the REST and gRPC APIs. Enable it in
@@ -381,6 +385,20 @@ smokeTest:
   enabled: true
 ```
 
+| Setting | Helm value (`smokeTest.*`) | Default | Description |
+|---|---|---|---|
+| Enable the smoke test | `enabled` | `false` | Render the smoke-test Job. |
+| REST URL | `rest.url` | `""` | Base URL the test uses to reach the REST API. When empty, the test uses the ingress URL if `httpProxy.enabled` is `true`, otherwise the in-cluster Service DNS name `http://<service>.<namespace>.svc.cluster.local:<service.ports.rest>`. |
+| gRPC tests | `grpc.enabled` | `true` | Run the gRPC test suite in addition to the REST tests. |
+| gRPC endpoint | `grpc.endpoint` | `""` | gRPC endpoint (`host:port` or `scheme://host:port`). When empty, the test uses the in-cluster Service DNS name `<service>.<namespace>.svc.cluster.local:<service.ports.grpc>`. |
+| gRPC TLS | `grpc.tls.enabled` | `false` | Use TLS when connecting to the gRPC endpoint. |
+| Image tag | `image.tag` | `""` | Smoke-test image tag. When empty, the root `image.tag` is used, then the chart's `appVersion`. |
+| Image pull policy | `image.pullPolicy` | `""` | Smoke-test image pull policy. When empty, the root `image.pullPolicy` is used. |
+
+With `httpProxy` enabled, the REST tests go through the ingress by default. To test gRPC through the ingress too, set
+`smokeTest.grpc.endpoint` to the gRPC HTTPProxy FQDN (`grpc.<host>.<domain>`), enabling `smokeTest.grpc.tls.enabled`
+when the proxy terminates TLS.
+
 After upgrading the release, run:
 
 ```bash
@@ -390,7 +408,7 @@ helm test userinfo-service -n storage-apis --logs
 If an authentication gateway protects the service, also configure `serviceIdentity` with credentials that
 produce a token for the User Info Service audience.
 
-(userinfo-service-deployment-permission-service)=
+(userinfo-service-deployment-permission-service-integration)=
 ## Permission Service Integration
 
 Authorization through the Permission Service is disabled by default. To enable it, configure the Permission
@@ -409,7 +427,7 @@ The Permission Service must contain policies and service metadata for the config
 integration is enabled. If the Permission Service cannot evaluate a request, the User Info Service fails closed.
 Health, readiness, and current-user requests are exempt from permission checks.
 
-(userinfo-service-deployment-ingress)=
+(userinfo-service-deployment-ingress-access)=
 ## Ingress Access
 
 Enable the chart's `httpProxy` configuration to expose the REST and gRPC APIs through
@@ -461,6 +479,8 @@ kubectl delete namespace storage-apis
 (userinfo-service-deployment-references)=
 ## References
 
+- [NGC User Guide: NGC API Keys](https://docs.nvidia.com/ngc/gpu-cloud/ngc-user-guide/index.html) — the
+  `$oauthtoken` username that indicates authentication with an NGC API key.
 - [Microsoft Graph permissions reference](https://learn.microsoft.com/en-us/graph/permissions-reference)
 - [Microsoft identity platform client credentials flow](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-client-creds-grant-flow)
 - [Azure Database for PostgreSQL flexible server overview](https://learn.microsoft.com/en-us/azure/postgresql/flexible-server/overview)
@@ -470,6 +490,8 @@ kubectl delete namespace storage-apis
 - [Azure Database for PostgreSQL TLS](https://learn.microsoft.com/en-us/azure/postgresql/flexible-server/security-tls)
 - [CloudNativePG documentation](https://cloudnative-pg.io/docs/)
 - [Contour HTTPProxy documentation](https://projectcontour.io/docs/)
+- [DNS for Services and Pods](https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/) — how a
+  short Service name resolves within the pod's own namespace.
 
 (userinfo-service-deployment-see-next)=
 ## See next

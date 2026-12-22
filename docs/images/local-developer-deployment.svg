@@ -1,0 +1,64 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     viewBox="0 0 1440 492" role="img" aria-labelledby="title description">
+  <title id="title">Local Developer Deployment</title>
+  <desc id="description">The client looks up Storage in the static catalog and sends file requests directly to the Python adapter. Only Storage accesses the volume.</desc>
+  <style>
+    text { font: 700 29px "NVIDIA Sans", Arial, "Liberation Sans", sans-serif; fill: #171c1f }
+    .detail { font-size: 25px; font-weight: 400; fill: #454e52 }
+    .label { fill: #207fae; font-size: 26px }
+    .line { fill: none; stroke: currentColor; stroke-width: 2.75; stroke-linecap: round; stroke-linejoin: round }
+    .tile { fill: white; stroke: #9cbc72; stroke-width: 2 }
+    .frame { fill: #f5f8f2; stroke: #76b900; stroke-width: 5 }
+    .environment { fill: #edf5fa; stroke: #237fb0; stroke-width: 2 }
+  </style>
+  <defs>
+    <path id="arrow" fill="#7c8990" d="M0 0l7 7H3.5v18H7l-7 7-7-7h3.5V7H-7Z"/>
+    <path id="disk" class="line" d="M1 18 7 6q1-2 3-2h16q2 0 3 2l6 12v10q0 3-3 3H4q-3 0-3-3Z M1 18h34 M8 24.5h.1 M15 24.5h.1"/>
+    <g id="monitor" class="line">
+      <rect x="1" y="4" width="33" height="22" rx="3"/>
+      <path d="M17.5 26v6 M11 32h13"/>
+    </g>
+    <g id="tree" class="line">
+      <rect x="13" y="1" width="10" height="10" rx="2"/>
+      <rect x="1" y="24" width="10" height="10" rx="2"/>
+      <rect x="25" y="24" width="10" height="10" rx="2"/>
+      <path d="M18 11v7 M6 24v-4q0-2 2-2h20q2 0 2 2v4"/>
+    </g>
+  </defs>
+  <rect width="1440" height="492" fill="white"/>
+  <g transform="translate(20 18)" color="#207fae">
+    <rect width="1400" height="82" class="environment"/>
+    <rect x="1" y="1" width="205" height="80" fill="white"/>
+    <text x="19" y="50" class="label">Workstation</text>
+    <use xlink:href="#monitor" x="231" y="23"/>
+    <text x="290" y="51">Kit or a test client</text>
+    <text x="1380" y="51" text-anchor="end" class="detail">Loopback port forwarding</text>
+  </g>
+  <use xlink:href="#arrow" transform="translate(373 101) scale(1.25 1.25)"/>
+  <use xlink:href="#arrow" transform="translate(1067 101) scale(1.25 1.25)"/>
+  <rect x="20" y="143" width="1400" height="196" rx="3" class="frame"/>
+  <text x="48" y="188">MicroK8s</text>
+  <g transform="translate(46 208)" color="#76b900">
+    <rect class="tile" width="664" height="108"/>
+    <use xlink:href="#tree" x="20" y="16"/>
+    <text x="73" y="44">Discovery</text>
+    <text x="20" y="86" class="detail">Static catalog on HTTP port 8080</text>
+  </g>
+  <g transform="translate(730 208)" color="#76b900">
+    <rect class="tile" width="664" height="108"/>
+    <use xlink:href="#disk" x="20" y="16"/>
+    <text x="73" y="44">Python Storage adapter</text>
+    <text x="20" y="86" class="detail">REST on 8011 and gRPC on 50051</text>
+  </g>
+  <use xlink:href="#arrow" transform="translate(1067 342) scale(1.25 1.25)"/>
+  <g transform="translate(20 384)" color="#207fae">
+    <rect width="1400" height="82" class="environment"/>
+    <rect x="1" y="1" width="205" height="80" fill="white"/>
+    <text x="19" y="50" class="label">Local disk</text>
+    <use xlink:href="#disk" x="231" y="23"/>
+    <text x="290" y="51">Persistent volume</text>
+    <text x="1380" y="51" text-anchor="end" class="detail">File contents and version history</text>
+  </g>
+</svg>

@@ -31,8 +31,12 @@ from local_filesystem_service.backends.storage_backend_interface import (
 from local_filesystem_service.filesystem import (
     get_backend,
     is_versioning_enabled,
+    versioned_resource_address,
 )
-from local_filesystem_service.grpc_service.message_helpers import metadata_message
+from local_filesystem_service.grpc_service.message_helpers import (
+    etag_for_identity,
+    metadata_message,
+)
 
 
 def make_versioning_service(fileobject_version, pb2_version, pb2_grpc_version, is_alpha: bool):
@@ -40,16 +44,18 @@ def make_versioning_service(fileobject_version, pb2_version, pb2_grpc_version, i
 
     This factory function creates a gRPC servicer class that implements the
     VersioningService interface. It uses dynamic type construction to adapt
-    to different API versions (v1alpha, v1beta).
+    to different API versions (v1alpha, v1beta, v1beta2).
 
     Args:
         fileobject_version: The fileobject protobuf module containing common
-                           message types (ResourceIdentity, Metadata, etc.).
+                           message types (ResourceInfo, Metadata, etc.).
         pb2_version: The versioning protobuf module containing service-specific
                     message types (VersionInfo, EnumerateVersionsResponse, etc.).
         pb2_grpc_version: The versioning gRPC module containing the servicer base class.
-        is_alpha: Whether this is for the v1alpha API (includes resource_address
-                 in VersionInfo) or v1beta (excludes resource_address).
+        is_alpha: Whether this is for the v1alpha API (VersionInfo.resource_address is the backend's version
+                 address) or v1beta/v1beta2 (v1beta reports the versioned address of the version in
+                 VersionInfo.resource_address, v1beta2 in resource_info.versioned_resource_address; both leave it
+                 unset on storage without versions).
 
     Returns:
         An instance of a dynamically created VersioningServiceServicer class
@@ -64,22 +70,38 @@ def make_versioning_service(fileobject_version, pb2_version, pb2_grpc_version, i
 
         Returns:
             A protobuf VersionInfo message with resource_info, sorting_key,
-            and optionally resource_address (for v1alpha).
+            and resource_address (v1alpha, and v1beta where the storage keeps versions).
         """
-        resource_identity = fileobject_version.ResourceIdentity(encoded_identity=version.resource_identity)
         support_scope = getattr(version.metadata, "native_metadata_support_scope", None) or fallback_support_scope
         metadata = metadata_message(fileobject_version, version.metadata, native_metadata_support_scope=support_scope)
+        info = fileobject_version.ResourceInfo(metadata=metadata)
+        if "resource_identity" in info.DESCRIPTOR.fields_by_name:
+            info.resource_identity.encoded_identity = version.resource_identity
+        else:
+            # v1beta2: the version's ResourceInfo carries the plain address of the object plus, where the storage
+            # keeps versions, the versioned address of this particular version -- the one to feed back into Read.
+            # On storage without versions the plain address names the only instance and the versioned one is unset.
+            backend = get_backend()
+            info.resource_address = backend.address_from_identity(version.resource_identity)
+            version_address = versioned_resource_address(backend, version.resource_identity, version.resource_address)
+            if version_address is not None:
+                info.versioned_resource_address = version_address
+            info.etag = etag_for_identity(version.resource_identity)
         if is_alpha:
             return pb2_version.VersionInfo(
-                resource_info=fileobject_version.ResourceInfo(resource_identity=resource_identity, metadata=metadata),
+                resource_info=info,
                 sorting_key=version.sorting_key,
                 resource_address=version.resource_address,
             )
-        else:
+        if "resource_address" in pb2_version.VersionInfo.DESCRIPTOR.fields_by_name:
+            # v1beta: the versioned address of this version, the one v1beta2 reports as its
+            # versioned_resource_address; left empty on storage without versions.
             return pb2_version.VersionInfo(
-                resource_info=fileobject_version.ResourceInfo(resource_identity=resource_identity, metadata=metadata),
+                resource_info=info,
                 sorting_key=version.sorting_key,
+                resource_address=versioned_resource_address(get_backend(), version.resource_identity, version.resource_address),
             )
+        return pb2_version.VersionInfo(resource_info=info, sorting_key=version.sorting_key)
 
     def EnumerateVersions(self, request, context):
         """Enumerate all versions of a resource.

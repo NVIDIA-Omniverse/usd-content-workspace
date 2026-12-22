@@ -5,9 +5,7 @@
 
 use crate::{debug_limited, info_limited, warn_limited};
 #[allow(deprecated)] // TODO: migrate to TracingConfig API
-use init_tracing_opentelemetry::tracing_subscriber_ext::{
-    build_metrics_layer_with_resource, build_tracer_layer_with_resource,
-};
+use init_tracing_opentelemetry::tracing_subscriber_ext::build_tracer_layer_with_resource;
 use opentelemetry::KeyValue;
 use opentelemetry_sdk::logs::SdkLoggerProvider;
 use opentelemetry_sdk::metrics::SdkMeterProvider;
@@ -217,6 +215,48 @@ fn log_effective_config() {
     );
 }
 
+/// The most series a single metric stream may hold before OpenTelemetry folds the rest into one
+/// overflow series.
+///
+/// Each storage method metric binds one series per gRPC result code when its layer is built, for
+/// every API version and backend label a process serves. With v1alpha, v1beta and v1beta2 served
+/// for two backends that passes the OpenTelemetry default of 2000 series per instrument, and the
+/// series bound last silently stop reporting.
+pub const METRIC_CARDINALITY_LIMIT: usize = 20_000;
+
+/// A view that raises every metric stream's cardinality limit to [`METRIC_CARDINALITY_LIMIT`].
+/// Register it on any meter provider that storage-core metrics report through.
+pub fn metric_cardinality_view(
+    _instrument: &opentelemetry_sdk::metrics::Instrument,
+) -> Option<opentelemetry_sdk::metrics::Stream> {
+    opentelemetry_sdk::metrics::Stream::builder()
+        .with_cardinality_limit(METRIC_CARDINALITY_LIMIT)
+        .build()
+        .ok()
+}
+
+/// Builds the OTLP metrics layer and meter provider, with [`metric_cardinality_view`] applied, and
+/// installs the provider globally.
+fn build_metrics_layer<S>(
+    resource: Resource,
+) -> Result<
+    (
+        init_tracing_opentelemetry::tracing_opentelemetry::MetricsLayer<S, SdkMeterProvider>,
+        SdkMeterProvider,
+    ),
+    Box<dyn std::error::Error + Send + Sync + 'static>,
+>
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+{
+    let meter_provider = init_tracing_opentelemetry::otlp::metrics::init_meterprovider(resource, |builder| {
+        builder.with_view(metric_cardinality_view)
+    })?;
+    let layer = init_tracing_opentelemetry::tracing_opentelemetry::MetricsLayer::new(meter_provider.clone());
+    opentelemetry::global::set_meter_provider(meter_provider.clone());
+    Ok((layer, meter_provider))
+}
+
 pub fn try_init_observability(
     service_name: &str,
     service_version: &str,
@@ -238,8 +278,7 @@ pub fn try_init_observability(
         // Conditionally add metrics layer if OTEL_METRICS_EXPORTER != "none"
         let subscriber = tracing_subscriber::registry();
         let (metrics_layer, metrics_guard) = if is_metrics_enabled() {
-            #[allow(deprecated)] // TODO: migrate to TracingConfig API
-            let (layer, guard) = build_metrics_layer_with_resource(resource.clone())?;
+            let (layer, guard) = build_metrics_layer(resource.clone())?;
             (Some(layer), Some(guard))
         } else {
             (None, None)

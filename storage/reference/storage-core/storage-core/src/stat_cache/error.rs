@@ -21,6 +21,13 @@ pub enum Error {
     #[snafu(display("{source}"))]
     CachedError { source: Arc<StorageError> },
 
+    #[snafu(display("not found: {message}"))]
+    NotFound {
+        message: String,
+        #[snafu(implicit)]
+        loc: snafu::Location,
+    },
+
     #[snafu(display("internal error: {message}"))]
     Internal {
         message: String,
@@ -41,6 +48,11 @@ impl Error {
     }
 
     #[track_caller]
+    pub fn not_found(message: impl Into<String>) -> Self {
+        NotFound { message }.build()
+    }
+
+    #[track_caller]
     pub fn internal(message: impl Into<String>) -> Self {
         Internal { message }.build()
     }
@@ -53,6 +65,9 @@ impl StorageErrorExt for Error {
                 status_with_default_error_info(tonic::Code::InvalidArgument, self.to_string(), "InvalidArgument")
             },
             Error::CachedError { source, .. } => source.tonic_status(),
+            Error::NotFound { .. } => {
+                status_with_default_error_info(tonic::Code::NotFound, self.to_string(), "NotFound")
+            },
             Error::Internal { .. } => {
                 status_with_default_error_info(tonic::Code::Internal, self.to_string(), "Internal")
             },
@@ -63,6 +78,7 @@ impl StorageErrorExt for Error {
         match self {
             Error::InvalidArgument { .. } => http::StatusCode::BAD_REQUEST,
             Error::CachedError { source, .. } => source.http_status(),
+            Error::NotFound { .. } => http::StatusCode::NOT_FOUND,
             Error::Internal { .. } => http::StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -71,7 +87,7 @@ impl StorageErrorExt for Error {
         match self {
             Error::InvalidArgument { message, .. } => message.len(),
             Error::CachedError { source, .. } => source.get_size(),
-            Error::Internal { message, .. } => message.len(),
+            Error::NotFound { message, .. } | Error::Internal { message, .. } => message.len(),
         }
     }
 
@@ -79,7 +95,7 @@ impl StorageErrorExt for Error {
         match self {
             Error::InvalidArgument { loc, .. } => Some(loc.into()),
             Error::CachedError { source, .. } => source.source_location(),
-            Error::Internal { loc, .. } => Some(loc.into()),
+            Error::NotFound { loc, .. } | Error::Internal { loc, .. } => Some(loc.into()),
         }
     }
 }

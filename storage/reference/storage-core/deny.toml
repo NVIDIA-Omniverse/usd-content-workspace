@@ -39,6 +39,24 @@ ignore = [
   # - rustls-webpki 0.101.7 CRL parsing panic; pinned via rustls 0.21.12 (AWS SDK); 0.103.x resolved at >=0.103.13 in lockfile
   # - Advisory notes apps not using CRLs are not affected
   "RUSTSEC-2026-0104",
+  # ID: RUSTSEC-2026-0382
+  # - Advisory: https://rustsec.org/advisories/RUSTSEC-2026-0382
+  # - rustls-webpki may accept certificate paths through distrusted emSign intermediates whose private keys are public.
+  #   The rustls 0.23 chain is on the patched 0.103.16 in Cargo.lock.
+  # - The residual 0.101.7 (rustls 0.21.12, no backport) is the verifier of storage-core's own UCC proxy S3 connector
+  #   (storage-core/src/s3/service.rs, hyper-rustls 0.24 `with_native_roots()`), which verifies by default. It is a
+  #   genuine exposure where the host trust store still carries emSign roots: an interceptor of the tunnelled S3 TLS
+  #   session could present a chain that verifies. Accepted for UCC-proxy deployments only until that connector moves
+  #   off rustls 0.21; the non-proxy S3 path and the serving path use rustls 0.23.
+  "RUSTSEC-2026-0382",
+  # ID: RUSTSEC-2026-0387
+  # - Advisory: https://rustsec.org/advisories/RUSTSEC-2026-0387
+  # - crypto-bigint 0.5.5 has branches in operations meant to be constant-time. The fix is 0.7.6, a breaking
+  #   release; crypto-bigint 0.5 enters only through aws-sigv4 1.4 (directly and via p256 / elliptic-curve 0.13)
+  #   for the SigV4a ECDSA signer, which the AWS SDK uses only for S3 multi-region access points. Drop this
+  #   ignore when aws-sigv4 moves to crypto-bigint >= 0.7.6. (RUSTSEC-2026-0385 in ctutils, reported alongside,
+  #   is fixed by the ctutils 0.4.6 bump in Cargo.lock.)
+  "RUSTSEC-2026-0387",
   # ID: RUSTSEC-2026-0349 (GHSA-w44r-93j7-qv28)
   # - Advisory: https://rustsec.org/advisories/RUSTSEC-2026-0349
   # - rustls key-share hint recorded before server authentication can downgrade later connections from X25519MLKEM768
@@ -134,17 +152,30 @@ ignore = [
   #   or unset would *raise* these targets rather than cap them.
   #   Drop both when the azure_core >= 1.0 migration removes the advisory.
   "RUSTSEC-2026-0275",
-  # ID: RUSTSEC-2026-0367, RUSTSEC-2026-0368, RUSTSEC-2026-0369
-  # - zip 3.0.0 extract(): keeps SUID/SGID bits, writes symlinks outside the destination, applies
-  #   permissions through symlinks. Fixed only in zip >= 9, and no utoipa-swagger-ui release uses it
-  #   (10.0.1 requires ^8.6).
-  #   zip is only a build dependency of utoipa-swagger-ui (storage-core-builder), whose build script
-  #   unpacks one fixed archive (Swagger UI v5.17.14 from GitHub) with its own by_index() loop and
-  #   never calls extract(). Nothing links zip: `cargo tree --workspace -i zip -e normal` prints nothing.
-  #   Drop these once utoipa-swagger-ui moves to zip >= 9.
-  "RUSTSEC-2026-0367",
-  "RUSTSEC-2026-0368",
-  "RUSTSEC-2026-0369",
+  # ID: RUSTSEC-2026-0387
+  # - Advisory: https://rustsec.org/advisories/RUSTSEC-2026-0387
+  # - crypto-bigint 0.5.5 has timing variability in operations intended to be constant-time,
+  #   potentially leaking cryptographic secrets through side channels.
+  # - Transitive via aws-sigv4 1.4.5, both directly and through p256 / elliptic-curve.
+  #   Accept this risk pending an AWS signing dependency upgrade to crypto-bigint >= 0.7.6.
+  "RUSTSEC-2026-0387",
+  # ID: RUSTSEC-2026-0441
+  # - Advisory: https://rustsec.org/advisories/RUSTSEC-2026-0441
+  # - pin-utils 0.1.0 is unmaintained (repository archived); transitive dependency via aws-smithy-http,
+  #   aws-smithy-runtime and aws-smithy-types, no maintained release to move to, unmaintained advisory only.
+  "RUSTSEC-2026-0441",
+  # ID: RUSTSEC-2026-0542
+  # - Advisory: https://rustsec.org/advisories/RUSTSEC-2026-0542
+  # - humantime 2.4.0 is marked unmaintained (no vulnerability). storage-core and storage-core-util depend on it
+  #   directly for duration parsing (humantime::parse_duration, humantime::Duration) and via humantime-serde.
+  #   Revisit by moving those call sites to a maintained duration parser.
+  "RUSTSEC-2026-0542",
+  # ID: RUSTSEC-2026-0543
+  # - Advisory: https://rustsec.org/advisories/RUSTSEC-2026-0543
+  # - chrono 0.4.45 is marked unmaintained (no vulnerability). Transitive only, via oauth2, opentelemetry-stdout and
+  #   tracing-subscriber; the cargo-deny in the CI image reports it (trunk check jobs since 2026-11-12).
+  #   Revisit when those crates move off chrono.
+  "RUSTSEC-2026-0543",
 ]
 
 [bans]

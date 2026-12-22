@@ -15,6 +15,8 @@ on:
       - '.github/workflows/rust-check.yml'
       - '.github/workflows/rust-test.yml'
       - '.github/workflows/docker-image.yml'
+      - '.github/health/lib.sh'
+      - '.github/health/envoy-auth-extension.sh'
       - '.dockerignore'
   push:
     # release/v*: the mirrored release branch in the public repository, whose
@@ -28,6 +30,8 @@ on:
       - '.github/workflows/rust-check.yml'
       - '.github/workflows/rust-test.yml'
       - '.github/workflows/docker-image.yml'
+      - '.github/health/lib.sh'
+      - '.github/health/envoy-auth-extension.sh'
       - '.dockerignore'
   workflow_dispatch:
 
@@ -55,4 +59,5 @@ jobs:
     with:
       component: envoy-auth-extension
       build-context: permissions/reference/envoy-auth-extension
-      dockerfile: permissions/reference/envoy-auth-extension/docker/envoy-auth-ext.Dockerfile
+      dockerfile: permissions/reference/envoy-auth-extension/docker/envoy-auth-extension.Dockerfile
+      health-check: .github/health/envoy-auth-extension.sh

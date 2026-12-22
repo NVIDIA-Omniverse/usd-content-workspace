@@ -210,6 +210,7 @@ impl snafu::AsErrorSource for StorageError {
 pub struct UnimplementedError {
     location: SourceLocation,
     message: Option<String>,
+    http_status: http::StatusCode,
 }
 
 impl UnimplementedError {
@@ -219,6 +220,7 @@ impl UnimplementedError {
         Self {
             location: SourceLocation::from(caller),
             message: None,
+            http_status: http::StatusCode::METHOD_NOT_ALLOWED,
         }
     }
 
@@ -230,6 +232,21 @@ impl UnimplementedError {
         Self {
             location: SourceLocation::from(caller),
             message: Some(message.into()),
+            http_status: http::StatusCode::METHOD_NOT_ALLOWED,
+        }
+    }
+
+    /// For an operation that is served, where the request asks for something the backend does not
+    /// support (for example native metadata on a write). gRPC still answers UNIMPLEMENTED, but REST
+    /// answers 501 Not Implemented instead of the 405 that [`new`](Self::new) gives a missing
+    /// operation.
+    #[track_caller]
+    pub fn unsupported(message: impl Into<String>) -> Self {
+        let caller = std::panic::Location::caller();
+        Self {
+            location: SourceLocation::from(caller),
+            message: Some(message.into()),
+            http_status: http::StatusCode::NOT_IMPLEMENTED,
         }
     }
 }
@@ -271,7 +288,7 @@ impl StorageErrorExt for UnimplementedError {
     }
 
     fn http_status(&self) -> http::StatusCode {
-        http::StatusCode::METHOD_NOT_ALLOWED
+        self.http_status
     }
 
     fn source_location(&self) -> Option<SourceLocation> {
@@ -280,5 +297,27 @@ impl StorageErrorExt for UnimplementedError {
 
     fn get_size(&self) -> usize {
         std::mem::size_of::<UnimplementedError>()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_unimplemented_error_reports_a_missing_operation_as_method_not_allowed() {
+        for error in [UnimplementedError::new(), UnimplementedError::with_message("missing")] {
+            assert_eq!(error.tonic_status().code(), tonic::Code::Unimplemented);
+            assert_eq!(error.http_status(), http::StatusCode::METHOD_NOT_ALLOWED);
+        }
+    }
+
+    #[test]
+    fn test_unimplemented_error_reports_an_unsupported_request_as_not_implemented() {
+        let error = UnimplementedError::unsupported("feature");
+
+        assert_eq!(error.tonic_status().code(), tonic::Code::Unimplemented);
+        assert_eq!(error.tonic_status().message(), "feature");
+        assert_eq!(error.http_status(), http::StatusCode::NOT_IMPLEMENTED);
     }
 }

@@ -135,6 +135,11 @@ helm/storage-navigator/values.local.yaml
 
 .DS_Store
 .idea
+
+# Local OpenSpec specs, configuration, and assistant integrations
 .openspec/
+/openspec/
+/.claude/commands/opsx/
+/.claude/skills/openspec-*/
 
 public/config/config.json

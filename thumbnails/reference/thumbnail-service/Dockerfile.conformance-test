@@ -37,8 +37,7 @@ RUN cargo build --package thumbnail-conformance-test --release --locked
 
 # Vendor all third-party crates. A compliance artifact, not a build convenience:
 # OSRB's low-risk auto-approval is conditional on third-party source-code
-# distribution, and this archive is how that obligation is discharged. See
-# docs/oss-compliance.md and openspec/specs/oss-license-compliance.
+# distribution, and this archive is how that obligation is discharged.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/root/.cache/target \
@@ -53,7 +52,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # customers to run standalone. No API surface of its own.
 # ---------------------------------------------------------------------------
 # Match the service/worker runtime base; this NGC image permits anonymous pulls.
-FROM nvcr.io/nvidia/distroless/cc:v4.1.4 AS conformance-test
+FROM nvcr.io/nvidia/distroless/cc:v4.2.2 AS conformance-test
 
 LABEL maintainer="NVIDIA"
 LABEL org.opencontainers.image.title="Thumbnail Service Conformance Test"

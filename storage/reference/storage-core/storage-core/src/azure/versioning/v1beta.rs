@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use storage_core_util::api_types::version_resource_address;
 use tracing::instrument;
 use url::Url;
 
@@ -68,17 +69,18 @@ impl VersioningTrait for Storage {
                         items: blobs
                             // Filter out objects that don't have the exact object key
                             .filter(|b| b.name == resource_key)
-                            .map(|b| VersionInfo {
-                                resource_info: Some(
-                                    WrappedResourceInfo::from((
-                                        container_address.get_blob_url(&b.name),
-                                        b.clone(),
-                                        b.version_id.clone(),
-                                    ))
-                                    .0
-                                    .into(),
-                                ),
-                                sorting_key: None,
+                            .map(|b| {
+                                let resource_info = WrappedResourceInfo::from((
+                                    container_address.get_blob_url(&b.name),
+                                    b.clone(),
+                                    b.version_id.clone(),
+                                ))
+                                .0;
+                                VersionInfo {
+                                    resource_address: version_resource_address(&resource_info),
+                                    resource_info: Some(resource_info.into()),
+                                    sorting_key: None,
+                                }
                             })
                             .collect(),
                         versions_order: VersionsOrder::OldestFirst.into(),

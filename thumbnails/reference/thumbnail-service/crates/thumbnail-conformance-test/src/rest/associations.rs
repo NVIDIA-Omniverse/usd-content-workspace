@@ -40,6 +40,13 @@ struct DisassociateBody {
 }
 
 pub async fn run(runner: &mut TestRunner, rest: &RestClient, source_file: &str) {
+    runner
+        .run(
+            Suite::Rest,
+            "Re-associate changed identity (one entry, then removed)",
+            || reassociate(rest, source_file),
+        )
+        .await;
     let thumbnail_address = unique_thumbnail_address(source_file, "assoc");
 
     let associated = runner
@@ -175,6 +182,63 @@ async fn associate(
         ));
     }
     Ok(())
+}
+
+async fn reassociate(rest: &RestClient, source_file: &str) -> Result<(), TestError> {
+    let address = unique_thumbnail_address(source_file, "reassociate");
+    let check = async {
+        for identity in ["first-identity", "second-identity"] {
+            let mut payload = association_payload(source_file, &address);
+            payload["thumbnail"]["resource_identity"] = identity.into();
+            let response = rest
+                .with_auth(
+                    rest.client
+                        .post(format!("{}/v1alpha/associations", rest.base_url)),
+                )
+                .json(&payload)
+                .timeout(rest.timeout)
+                .send()
+                .await
+                .map_err(|e| super::classify_request_error(&e, "re-associate"))?;
+            if response.status() != reqwest::StatusCode::NO_CONTENT {
+                return Err(super::classify_unexpected_status(
+                    response.status(),
+                    "re-associate",
+                    &response
+                        .text()
+                        .await
+                        .map_err(|e| super::classify_request_error(&e, "re-associate body"))?,
+                ));
+            }
+        }
+        let matching = list(rest, source_file)
+            .await?
+            .into_iter()
+            .filter(|entry| {
+                entry
+                    .pointer("/thumbnail/resource_address")
+                    .and_then(|v| v.as_str())
+                    == Some(address.as_str())
+            })
+            .collect::<Vec<_>>();
+        if matching.len() != 1
+            || matching[0]
+                .pointer("/thumbnail/resource_identity")
+                .and_then(|v| v.as_str())
+                != Some("second-identity")
+        {
+            return Err(TestError::new(format!(
+                "re-associate must return exactly one entry with the second identity: {matching:?}"
+            )));
+        }
+        Ok(())
+    }
+    .await;
+    // Tear down only this case's address, including when the read exposed duplicates.
+    let cleanup = disassociate(rest, source_file, &address).await;
+    check?;
+    cleanup?;
+    list_absent(rest, source_file, &address).await
 }
 
 /// A blank `resource_address` on the association target is documented as
@@ -376,11 +440,22 @@ async fn disassociate(
         .json()
         .await
         .map_err(|e| super::classify_request_error(&e, "failed to parse DELETE response"))?;
-    if body.succeeded.is_empty() {
-        return Err(TestError::new(
-            "DELETE /v1alpha/associations returned 200 but an empty 'succeeded' for a thumbnail \
-             known to be associated",
-        ));
+    if body.succeeded.len() != 1 || !body.failed.is_empty() {
+        return Err(TestError::new(format!(
+            "DELETE /v1alpha/associations must report exactly one success and no failures for a \
+             thumbnail known to be associated: succeeded={}, failed={}",
+            body.succeeded.len(),
+            body.failed.len()
+        )));
+    }
+    let reported_address = body.succeeded[0]
+        .get("resource_address")
+        .and_then(serde_json::Value::as_str);
+    if reported_address != Some(thumbnail_address) {
+        return Err(TestError::new(format!(
+            "DELETE /v1alpha/associations must report the requested thumbnail {thumbnail_address} \
+             as its success: reported_address={reported_address:?}"
+        )));
     }
     Ok(())
 }
@@ -434,6 +509,58 @@ mod tests {
     use crate::style::ConfigurationFault;
     use std::time::Duration;
     use wiremock::{matchers::any, Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn known_association_removal_requires_exactly_one_matching_success_without_failures() {
+        // REST reports Resource directly; only gRPC nests it inside a result's
+        // `thumbnail` field. Keep that wrong REST shape as a rejection case.
+        let matching = json!({"resource_address": "thumbnail"});
+        for (succeeded, failed, result, accepted) in [
+            (0, 0, matching.clone(), false),
+            (1, 0, matching.clone(), true),
+            (2, 0, matching.clone(), false),
+            (1, 1, matching, false),
+            (
+                1,
+                0,
+                json!({"resource_address": "different-thumbnail"}),
+                false,
+            ),
+            (1, 0, json!({"resource_address": ""}), false),
+            (1, 0, json!({"resource_address": 42}), false),
+            (1, 0, json!({"resource_address": null}), false),
+            (1, 0, json!({}), false),
+            (
+                1,
+                0,
+                json!({"thumbnail": {"resource_address": "thumbnail"}}),
+                false,
+            ),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(wiremock::matchers::method("DELETE"))
+                .and(wiremock::matchers::path("/v1alpha/associations"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "succeeded": vec![result.clone(); succeeded],
+                    "failed": vec![json!({
+                        "resource_address": "thumbnail",
+                        "error": "removal failed"
+                    }); failed]
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let rest = RestClient::new(&server.uri(), None, Duration::from_secs(1));
+
+            let removal = disassociate(&rest, "source", "thumbnail").await;
+
+            assert_eq!(
+                removal.is_ok(),
+                accepted,
+                "succeeded={succeeded}, failed={failed}, result={result}: {removal:?}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn rejection_addresses_are_unique_across_cases_and_runs() {

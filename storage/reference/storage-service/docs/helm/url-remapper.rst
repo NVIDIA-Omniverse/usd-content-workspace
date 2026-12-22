@@ -52,6 +52,8 @@ Rewrite rules
 
 Both prefixes must end with ``/``. Rules are applied longest-source-prefix first so deeper mounts win over shallower ones at the same path level.
 
+Rules must not match the same URLs.
+
 Per-alias visibility
 ^^^^^^^^^^^^^^^^^^^^
 
@@ -188,3 +190,8 @@ Mount-point folder operations
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 ``create_folder`` and ``delete_folder`` requests that target a mount-point URL exactly are rejected with ``INVALID_ARGUMENT``. Mount points are defined here in the chart configuration and must be edited here, not via the folder APIs.
+
+Storage events
+--------------
+
+A storage event is published under the backend address of its resource and under every alias address that the rewrite rules map back to that backend address.

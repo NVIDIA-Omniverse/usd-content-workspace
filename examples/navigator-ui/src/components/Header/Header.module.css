@@ -15,14 +15,12 @@
  * limitations under the License.
  */
 
-
-
 .breadcrumb {
-    cursor: pointer !important;
-    font-weight: 500 !important;
-    text-transform: none !important;
+  cursor: pointer !important;
+  font-weight: 500 !important;
+  text-transform: none !important;
 }
 
 .breadcrumb:hover {
-    background-color: var(--mantine-color-gray-7);
+  background-color: var(--mantine-color-gray-7);
 }

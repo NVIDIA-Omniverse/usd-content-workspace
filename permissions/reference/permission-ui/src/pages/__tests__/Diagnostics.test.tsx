@@ -1,19 +1,18 @@
-/*
- * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
- * SPDX-License-Identifier: Apache-2.0
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+// SPDX-FileCopyrightText: Copyright 2026 NVIDIA CORPORATION & AFFILIATES
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
@@ -59,9 +58,9 @@ describe("Diagnostics", () => {
     expect(screen.getByRole("combobox", { name: "Service" })).toHaveValue("");
     expect(screen.getByRole("combobox", { name: "Action" })).toHaveValue("");
     expect(screen.getByRole("textbox", { name: "Context" })).toHaveValue("");
-    expect(
-      screen.getByRole("combobox", { name: "Resource type" }),
-    ).toHaveValue("");
+    expect(screen.getByRole("combobox", { name: "Resource type" })).toHaveValue(
+      "",
+    );
     expect(screen.getByRole("textbox", { name: "Resource ID" })).toHaveValue(
       "",
     );
@@ -95,8 +94,53 @@ describe("Diagnostics", () => {
 
     await user.click(screen.getByRole("button", { name: "Run diagnostics" }));
 
+    expect(await screen.findByText("Resource type is required.")).toBeVisible();
+  });
+
+  it("validates resource type is a Cedar entity type name", async () => {
+    const user = userEvent.setup();
+    renderDiagnostics();
+
+    await fillRequiredFields(user);
+    await user.type(
+      screen.getByRole("combobox", { name: "Resource type" }),
+      "my-type",
+    );
+    await user.type(
+      screen.getByRole("textbox", { name: "Resource ID" }),
+      "doc-123",
+    );
+
+    await user.click(screen.getByRole("button", { name: "Run diagnostics" }));
+
     expect(
-      await screen.findByText("Resource type is required."),
+      await screen.findByText(
+        /^Resource type must be a Cedar entity type name/,
+      ),
+    ).toBeVisible();
+  });
+
+  it("validates the service and action names", async () => {
+    const user = userEvent.setup();
+    renderDiagnostics();
+
+    await user.type(
+      screen.getByRole("combobox", { name: "Service" }),
+      "my:service",
+    );
+    await user.type(screen.getByRole("combobox", { name: "Action" }), "re ad");
+
+    await user.click(screen.getByRole("button", { name: "Run diagnostics" }));
+
+    expect(
+      await screen.findByText(
+        "Service name must only contain alphanumeric characters, underscores, dots, slashes, and dashes.",
+      ),
+    ).toBeVisible();
+    expect(
+      screen.getByText(
+        "Action name must only contain alphanumeric characters, underscores, dots, colons, slashes, and dashes.",
+      ),
     ).toBeVisible();
   });
 
@@ -126,9 +170,7 @@ describe("Diagnostics", () => {
     await user.click(screen.getByRole("button", { name: "Add resource" }));
     expect(screen.getAllByPlaceholderText("id")).toHaveLength(2);
 
-    await user.click(
-      screen.getByRole("button", { name: "Remove resource 2" }),
-    );
+    await user.click(screen.getByRole("button", { name: "Remove resource 2" }));
     expect(screen.getAllByPlaceholderText("id")).toHaveLength(1);
   });
 
@@ -252,6 +294,93 @@ describe("Diagnostics", () => {
     expect(screen.getByText("forbid")).toBeVisible();
   });
 
+  it("shows the evaluation priority of each action", async () => {
+    server.use(
+      http.post(BATCH_URL, () =>
+        HttpResponse.json({
+          results: [
+            {
+              resource: { id: "doc-123", type: "Document", data: null },
+              evaluation_priority: "forbid",
+              actions: [
+                {
+                  service: "document-service",
+                  action: "read",
+                  evaluation_priority: "permit",
+                  policies: [],
+                },
+                {
+                  service: "tag-service",
+                  action: "read",
+                  evaluation_priority: "forbid",
+                  policies: [],
+                },
+              ],
+            },
+          ],
+        }),
+      ),
+    );
+
+    const user = userEvent.setup();
+    renderDiagnostics();
+
+    await fillRequiredFields(user);
+
+    await user.click(screen.getByRole("button", { name: "Run diagnostics" }));
+
+    expect(await screen.findByText("Results")).toBeVisible();
+    expect(screen.getAllByText("Evaluation priority")).toHaveLength(2);
+    expect(screen.getByText("permit")).toBeVisible();
+    expect(screen.getByText("forbid")).toBeVisible();
+  });
+
+  it("falls back to the entry evaluation priority when actions omit it", async () => {
+    server.use(
+      http.post(BATCH_URL, () =>
+        HttpResponse.json({
+          results: [
+            {
+              resource: { id: "doc-123", type: "Document", data: null },
+              evaluation_priority: "permit",
+              actions: [
+                {
+                  service: "document-service",
+                  action: "read",
+                  policies: [],
+                },
+              ],
+            },
+          ],
+        }),
+      ),
+    );
+
+    const user = userEvent.setup();
+    renderDiagnostics();
+
+    await fillRequiredFields(user);
+
+    await user.click(screen.getByRole("button", { name: "Run diagnostics" }));
+
+    expect(await screen.findByText("Results")).toBeVisible();
+    expect(screen.getByText("permit")).toBeVisible();
+  });
+
+  it("shows the resource scope of each policy", async () => {
+    const user = userEvent.setup();
+    renderDiagnostics();
+
+    await fillRequiredFields(user);
+
+    await user.click(screen.getByRole("button", { name: "Run diagnostics" }));
+
+    expect(await screen.findByText("Results")).toBeVisible();
+    expect(screen.getByText("Document:doc-123")).toBeVisible();
+    expect(screen.getByText("in Folder:https://main/docs/")).toBeVisible();
+    expect(screen.getAllByText("Any")).toHaveLength(2);
+  });
+
   it("renders policy IDs as links to policy details", async () => {
     const user = userEvent.setup();
     renderDiagnostics();
@@ -310,7 +439,9 @@ describe("Diagnostics", () => {
 
     const principalInput = screen.getByRole("textbox", { name: "Principal" });
     const serviceInput = screen.getByRole("combobox", { name: "Service" });
-    const resourceIdInput = screen.getByRole("textbox", { name: "Resource ID" });
+    const resourceIdInput = screen.getByRole("textbox", {
+      name: "Resource ID",
+    });
 
     await user.type(principalInput, "user-123");
     await user.type(serviceInput, "document-service");
@@ -355,7 +486,7 @@ describe("Diagnostics", () => {
       "doc-123",
     );
     fireEvent.change(screen.getByRole("textbox", { name: "Context" }), {
-      target: { value: '{"ip": "10.0.0.1"}' },
+      target: { value: '{"ip": "192.0.2.1"}' },
     });
 
     await user.click(screen.getByRole("button", { name: "Run diagnostics" }));
@@ -370,16 +501,14 @@ describe("Diagnostics", () => {
           principal: { sub: "user-123" },
           actions: [{ service: "document-service", name: "read" }],
           resource: { type: "Document", id: "doc-123" },
-          context: { ip: "10.0.0.1" },
+          context: { ip: "192.0.2.1" },
         },
       ],
     });
   });
 
   it("includes the principal's group membership as a groups claim", async () => {
-    let capturedBody:
-      | { batches: Array<Record<string, unknown>> }
-      | undefined;
+    let capturedBody: { batches: Array<Record<string, unknown>> } | undefined;
     server.use(
       http.post(BATCH_URL, async ({ request }) => {
         capturedBody = (await request.json()) as {
@@ -420,16 +549,13 @@ describe("Diagnostics", () => {
   it("caches group membership across submits for the same principal", async () => {
     let groupsRequests = 0;
     server.use(
-      http.get(
-        "http://localhost:9090/api/v1alpha/users/:userId/groups",
-        () => {
-          groupsRequests += 1;
-          return HttpResponse.json({
-            items: [{ id: "group-123" }],
-            next_cursor: null,
-          });
-        },
-      ),
+      http.get("http://localhost:9090/api/v1alpha/users/:userId/groups", () => {
+        groupsRequests += 1;
+        return HttpResponse.json({
+          items: [{ id: "group-123" }],
+          next_cursor: null,
+        });
+      }),
       http.post(BATCH_URL, () =>
         HttpResponse.json(mockDiagnosticsBatchResponse),
       ),
@@ -492,9 +618,7 @@ describe("Diagnostics", () => {
   });
 
   it("omits optional fields and resource when no resource is specified", async () => {
-    let capturedBody:
-      | { batches: Array<Record<string, unknown>> }
-      | undefined;
+    let capturedBody: { batches: Array<Record<string, unknown>> } | undefined;
     server.use(
       http.post(BATCH_URL, async ({ request }) => {
         capturedBody = (await request.json()) as {
@@ -538,9 +662,7 @@ describe("Diagnostics", () => {
     });
     expect(deleteButton).toBeDisabled();
 
-    await user.click(
-      screen.getByRole("checkbox", { name: "Select policy 1" }),
-    );
+    await user.click(screen.getByRole("checkbox", { name: "Select policy 1" }));
 
     expect(
       screen.getByRole("button", { name: "Delete selected (1)" }),
@@ -557,5 +679,28 @@ describe("Diagnostics", () => {
       ),
     ).toBeInTheDocument();
     expect(within(dialog).getByText("#1")).toBeInTheDocument();
+  });
+
+  it("shows the hierarchy scope of a selected policy in the delete dialog", async () => {
+    const user = userEvent.setup();
+    renderDiagnostics();
+
+    await fillRequiredFields(user);
+
+    await user.click(screen.getByRole("button", { name: "Run diagnostics" }));
+
+    await waitFor(() => {
+      expect(screen.getByText("Results")).toBeVisible();
+    });
+
+    await user.click(screen.getByRole("checkbox", { name: "Select policy 3" }));
+    await user.click(
+      screen.getByRole("button", { name: "Delete selected (1)" }),
+    );
+
+    const dialog = await screen.findByRole("dialog");
+    expect(
+      await within(dialog).findByText("in Folder:https://main/docs/"),
+    ).toBeInTheDocument();
   });
 });

@@ -48,8 +48,10 @@ class FilterGroup(SchemaModel):
         ),
     )
 
-    # make model hashable so we can compare them to each other
-    # in the _groups_in_first_list_but_not_second function below
+    # Frozen so a filter group is an immutable value: once validated it
+    # cannot be changed past its validators, and it is compared with ``==``
+    # (the "filters unchanged" check in update_queue). Freezing also makes
+    # it hashable, but no caller currently relies on hashing a FilterGroup.
     model_config = ConfigDict(frozen=True)
 
     def is_storage_dir_event_type(self) -> bool:
@@ -57,28 +59,6 @@ class FilterGroup(SchemaModel):
 
     def is_storage_event_type(self) -> bool:
         return is_storage_event(self.event_type)
-
-    @staticmethod
-    def added_groups(
-        old_groups: list[FilterGroup], new_groups: list[FilterGroup]
-    ) -> list[FilterGroup]:
-        """
-        Based on two sets of groups, new and old,
-        return the set of groups that are in the new group,
-        and not in the old group.
-        """
-        return FilterGroup._groups_in_first_list_but_not_second(new_groups, old_groups)
-
-    @staticmethod
-    def removed_groups(
-        old_groups: list[FilterGroup], new_groups: list[FilterGroup]
-    ) -> list[FilterGroup]:
-        """
-        Based on two sets of groups, new and old,
-        return the set of groups that are in the old group,
-        and not in the new group.
-        """
-        return FilterGroup._groups_in_first_list_but_not_second(old_groups, new_groups)
 
     @model_validator(mode="after")
     def validate_storage_events_require_resource_filters(self):
@@ -148,17 +128,3 @@ class FilterGroup(SchemaModel):
     def from_json_string(cls, json_str: str) -> List[FilterGroup]:
         adapter = TypeAdapter(List[FilterGroup])
         return adapter.validate_json(json_str)
-
-    @staticmethod
-    def _groups_in_first_list_but_not_second(
-        first_groups: list[FilterGroup], second_groups: list[FilterGroup]
-    ) -> list[FilterGroup]:
-        """
-        Based on two sets of groups, first and second,
-        return the set of groups that are in the first group,
-        and not in the second group.
-        """
-        first_groups = set(first_groups)
-        second_groups = set(second_groups)
-
-        return list((first_groups | second_groups) - second_groups)

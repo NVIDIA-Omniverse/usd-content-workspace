@@ -47,6 +47,7 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "S
 | Field | Type | Required | Description |
 |---|---|---:|---|
 | `name` | string | Yes | Non-empty identifier of the target service, unique within the catalog. Assigned by the discovery service; see {ref}`Service identity <discovery-capabilities-api-discovery-catalog-api-service-identity>`. |
+| `version` | string | No | Non-empty version of the target service software, for example `1.2.5`. This is the release of the service, not an API version; clients use it to relate a deployed release to the API versions listed under `rest` and `grpc`. Omitted when the discovery service cannot determine it. See {ref}`Service identity <discovery-capabilities-api-discovery-catalog-api-service-identity>`. |
 | `capability_source` | string | Yes | Capabilities API representation the entry was built from: `grpc` (gRPC `ListServices`) or `openapi` (REST `GET /v1beta/services`). |
 | `rest` | {ref}`RestTransport <discovery-capabilities-api-discovery-catalog-api-rest-transport>` | No | REST location and resources. Omitted when the target has no REST URL for the catalog's audience or advertises no REST resources. |
 | `grpc` | {ref}`GrpcTransport <discovery-capabilities-api-discovery-catalog-api-grpc-transport>` | No | gRPC location and services. Omitted when the target has no gRPC URL for the catalog's audience or advertises no gRPC services. |
@@ -137,6 +138,7 @@ Cache-Control: max-age=30, must-revalidate
     },
     {
       "name": "storage",
+      "version": "1.2.5",
       "capability_source": "grpc",
       "rest": {
         "url": "https://storage.example.com",
@@ -211,6 +213,7 @@ The Capabilities API uses different field names in its gRPC and REST representat
 
 - `name` MUST identify the target service, not an API it implements. It MUST be stable for as long as the target exists, so that clients can correlate catalogs over time.
 - `name` is assigned by the discovery service. It is not taken from the Capabilities API `service_name`, because one target can advertise several entries with different `service_name` values.
+- `version`, when present, MUST be the version of the target service as deployed, taken from deployment metadata (for example the Kubernetes `app.kubernetes.io/version` label) rather than from the Capabilities API. A discovery service MUST omit `version` when it cannot determine it.
 - `capability_source` MUST be `grpc` when the entry was built from the gRPC representation and `openapi` when it was built from the REST representation.
 
 (discovery-capabilities-api-discovery-catalog-api-grpc-rules)=

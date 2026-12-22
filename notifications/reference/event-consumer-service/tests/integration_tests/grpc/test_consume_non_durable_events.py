@@ -8,7 +8,7 @@ import grpc
 import pytest
 from grpc.aio import AioRpcError
 
-from app.grpc import event_consumer_servicer
+from app.grpc import event_consumer_servicer, non_durable_events_rpc
 from app.lib.rabbitmq import NonDurableQueueConsumer
 from app.lib.rabbitmq.rabbitmq_base import RabbitMQBase
 from nvidia.omniverse.notifications.consumer.v1beta.event_consumer_pb2 import (
@@ -27,7 +27,7 @@ def converted_filter_groups():
 @pytest.fixture
 def mocked_convert_to_models(converted_filter_groups, mocker):
     return mocker.patch.object(
-        event_consumer_servicer,
+        non_durable_events_rpc,
         "convert_to_models",
         return_value=converted_filter_groups,
     )
@@ -217,8 +217,9 @@ def request_stream_token_only():
     """
     A client reattaching with its token alone, naming no filter set.
 
-    The service keeps no filter state and cannot read a queue's bindings
-    back from the broker, so it has no set to echo to this client.
+    The service keeps no filter state and does not read a non-durable
+    queue's bindings back from the broker, so it has no set to echo to this
+    client.
     """
 
     def requests():

@@ -6,6 +6,7 @@ use storage_core::traits::{
         DeleteFolderRequest, DeleteFolderResponse, FolderAddress, ListItem, ListRequest, ListResponse, ListStatRequest,
         ListStatResponse,
     },
+    filefolder::v1beta,
     fileobject::v1alpha::ResourceInfo,
 };
 use tokio::sync::mpsc;
@@ -27,6 +28,37 @@ impl FileFolderClient {
         Self {
             client: FileFolderRestClient::new(port, headers_config),
         }
+    }
+
+    /// Lists one page of the request's folder: at most `max_page_size` entries, continuing from
+    /// `continuation_handle`. The result carries the handle of the next page, if there is one.
+    pub async fn list_page(
+        &mut self,
+        request: v1beta::ListRequest,
+        max_page_size: Option<u32>,
+        continuation_handle: Option<String>,
+    ) -> Result<v1beta::ListResponseWithContinueToken, Status> {
+        let folder = request
+            .folder
+            .ok_or_else(|| Status::invalid_argument("folder is required"))?;
+        let path = format!("v1beta/filefolder/list/{}", encode(&folder.uri));
+        let body = self
+            .client
+            .list_page(&path, max_page_size, continuation_handle.as_deref())
+            .await?;
+        let page: storage_core_builder::api_services::filefolder::v1beta::rest::ListResponse =
+            serde_json::from_slice(&body).map_err(|e| Status::internal(format!("invalid List response: {e}")))?;
+        Ok(v1beta::ListResponseWithContinueToken {
+            response: v1beta::ListResponse {
+                subfolder_addresses: page
+                    .subfolder_addresses
+                    .into_iter()
+                    .map(|uri| v1beta::FolderAddress { uri })
+                    .collect(),
+                sub_resource_addresses: page.sub_resource_addresses,
+            },
+            continue_token: page.next_continuation_handle,
+        })
     }
 }
 

@@ -10,7 +10,14 @@ Docker Desktop:
 
 The operator chart owns the root `HTTPProxy`, whose catch-all route sends all API
 versions to the external port. `mock-capabilities` supplies discovery data used
-by both the v1 compatibility and v2 responses.
+by both the v1 compatibility and v2 responses. `mock-rest-capabilities.yaml`
+adds `rest-only-mock`, an nginx target with no gRPC port that serves a static
+`GET /v1beta/services`; `test.sh` asserts that it is discovered through the REST
+Capabilities API (`capability_source: "openapi"`, external REST URL from its
+HTTPProxy with `base-path`), that the advertised REST URL serves the list
+operation through Envoy, and that `no-port-mock`, annotated but with neither a
+gRPC nor a REST port, is skipped and logged. It uses the non-root
+`nginxinc/nginx-unprivileged:1.27-alpine` image.
 
 ## Prerequisites
 
@@ -34,6 +41,11 @@ standard `envoy:v1.35.10` image. Contour's
 
 # Re-run only HTTP assertions:
 ./deploy/local/test.sh
+
+# Verify httpProxy.rootService (needs the base release from install.sh): deploys a
+# stand-in storage-navigator, enables rootService, asserts `/` goes to it while
+# /api/* stays with discovery, then restores the release:
+./deploy/local/test-root-service.sh
 
 # Keep Envoy reachable for manual browser/curl testing (run in a terminal):
 ./deploy/local/forward.sh

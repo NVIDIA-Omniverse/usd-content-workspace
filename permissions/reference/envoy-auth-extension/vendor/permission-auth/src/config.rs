@@ -174,6 +174,9 @@ pub struct AuthConfig {
     #[arg(long, env = "MAX_TOKEN_LENGTH", default_value_t = 8192)]
     pub max_token_length: usize,
 
+    #[command(flatten)]
+    pub cookies: AuthCookieConfig,
+
     #[arg(skip)]
     #[serde(skip)]
     pub openid_response: Option<OpenIdConfigResponse>,
@@ -189,6 +192,60 @@ fn parse_trimmed_non_empty(value: &str) -> Result<String, String> {
         return Err("value must not be empty".to_string());
     }
     Ok(trimmed.to_string())
+}
+
+#[derive(Args, Clone, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
+pub struct AuthCookieConfig {
+    /// Toggles reading the access token from the cookies listed in
+    /// `ACCESS_TOKEN_COOKIES` for clients that cannot send the `Authorization`
+    /// header. Disabled by default. When enabled, at least one cookie name is
+    /// required.
+    #[arg(
+        id = "enable-access-token-cookies",
+        long = "enable-access-token-cookies",
+        env = "ENABLE_ACCESS_TOKEN_COOKIES",
+        action = ArgAction::Set,
+        default_value = "false",
+        default_missing_value = "true",
+        num_args = 0..=1,
+        require_equals = false
+    )]
+    pub enabled: bool,
+
+    /// Names of cookies that may carry the access token when
+    /// `ENABLE_ACCESS_TOKEN_COOKIES` is true. Cookies are consulted only when the
+    /// request has no `Authorization` header; the first listed cookie with a
+    /// non-empty value is used. Each name must be an RFC 6265 cookie name.
+    #[arg(
+        id = "access-token-cookies",
+        long = "access-token-cookies",
+        env = "ACCESS_TOKEN_COOKIES",
+        value_delimiter = ',',
+        value_parser = parse_cookie_name
+    )]
+    pub names: Vec<String>,
+}
+
+impl AuthCookieConfig {
+    pub fn enabled_names(&self) -> &[String] {
+        if self.enabled {
+            &self.names
+        } else {
+            &[]
+        }
+    }
+}
+
+fn parse_cookie_name(value: &str) -> Result<String, String> {
+    let name = parse_trimmed_non_empty(value)?;
+    if !name.bytes().all(is_tchar) {
+        return Err(format!("'{name}' is not a valid cookie name"));
+    }
+    Ok(name)
+}
+
+fn is_tchar(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
 }
 
 impl Default for AuthConfig {
@@ -211,6 +268,7 @@ impl Default for AuthConfig {
             principal_id_claim: "sub".to_string(),
             principal_groups_claim: "groups".to_string(),
             max_token_length: 8192,
+            cookies: AuthCookieConfig::default(),
         }
     }
 }
@@ -240,6 +298,14 @@ impl AuthConfig {
             return Err(
                 "JWT audience is not specified. Set JWT_AUDIENCE for the 'jwt' and 'jwtuserinfo' \
                 authentication types."
+                    .to_string(),
+            );
+        }
+
+        if self.cookies.enabled && self.cookies.names.is_empty() {
+            return Err(
+                "Access token cookies are enabled but no cookie names are specified. \
+                Set ACCESS_TOKEN_COOKIES or disable ENABLE_ACCESS_TOKEN_COOKIES."
                     .to_string(),
             );
         }
@@ -338,6 +404,7 @@ pub struct OpenIdConfigResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
     use serde_json::json;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -420,6 +487,43 @@ mod tests {
         assert!(config.openid_response.is_some());
     }
 
+    #[tokio::test]
+    async fn load_requires_cookie_names_when_access_token_cookies_are_enabled() {
+        let server = start_openid_server().await;
+        let mut config = AuthConfig {
+            authentication_type: AuthType::Opaque,
+            openid_configuration: Some(openid_configuration_uri(&server)),
+            cookies: AuthCookieConfig {
+                enabled: true,
+                names: Vec::new(),
+            },
+            ..AuthConfig::default()
+        };
+
+        let err = config.load(&Client::new()).await.unwrap_err();
+
+        assert!(err.contains("ACCESS_TOKEN_COOKIES"), "{err}");
+        assert!(config.openid_response.is_none());
+    }
+
+    #[tokio::test]
+    async fn load_accepts_enabled_access_token_cookies_with_names() {
+        let server = start_openid_server().await;
+        let mut config = AuthConfig {
+            authentication_type: AuthType::Opaque,
+            openid_configuration: Some(openid_configuration_uri(&server)),
+            cookies: AuthCookieConfig {
+                enabled: true,
+                names: vec!["session".to_string()],
+            },
+            ..AuthConfig::default()
+        };
+
+        config.load(&Client::new()).await.unwrap();
+
+        assert!(config.openid_response.is_some());
+    }
+
     async fn start_openid_server() -> MockServer {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -461,5 +565,91 @@ mod tests {
             <AuthType as ValueEnum>::from_str("jwt-with-user-info", false),
             Ok(AuthType::JwtWithUserInfo)
         );
+    }
+
+    #[test]
+    fn cookie_name_is_trimmed() {
+        assert_eq!(
+            parse_cookie_name("  access_token "),
+            Ok("access_token".to_string())
+        );
+    }
+
+    #[test]
+    fn cookie_name_accepts_every_token_character() {
+        let name = "Az09!#$%&'*+-.^_`|~";
+
+        assert_eq!(parse_cookie_name(name), Ok(name.to_string()));
+    }
+
+    #[test]
+    fn cookie_name_rejects_empty_value() {
+        assert!(parse_cookie_name("").is_err());
+        assert!(parse_cookie_name("   ").is_err());
+    }
+
+    #[test]
+    fn cookie_name_rejects_separators_controls_and_non_ascii() {
+        for name in [
+            "access token",
+            "access=token",
+            "access;token",
+            "access,token",
+            "\"token\"",
+            "access/token",
+            "access\ttoken",
+            "access\u{7f}token",
+            "tökén",
+        ] {
+            assert!(parse_cookie_name(name).is_err(), "{name:?}");
+        }
+    }
+
+    #[derive(Parser)]
+    struct AuthConfigCli {
+        #[command(flatten)]
+        auth: AuthConfig,
+    }
+
+    #[test]
+    fn access_token_cookies_are_parsed_from_a_comma_delimited_list() {
+        let cli = AuthConfigCli::try_parse_from([
+            "test",
+            "--enable-auth=false",
+            "--enable-access-token-cookies=true",
+            "--access-token-cookies",
+            "session, access_token",
+        ])
+        .unwrap();
+
+        assert!(cli.auth.cookies.enabled);
+        assert_eq!(
+            cli.auth.cookies.names,
+            vec!["session".to_string(), "access_token".to_string()]
+        );
+    }
+
+    #[test]
+    fn access_token_cookies_are_disabled_and_empty_by_default() {
+        let cli = AuthConfigCli::try_parse_from(["test", "--enable-auth=false"]).unwrap();
+
+        assert_eq!(cli.auth.cookies, AuthCookieConfig::default());
+        assert!(!cli.auth.cookies.enabled);
+        assert!(cli.auth.cookies.names.is_empty());
+    }
+
+    #[test]
+    fn enabled_names_are_returned_only_when_cookies_are_enabled() {
+        let names = vec!["session".to_string()];
+        let mut cookies = AuthCookieConfig {
+            enabled: false,
+            names: names.clone(),
+        };
+
+        assert!(cookies.enabled_names().is_empty());
+
+        cookies.enabled = true;
+
+        assert_eq!(cookies.enabled_names(), names.as_slice());
     }
 }

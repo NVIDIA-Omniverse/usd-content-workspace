@@ -25,6 +25,7 @@ username_source_claim_header = "username-source-claim"
 initial_connection_window_size = 65535
 initial_stream_window_size = 65535
 max_decoding_message_size = 4194304
+tcp_nodelay = true
 
 [auth]
 authentication_type = "jwt"

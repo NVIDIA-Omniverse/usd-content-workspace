@@ -230,13 +230,17 @@ async fn run_bounded_consumer_loop(
 /// On success, returns the supervisor's `JoinHandle` so callers can await it
 /// during shutdown to confirm the background task actually drained rather
 /// than being silently dropped when the process exits. Returns `Ok(None)`
-/// for the three cases where no task was spawned at all (event consumption
-/// disabled, or this binary/service isn't the assigned consumer).
+/// when no task is spawned: synchronous mode, disabled event consumption, or
+/// a binary/service that is not the assigned consumer.
 pub async fn spawn_event_consumer_supervisor(
     outbound: Arc<OutboundClients>,
     shutdown: watch::Receiver<bool>,
     cfg: EventConsumerSupervisorConfig,
 ) -> Result<Option<tokio::task::JoinHandle<()>>, String> {
+    if cfg.runtime.service.synchronous_mode {
+        info!("Synchronous mode: skipping Notification consumer and queue provisioning");
+        return Ok(None);
+    }
     if cfg.runtime.event_consumer.disable_event_consumption {
         info!("[LOG] Event consumption DISABLED via DISABLE_EVENT_CONSUMPTION=true");
         info!(
@@ -566,6 +570,38 @@ pub async fn start_event_consumer_service(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn synchronous_mode_skips_inherited_consumer_and_queue_settings() {
+        use crate::test_fixtures::mock_consumer_server::{CreateBehavior, MockConsumerServer};
+
+        let server = MockConsumerServer::start(vec![CreateBehavior::Created(true)]).await;
+        let mut outbound = crate::OutboundClients::for_tests();
+        outbound.event_consumer_channel = Some(server.channel().await);
+        let outbound = Arc::new(outbound);
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        for endpoint in [None, Some(format!("http://{}", server.addr))] {
+            let mut runtime = crate::tests::parse_runtime_config_from_env_for_tests();
+            runtime.service.synchronous_mode = true;
+            runtime.event_consumer.disable_event_consumption = false;
+            runtime.event_consumer.event_consumer_server = EventConsumerServer::Http;
+            runtime.endpoints.notifications_event_consumer_endpoint = endpoint;
+            let result = spawn_event_consumer_supervisor(
+                outbound.clone(),
+                shutdown_rx.clone(),
+                EventConsumerSupervisorConfig {
+                    runtime: Box::leak(Box::new(runtime)),
+                    service: EventConsumerServer::Http,
+                    retry_policy: EventConsumerRetryPolicy::Continuous,
+                },
+            )
+            .await;
+            assert!(matches!(result, Ok(None)), "{result:?}");
+        }
+        assert_eq!(server.create_call_count(), 0);
+        server.shutdown().await;
+    }
 
     /// `NOTIFICATIONS_EVENT_CONSUMER_ENDPOINT` is required once a binary is
     /// confirmed as the assigned, enabled event consumer. StorageEventQueue's id

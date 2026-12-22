@@ -5,6 +5,7 @@
 import time
 from unittest.mock import AsyncMock, MagicMock
 
+import aiohttp
 import pytest
 import pytest_asyncio
 
@@ -172,9 +173,10 @@ class TestParsePods:
 
     def test_marks_pod_terminating_when_deletion_timestamp_present(self):
         # A pod on SIGTERM keeps phase=Running with a podIP for its whole
-        # preStop + drain window; its only distinguishing signal is the
-        # metadata.deletionTimestamp the API stamps on deletion. That must set
-        # PodInfo.terminating so the scaler can drop it from the capacity sum.
+        # terminating window (settle + drain + the REST teardown tail); its
+        # only distinguishing signal is the metadata.deletionTimestamp the API
+        # stamps on deletion. That must set PodInfo.terminating so the scaler
+        # can drop it from the capacity sum.
         data = {
             "items": [
                 {
@@ -364,6 +366,81 @@ class TestPatchPodAnnotation:
             )
 
         assert "Timeout connecting to Kubernetes API" in str(exc.value)
+
+
+#: The per-call headers of the Kubernetes PATCHes, and nothing else.
+MERGE_PATCH_HEADERS = {"Content-Type": "application/merge-patch+json"}
+
+
+@pytest.mark.asyncio
+class TestCallsWhileServing:
+    """
+    Every Kubernetes API call sends only its own headers.
+
+    The Kubernetes API is not an Omniverse service, so no call carries a
+    forwarded header or trace context, even inside a request with a span.
+    This spans the four call methods, which share the session-wide headers
+    that ``_ensure_session`` builds.
+    """
+
+    @pytest.mark.parametrize(
+        "method, http_method, json_data, args, own_headers",
+        [
+            ("list_pods", "get", {"items": []}, ("default", "app=test"), None),
+            (
+                "get_deployment_replicas",
+                "get",
+                {"spec": {"replicas": 1}},
+                ("default", "my-deployment"),
+                None,
+            ),
+            (
+                "scale_deployment",
+                "patch",
+                None,
+                ("default", "my-deployment", 2),
+                MERGE_PATCH_HEADERS,
+            ),
+            (
+                "patch_pod_annotation",
+                "patch",
+                None,
+                ("default", "pod-1", "my-annotation", "my-value"),
+                MERGE_PATCH_HEADERS,
+            ),
+        ],
+        ids=[
+            "list_pods",
+            "get_deployment_replicas",
+            "scale_deployment",
+            "patch_pod_annotation",
+        ],
+    )
+    async def test_sends_only_its_own_headers(
+        self,
+        k8s_client,
+        mock_k8s_session,
+        cleanup_client,
+        mocker,
+        omniverse_call_context,
+        method,
+        http_method,
+        json_data,
+        args,
+        own_headers,
+    ):
+        session = mock_k8s_session(method=http_method, status=200, json_data=json_data)
+        client_session = mocker.patch.object(
+            aiohttp, "ClientSession", return_value=session
+        )
+
+        with omniverse_call_context():
+            await getattr(k8s_client, method)(*args)
+
+        assert (
+            client_session.call_args.kwargs["headers"],
+            getattr(session, http_method).call_args.kwargs.get("headers"),
+        ) == ({"Authorization": "Bearer test-token"}, own_headers)
 
 
 @pytest.mark.asyncio

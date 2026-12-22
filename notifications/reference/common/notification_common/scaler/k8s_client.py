@@ -173,9 +173,11 @@ class K8sClient:
             phase = status.get("phase", "")
 
             # A pod with a deletionTimestamp is terminating: it stays
-            # phase=Running with a podIP for its whole preStop + drain window
-            # while refusing new work, so the autoscaler must not count its
-            # reported capacity as usable fleet capacity.
+            # phase=Running with a podIP for its whole terminating window
+            # (settle + drain + the REST teardown tail). It still admits new
+            # work until the drain begins, then refuses every new stream, so
+            # the autoscaler must not count its reported capacity as usable
+            # fleet capacity.
             terminating = bool(metadata.get("deletionTimestamp"))
 
             # Check if pod is ready

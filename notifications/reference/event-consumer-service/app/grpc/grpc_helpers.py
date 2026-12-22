@@ -10,7 +10,7 @@ from app.lib.models.filter_group import FilterGroup
 from app.lib.models.filter_type import FilterType
 from app.lib.models.resource_filter import ResourceFilter
 from app.lib.queue_names import redact_reconnect_token
-from app.lib.rabbitmq.rabbitmq_base import validate_queue_id
+from app.lib.queue_ids import validate_queue_id
 from nvidia.omniverse.notifications.consumer.v1beta.event_consumer_pb2 import (
     ConsumeDurableEventsRequest,
     ConsumeDurableEventsWithAcksRequest,

@@ -16,9 +16,9 @@
 use crate::backend::metadata::*;
 
 pub trait BatchRequestEntry {
-    fn resource_location(&self) -> Option<&ResourceLocation>;
+    fn resource_location(&self) -> &ResourceLocation;
 
-    fn resource_location_mut(&mut self) -> Option<&mut ResourceLocation>;
+    fn resource_location_mut(&mut self) -> &mut ResourceLocation;
 
     fn user_metadata_key(&self) -> &str;
 
@@ -44,12 +44,12 @@ pub trait BatchResponse {
 }
 
 impl BatchRequestEntry for GetMetadataBatchRequestEntry {
-    fn resource_location(&self) -> Option<&ResourceLocation> {
-        self.resource_location.as_ref()
+    fn resource_location(&self) -> &ResourceLocation {
+        &self.resource_location
     }
 
-    fn resource_location_mut(&mut self) -> Option<&mut ResourceLocation> {
-        self.resource_location.as_mut()
+    fn resource_location_mut(&mut self) -> &mut ResourceLocation {
+        &mut self.resource_location
     }
 
     fn user_metadata_key(&self) -> &str {
@@ -62,12 +62,12 @@ impl BatchRequestEntry for GetMetadataBatchRequestEntry {
 }
 
 impl BatchRequestEntry for UpdateMetadataBatchRequestEntry {
-    fn resource_location(&self) -> Option<&ResourceLocation> {
-        self.resource_location.as_ref()
+    fn resource_location(&self) -> &ResourceLocation {
+        &self.resource_location
     }
 
-    fn resource_location_mut(&mut self) -> Option<&mut ResourceLocation> {
-        self.resource_location.as_mut()
+    fn resource_location_mut(&mut self) -> &mut ResourceLocation {
+        &mut self.resource_location
     }
 
     fn user_metadata_key(&self) -> &str {
@@ -80,12 +80,12 @@ impl BatchRequestEntry for UpdateMetadataBatchRequestEntry {
 }
 
 impl BatchRequestEntry for DeleteMetadataBatchRequestEntry {
-    fn resource_location(&self) -> Option<&ResourceLocation> {
-        self.resource_location.as_ref()
+    fn resource_location(&self) -> &ResourceLocation {
+        &self.resource_location
     }
 
-    fn resource_location_mut(&mut self) -> Option<&mut ResourceLocation> {
-        self.resource_location.as_mut()
+    fn resource_location_mut(&mut self) -> &mut ResourceLocation {
+        &mut self.resource_location
     }
 
     fn user_metadata_key(&self) -> &str {

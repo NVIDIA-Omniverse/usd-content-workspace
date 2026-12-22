@@ -15,6 +15,10 @@
 
 {{ if .Values.httpProxy.enabled -}}
 {{- $root := . -}}
+{{- $rootService := .Values.httpProxy.rootService -}}
+{{- if and $rootService.enabled .Values.httpProxy.rootRedirect.enabled -}}
+{{- fail "httpProxy.rootService.enabled and httpProxy.rootRedirect.enabled are mutually exclusive" -}}
+{{- end -}}
 {{- $endpoints := .Values.httpProxy.endpoints -}}
 {{- $hasConfiguredEndpoints := not (empty $endpoints) -}}
 {{- if not $endpoints -}}
@@ -94,9 +98,12 @@ spec:
         - name: {{ required (printf "httpProxy.endpoints[%s].additionalRoutes[%d].service.name is required" ($endpoint.name | default "legacy") $routeIndex) $service.name | quote }}
           port: {{ required (printf "httpProxy.endpoints[%s].additionalRoutes[%d].service.port is required" ($endpoint.name | default "legacy") $routeIndex) $service.port }}
     {{- end }}
+    {{- $redirectAllPaths := and $root.Values.httpProxy.rootRedirect.enabled $root.Values.httpProxy.rootRedirect.preservePath }}
     {{- if $root.Values.httpProxy.rootRedirect.enabled }}
     {{- $redirectTarget := required "httpProxy.rootRedirect.target is required when rootRedirect.enabled is true" $root.Values.httpProxy.rootRedirect.target }}
     {{- $_ := required "httpProxy.rootRedirect.target.fqdn is required when rootRedirect.enabled is true" $redirectTarget.fqdn }}
+    {{- end }}
+    {{- if and $root.Values.httpProxy.rootRedirect.enabled (not $redirectAllPaths) }}
     {{/*
       Contour ignores authPolicy.disabled on requestRedirectPolicy routes, so the
       operator serves the 302 itself and this route is a normal service backend
@@ -111,12 +118,60 @@ spec:
       authPolicy:
         disabled: true
     {{- end }}
+    {{- if or $rootService.enabled $redirectAllPaths }}
+    {{/*
+      Split <path>/api from the catch-all route when the catch-all must not reach
+      the discovery service with virtual-host auth:
+      - rootService: the catch-all goes to the target service, auth per
+        rootService.auth.
+      - rootRedirect.preservePath: the catch-all goes to the discovery service
+        with auth disabled, so the service redirects GET and HEAD requests for
+        every non-API path (other methods get 404, or 405 on the root path).
+      The API routes match exact /api and prefix /api/ rather than prefix /api,
+      because Contour prefix conditions match strings, not path segments: prefix
+      /api would also catch /api-docs or /api-explorer and keep them behind auth.
+      /api auth follows httpProxy.authExtension (none if it is disabled), and the
+      /api routes must precede the catch-all. additionalRoutes render earlier, so
+      an overlapping prefix route would shadow /api. $basePath (httpProxy.path)
+      prefixes all three routes.
+    */}}
+    - conditions:
+        - exact: {{ printf "%s/api" $basePath | quote }}
+      timeoutPolicy: {{ $root.Values.httpProxy.timeoutPolicy | toYaml | nindent 8 }}
+      services:
+        - name: {{ include "discovery.servicename" $root }}
+          port: {{ required "httpProxy.endpoints[].port is required" $endpoint.port }}
+    - conditions:
+        - prefix: {{ printf "%s/api/" $basePath | quote }}
+      timeoutPolicy: {{ $root.Values.httpProxy.timeoutPolicy | toYaml | nindent 8 }}
+      services:
+        - name: {{ include "discovery.servicename" $root }}
+          port: {{ required "httpProxy.endpoints[].port is required" $endpoint.port }}
+    - conditions:
+        - prefix: {{ $root.Values.httpProxy.path | default "/" | quote }}
+      timeoutPolicy: {{ $root.Values.httpProxy.timeoutPolicy | toYaml | nindent 8 }}
+      services:
+        {{- if $redirectAllPaths }}
+        - name: {{ include "discovery.servicename" $root }}
+          port: {{ required "httpProxy.endpoints[].port is required" $endpoint.port }}
+      authPolicy:
+        disabled: true
+        {{- else }}
+        - name: {{ required "httpProxy.rootService.target.service.name is required when rootService.enabled is true" $rootService.target.service.name | quote }}
+          port: {{ required "httpProxy.rootService.target.service.port is required when rootService.enabled is true" $rootService.target.service.port }}
+      {{- if not $rootService.auth.enabled }}
+      authPolicy:
+        disabled: true
+      {{- end }}
+        {{- end }}
+    {{- else }}
     - conditions:
         - prefix: {{ $root.Values.httpProxy.path | default "/" }}
       timeoutPolicy: {{ $root.Values.httpProxy.timeoutPolicy | toYaml | nindent 8 }}
       services:
         - name: {{ include "discovery.servicename" $root }}
           port: {{ required "httpProxy.endpoints[].port is required" $endpoint.port }}
+    {{- end }}
 {{- end }}
 {{- else -}}
 ### HTTPProxy (ingress) is disabled, see .Values.httpProxy.enabled

@@ -3,15 +3,22 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+import logging
 import signal
+from types import SimpleNamespace
 from typing import Callable
 from unittest.mock import AsyncMock, call, MagicMock
 
 import pytest
+import pytest_asyncio
 
+from notification_common.access_log import AccessLogHooks
 from notification_common.config import logging_config, observability_config
 from notification_common.config.common_settings import common_settings
 from notification_common.http_client.http_client import http_client
+from notification_common.observability.safe_exceptions import (
+    log_unhandled_loop_exception,
+)
 from notification_common.redis import redis_client
 from notification_common.servers import start_servers
 from notification_common.servers.server_base import ServerBase
@@ -29,20 +36,77 @@ def mock_test_server(mocker):
     mocker.patch.object(TestServer, "start_server")
 
 
+#: A name no server publishes, which the operation filter refuses at startup.
+UNPUBLISHED_OPERATION = "not_published"
+
+
+class PublishingServer(TestServer):
+    """A server whose hooks publish one operation, ``publish_event``."""
+
+    @classmethod
+    def access_log_hooks(cls):
+        return AccessLogHooks(published_operations={"publish_event"})
+
+
+@pytest.fixture
+def startup(mocker):
+    """
+    Mock what startup configures and connects; return the mocks by name.
+
+    ``configure_logging`` and ``configure_observability`` are mocked so the test
+    leaves no global logging or OTel state behind, and the RabbitMQ connector is
+    an ``AsyncMock``.
+    """
+    return SimpleNamespace(
+        configure_logging=mocker.patch.object(logging_config, "configure_logging"),
+        configure_observability=mocker.patch.object(
+            observability_config, "configure_observability"
+        ),
+        rabbitmq=AsyncMock(),
+    )
+
+
+@pytest.fixture
+def refused_filter(access_log_enabled, operation_filter):
+    """Access logs on, and an include list naming an unpublished operation."""
+    operation_filter(include=[UNPUBLISHED_OPERATION])
+
+
+@pytest.fixture
+def refused_start(startup, refused_filter):
+    """
+    Return a coroutine function that runs a start the filter refuses.
+
+    It runs ``start_servers`` with ``PublishingServer``, swallowing the
+    ``ValueError`` it raises, and returns that error.
+    """
+
+    async def _run():
+        with pytest.raises(ValueError) as error:
+            await start_servers.start_servers(startup.rabbitmq, PublishingServer)
+        return error.value
+
+    return _run
+
+
 @pytest.mark.asyncio
 class TestStartServers:
     @staticmethod
     async def start_servers(rabbitmq):
         await start_servers.start_servers(rabbitmq, TestServer)
 
-    @pytest.mark.parametrize(
-        "func_name", ["_close_clients", "_config_and_connect", "_add_shutdown_handler"]
-    )
+    @pytest.mark.parametrize("func_name", ["_close_clients", "_add_shutdown_handler"])
     async def test_calls_functions(self, func_name, mocker):
         spy = mocker.patch.object(start_servers, func_name)
         rabbitmq_mock = AsyncMock()
         await self.start_servers(rabbitmq_mock)
         spy.assert_called_once_with(rabbitmq_mock)
+
+    async def test_configures_and_connects_with_both_servers(self, mocker):
+        spy = mocker.patch.object(start_servers, "_config_and_connect")
+        rabbitmq_mock = AsyncMock()
+        await self.start_servers(rabbitmq_mock)
+        spy.assert_called_once_with(rabbitmq_mock, [TestServer, None])
 
     async def test_gathers_tasks(self, mocker):
         spy = mocker.spy(asyncio, "gather")
@@ -65,6 +129,173 @@ class TestStartServers:
         await start_servers.start_servers(AsyncMock(), TestServer, None)
 
         spy.assert_called_once()
+
+    class TestLoopExceptionHandler:
+        @pytest_asyncio.fixture(autouse=True)
+        async def loop(self, mocker):
+            """
+            The running loop, with no exception handler and its own handler put
+            back afterwards; the servers' collaborators are mocked out.
+            """
+            for name in (
+                "_config_and_connect",
+                "_add_shutdown_handler",
+                "_close_clients",
+            ):
+                mocker.patch.object(start_servers, name, AsyncMock())
+            running = asyncio.get_running_loop()
+            previous = running.get_exception_handler()
+            running.set_exception_handler(None)
+            yield running
+            running.set_exception_handler(previous)
+
+        @pytest.fixture
+        def handler_while_serving(self, loop):
+            """Make the server record the loop's handler while it runs."""
+            seen = []
+            TestServer.start_server.side_effect = lambda _event: seen.append(
+                loop.get_exception_handler()
+            )
+            return seen
+
+        @pytest.fixture
+        def service_handler(self, loop):
+            """Give the loop an exception handler of the service's own."""
+
+            def _handler(_loop, _context):
+                pass
+
+            loop.set_exception_handler(_handler)
+            return _handler
+
+        async def test_installs_the_safe_handler_while_serving(
+            self, handler_while_serving
+        ):
+            await start_servers.start_servers(AsyncMock(), TestServer)
+
+            assert handler_while_serving == [log_unhandled_loop_exception]
+
+        async def test_removes_it_on_return(self, loop):
+            await start_servers.start_servers(AsyncMock(), TestServer)
+
+            assert loop.get_exception_handler() is None
+
+        async def test_removes_it_when_serving_raises(self, loop):
+            TestServer.start_server.side_effect = RuntimeError("serving failed")
+
+            with pytest.raises(RuntimeError):
+                await start_servers.start_servers(AsyncMock(), TestServer)
+
+            assert loop.get_exception_handler() is None
+
+        async def test_removes_it_when_closing_raises(self, loop):
+            start_servers._close_clients.side_effect = RuntimeError("close failed")
+
+            with pytest.raises(RuntimeError):
+                await start_servers.start_servers(AsyncMock(), TestServer)
+
+            assert loop.get_exception_handler() is None
+
+        async def test_keeps_a_service_handler_while_serving(
+            self, service_handler, handler_while_serving
+        ):
+            await start_servers.start_servers(AsyncMock(), TestServer)
+
+            assert handler_while_serving == [service_handler]
+
+        async def test_keeps_a_service_handler_afterwards(self, loop, service_handler):
+            await start_servers.start_servers(AsyncMock(), TestServer)
+
+            assert loop.get_exception_handler() is service_handler
+
+        async def test_keeps_a_handler_the_service_set_while_serving(self, loop):
+            def _handler(_loop, _context):
+                pass
+
+            TestServer.start_server.side_effect = (
+                lambda _event: loop.set_exception_handler(_handler)
+            )
+
+            await start_servers.start_servers(AsyncMock(), TestServer)
+
+            assert loop.get_exception_handler() is _handler
+
+    class TestOperationFilterCheck:
+        """``start_servers`` refuses an operation filter the servers cannot apply."""
+
+        async def test_raises_the_check_error(self, refused_start):
+            error = await refused_start()
+
+            assert str(error) == (
+                "OMNI_EVENTS_ACCESS_LOG_INCLUDE_OPERATIONS names operations this "
+                f"service does not publish: '{UNPUBLISHED_OPERATION}'. Published "
+                "operations: publish_event"
+            )
+
+        async def test_logging_is_configured_first(self, startup, refused_start):
+            await refused_start()
+
+            startup.configure_logging.assert_called_once_with()
+
+        async def test_rabbitmq_is_never_connected(self, startup, refused_start):
+            await refused_start()
+
+            assert startup.rabbitmq.connect.await_count == 0
+
+        async def test_observability_is_never_configured(self, startup, refused_start):
+            await refused_start()
+
+            startup.configure_observability.assert_not_called()
+
+        async def test_no_server_starts(self, refused_start):
+            await refused_start()
+
+            # noinspection PyUnresolvedReferences
+            PublishingServer.start_server.assert_not_called()
+
+        async def test_clients_are_still_closed(self, startup, refused_start):
+            await refused_start()
+
+            startup.rabbitmq.close.assert_awaited_once_with()
+
+        async def test_logs_one_error(self, refused_start, caplog, real_get_logger):
+            caplog.set_level(logging.ERROR)
+
+            await refused_start()
+
+            assert [
+                (record.levelno, record.getMessage())
+                for record in caplog.records
+                if record.name == start_servers.__name__
+            ] == [
+                (
+                    logging.ERROR,
+                    "Refusing to start: OMNI_EVENTS_ACCESS_LOG_INCLUDE_OPERATIONS "
+                    "names operations this service does not publish: "
+                    f"'{UNPUBLISHED_OPERATION}'. Published operations: publish_event",
+                )
+            ]
+
+        async def test_hooks_of_both_servers_are_checked(
+            self, startup, access_log_enabled, operation_filter
+        ):
+            # The REST slot holds the publishing server, the gRPC slot the default.
+            operation_filter(include=["publish_event"])
+
+            await start_servers.start_servers(
+                startup.rabbitmq, TestServer, PublishingServer
+            )
+
+            startup.rabbitmq.connect.assert_awaited_once_with()
+
+        async def test_access_logs_off_never_refuse(
+            self, startup, refused_filter, mocker
+        ):
+            mocker.patch.object(common_settings, "access_log_enabled", False)
+
+            await start_servers.start_servers(startup.rabbitmq, PublishingServer)
+
+            startup.rabbitmq.connect.assert_awaited_once_with()
 
 
 @pytest.mark.asyncio
@@ -89,23 +320,23 @@ class TestCloseClients:
 class TestConfigAndConnect:
     async def test_configures_logging(self, mocker):
         spy = mocker.patch.object(logging_config, "configure_logging")
-        await start_servers._config_and_connect(AsyncMock())
+        await start_servers._config_and_connect(AsyncMock(), [TestServer])
         spy.assert_called_once_with()
 
     async def test_configures_observability(self, mocker):
         spy = mocker.patch.object(observability_config, "configure_observability")
-        await start_servers._config_and_connect(AsyncMock())
+        await start_servers._config_and_connect(AsyncMock(), [TestServer])
         spy.assert_called_once_with()
 
     async def test_connects_rabbitmq(self, mocker):
         rabbitmq = AsyncMock()
         spy = mocker.patch.object(rabbitmq, "connect")
-        await start_servers._config_and_connect(rabbitmq)
+        await start_servers._config_and_connect(rabbitmq, [TestServer])
         spy.assert_called_once_with()
 
     async def test_opens_http_client(self, mocker):
         spy = mocker.patch.object(http_client, "open")
-        await start_servers._config_and_connect(AsyncMock())
+        await start_servers._config_and_connect(AsyncMock(), [TestServer])
         spy.assert_called_once_with()
 
 

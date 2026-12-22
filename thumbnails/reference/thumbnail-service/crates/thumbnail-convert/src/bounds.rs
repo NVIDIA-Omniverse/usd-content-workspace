@@ -95,41 +95,16 @@ impl DecodeLimits {
     /// 16-bit RGBA decode (8 B/px) is refused, while 64 MP 16-bit gray+alpha
     /// (4 B/px) is not. PNG carries both of those layouts. Flattening the
     /// `La16` one for an output encoding without alpha (JPEG; chart-default
-    /// PNG skips flatten) allocates a 4 B/px RGBA8 buffer while it is still
-    /// alive, which is why worker memory limits use 8 B/px at this bound.
+    /// PNG skips flatten) allocates a 4 B/px RGBA8 buffer while the original
+    /// is still alive. Only the RGBA8 buffer carries into the transform.
     pub const DEFAULT_MAX_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
     pub const DEFAULT_MAX_DECODED_PIXELS: u64 = 64 * 1_000_000;
 
-    /// 1 GiB, sized against the workload rather than the contract ceiling.
-    ///
-    /// The configured `THUMBNAIL_SIZES` are 256×256 and 512×512, so the
-    /// realistic worst case is a 64 MP source reduced to 512 with an output
-    /// encoding that forces the flatten overlap:
-    ///
-    /// ```text
-    /// source   64e6 px × 8 B/px         =  488 MiB   (8 B/px is the La16-flatten overlap)
-    /// working  8000 × 512 × 16 B        =   63 MiB
-    /// result   512 × 512 × 8 B          =    2 MiB
-    ///                                      --------
-    ///                                       553 MiB
-    /// ```
-    ///
-    /// (64e6 is decimal megapixels, so 64e6 × 8 B is 512 *MB* — 488 MiB, not
-    /// 512 MiB. Mixing the two units is what an earlier revision of this
-    /// comment did, overstating the total as 576 MiB.)
-    ///
-    /// 1 GiB leaves that 1.85× headroom while still refusing the shapes that
-    /// motivated the bound — a 1,000,000×64 source reduced to 100×100 peaks at
-    /// 1770 MiB, and the 8192×8192 ceiling the API permits peaks at 2000 MiB.
-    ///
-    /// Neither of those reliably worked before this bound existed: at the
-    /// previous 2560Mi limit they fit only on an otherwise-idle replica and
-    /// OOM-killed it under any concurrency. Refusing them deterministically is
-    /// the change, not the loss.
-    ///
-    /// The deployed memory limit is this figure times the conversion
-    /// concurrency plus process overhead, and `worker.validate` in the chart
-    /// refuses to render a combination the limit cannot cover.
+    /// Default budget for one transform. For an 8000×8000 RGBA8 source
+    /// resized to 512×512, the resample check counts about 244 MiB
+    /// for the source, 62.5 MiB for the working buffer and 1 MiB for the
+    /// result, or about 308 MiB total. Resizing that source to 8192×8192
+    /// requires about 1500 MiB and exceeds the default budget.
     pub const DEFAULT_MAX_TRANSFORM_PEAK_BYTES: u64 = 1024 * 1024 * 1024;
 
     pub(crate) fn check_source_bytes(&self, actual: u64) -> Result<(), ConversionError> {

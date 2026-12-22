@@ -15,18 +15,21 @@
 
 import { z } from "zod";
 import { fromSnakeCaseSchema } from "@/util/schemas";
+import { getPathName } from "@/util/url";
 import { ApiInstance, isHttpError } from "../api";
 
 export function fileFolderService(api: ApiInstance) {
   return {
-    async list(folderAddress: string, continuationHandle: string | null): Promise<ListResult> {
+    async list(folderAddress: string, continuationHandle: string | null, signal?: AbortSignal): Promise<ListResult> {
       const params = new URLSearchParams();
       params.set("max_page_size", "1000");
       if (continuationHandle) {
         params.set("continuation_handle", continuationHandle);
       }
 
-      const response = await api.get<object>(`filefolder/list/${encodeURIComponent(folderAddress)}?${params}`);
+      const response = await api.get<object>(`filefolder/list/${encodeURIComponent(folderAddress)}?${params}`, {
+        signal,
+      });
       const responseObject = await response.json();
       return ListResultSchema.parse({
         ...responseObject,
@@ -61,8 +64,8 @@ export function fileFolderService(api: ApiInstance) {
         throw error;
       }
     },
-    async deleteFolder(folderAddress: string): Promise<void> {
-      const response = await api.delete(`filefolder/list/${encodeURIComponent(folderAddress)}`);
+    async deleteFolder(folderAddress: string, signal?: AbortSignal): Promise<void> {
+      const response = await api.delete(`filefolder/list/${encodeURIComponent(folderAddress)}`, { signal });
       // 400 response is only possible when native folder support is enabled in storage api
       if (response.status === 400) {
         throw new Error("Failed to remove folder. Folder is not empty.");
@@ -71,6 +74,30 @@ export function fileFolderService(api: ApiInstance) {
         throw new Error(`Unexpected response status: ${response.status}`);
       }
     },
+  };
+}
+
+export interface FolderContentErrorDetails {
+  reason: "not-found" | "failed";
+  title: string;
+  message: string;
+}
+
+/** Describes a folder listing failure without exposing its transport to the UI. */
+export function describeFolderContentError(error: unknown, resourceAddress: string): FolderContentErrorDetails {
+  const folderName = getPathName(resourceAddress);
+  if (isHttpError(error) && error.response.status === 404) {
+    return {
+      reason: "not-found",
+      title: "Folder not found",
+      message: `${folderName} no longer exists or has been removed.`,
+    };
+  }
+
+  return {
+    reason: "failed",
+    title: `Failed to load ${folderName} content`,
+    message: String(error),
   };
 }
 

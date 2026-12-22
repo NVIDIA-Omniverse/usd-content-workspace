@@ -25,9 +25,7 @@ REPLAY, unchanged and elsewhere.
 """
 
 import asyncio
-import enum
 import logging
-from dataclasses import dataclass
 from typing import AsyncGenerator
 
 import aio_pika
@@ -35,100 +33,19 @@ from notification_common.errors.errors import QueueNotFoundError
 
 from app.config import settings
 from app.lib.rabbitmq.ack_tracker import DEAD_CHANNEL_EXC, AckTracker
+from app.lib.rabbitmq.consumer_liveness import ConsumerCancelledError
+from app.lib.rabbitmq.consumer_start import DeliveryBuffer
 from app.lib.rabbitmq.dead_letter import (
     DecodedDeadLetter,
     decode_dead_lettered_message,
 )
-from app.lib.rabbitmq.rabbitmq_base import ConsumerCancelledError, RabbitMQBase
+from app.lib.rabbitmq.dead_letter_actions import DeadLetterActions
+from app.lib.rabbitmq.rabbitmq_base import RabbitMQBase
 
 logger = logging.getLogger(__name__)
 
 
-class ReplayStatus(enum.Enum):
-    """
-    Discriminator for the structured outcome of a single REPLAY action.
-
-    The REPLAY handler returns the outcome rather than logging-and-swallowing
-    so the servicer can surface an operator-facing ``ActionOutcome`` on the
-    stream (SR-3.4). The servicer maps each status to its proto ``Outcome``:
-
-    - :attr:`REPLAYED` -> ``Outcome.REPLAYED``
-    - :attr:`ORIGIN_QUEUE_DELETED` -> ``Outcome.ORIGIN_QUEUE_DELETED``
-    - :attr:`REPLAY_FAILED` -> ``Outcome.REPLAY_FAILED``
-    """
-
-    REPLAYED = "replayed"
-    ORIGIN_QUEUE_DELETED = "origin_queue_deleted"
-    REPLAY_FAILED = "replay_failed"
-
-
-@dataclass
-class ReplayResult:
-    """
-    Structured, operator-facing outcome of a single REPLAY action.
-
-    The handler's return value is the operator-facing signal: it lets the
-    servicer distinguish REPLAYED vs ORIGIN_QUEUE_DELETED vs REPLAY_FAILED so
-    it can emit the right ``ActionOutcome`` report. No REPLAY failure path is
-    silently logged-only — every path returns one of these.
-
-    :param status: Which terminal state the REPLAY reached.
-    :param origin_queue: The origin queue name (from ``x-death``) the republish
-        targeted. Carried on every result; it is the missing queue name on the
-        :attr:`ReplayStatus.ORIGIN_QUEUE_DELETED` path.
-    :param detail: A short human-readable note. ``None`` on the success path;
-        carries the failure description on the
-        :attr:`ReplayStatus.REPLAY_FAILED` path.
-    """
-
-    status: ReplayStatus
-    origin_queue: str
-    detail: str | None = None
-
-
-class ActionStatus(enum.Enum):
-    """
-    Discriminator for the structured outcome of a single DISCARD or LEAVE.
-
-    Parallels :class:`ReplayStatus` so the servicer can map every non-replay
-    per-tag action to a proto ``Outcome`` uniformly (SR-3.4):
-
-    - :attr:`DISCARDED` -> ``Outcome.DISCARDED`` (DISCARD acked the DLQ copy)
-    - :attr:`LEFT` -> ``Outcome.LEFT`` (LEAVE nacked-requeued the DLQ copy)
-    - :attr:`UNKNOWN_TAG` -> the servicer surfaces or skips an
-      unknown/already-actioned delivery tag without crashing the stream
-    """
-
-    DISCARDED = "discarded"
-    LEFT = "left"
-    UNKNOWN_TAG = "unknown_tag"
-
-
-@dataclass
-class ActionResult:
-    """
-    Structured, operator-facing outcome of a single DISCARD or LEAVE action.
-
-    Modeled on :class:`ReplayResult` so the servicer maps DISCARD ->
-    ``Outcome.DISCARDED`` and LEAVE -> ``Outcome.LEFT`` the same way it maps a
-    :class:`ReplayResult`. An unknown/already-actioned delivery tag yields an
-    :attr:`ActionStatus.UNKNOWN_TAG` result (no exception escapes the handler),
-    matching the ack-unknown-tag behavior of ``_listen_for_durable_acks``: it
-    is logged and the result is returned so the servicer can surface or skip it
-    without crashing the stream.
-
-    :param status: Which terminal state the action reached.
-    :param delivery_tag: The session delivery tag the action targeted.
-    :param detail: A short human-readable note. ``None`` on the success paths;
-        carries the description on the :attr:`ActionStatus.UNKNOWN_TAG` path.
-    """
-
-    status: ActionStatus
-    delivery_tag: int
-    detail: str | None = None
-
-
-class DeadLetterConsumer(RabbitMQBase):
+class DeadLetterConsumer(DeadLetterActions, RabbitMQBase):
     """
     Manual-ack browse consumer over the single global DLQ.
 
@@ -136,6 +53,9 @@ class DeadLetterConsumer(RabbitMQBase):
     (browse a passively-declared global queue by name, no per-event authz,
     requeue-on-disconnect) stay distinct from the durable-queue consume path,
     while still reusing ``RabbitMQBase``'s channel / consume / cleanup helpers.
+    It is composed with ``DeadLetterActions``
+    (``app/lib/rabbitmq/dead_letter_actions.py``: the REPLAY, DISCARD and LEAVE
+    actions and their result types) over ``RabbitMQBase``.
     """
 
     @classmethod
@@ -152,10 +72,12 @@ class DeadLetterConsumer(RabbitMQBase):
         Returns a tuple of (decoded dead-letter generator, ack tracker, browse
         channel). Each yielded :class:`DecodedDeadLetter` carries its
         session-scoped ``delivery_tag`` (the handle the servicer uses for
-        REPLAY / DISCARD / LEAVE via the tracker). Messages are NOT acked while
-        browsing; on stream exit, anything still in-flight is nacked with
-        ``requeue=True`` so un-actioned dead-letters return to the DLQ (LEAVE
-        semantics).
+        REPLAY / DISCARD / LEAVE via the tracker). A dead letter whose body
+        could not be decoded is yielded as a placeholder record (its
+        ``undecodable_problem`` is set) rather than ending the browse. Messages
+        are NOT acked while browsing; on stream exit, anything still in-flight
+        is nacked with ``requeue=True`` so un-actioned dead-letters return to
+        the DLQ (LEAVE semantics).
 
         The browse ``channel`` is surfaced to the caller so REPLAY can
         republish on the SAME publisher-confirm channel (see :meth:`replay`)
@@ -204,211 +126,6 @@ class DeadLetterConsumer(RabbitMQBase):
         return _generator(), ack_tracker, channel
 
     @classmethod
-    async def replay(
-        cls,
-        channel: aio_pika.abc.AbstractChannel,
-        ack_tracker: AckTracker,
-        delivery_tag: int,
-        origin_queue: str,
-    ) -> ReplayResult:
-        """
-        Republish a dead-letter to its origin queue, ack-on-confirm (REPLAY).
-
-        Implements SR-3.3 (no-loss republish) and SR-3.4 (no-loss when the
-        origin queue is gone). The DLQ copy is acked ONLY after the broker
-        confirms the republish; on any failure the DLQ copy is left in place
-        (nacked with ``requeue=True``) so the message is never lost, and a
-        structured :class:`ReplayResult` is returned so the servicer can emit
-        the matching operator-facing report.
-
-        Mechanics (verified against the installed aio-pika):
-
-        - The republish reuses the SAME browse ``channel``, which is already in
-          publisher-confirm mode (``publisher_confirms=True``). Awaiting
-          ``Exchange.publish`` therefore awaits the broker's ``Basic.Ack``: a
-          normal return IS the publish-confirmed signal; a ``Basic.Nack`` (or
-          unroutable-with-mandatory) raises.
-        - We publish to the channel's ready-made ``default_exchange`` (the
-          nameless ``""`` default exchange) with ``routing_key`` = the origin
-          queue name. The default exchange auto-binds every queue to its own
-          name, so this routes iff the origin queue still exists.
-        - ``mandatory=True`` makes an unroutable publish (origin queue deleted /
-          no binding) raise :class:`aio_pika.exceptions.DeliveryError` — the
-          precise origin-queue-deleted detector.
-        - The republished message carries ``delivery_mode=PERSISTENT`` and the
-          ORIGINAL body bytes, matching ``Publisher._message``.
-
-        Replay-target invariant
-        ------------------------
-        ``origin_queue`` MUST be the value decoded from the message's
-        ``x-death`` entry — never a client-supplied value. That is what
-        confines a replay to the one queue the message was dead-lettered
-        from: the caller names a delivery tag, not a destination, so it
-        cannot steer a replayed message into a queue of its choosing. The
-        coarse ``inspect-and-replay-all-dlq`` permission grants
-        visibility and action across every queue's dead letters by design
-        (per-queue scoping is deferred), and the eventual re-consume still
-        runs the existing per-event ``authz_check`` unchanged.
-
-        Note what that guarantee is and is not. It is "the replay caller
-        cannot choose the destination"; it is NOT "a replay cannot cross
-        clients". ``origin_queue`` is ``event-queue:<id>`` in a flat namespace
-        any client holding ``create-durable-queues`` can claim, so if the
-        original queue goes away — deleted explicitly, or reaped after the
-        idle-expiry window — and a third party then creates a queue with the
-        same id, a later replay delivers the original owner's dead-lettered
-        messages into that party's queue. Closing that gap needs per-queue
-        authorization, which is tracked separately; the name alone cannot do
-        it, because a broker name that encoded the owner would be invalidated
-        by any change to the owner's identity string.
-
-        :param channel: The browse channel (already in publisher-confirm mode).
-        :param ack_tracker: The session tracker holding the raw aio-pika message
-            keyed by ``delivery_tag``.
-        :param delivery_tag: The session delivery tag of the DLQ copy to replay.
-        :param origin_queue: The origin queue name decoded from ``x-death``
-            (NOT client input).
-        :return: A :class:`ReplayResult` the servicer maps to an ``Outcome``.
-        """
-        # Read (do not yet pop) the raw aio-pika message so we still hold it for
-        # an ack-on-confirm or a nack-on-failure decision.
-        message = ack_tracker.get(delivery_tag)
-
-        republish = aio_pika.Message(
-            message.body,
-            delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
-        )
-
-        try:
-            # Awaiting under publisher confirms blocks for the broker's
-            # Basic.Ack; mandatory=True turns an unroutable (origin queue gone)
-            # publish into a DeliveryError instead of a silent drop.
-            await channel.default_exchange.publish(
-                republish,
-                routing_key=origin_queue,
-                mandatory=True,
-            )
-        except aio_pika.exceptions.DeliveryError:
-            # Origin queue no longer exists (or no binding for the routing key):
-            # LEAVE the DLQ copy in place (no loss) and report the condition so
-            # the servicer can surface ORIGIN_QUEUE_DELETED.
-            logger.warning(
-                "REPLAY origin queue '%s' is gone (unroutable); leaving "
-                "dead-letter in place",
-                origin_queue,
-            )
-            await ack_tracker.nack(delivery_tag, requeue=True)
-            return ReplayResult(
-                status=ReplayStatus.ORIGIN_QUEUE_DELETED,
-                origin_queue=origin_queue,
-            )
-        except Exception as exc:
-            # Any other publish failure (Nack, channel/broker error): LEAVE the
-            # DLQ copy in place (no loss) and report REPLAY_FAILED. Never
-            # silently log-and-swallow — the caller needs the signal. The
-            # detail goes back to the client, so it names only the exception
-            # class; the exception's text, which can carry broker or
-            # connection internals, is in the log line below.
-            detail = f"republish to the origin queue failed ({type(exc).__name__})"
-            logger.exception(
-                "REPLAY publish to origin queue '%s' failed; leaving "
-                "dead-letter in place",
-                origin_queue,
-            )
-            await ack_tracker.nack(delivery_tag, requeue=True)
-            return ReplayResult(
-                status=ReplayStatus.REPLAY_FAILED,
-                origin_queue=origin_queue,
-                detail=detail,
-            )
-
-        # Publish confirmed: only now is it safe to ack the DLQ copy.
-        await ack_tracker.ack(delivery_tag)
-        return ReplayResult(
-            status=ReplayStatus.REPLAYED,
-            origin_queue=origin_queue,
-        )
-
-    @classmethod
-    async def discard(
-        cls,
-        ack_tracker: AckTracker,
-        delivery_tag: int,
-    ) -> ActionResult:
-        """
-        Drop a dead-letter from the DLQ by acking its DLQ copy (DISCARD).
-
-        Implements SR-3.3's DISCARD action: ack the tracked DLQ message so the
-        broker removes it from the DLQ, and remove it from the in-flight
-        registry. Returns a structured :class:`ActionResult` the servicer maps
-        to ``Outcome.DISCARDED`` so DISCARD reports like REPLAY (SR-3.4).
-
-        An unknown/already-actioned delivery tag is handled gracefully: the
-        ``KeyError`` from the tracker is caught and logged (matching the
-        ack-unknown-tag behavior of ``_listen_for_durable_acks``), and an
-        :attr:`ActionStatus.UNKNOWN_TAG` result is returned so the servicer can
-        surface or skip it without crashing the stream.
-
-        :param ack_tracker: The session tracker holding the raw aio-pika message
-            keyed by ``delivery_tag``.
-        :param delivery_tag: The session delivery tag of the DLQ copy to drop.
-        :return: An :class:`ActionResult` the servicer maps to an ``Outcome``.
-        """
-        try:
-            await ack_tracker.ack(delivery_tag)
-        except KeyError:
-            logger.warning(
-                "DISCARD for unknown delivery_tag=%s (already actioned?)",
-                delivery_tag,
-            )
-            return ActionResult(
-                status=ActionStatus.UNKNOWN_TAG,
-                delivery_tag=delivery_tag,
-                detail="unknown or already-actioned delivery tag",
-            )
-        return ActionResult(status=ActionStatus.DISCARDED, delivery_tag=delivery_tag)
-
-    @classmethod
-    async def leave(
-        cls,
-        ack_tracker: AckTracker,
-        delivery_tag: int,
-    ) -> ActionResult:
-        """
-        Return a dead-letter to the DLQ by nack-requeueing its copy (LEAVE).
-
-        Implements SR-3.3's LEAVE action: nack the tracked DLQ message with
-        ``requeue=True`` so the broker returns it to the DLQ (no loss), and
-        remove it from the in-flight registry. Returns a structured
-        :class:`ActionResult` the servicer maps to ``Outcome.LEFT`` so LEAVE
-        reports like REPLAY (SR-3.4).
-
-        An unknown/already-actioned delivery tag is handled gracefully: the
-        ``KeyError`` from the tracker is caught and logged (matching the
-        ack-unknown-tag behavior of ``_listen_for_durable_acks``), and an
-        :attr:`ActionStatus.UNKNOWN_TAG` result is returned so the servicer can
-        surface or skip it without crashing the stream.
-
-        :param ack_tracker: The session tracker holding the raw aio-pika message
-            keyed by ``delivery_tag``.
-        :param delivery_tag: The session delivery tag of the DLQ copy to leave.
-        :return: An :class:`ActionResult` the servicer maps to an ``Outcome``.
-        """
-        try:
-            await ack_tracker.nack(delivery_tag, requeue=True)
-        except KeyError:
-            logger.warning(
-                "LEAVE for unknown delivery_tag=%s (already actioned?)",
-                delivery_tag,
-            )
-            return ActionResult(
-                status=ActionStatus.UNKNOWN_TAG,
-                delivery_tag=delivery_tag,
-                detail="unknown or already-actioned delivery tag",
-            )
-        return ActionResult(status=ActionStatus.LEFT, delivery_tag=delivery_tag)
-
-    @classmethod
     async def _get_dead_letter_queue(cls, channel) -> aio_pika.abc.AbstractQueue:
         """
         Get the existing global DLQ by configured name, passively.
@@ -431,6 +148,75 @@ class DeadLetterConsumer(RabbitMQBase):
         except aio_pika.exceptions.ChannelClosed:
             raise QueueNotFoundError(queue_name=queue_name)
 
+    @staticmethod
+    def held_dead_letter(
+        ack_tracker: AckTracker, delivery_tag: int
+    ) -> DecodedDeadLetter | None:
+        """
+        Decode the dead letter a browse session holds under a delivery tag.
+
+        The access records' dead-letter action records read the dead letter's
+        origin queue, event type and resource id from here, before the action
+        settles it: a settle evicts the tag from the tracker. The held message
+        is decoded again rather than kept decoded, so the tracker holds no
+        extra per-tag state for it; dead-letter actions are rare and operator
+        driven.
+
+        :param ack_tracker: The session's tracker.
+        :param delivery_tag: The session delivery tag an action names.
+        :return: The decoded dead letter, or ``None`` for a tag the session
+            does not hold, or when anything else goes wrong. Never raises.
+        """
+        try:
+            return decode_dead_lettered_message(ack_tracker.get(delivery_tag))
+        except Exception:
+            return None
+
+    @classmethod
+    def _decode_and_track(
+        cls,
+        message: aio_pika.abc.AbstractIncomingMessage,
+        ack_tracker: AckTracker,
+    ) -> DecodedDeadLetter:
+        """
+        Track one dequeued dead letter under its delivery tag, then decode it.
+
+        The raw message is tracked FIRST, before anything that could raise,
+        so every dead letter the browse reads is tracked by construction and
+        then settled by DISCARD, LEAVE, REPLAY, or the end-of-stream nack.
+        That holds whatever the decode does: it does not raise for a body (a
+        body it cannot decode becomes a placeholder record), and if it ever
+        raised anything else, the exception would end the browse with the
+        delivery already tracked, so the cleanup's nack returns it to the DLQ.
+
+        Only after the decode are the dead letter's facts recorded on the
+        tracker: its origin queue, which is always a string (``""`` when the
+        message has no ``x-death``) and never ``None``, so a REPLAY of the tag
+        reaches ``replay`` rather than being skipped as an unknown tag; and,
+        for a placeholder, that it cannot be replayed, so its REPLAY is
+        refused. Until then the tag has no cached origin queue, so a REPLAY
+        naming it is skipped as unknown and nothing can be republished, let
+        alone to the wrong queue. No await separates the track from the
+        record, so in practice no action can observe that window; a decode
+        that raised would leave the tag in it until the cleanup's nack.
+
+        Kept as one method so the browse loop and any test double of it share
+        the same track-then-decode step.
+
+        :param message: The raw aio-pika delivery from the DLQ consumer.
+        :param ack_tracker: The session's tracker.
+        :return: The decoded record, with its session ``delivery_tag`` set.
+        """
+        delivery_tag = ack_tracker.track(message)
+        record = decode_dead_lettered_message(message)
+        ack_tracker.describe_dead_letter(
+            delivery_tag,
+            record.origin_queue,
+            replayable=record.undecodable_problem is None,
+        )
+        record.delivery_tag = delivery_tag
+        return record
+
     @classmethod
     async def _browse_with_client_acks(
         cls,
@@ -443,7 +229,10 @@ class DeadLetterConsumer(RabbitMQBase):
 
         Mirrors ``RabbitMQBase._consume_with_client_acks`` but for the DLQ
         browse path: no per-event authz, and each message is decoded into a
-        :class:`DecodedDeadLetter` carrying its session delivery tag. The raw
+        :class:`DecodedDeadLetter` carrying its session delivery tag (see
+        :meth:`_decode_and_track`). A message whose body cannot be decoded
+        into an event is not dropped, and does not end the browse: it is
+        yielded as a placeholder record and tracked as not replayable. The raw
         aio-pika message stays held by the ``AckTracker`` so the servicer can
         ack (DISCARD), nack-requeue (LEAVE), or republish-then-ack (REPLAY) it
         later by delivery tag. On disconnect or shutdown, all in-flight
@@ -462,7 +251,13 @@ class DeadLetterConsumer(RabbitMQBase):
         # _start_consuming_from_queue raises. on_cleanup_complete MUST run on
         # every exit path so the caller's pool-channel release fires;
         # otherwise the pool checkout leaks.
-        messages_queue: asyncio.Queue | None = None
+        #
+        # consumer_tag is still None at the cleanup's guard when the start
+        # failed or was cancelled. A consumer that a cancelled start registers
+        # late belongs to the reclaim that _start_consuming_from_queue hands it
+        # to, so None there means there is nothing for this loop to cancel or
+        # nack.
+        messages_queue: DeliveryBuffer | None = None
         consumer_tag: str | None = None
         # Set when the browse ends because the AMQP consumer itself died:
         # either the idle liveness poll classified the loss, or the loop's
@@ -508,10 +303,7 @@ class DeadLetterConsumer(RabbitMQBase):
                         await message.nack(requeue=True)
                         return
 
-                    record = decode_dead_lettered_message(message)
-                    record.delivery_tag = ack_tracker.track(
-                        message, record.origin_queue
-                    )
+                    record = cls._decode_and_track(message, ack_tracker)
                     yield record
 
                 except DEAD_CHANNEL_EXC as exc:
@@ -557,7 +349,10 @@ class DeadLetterConsumer(RabbitMQBase):
             # The consumer MUST be cancelled before nacking. If we nack first,
             # RabbitMQ requeues the message to Ready then immediately
             # re-delivers it to our still-active consumer, putting it right
-            # back to Unacked.
+            # back to Unacked. The prefetch drain seals the buffer before it
+            # nacks, so a delivery sent just ahead of the CancelOk that reaches
+            # the callback after the drain is nacked by the callback (see
+            # DeliveryBuffer).
             #
             # Running the cleanup in a separate asyncio.create_task ensures it
             # completes. There is a race condition where requests end before

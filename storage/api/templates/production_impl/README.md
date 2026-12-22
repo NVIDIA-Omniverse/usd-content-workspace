@@ -365,15 +365,22 @@ public interface StorageBackend {
 
 ## Key Implementation Notes
 
+### URI Encoding
+
+Resource addresses, resource identities, and folder addresses are RFC 3986 URIs:
+- Parse them with a strict RFC 3986 parser, and reject invalid values with `INVALID_ARGUMENT`/400
+- Return only valid RFC 3986 URIs
+
 ### Resource Identity Design
 
 Resource identities should be:
-1. **Opaque**: Clients should not parse them
-2. **Stable**: Same version = same identity
-3. **Self-contained**: Contain all info needed to retrieve
-4. **URL-safe**: Use base64url encoding
+1. **RFC 3986 URIs**: e.g. `s3-storage-id://my-bucket/<opaque part>`
+2. **Opaque**: Clients should not parse them
+3. **Stable**: Same version = same identity
+4. **Self-contained**: Contain all info needed to retrieve
+5. **URL-safe**: Use base64url encoding for the opaque part
 
-Example structure (encoded as JSON then base64url):
+Example opaque part (encoded as JSON then base64url):
 ```json
 {
   "bucket": "my-bucket",

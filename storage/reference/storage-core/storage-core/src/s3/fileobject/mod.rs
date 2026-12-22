@@ -1,8 +1,13 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+// v1alpha keeps serving the resource identity surface, deprecated in favour of v1beta2.
+#[allow(deprecated)]
 pub mod v1alpha;
+// v1beta keeps serving the resource identity surface, deprecated in favour of v1beta2.
+#[allow(deprecated)]
 pub mod v1beta;
+pub mod v1beta2;
 
 use std::{sync::Arc, time::Duration};
 
@@ -21,36 +26,6 @@ use storage_core_util::{debug_limited, error_limited, trace_limited, warn_limite
 use tracing::{info_span, instrument, Instrument};
 
 use crate::traits::{error::Result, BoxFuture, Bytes, StreamingOptions};
-
-/// Convert FileObject-native metadata into an S3 user-metadata map. S3 metadata
-/// values are strings, so non-string protobuf values are rejected with
-/// INVALID_ARGUMENT (the proto contract for values a backend cannot represent).
-fn s3_metadata_from_native(
-    native: &std::collections::HashMap<String, storage_core_protos::google::protobuf::Value>,
-) -> Result<std::collections::HashMap<String, String>> {
-    use storage_core_protos::google::protobuf::value::Kind;
-    native
-        .iter()
-        .map(|(key, value)| {
-            // Native metadata keys are stored raw (not through the MetadataService key encoding),
-            // so reject keys the backend cannot represent up front rather than surfacing an opaque
-            // SDK error later.
-            if !crate::s3::metadata::is_valid_s3_metadata_key(key) {
-                return Err(error::Error::invalid_argument(format!(
-                    "native metadata key '{key}' is not a valid S3 metadata key"
-                ))
-                .into());
-            }
-            match &value.kind {
-                Some(Kind::StringValue(s)) => Ok((key.clone(), s.clone())),
-                _ => Err(error::Error::invalid_argument(format!(
-                    "native metadata value for key '{key}' must be a string for this backend"
-                ))
-                .into()),
-            }
-        })
-        .collect()
-}
 
 use storage_core_util::{
     additional_headers::{AdditionalHeaders, RequestType},
@@ -201,7 +176,23 @@ pub(in crate::s3) enum ListVersionsMarkerMode {
 
 pub(in crate::s3) struct ListObjectVersionsPageResponse<T> {
     pub response: T,
+    /// The page shows nothing that exists under the prefix. An empty first and only page makes the
+    /// listing NOT_FOUND, so a page that holds the folder marker is not empty: see
+    /// [`has_folder_marker`].
     pub is_empty: bool,
+}
+
+/// Whether the latest version of the folder's own marker object, the zero-byte object
+/// `create_folder` writes at the folder key, is among `versions`.
+///
+/// `list_stat` leaves the marker out of its entries, but the marker is what makes an explicitly
+/// created folder exist while it has no children, so a page that holds it must not count as empty.
+/// A marker whose latest version is a delete marker (the folder was deleted from a versioned
+/// bucket) is not in `versions` as latest and does not count.
+pub(in crate::s3) fn has_folder_marker(versions: &[ObjectVersion], folder_key: &str) -> bool {
+    versions
+        .iter()
+        .any(|version| version.is_latest() == Some(true) && version.key() == Some(folder_key))
 }
 
 /// Encode the markers `ListObjectVersions` and `ListObjectsV2` need to resume
@@ -560,6 +551,39 @@ impl Storage {
         }
     }
 
+    /// The upload method a write of `data_object_size` bytes takes, given the caller's
+    /// `upload_preference`: a body upload above the configured maximum becomes multipart, and an
+    /// unset preference is chosen by size.
+    pub(crate) fn resolve_upload_preference(
+        &self,
+        upload_preference: Option<i32>,
+        data_object_size: u64,
+    ) -> UploadPreference {
+        match upload_preference {
+            Some(pref) => match pref.into() {
+                UploadPreference::Body | UploadPreference::Unspecified => {
+                    // Don't let direct uploads over the maximum configured size
+                    if data_object_size <= self.config.write_body_size.as_u64() {
+                        UploadPreference::Body
+                    } else {
+                        UploadPreference::Multipart
+                    }
+                },
+                UploadPreference::Redirect => UploadPreference::Redirect,
+                UploadPreference::Multipart => UploadPreference::Multipart,
+            },
+            None => match data_object_size {
+                size if size < self.config.write_body_size.as_u64() => UploadPreference::Body,
+                size if size >= self.config.write_body_size.as_u64()
+                    && size < self.config.write_redirect_size.as_u64() =>
+                {
+                    UploadPreference::Redirect
+                },
+                _ => UploadPreference::Multipart,
+            },
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn write_sdk<F, T>(
         &self,
@@ -591,49 +615,63 @@ impl Storage {
         }
 
         // Native metadata writes are not supported while GetNativeMetadataSupport reports false. Validate
-        // the map first so a malformed one still yields INVALID_ARGUMENT (the address is already parsed),
-        // then reject any non-empty map with UNIMPLEMENTED regardless of native_metadata_enabled or upload
-        // preference. This keeps the write path coherent with the advertised capability; read-side surfacing
-        // of native metadata stays behind native_metadata_enabled.
+        // the map first so malformed metadata (a non-finite number, a value without kind) still yields
+        // INVALID_ARGUMENT, then reject any other non-empty map with UNIMPLEMENTED regardless of
+        // native_metadata_enabled or upload preference. Backend key and value constraints are not checked:
+        // nothing is stored, so a valid map is unsupported rather than unrepresentable. This keeps the
+        // write path coherent with the advertised capability; read-side surfacing of native metadata
+        // stays behind native_metadata_enabled.
         let backend_metadata: Option<std::collections::HashMap<String, String>> = if native_metadata.is_empty() {
             None
         } else {
-            s3_metadata_from_native(&native_metadata)?;
-            return Err(crate::traits::error::UnimplementedError::with_message(
+            storage_core_util::api_types::validate_native_metadata(&native_metadata)
+                .map_err(|error| error::Error::invalid_argument(error.to_string()))?;
+            return Err(crate::traits::error::UnimplementedError::unsupported(
                 "native metadata writes are not supported by this backend (GetNativeMetadataSupport reports false)",
             )
             .into());
         };
 
         // determine upload preference, user's preference may be not honored due to other constraints...
-        let upload_preference = match upload_preference {
-            Some(pref) => match pref.into() {
-                UploadPreference::Body | UploadPreference::Unspecified => {
-                    // Don't let direct uploads over the maximum configured size
-                    if data_object_size <= self.config.write_body_size.as_u64() {
-                        UploadPreference::Body
-                    } else {
-                        UploadPreference::Multipart
-                    }
-                },
-                UploadPreference::Redirect => UploadPreference::Redirect,
-                UploadPreference::Multipart => UploadPreference::Multipart,
-            },
-            None => match data_object_size {
-                size if size < self.config.write_body_size.as_u64() => UploadPreference::Body,
-                size if size >= self.config.write_body_size.as_u64()
-                    && size < self.config.write_redirect_size.as_u64() =>
-                {
-                    UploadPreference::Redirect
-                },
-                _ => UploadPreference::Multipart,
-            },
-        };
+        let upload_preference = self.resolve_upload_preference(upload_preference, data_object_size);
         trace_limited!(?upload_preference);
 
         let client = self.client(&mut destination_resource_address).await?;
         let bucket = client.bucket.to_string();
         let key = destination_resource_address.key()?.to_string();
+
+        // Redirect and multipart uploads only enforce fail_if_exists when the client uploads (If-None-Match on
+        // the presigned PUT, or on CompleteMultipartUpload). Answer ALREADY_EXISTS on the Write itself when the
+        // object is already there; the conditional upload still guards against an object created after this
+        // check.
+        if fail_if_exists
+            && matches!(
+                upload_preference,
+                UploadPreference::Redirect | UploadPreference::Multipart
+            )
+        {
+            let builder = Self::apply_request_context(
+                client.head_object().bucket(&bucket).key(&key).customize(),
+                additional_headers.clone(),
+                RequestType::Api,
+                client.proxy_interceptor.clone(),
+                None,
+                client.rate_limit_interceptors.head_object.clone(),
+            );
+            match builder
+                .send()
+                .instrument(info_span!("HeadObject (fail_if_exists)"))
+                .await
+                .map_err(error::SdkError::from)
+                .context(error::Sdk {})
+            {
+                Ok(_) => return Err(error::Error::conflict("Resource already exists").into()),
+                Err(e) if e.is_not_found() => {},
+                // The check is best effort: a principal without read access, or (on S3) without ListBucket, gets
+                // 403 instead of 404 for a missing key. Leave those to the conditional upload.
+                Err(e) => debug_limited!(error = ?e, "fail_if_exists existence check inconclusive"),
+            }
+        }
 
         match upload_preference {
             UploadPreference::Body => {
@@ -1999,9 +2037,31 @@ impl Storage {
 
     pub async fn copy_sdk(
         &self,
+        source_resource_identity: Identity,
+        destination_resource_address: Address,
+        previous_version: Option<String>,
+        fail_if_exists: bool,
+        additional_headers: Option<AdditionalHeaders>,
+        is_move: bool,
+    ) -> Result<Identity> {
+        self.copy_sdk_with_precondition(
+            source_resource_identity,
+            destination_resource_address,
+            previous_version.map(DestinationPrecondition::PreviousVersion),
+            fail_if_exists,
+            additional_headers,
+            is_move,
+        )
+        .await
+    }
+
+    /// [`copy_sdk`](Self::copy_sdk) with the destination guarded by either a previous-version
+    /// identity or a bare etag.
+    pub(crate) async fn copy_sdk_with_precondition(
+        &self,
         mut source_resource_identity: Identity,
         mut destination_resource_address: Address,
-        previous_version: Option<String>,
+        destination_precondition: Option<DestinationPrecondition>,
         fail_if_exists: bool,
         additional_headers: Option<AdditionalHeaders>,
         is_move: bool,
@@ -2013,7 +2073,7 @@ impl Storage {
             ))
             .into());
         }
-        if fail_if_exists && previous_version.is_some() {
+        if fail_if_exists && destination_precondition.is_some() {
             return Err(
                 error::Error::invalid_argument("fail_if_exists and previous_version are mutually exclusive").into(),
             );
@@ -2024,19 +2084,21 @@ impl Storage {
         let key = destination_resource_address.key()?;
 
         // If a previous version is provided, we need to check if the key matches the destination key.
-        let dest_etag = if let Some(previous_version) = previous_version {
-            let prev_ver = Identity::parse(&previous_version)?;
-            if prev_ver.key()? != key {
-                return Err(error::SdkError::precondition_failed(format!(
-                    "Previous version key does not match destination key: {} != {}",
-                    prev_ver.key()?,
-                    key
-                )))
-                .context(error::Sdk {})?;
-            }
-            Some(prev_ver.etag()?.to_owned())
-        } else {
-            None
+        let dest_etag = match destination_precondition {
+            Some(DestinationPrecondition::IfMatchEtag(etag)) => Some(etag),
+            Some(DestinationPrecondition::PreviousVersion(previous_version)) => {
+                let prev_ver = Identity::parse(&previous_version)?;
+                if prev_ver.key()? != key {
+                    return Err(error::SdkError::precondition_failed(format!(
+                        "Previous version key does not match destination key: {} != {}",
+                        prev_ver.key()?,
+                        key
+                    )))
+                    .context(error::Sdk {})?;
+                }
+                Some(prev_ver.etag()?.to_owned())
+            },
+            None => None,
         };
 
         let source_client = self.client(&mut source_resource_identity.resource_address).await?;
@@ -2161,10 +2223,32 @@ impl Storage {
 
     pub async fn move_object_sdk(
         &self,
-        mut source_resource_address: Address,
+        source_resource_address: Address,
         destination_resource_address: Address,
         source_previous_version: Option<Identity>,
         destination_previous_version: Option<String>,
+        fail_if_exists: bool,
+        additional_headers: Option<AdditionalHeaders>,
+    ) -> Result<Identity> {
+        self.move_object_sdk_with_precondition(
+            source_resource_address,
+            destination_resource_address,
+            source_previous_version,
+            destination_previous_version.map(DestinationPrecondition::PreviousVersion),
+            fail_if_exists,
+            additional_headers,
+        )
+        .await
+    }
+
+    /// [`move_object_sdk`](Self::move_object_sdk) with the destination guarded by either a
+    /// previous-version identity or a bare etag.
+    pub(crate) async fn move_object_sdk_with_precondition(
+        &self,
+        mut source_resource_address: Address,
+        destination_resource_address: Address,
+        source_previous_version: Option<Identity>,
+        destination_precondition: Option<DestinationPrecondition>,
         fail_if_exists: bool,
         additional_headers: Option<AdditionalHeaders>,
     ) -> Result<Identity> {
@@ -2205,10 +2289,10 @@ impl Storage {
         };
 
         let resource_identity = self
-            .copy_sdk(
+            .copy_sdk_with_precondition(
                 source_id.clone(),
                 destination_resource_address.clone(),
-                destination_previous_version,
+                destination_precondition,
                 fail_if_exists,
                 additional_headers.clone(),
                 true,
@@ -2254,6 +2338,21 @@ impl Storage {
     }
 }
 
+/// How a copy or move guards the object already at its destination.
+#[derive(Debug, Clone)]
+pub(crate) enum DestinationPrecondition {
+    /// A serialized resource identity that must name the destination; its etag must still be current.
+    PreviousVersion(String),
+    /// An etag the destination must currently carry.
+    IfMatchEtag(String),
+}
+
+/// The error a Read, Stat or Copy of an etag-versioned address (`<address>?etag=<etag>`) fails with
+/// once the object no longer has that etag: the address names no instance any more.
+pub(crate) fn pinned_instance_gone() -> crate::traits::StorageError {
+    error::Error::not_found("the object no longer has the etag its versioned address names").into()
+}
+
 #[cfg(test)]
 mod tests {
     use aws_sdk_s3::{error::SdkError, operation::list_object_versions::ListObjectVersionsError};
@@ -2292,6 +2391,25 @@ mod tests {
         };
         let raw = Response::new(StatusCode::try_from(status).unwrap(), SdkBody::empty());
         SdkError::ServiceError(ServiceError::builder().source(source).raw(raw).build())
+    }
+
+    #[test]
+    fn has_folder_marker_needs_the_latest_version_of_the_folder_key() {
+        use aws_sdk_s3::types::ObjectVersion;
+
+        let version = |key: &str, is_latest: bool| ObjectVersion::builder().key(key).is_latest(is_latest).build();
+
+        // The marker of an explicitly created folder.
+        assert!(super::has_folder_marker(&[version("folder/", true)], "folder/"));
+        // Children alone are not the marker, nor is a sibling whose key merely starts the same.
+        assert!(!super::has_folder_marker(
+            &[version("folder/child.txt", true)],
+            "folder/"
+        ));
+        assert!(!super::has_folder_marker(&[version("folder", true)], "folder/"));
+        // A deleted folder in a versioned bucket: the marker's latest version is a delete marker.
+        assert!(!super::has_folder_marker(&[version("folder/", false)], "folder/"));
+        assert!(!super::has_folder_marker(&[], "folder/"));
     }
 
     #[test]

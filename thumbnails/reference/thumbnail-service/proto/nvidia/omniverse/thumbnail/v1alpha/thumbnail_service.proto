@@ -31,7 +31,7 @@ service ThumbnailService {
   // An in-band failure also carries failure_kind, saying whether retrying the same request could succeed. Callers that decide acknowledgements should key on it rather than on error_message, which is prose. An absent or UNSPECIFIED failure_kind means unclassified and should be treated as retryable.
   rpc AssociateThumbnail(AssociateThumbnailRequest) returns (AssociateThumbnailResponse);
 
-  // Remove a single specific thumbnail from its association with a target resource. The caller supplies both the thumbnail resource and the association target; only the entry whose stored thumbnail.resource_address matches the supplied thumbnail is removed. If no matching entry is found (already removed or never associated), the call succeeds with empty arrays (idempotent). Matches the HTTP DELETE /v1alpha/associations endpoint, including FILE and FOLDER target types.
+  // Remove a single specific thumbnail from its association with a target resource. The caller supplies both the thumbnail resource and the association target; the service attempts to remove every entry whose stored thumbnail.resource_address matches the supplied thumbnail, and the response reports the thumbnail once. A failed removal can leave a matching entry and is reported in failed as described below. If no matching entry is found (already removed or never associated), the call succeeds with empty arrays (idempotent). Matches the HTTP DELETE /v1alpha/associations endpoint, including FILE and FOLDER target types.
   //
   // Failure model (differs from HTTP by gRPC convention):
   //   - Removal failure returns OK with an empty `succeeded` and a non-empty `failed`. (HTTP returns 502 with the same body.)
@@ -40,37 +40,47 @@ service ThumbnailService {
   //   - Clients should retry on UNAVAILABLE; UNAUTHENTICATED needs a new token first; for an OK response with a non-empty `failed`, retry per the error_message.
   rpc DisassociateThumbnail(DisassociateThumbnailRequest) returns (DisassociateThumbnailResponse);
 
-  // Trigger asynchronous thumbnail generation for a source file. The service resolves the
+  // Generate thumbnails for a source file. The service resolves the
   // resource_identity from storage internally; callers supply only resource_address.
+  // The deployment selects completion behavior: asynchronous success means work was accepted
+  // for later processing; synchronous success means the thumbnail was uploaded and associated
+  // before the call returned. Both modes return OK when at least one specification succeeds.
   //
   // Request:
   //   - resource_address (required, non-empty): the source file to generate thumbnails for.
   //   - specifications (optional, repeated): ImageToImageSpecification entries describing each
-  //     thumbnail to generate. If empty, the service fans out one task per configured
-  //     THUMBNAIL_SIZES entry using application defaults — identical to the storage-notification-
-  //     driven path. Only ImageToImageSpecification is supported; other oneof arms return
-  //     INVALID_ARGUMENT without touching storage or the task queue.
+  //     thumbnail to generate. If empty, the service uses its configured default specifications.
+  //     Only ImageToImageSpecification is supported; other oneof arms return
+  //     INVALID_ARGUMENT before storage lookup or generation.
   //
   // Response:
   //   - failed (repeated): per-spec failures. Empty on full success. Each entry carries the full
-  //     resolved ThumbnailSpecification that was attempted and the error message.
+  //     resolved ThumbnailSpecification for that failure and the error message. Async failures
+  //     describe dispatch; sync failures describe generation or association. There is no succeeded
+  //     list; use GetThumbnails to read successful resources. After a sync output timeout, remaining
+  //     specifications are reported as failed without being attempted.
   //   - On full success: OK with empty failed.
   //   - On partial failure: OK with failed populated.
-  //   - On total dispatch failure or an upstream source Stat fault: INTERNAL.
-  //     Missing source, rejected credentials, and denied access use the codes below.
+  //   - On total dispatch (async) or generation/association (sync) failure, or an upstream
+  //     source Stat fault: INTERNAL.
+  //     Missing source, rejected credentials, and denied access during initial lookup use the codes below.
   //   - Do not compare failed.length with specifications.length: absent or empty input
-  //     fans out over configured THUMBNAIL_SIZES, so failures can describe unsupplied specs.
+  //     fans out over configured defaults, so failures can describe unsupplied specs.
   //
   // Error codes:
   //   - INVALID_ARGUMENT: empty resource_address, a non-ImageToImage specification type,
   //     more than 1000 specifications, dimensions outside [1, 8192], or JPEG/WebP quality
-  //     outside [1, 100]. These checks precede storage lookup and publishing.
-  //   - NOT_FOUND: resource_address does not exist in storage.
-  //   - UNAUTHENTICATED: missing token, or the storage service rejected it.
-  //   - PERMISSION_DENIED: storage denied access to the source.
+  //     outside [1, 100]. These checks precede storage lookup and generation.
+  //   - NOT_FOUND: the initial source lookup found no resource_address in storage.
+  //   - UNAUTHENTICATED: missing token, or the initial source lookup rejected it.
+  //   - PERMISSION_DENIED: the initial source lookup denied access to the source.
   //   - INTERNAL: an upstream source Stat fault other than the NOT_FOUND, UNAUTHENTICATED,
-  //     and PERMISSION_DENIED outcomes above, or all task queue submissions failed.
-  //     A failed Stat submits nothing; a timed-out publish may already have reached the broker.
+  //     and PERMISSION_DENIED outcomes above, or every specification failed dispatch (async)
+  //     or generation/association (sync). A failed initial Stat starts no generation.
+  //     A timeout does not prove that no work was accepted or Storage write occurred.
+  //     GetThumbnails cannot recover an uploaded blob whose association failed.
+  // After successful source lookup, sync Read/upload/association failures use per-specification
+  // reporting and the total-failure rule, including later authentication or access failures.
   rpc CreateThumbnails(CreateThumbnailsRequest) returns (CreateThumbnailsResponse);
 
   // Read the thumbnails associated with a target resource. The gRPC counterpart of
@@ -397,38 +407,42 @@ enum VideoEncodingFormat {
   VIDEO_ENCODING_FORMAT_AV1 = 6;
 }
 
-// CreateThumbnailsRequest triggers asynchronous thumbnail generation for a source file.
+// CreateThumbnailsRequest triggers thumbnail generation for a source file.
 // The service resolves resource_identity internally via a storage Stat call.
 message CreateThumbnailsRequest {
   // The resource_address of the source file to generate thumbnails for (required, non-empty).
   string resource_address = 1;
 
-  // Optional thumbnail specifications. If empty, the service fans out one task per configured
-  // THUMBNAIL_SIZES entry using application defaults (identical to the notification-driven path).
+  // Optional thumbnail specifications. If empty, the service uses its configured defaults.
   // Only ImageToImageSpecification is supported; other oneof arms return INVALID_ARGUMENT.
   repeated ThumbnailSpecification specifications = 2;
 }
 
-// CreateThumbnailFailure describes a single task queue submission that failed.
+// CreateThumbnailFailure describes one failed dispatch (async) or generation/association (sync).
 message CreateThumbnailFailure {
-  // The full resolved specification that was attempted. For the defaults path this is the
-  // fully-resolved ImageToImageSpecification (all fields from config), not a summary.
+  // The full resolved specification for this failure, including one not attempted after a sync
+  // output timeout. For the defaults path this is the fully-resolved ImageToImageSpecification
+  // (all fields from config), not a summary.
   ThumbnailSpecification specification = 1;
 
-  // Human-readable description of why the submission failed.
+  // Human-readable description of why the specification failed.
   string error_message = 2;
 }
 
 // CreateThumbnailsResponse reports per-spec failures. Empty failed list means full success.
 message CreateThumbnailsResponse {
-  // Task queue submissions that failed, with the full attempted spec and error message.
-  // Empty on full success. Populated on partial dispatch failure, including publisher failures.
+  // Specifications that failed, with the full resolved spec and error message.
+  // Includes specifications not attempted after a preceding sync output timeout.
+  // Empty on full success. Populated on partial dispatch (async) or generation/association
+  // (sync) failure. Successful sync outputs are available through GetThumbnails on return;
+  // async acceptance does not establish completed generation.
   // Invalid JPEG/WebP quality is INVALID_ARGUMENT before storage lookup or dispatch.
-  // Total dispatch failure and upstream source Stat faults return INTERNAL instead of this
-  // response. Missing source, rejected credentials, and denied source access instead return
-  // NOT_FOUND, UNAUTHENTICATED, and PERMISSION_DENIED respectively, without dispatching work.
+  // Total dispatch/generation failure and upstream source Stat faults return INTERNAL instead of this
+  // response. Missing source, rejected credentials, and denied access during the initial source
+  // lookup instead return NOT_FOUND, UNAUTHENTICATED, and PERMISSION_DENIED respectively, before
+  // generation starts. Later sync execution failures use per-specification and total-failure reporting.
   // Do not compare this length to request specifications: absent or empty input fans out
-  // over configured THUMBNAIL_SIZES and can report failures for unsupplied specifications.
+  // over configured defaults and can report failures for unsupplied specifications.
   repeated CreateThumbnailFailure failed = 1;
 }
 

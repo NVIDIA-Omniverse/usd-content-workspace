@@ -131,6 +131,7 @@ where
     }
 
     #[instrument(skip_all)]
+    #[allow(deprecated)] // Remaps the resource identity this version reports.
     async fn stat(&self, mut request: Request<StatRequestV1Alpha>) -> Result<StatResponseV1Alpha> {
         request.get_mut().resource_address = self.remap(&request.get_ref().resource_address);
         let mut result = self.inner.stat(request).await?;
@@ -243,6 +244,7 @@ where
     }
 
     #[instrument(skip_all)]
+    #[allow(deprecated)] // Remaps the resource identity this version reports.
     async fn stat(&self, mut request: Request<StatRequestV1Beta>) -> Result<StatResponseV1Beta> {
         request.get_mut().resource_address = self.remap(&request.get_ref().resource_address);
         let mut result = self.inner.stat(request).await?;

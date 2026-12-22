@@ -13,12 +13,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::Arc;
+
 use snafu::{IntoError, Location, Snafu};
 use storage_core::traits::StorageErrorExt;
 
 #[derive(Debug, Snafu)]
 #[snafu(visibility(pub), module, context(suffix(false)))]
 pub enum QueryError {
+    #[snafu(display("failed to prepare a statement"))]
+    Prepare {
+        source: tokio_postgres::Error,
+        #[snafu(provide, implicit)]
+        location: Location,
+    },
+
     #[snafu(display("failed to execute a statement"))]
     Execute {
         source: tokio_postgres::Error,
@@ -42,6 +51,11 @@ pub enum QueryError {
 }
 
 impl QueryError {
+    #[track_caller]
+    pub fn prepare(source: tokio_postgres::Error) -> Self {
+        query_error::Prepare.into_error(source)
+    }
+
     #[track_caller]
     pub fn execute(source: tokio_postgres::Error) -> Self {
         query_error::Execute.into_error(source)
@@ -82,13 +96,6 @@ pub enum MigrationError {
         location: Location,
     },
 
-    #[snafu(display("failed to rollback a transaction"))]
-    TransactionRollback {
-        source: tokio_postgres::Error,
-        #[snafu(provide, implicit)]
-        location: Location,
-    },
-
     #[snafu(display("failed to execute a query"))]
     QueryExecute {
         source: tokio_postgres::Error,
@@ -103,10 +110,18 @@ pub enum MigrationError {
         location: Location,
     },
 
-    #[snafu(display("unexpected migration {actual:?} (expected {expected:?})"))]
-    UnexpectedMigration {
-        actual: String,
-        expected: &'static str,
+    #[snafu(display("migration {name:?} cannot apply: the migration before it, {previous:?}, is not recorded"))]
+    PreviousMigrationMissing {
+        name: &'static str,
+        previous: &'static str,
+        #[snafu(provide, implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("failed to execute {statement:?}"))]
+    StatementExecute {
+        statement: String,
+        source: tokio_postgres::Error,
         #[snafu(provide, implicit)]
         location: Location,
     },
@@ -141,6 +156,13 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("failed to submit a pipeline"))]
+    PipelineSubmit {
+        source: Arc<dyn std::error::Error + Send + Sync>,
+        #[snafu(provide, implicit)]
+        location: Location,
+    },
+
     #[snafu(display("failed to encode metadata value"))]
     MetadataEncode {
         source: prost::EncodeError,
@@ -163,18 +185,6 @@ pub enum Error {
 
     #[snafu(display("collision detected"))]
     Collision {
-        #[snafu(provide, implicit)]
-        location: Location,
-    },
-
-    #[snafu(display("resource location is missing"))]
-    ResourceLocationMissing {
-        #[snafu(provide, implicit)]
-        location: Location,
-    },
-
-    #[snafu(display("user metadata value is missing"))]
-    UserMetadataValueMissing {
         #[snafu(provide, implicit)]
         location: Location,
     },
@@ -205,13 +215,12 @@ impl StorageErrorExt for Error {
         match self {
             Self::ConnectionAcquire { .. }
             | Self::Query { .. }
+            | Self::PipelineSubmit { .. }
             | Self::MetadataEncode { .. }
             | Self::MetadataDecode { .. }
             | Self::Collision { .. } => StatusCode::INTERNAL_SERVER_ERROR,
             Self::MetadataModified { .. } => StatusCode::PRECONDITION_FAILED,
-            Self::ResourceLocationMissing { .. }
-            | Self::UserMetadataValueMissing { .. }
-            | Self::UserMetadataValueTooLarge { .. } => StatusCode::BAD_REQUEST,
+            Self::UserMetadataValueTooLarge { .. } => StatusCode::BAD_REQUEST,
             Self::MetadataKeyNotFound { .. } => StatusCode::NOT_FOUND,
         }
     }
@@ -222,13 +231,12 @@ impl StorageErrorExt for Error {
         match self {
             Self::ConnectionAcquire { .. }
             | Self::Query { .. }
+            | Self::PipelineSubmit { .. }
             | Self::MetadataEncode { .. }
             | Self::MetadataDecode { .. }
             | Self::Collision { .. } => Status::internal("unexpected error"),
             Self::MetadataModified { .. } => Status::failed_precondition(self.to_string()),
-            Self::ResourceLocationMissing { .. }
-            | Self::UserMetadataValueMissing { .. }
-            | Self::UserMetadataValueTooLarge { .. } => Status::invalid_argument(self.to_string()),
+            Self::UserMetadataValueTooLarge { .. } => Status::invalid_argument(self.to_string()),
             Self::MetadataKeyNotFound { .. } => Status::not_found(self.to_string()),
         }
     }

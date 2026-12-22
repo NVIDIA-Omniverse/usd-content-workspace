@@ -1,4 +1,6 @@
 fastapi>=0.141.1
+# opentelemetry-api 1.46.0 changed get_logger(); FastAPI >= 0.162 then answers every request with 500. 1.46.1 fixed it.
+opentelemetry-api!=1.46.0
 pydantic>=2.13.5
 uvicorn>=0.52.4
 googleapis-common-protos>=1.75.2

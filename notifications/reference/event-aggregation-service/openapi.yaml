@@ -7,6 +7,9 @@ info:
   description: "\n    REST API for publishing events to the notification service.\n\
     \n    Use this API to publish individual events or batch publish multiple events.\n\
     \    Events are routed to consumers based on their filter subscriptions.\n    "
+  license:
+    name: Apache-2.0
+    url: https://www.apache.org/licenses/LICENSE-2.0
   version: v1beta
 paths:
   /api/v1beta/events:
@@ -14,7 +17,7 @@ paths:
       summary: Publish Event
       description: Publishes a single event to the notification service. The event
         will be routed to all appropriate consumers based on their filter subscriptions.
-      operationId: publish_event_api_v1beta_events_post
+      operationId: publish_event
       requestBody:
         content:
           application/json:
@@ -29,8 +32,11 @@ paths:
               schema:
                 $ref: '#/components/schemas/PublishEventResponse'
         '400':
-          description: Bad Request - Invalid event data. Check that all required fields
-            are present and valid.
+          description: 'Bad Request - The event is missing a value the service requires:
+            its message is an empty object, or its event_type is omni.storage.created,
+            omni.storage.deleted, omni.storage.dir_created or omni.storage.dir_deleted
+            and it has no resource or its resource.resource_id is empty. Nothing is
+            published.'
         '422':
           description: Unprocessable Entity - Validation error
         '500':
@@ -51,11 +57,18 @@ paths:
   /api/v1beta/events/batch:
     post:
       summary: Batch Publish Events
-      description: Publishes multiple events to the notification service in parallel.
-        Each event will be routed to all appropriate consumers based on their filter
-        subscriptions. This endpoint is more efficient than making multiple individual
-        publish requests.
-      operationId: batch_publish_events_api_v1beta_events_batch_post
+      description: Publishes multiple events to the notification service. Each event
+        will be routed to all appropriate consumers based on their filter subscriptions.
+        A request that fails its checks (see the error responses) is refused whole,
+        and no event in it is published. Otherwise every event gets its own result,
+        in request order. The events are published one after another, and one event's
+        failure to publish does not stop the rest. The request succeeds (200) even
+        when some or all of its events fail to publish, for example while the service
+        is shutting down and publishes none of them, so check every result. The endpoint
+        authenticates, checks permissions and acquires a broker channel once for the
+        whole batch; because its events are published in turn, its latency is about
+        the sum of theirs.
+      operationId: batch_publish_events
       requestBody:
         content:
           application/json:
@@ -71,12 +84,14 @@ paths:
               schema:
                 $ref: '#/components/schemas/BatchPublishEventsResponse'
         '400':
-          description: Bad Request - Invalid request. The request must contain at
-            least one event.
+          description: 'Bad Request - The batch has no events, or an event is missing
+            a value the service requires: its message is an empty object, or its event_type
+            is omni.storage.created, omni.storage.deleted, omni.storage.dir_created
+            or omni.storage.dir_deleted and it has no resource or its resource.resource_id
+            is empty. One such event refuses the whole batch, and no event in it is
+            published.'
         '422':
           description: Unprocessable Entity - Validation error
-        '429':
-          description: Too Many Requests - Rate limit exceeded
         '500':
           description: Internal Server Error
         '401':
@@ -96,7 +111,7 @@ paths:
     get:
       summary: Health Check
       description: Health check endpoint for the API
-      operationId: health_check_api_v1beta_health_get
+      operationId: health_check
       responses:
         '200':
           description: Successful Response
@@ -135,9 +150,11 @@ components:
       description: 'Request model for publishing multiple events in a batch.
 
 
-        When multiple events are sent, they are published into the message
+        Each event of a request that passes its checks gets its own result, in
 
-        broker in parallel for faster performance.'
+        request order; the events are published to the message broker one after
+
+        another.'
     BatchPublishEventsResponse:
       properties:
         results:
@@ -171,13 +188,14 @@ components:
           type: object
           title: Message
           description: 'JSON event message containing the event payload. The structure
-            of this message is determined by the event type. Encoded as JSON, it must
-            be at most 65536 bytes, measured as Python''s json.dumps encodes it with
-            its defaults: '', '' and '': '' separators, every non-ASCII character
-            escaped as \uXXXX (six bytes; twelve as a surrogate pair outside the Basic
-            Multilingual Plane), plus JSON''s usual escapes for quotes, backslashes,
-            and control characters. Leave headroom rather than sizing a message to
-            the exact byte.'
+            of this message is determined by the event type. An empty object ({})
+            is refused with a 400 and nothing is published; in a batch, one such event
+            refuses the whole batch. Encoded as JSON, it must be at most 65536 bytes,
+            measured as Python''s json.dumps encodes it with its defaults: '', ''
+            and '': '' separators, every non-ASCII character escaped as \uXXXX (six
+            bytes; twelve as a surrogate pair outside the Basic Multilingual Plane),
+            plus JSON''s usual escapes for quotes, backslashes, and control characters.
+            Leave headroom rather than sizing a message to the exact byte.'
           examples:
           - action: created
             user: john@example.com
@@ -194,10 +212,14 @@ components:
           anyOf:
           - $ref: '#/components/schemas/EventResource'
           - type: 'null'
-          description: Optional resource identifier that the event is concerned with.
-            Used by consumer clients for filtering messages beyond just filtering
-            by event_type. If omitted, it is equivalent to passing a resource with
-            resource_id=''.
+          description: 'Optional resource identifier that the event is concerned with,
+            except for the storage event types below. Used by consumer clients for
+            filtering messages beyond just filtering by event_type. If omitted, it
+            is equivalent to passing a resource with resource_id=''''. Required when
+            event_type is omni.storage.created, omni.storage.deleted, omni.storage.dir_created
+            or omni.storage.dir_deleted: for those, an event with no resource or an
+            empty resource_id is refused with a 400 and nothing is published; in a
+            batch, one such event refuses the whole batch.'
       type: object
       required:
       - event_type

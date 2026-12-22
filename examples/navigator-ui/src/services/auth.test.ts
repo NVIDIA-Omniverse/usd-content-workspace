@@ -22,13 +22,13 @@ import {
   authorize,
   CLIENT_NAME,
   DiscoveryAuthConfig,
-  encodeState,
   exchangeCode,
   getAuthConfig,
   getUserEmail,
   logout,
   OpenIdConfiguration,
   refreshAuth,
+  takeAuthTransaction,
   TokenResponse,
 } from "@/services/auth";
 import { mockWindowLocation, restoreWindowLocation } from "@/test-utils/location";
@@ -83,9 +83,14 @@ describe("Authentication", () => {
   afterEach(() => {
     server.resetHandlers();
     vi.useRealTimers();
+    sessionStorage.clear();
 
     restoreWindowLocation();
   });
+
+  function getAuthorizeState(): string {
+    return new URL(window.location.href).searchParams.get("state")!;
+  }
 
   it("authorize", async () => {
     await authorize(state, config);
@@ -98,9 +103,96 @@ describe("Authentication", () => {
     expect(url.searchParams.get("scope")).toBe(scope);
     expect(url.searchParams.get("redirect_uri")).toBe("http://localhost:5437/openid");
     expect(url.searchParams.get("nonce")).toBeTruthy();
-    expect(url.searchParams.get("state")).toBe(encodeState(state));
+    expect(url.searchParams.get("state")).toBeTruthy();
     expect(url.searchParams.get("code_challenge")).toBeTruthy();
     expect(url.searchParams.get("code_challenge_method")).toBe("S256");
+  });
+
+  it("authorize sends an opaque state that does not carry the discovery URL", async () => {
+    await authorize(state, config);
+
+    const authorizeState = getAuthorizeState();
+    expect(authorizeState).toMatch(/^[\w-]{43}$/);
+    expect(atob(authorizeState.replace(/-/g, "+").replace(/_/g, "/"))).not.toContain(state.urls.discovery);
+  });
+
+  it("authorize sends a different state for every authentication", async () => {
+    await authorize(state, config);
+    const firstState = getAuthorizeState();
+
+    await authorize(state, config);
+    expect(getAuthorizeState()).not.toBe(firstState);
+  });
+
+  it("takes the authentication transaction that matches the state", async () => {
+    await authorize(state, config);
+    const authorizeState = getAuthorizeState();
+
+    const transaction = takeAuthTransaction(authorizeState);
+    expect(transaction.id).toBe(authorizeState);
+    expect(transaction.state).toEqual(state);
+    expect(transaction.codeVerifier).toMatch(/^[\w-]{43}$/);
+  });
+
+  it("rejects a state that does not match the authentication transaction", async () => {
+    await authorize(state, config);
+
+    expect(() => takeAuthTransaction("unknown-state")).toThrow(
+      "Login results are expired or invalid. Please try to authenticate again."
+    );
+  });
+
+  it("rejects a state crafted to carry an attacker discovery URL", async () => {
+    await authorize(state, config);
+    const craftedState = btoa(JSON.stringify({ urls: { discovery: "https://attacker" } }));
+
+    expect(() => takeAuthTransaction(craftedState)).toThrow(
+      "Login results are expired or invalid. Please try to authenticate again."
+    );
+  });
+
+  it("rejects a state when no authentication was started", () => {
+    expect(() => takeAuthTransaction("any-state")).toThrow(
+      "Login results are expired or invalid. Please try to authenticate again."
+    );
+  });
+
+  it("rejects a replayed state", async () => {
+    await authorize(state, config);
+    const authorizeState = getAuthorizeState();
+
+    takeAuthTransaction(authorizeState);
+    expect(() => takeAuthTransaction(authorizeState)).toThrow(
+      "Login results are expired or invalid. Please try to authenticate again."
+    );
+  });
+
+  it("discards the authentication transaction when the state does not match", async () => {
+    await authorize(state, config);
+    const authorizeState = getAuthorizeState();
+
+    expect(() => takeAuthTransaction("unknown-state")).toThrow();
+    expect(() => takeAuthTransaction(authorizeState)).toThrow(
+      "Login results are expired or invalid. Please try to authenticate again."
+    );
+  });
+
+  it("rejects an expired authentication transaction", async () => {
+    await authorize(state, config);
+    const authorizeState = getAuthorizeState();
+
+    vi.setSystemTime(Date.now() + 10 * 60 * 1000 + 1);
+    expect(() => takeAuthTransaction(authorizeState)).toThrow(
+      "Login results are expired or invalid. Please try to authenticate again."
+    );
+  });
+
+  it("rejects a malformed authentication transaction", () => {
+    sessionStorage.setItem("authTransaction", JSON.stringify({ id: "test-state", state }));
+
+    expect(() => takeAuthTransaction("test-state")).toThrow(
+      "Login results are expired or invalid. Please try to authenticate again."
+    );
   });
 
   it("authorize can use the default client from the discovery auth-config", async () => {
@@ -161,8 +253,10 @@ describe("Authentication", () => {
   });
 
   it("exchange code", async () => {
+    let tokenRequest: URLSearchParams | undefined;
     server.use(
-      http.post("http://idp/token", () => {
+      http.post("http://idp/token", async ({ request }) => {
+        tokenRequest = new URLSearchParams(await request.text());
         return HttpResponse.json<TokenResponse>({
           access_token: "test-access-token",
           id_token: "test-id-token",
@@ -172,16 +266,13 @@ describe("Authentication", () => {
     );
 
     await authorize(state, config);
+    const { codeVerifier } = takeAuthTransaction(getAuthorizeState());
 
-    const authentication = await exchangeCode("test-code", config);
+    const authentication = await exchangeCode("test-code", codeVerifier, config);
     expect(authentication.accessToken).toBe("test-access-token");
     expect(authentication.idToken).toBe("test-id-token");
-  });
-
-  it("exchange code throws an error if codeVerifier is not generated", async () => {
-    await expect(exchangeCode("test-code", config)).rejects.toThrow(
-      "Login results are expired. Please try to authenticate again."
-    );
+    expect(tokenRequest?.get("code")).toBe("test-code");
+    expect(tokenRequest?.get("code_verifier")).toBe(codeVerifier);
   });
 
   it("exchange code throws an error if token_endpoint returns an error", async () => {
@@ -199,7 +290,8 @@ describe("Authentication", () => {
     );
 
     await authorize(state, config);
-    await expect(exchangeCode("test-code", config)).rejects.toThrow(
+    const { codeVerifier } = takeAuthTransaction(getAuthorizeState());
+    await expect(exchangeCode("test-code", codeVerifier, config)).rejects.toThrow(
       `Failed to authenticate: HTTP401. ${wwwAuthenticate}`
     );
   });

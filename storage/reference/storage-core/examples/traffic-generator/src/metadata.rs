@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+// The traffic generator drives v1alpha, which keeps the deprecated identity surface.
+#![allow(deprecated)]
+
 use bytes::Bytes;
 use storage_core::traits::fileobject::v1alpha::{UploadPreference, WriteParameters};
 use storage_core::traits::metadata::v1alpha::{

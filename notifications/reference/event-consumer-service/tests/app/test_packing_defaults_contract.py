@@ -9,17 +9,18 @@ become a published contract that three downstream surfaces consume as a SET:
 
 - Task 3 templates their env vars into ``settings-configmap.yaml`` /
   ``values.yaml``;
-- Task 5 documents them in the README defaults table (PRD AC-9);
+- Task 5 documents them in the operator guide's Configuration and Capacity
+  pages (PRD AC-9);
 - Epic 6's autoscaler retune arithmetic assumes soft threshold 800, reserve 80
   and 720 usable slots.
 
 The library's ``TestNonDurableChannelPoolSettings`` pins two of them one repo
-away and ``test_settings.py`` pins the third, but nothing anywhere asserts the
+away and ``test_consume_settings.py`` pins the third, but nothing anywhere asserts the
 shipped TRIPLE as a set, nor multiplies ``pool_size x client_limit`` to 800 or
 subtracts the reserve to 720. This file owns exactly that: the packing triple
 (plus the reserve) and the 800 / 80 / 720 arithmetic. A change to any number
-here is a deliberate migration -- chart value, README row and an upgrade note --
-not a refactor.
+here is a deliberate migration -- chart value, operator-guide row and an upgrade
+note -- not a refactor.
 
 This file spans the library settings module (``CommonSettings``) and the
 service settings module (``Settings``), so ``tests/app/`` is the nearest common
@@ -31,7 +32,8 @@ the non-durable pool carries NO per-pool ``ChannelPoolConfig`` override.
 
 Deliberate non-duplication. The computed memory-safe cap at the shipped prefetch
 (3,342) is owned by ``tests/app/lib/rabbitmq/test_stream_memory_cap.py``; the
-shipped shed line is owned by ``tests/app/lib/rabbitmq/test_capacity_guard.py``;
+shipped shed line is owned by
+``tests/app/lib/rabbitmq/capacity_guard/test_re_routable_shed_threshold.py``;
 the durable-side defaults are owned by the library's
 ``TestDurableChannelPoolSettings``. This file restates NONE of that cap or
 shed arithmetic -- it holds only the packing triple and the 800 / 80 / 720
@@ -66,7 +68,7 @@ def _service_default(field_name):
 
 class TestShippedPackingDefaults:
     """
-    The four declared defaults the chart and README publish.
+    The four declared defaults the chart and the operator guide publish.
 
     A drift in any one of them fails here first, before the single-value tests
     one repo away happen to move.
@@ -123,13 +125,13 @@ class TestPackingArithmeticContract:
 
 class TestPackingFieldNameContract:
     """
-    The field NAMES are a helm/README contract (SR-7.2).
+    The field NAMES are a Helm chart and operator-guide contract (SR-7.2).
 
     The pydantic-settings env source iterates ``model_fields`` only, so an
     ``OMNI_EVENTS_``-prefixed variable with no matching field is silently
     ignored -- neither read nor rejected. Rename one of these and an operator's
     tuned value is silently dropped while the default takes effect, so a rename
-    is a deliberate migration (chart key + README + upgrade note), not a
+    is a deliberate migration (chart key + operator guide + upgrade note), not a
     refactor.
     """
 

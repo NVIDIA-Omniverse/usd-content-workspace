@@ -99,9 +99,7 @@ See merge request omniverse/usd-storage/api-discovery/discovery-chart!54
 
 ### 💼 Other
 
-- Merge branch 'fix/osec-2793-bump-prp-scan-components' into 'main'
-
-chore: bump Pulse security-scan component pins to PRP-ready versions (OSEC-2793)
+chore: bump Pulse security-scan component pins to PRP-ready versions
 
 See merge request omniverse/usd-storage/api-discovery/discovery-chart!52
 - Updates simple-nginx to 1.1.5
@@ -113,7 +111,7 @@ See merge request omniverse/usd-storage/api-discovery/discovery-chart!53
 
 ### ⚙️ Miscellaneous Tasks
 
-- Bump Pulse security-scan component pins to PRP-ready versions (OSEC-2793)
+- Bump Pulse security-scan component pins to PRP-ready versions
 
 ## [2.3.16-rc.1] - 2026-06-12
 
@@ -233,7 +231,7 @@ See merge request omniverse/usd-storage/api-discovery/discovery-chart!45
 
 ### 🚀 Features
 
-- Add conformance tests for discovery-service [OMPE-89073]
+- Add conformance tests for discovery-service
 - *(ci)* Add prelaunch security scans
 
 ### 🐛 Bug Fixes
@@ -248,7 +246,7 @@ See merge request omniverse/usd-storage/api-discovery/discovery-chart!45
 
 - Merge branch 'feat/conformance-tests' into 'main'
 
-[OMPE-89073] Add conformance tests for discovery-service
+Add conformance tests for discovery-service
 
 See merge request omniverse/usd-storage/api-discovery/discovery-chart!36
 - Merge branch 'rschanafelt/fix-ci' into 'main'
@@ -436,7 +434,7 @@ See merge request omniverse/usd-storage/api-discovery/discovery-chart!23
 - Add readiness/liveness probes
 - Merge branch 'update-simple-nginx-health-probes' into 'main'
 
-OMPE-79489: add readiness/liveness probes
+add readiness/liveness probes
 
 See merge request omniverse/usd-storage/api-discovery/discovery-chart!21
 - Removes tag suffix creation

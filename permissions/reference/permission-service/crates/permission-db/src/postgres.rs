@@ -25,7 +25,8 @@ use crate::{
 use async_trait::async_trait;
 use clap::Args;
 use deadpool_postgres::{GenericClient, SslMode};
-use permission_core::{canonicalize_policy, Action, Group, PolicyId, Principal, Resource};
+use permission_core::{canonicalize_policy, md5_hex, Action, Group, PolicyId, Principal, Resource};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -33,7 +34,7 @@ use std::time::Duration;
 use tokio::runtime::Runtime;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::ToSql;
-use tokio_postgres::Row;
+use tokio_postgres::{IsolationLevel, Row};
 
 const SYSTEM_CREATED_BY: &str = "SYSTEM";
 
@@ -359,6 +360,13 @@ impl PostgresPolicyStorage {
             )
             .await?;
 
+        client
+            .execute(
+                r#"CREATE INDEX IF NOT EXISTS policies_created_by_order_id_idx ON policies (created_by, "order", id)"#,
+                &[],
+            )
+            .await?;
+
         Ok(())
     }
 
@@ -370,9 +378,9 @@ impl PostgresPolicyStorage {
         Ok(())
     }
 
-    fn read_row(row: &Row) -> Policy {
+    fn read_row(row: &Row) -> Result<Policy, StorageErr> {
         let id: i64 = row.get(0);
-        let text: &str = row.get(1);
+        let text = Self::read_policy_text(row, id)?;
         let sub: Option<String> = row.get(2);
         let principal = sub.map(|id| Principal { id, info: None });
         let group_id: Option<String> = row.get(3);
@@ -389,13 +397,13 @@ impl PostgresPolicyStorage {
         let comment: Option<String> = row.get(9);
         let resource_prefix_str: Option<String> = row.get(10);
         let resource_prefix = resource_prefix_str.map(|r| r.parse().unwrap());
-        let policy_hash: String = row.get(11);
+        let policy_hash: Option<String> = row.get(11);
 
-        Policy {
+        Ok(Policy {
             id,
             order,
             text: text.to_string(),
-            policy_hash,
+            policy_hash: policy_hash.unwrap_or_else(|| Self::legacy_policy_hash(id, text)),
             resource,
             resource_prefix,
             action,
@@ -404,6 +412,35 @@ impl PostgresPolicyStorage {
             created_at,
             created_by,
             comment,
+        })
+    }
+
+    /// Reads the policy text in column 1. A row whose text is NULL, which only
+    /// direct SQL can store, fails the read instead of panicking.
+    fn read_policy_text(row: &Row, id: PolicyId) -> Result<&str, StorageErr> {
+        row.get::<_, Option<&str>>(1).ok_or_else(|| {
+            tracing::error!(policy_id = id, "Policy is stored without policy text");
+            StorageErr {
+                msg: format!("Policy {id} is stored without policy text."),
+                kind: StorageErrKind::Internal,
+            }
+        })
+    }
+
+    /// Computes the hash of a row stored before `policy_hash` existed, the same
+    /// way the write paths derive it from the stored text. Returns an empty
+    /// string when the text cannot be canonicalized.
+    fn legacy_policy_hash(id: PolicyId, text: &str) -> String {
+        match canonicalize_policy(text) {
+            Ok(canonical) => md5_hex(&canonical),
+            Err(err) => {
+                tracing::warn!(
+                    policy_id = id,
+                    error = %err.msg,
+                    "Failed to compute the hash of a policy stored without one"
+                );
+                String::new()
+            }
         }
     }
 
@@ -412,15 +449,15 @@ impl PostgresPolicyStorage {
     /// columns parsed by [`Self::read_row`]. `xmax = 0` is `true` only for
     /// rows freshly inserted by the current statement; conflict-hit rows
     /// carry the updating transaction's xmax and therefore return `false`.
-    fn read_upsert_row(row: &Row) -> PolicyUpsertResult {
-        let policy = Self::read_row(row);
+    fn read_upsert_row(row: &Row) -> Result<PolicyUpsertResult, StorageErr> {
+        let policy = Self::read_row(row)?;
         let created: bool = row.get(12);
-        PolicyUpsertResult { policy, created }
+        Ok(PolicyUpsertResult { policy, created })
     }
 
-    fn read_row_for_evaluation(row: &Row) -> Policy {
+    fn read_row_for_evaluation(row: &Row) -> Result<Policy, StorageErr> {
         let id: i64 = row.get(0);
-        let text: &str = row.get(1);
+        let text = Self::read_policy_text(row, id)?;
         let sub: Option<String> = row.get(2);
         let principal = sub.map(|id| Principal { id, info: None });
         let group_id: Option<String> = row.get(3);
@@ -434,13 +471,13 @@ impl PostgresPolicyStorage {
         let order: i32 = row.get(6);
         let resource_prefix_str: Option<String> = row.get(7);
         let resource_prefix = resource_prefix_str.map(|r| r.parse().unwrap());
-        let policy_hash: String = row.get(8);
+        let policy_hash: Option<String> = row.get(8);
 
-        Policy {
+        Ok(Policy {
             id,
             order,
             text: text.to_string(),
-            policy_hash,
+            policy_hash: policy_hash.unwrap_or_else(|| Self::legacy_policy_hash(id, text)),
             resource,
             resource_prefix,
             action,
@@ -449,7 +486,7 @@ impl PostgresPolicyStorage {
             created_at: String::new(),
             created_by: String::new(),
             comment: None,
-        }
+        })
     }
 }
 
@@ -466,30 +503,44 @@ impl PolicyStorage for PostgresPolicyStorage {
         Ok(())
     }
 
+    fn supports_writes(&self) -> bool {
+        true
+    }
+
     #[tracing::instrument(level = "info", skip(self), fields(otel.kind = "client", db.name = self.db_name))]
     async fn set_system_policies(
         &self,
         mut policies: Vec<PolicyDbBatch>,
     ) -> Result<Vec<Policy>, StorageErr> {
-        let pool = self.pool.clone();
-
-        self.runtime
-            .spawn(async move {
-                let client = pool.get().await?;
-                let stmt = client
-                    .prepare_cached("DELETE FROM policies WHERE system = TRUE;")
-                    .await?;
-
-                client.execute(&stmt, &[]).await?;
-                Ok::<(), StorageErr>(())
-            })
-            .await??;
-
         for policy in policies.iter_mut() {
             policy.system = true;
             policy.created_by = SYSTEM_CREATED_BY.to_string();
         }
-        let results = self.add_policy_batch(policies).await?;
+        Self::check_batch_column_lengths(&policies)?;
+        let pool = self.pool.clone();
+
+        let results = self
+            .runtime
+            .spawn(async move {
+                let mut client = pool.get().await?;
+                let tx = client
+                    .build_transaction()
+                    .isolation_level(IsolationLevel::ReadCommitted)
+                    .start()
+                    .await?;
+
+                tx.batch_execute("LOCK TABLE policies IN EXCLUSIVE MODE")
+                    .await?;
+                tx.execute("DELETE FROM policies WHERE system = TRUE", &[])
+                    .await?;
+                let results = upsert_policy_rows(&tx, &policies).await?;
+
+                tx.commit().await?;
+                Ok::<Vec<PolicyUpsertResult>, StorageErr>(results)
+            })
+            .await??;
+
+        warn_absorbed_policies(&results);
         Ok(results.into_iter().map(|r| r.policy).collect())
     }
 
@@ -503,31 +554,31 @@ impl PolicyStorage for PostgresPolicyStorage {
         resource: Option<&Resource>,
         resource_prefix: Option<&Resource>,
         order: i32,
+        expected_order: Option<i32>,
         created_by: &str,
         comment: Option<&str>,
     ) -> Result<PolicyUpsertResult, StorageErr> {
-        let policy = policy.trim().to_string();
-        let canonical = canonicalize_policy(&policy).map_err(|err| StorageErr {
-            msg: err.msg,
-            kind: StorageErrKind::Constraint,
-        })?;
-        let action = action.cloned();
-        let principal = principal.cloned();
-        let group = group.cloned();
-        let resource = resource.cloned();
-        let resource_prefix = resource_prefix.cloned();
-        let created_by = created_by.to_string();
-        let comment = comment.map(|c| c.to_string());
+        let policy = Self::new_policy(
+            policy,
+            action,
+            principal,
+            group,
+            resource,
+            resource_prefix,
+            order,
+            created_by,
+            comment,
+        )?;
         let pool = self.pool.clone();
 
         let result = self
             .runtime
             .spawn(async move {
-                let action_str = action.as_ref().map(|a| a.entity_id());
-                let sub = principal.as_ref().map(|p| p.id.as_str());
-                let group_id = group.as_ref().map(|g| g.id.as_str());
-                let resource_str = resource.as_ref().map(|r| r.to_string());
-                let resource_prefix_str = resource_prefix.as_ref().map(|r| r.to_string());
+                let action_str = policy.action.as_ref().map(|a| a.entity_id());
+                let sub = policy.principal.as_ref().map(|p| p.id.as_str());
+                let group_id = policy.group.as_ref().map(|g| g.id.as_str());
+                let resource_str = policy.resource.as_ref().map(|r| r.to_string());
+                let resource_prefix_str = policy.resource_prefix.as_ref().map(|r| r.to_string());
 
                 let client = pool.get().await?;
                 // On `policy_hash` conflict, refresh the mutable fields
@@ -541,13 +592,14 @@ impl PolicyStorage for PostgresPolicyStorage {
                     .prepare_cached(
                         r#"
                             INSERT INTO policies (action, principal, principal_group, resource, resource_prefix, policy, "order", created_by, policy_hash, comment)
-                            VALUES ($1, $2, $3, $4, $10, $5, $6, $7, md5($8), $9)
+                            VALUES ($1, $2, $3, $4, $10, $5, $6, $7, $8, $9)
                             ON CONFLICT (policy_hash) DO UPDATE
                                 SET "order" = EXCLUDED."order",
                                     comment = EXCLUDED.comment,
                                     created_by = EXCLUDED.created_by,
                                     created_at = timezone('UTC', now())
                                 WHERE policies.system = FALSE
+                                  AND policies."order" IS NOT DISTINCT FROM $11::int4
                             RETURNING id, policy, principal, principal_group, action, resource,
                                       to_char(created_at, 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
                                       created_by, "order", comment, resource_prefix, policy_hash,
@@ -559,22 +611,30 @@ impl PolicyStorage for PostgresPolicyStorage {
                 let row = client
                     .query_opt(
                         &stmt,
-                        &[&action_str, &sub, &group_id, &resource_str, &policy, &order, &created_by, &canonical, &comment, &resource_prefix_str],
+                        &[&action_str, &sub, &group_id, &resource_str, &policy.policy, &policy.order, &policy.created_by, &policy.canonical_hash, &policy.comment, &resource_prefix_str, &expected_order],
                     )
                     .await
-                    .map_err(|err| StorageErr {
-                        msg: format!("Failed to insert policy to the database: {}", err),
-                        kind: StorageErrKind::Internal,
+                    .map_err(|err| {
+                        map_policy_write_error(err, "Failed to insert policy to the database")
                     })?;
 
-                match row {
-                    Some(row) => Ok::<PolicyUpsertResult, StorageErr>(
-                        PostgresPolicyStorage::read_upsert_row(&row),
-                    ),
-                    None => Err(StorageErr {
+                if let Some(row) = row {
+                    return PostgresPolicyStorage::read_upsert_row(&row);
+                }
+
+                let system_stmt = client
+                    .prepare_cached("SELECT system FROM policies WHERE policy_hash = $1")
+                    .await?;
+                let system: Option<bool> = client
+                    .query_opt(&system_stmt, &[&policy.canonical_hash])
+                    .await?
+                    .map(|row| row.get(0));
+                match system {
+                    Some(true) => Err(StorageErr {
                         msg: "A system policy with the same text already exists.".to_string(),
                         kind: StorageErrKind::Forbidden,
                     }),
+                    _ => Err(policy_changed_concurrently()),
                 }
             })
             .await??;
@@ -586,168 +646,17 @@ impl PolicyStorage for PostgresPolicyStorage {
     async fn add_policy_batch(
         &self,
         batches: Vec<PolicyDbBatch>,
+        expected_orders: &[Option<i32>],
     ) -> Result<Vec<PolicyUpsertResult>, StorageErr> {
-        if batches.is_empty() {
-            return Ok(vec![]);
+        if batches.len() != expected_orders.len() {
+            return Err(StorageErr {
+                msg: "Every batch item must have an expected order; this is a service bug."
+                    .to_string(),
+                kind: StorageErrKind::Internal,
+            });
         }
-
-        // Deduplicate by `canonical_hash` before sending: Postgres rejects an
-        // ON CONFLICT command that touches the same conflict target twice.
-        // Each input batch maps to the index of the row that will actually be
-        // sent to the database, so duplicates in the input share the same
-        // result row, preserving the original sequential behavior where ON
-        // CONFLICT returned the existing row for each duplicate.
-        let mut hash_to_dedup: std::collections::HashMap<String, usize> =
-            std::collections::HashMap::with_capacity(batches.len());
-        let mut input_to_dedup: Vec<usize> = Vec::with_capacity(batches.len());
-        let mut actions: Vec<Option<String>> = Vec::with_capacity(batches.len());
-        let mut principals: Vec<Option<String>> = Vec::with_capacity(batches.len());
-        let mut groups: Vec<Option<String>> = Vec::with_capacity(batches.len());
-        let mut resources: Vec<Option<String>> = Vec::with_capacity(batches.len());
-        let mut resource_prefixes: Vec<Option<String>> = Vec::with_capacity(batches.len());
-        let mut policy_texts: Vec<String> = Vec::with_capacity(batches.len());
-        let mut systems: Vec<bool> = Vec::with_capacity(batches.len());
-        let mut orders: Vec<i32> = Vec::with_capacity(batches.len());
-        let mut created_bys: Vec<String> = Vec::with_capacity(batches.len());
-        let mut hashes: Vec<String> = Vec::with_capacity(batches.len());
-        let mut comments: Vec<Option<String>> = Vec::with_capacity(batches.len());
-
-        for batch in batches {
-            if batch.canonical_hash.is_empty() {
-                return Err(StorageErr {
-                    msg: "PolicyDbBatch.canonical_hash must be set by the caller; this is a service bug.".to_string(),
-                    kind: StorageErrKind::Internal,
-                });
-            }
-
-            if let Some(&idx) = hash_to_dedup.get(&batch.canonical_hash) {
-                input_to_dedup.push(idx);
-                continue;
-            }
-
-            let idx = hashes.len();
-            hash_to_dedup.insert(batch.canonical_hash.clone(), idx);
-            actions.push(batch.action.as_ref().map(|a| a.entity_id()));
-            principals.push(batch.principal.map(|p| p.id));
-            groups.push(batch.group.map(|g| g.id));
-            resources.push(batch.resource.as_ref().map(|r| r.to_string()));
-            resource_prefixes.push(batch.resource_prefix.as_ref().map(|r| r.to_string()));
-            policy_texts.push(batch.policy);
-            systems.push(batch.system);
-            orders.push(batch.order);
-            created_bys.push(batch.created_by);
-            hashes.push(batch.canonical_hash);
-            comments.push(batch.comment);
-            input_to_dedup.push(idx);
-        }
-
-        let pool = self.pool.clone();
-
-        let result = self
-            .runtime
-            .spawn(async move {
-                let client = pool.get().await?;
-
-                // Single batched upsert. `unnest WITH ORDINALITY` tags each row with its
-                // input position; the top-level `ORDER BY idx` forces Postgres to assign
-                // ids in input order. The `policy_hash` is supplied directly by the
-                // caller - no md5() on the server, no canonicalize_policy() on the client.
-                //
-                // The `WHERE NOT EXISTS (... system policy ...)` guard makes the whole
-                // statement atomic with respect to system policies: if any input hash
-                // matches an existing system policy, the SELECT yields no rows, so the
-                // batch inserts nothing and `RETURNING` is empty. This rejects the entire
-                // batch without partially committing the non-colliding rows.
-                let stmt = client
-                    .prepare_cached(
-                        r#"
-                            WITH input AS (
-                                SELECT action, principal, principal_group, resource, resource_prefix, policy,
-                                       sys, ord, created_by, hash, comment, idx
-                                FROM unnest(
-                                    $1::text[], $2::text[], $3::text[], $4::text[],
-                                    $5::bool[], $6::int4[], $7::text[], $8::text[], $9::text[],
-                                    $10::text[], $11::text[]
-                                ) WITH ORDINALITY AS t(
-                                    action, principal, resource, policy,
-                                    sys, ord, created_by, hash, comment, principal_group, resource_prefix, idx
-                                )
-                            )
-                            INSERT INTO policies
-                                (action, principal, principal_group, resource, resource_prefix, policy, system, "order", created_by, policy_hash, comment)
-                            SELECT action, principal, principal_group, resource, resource_prefix, policy, sys, ord, created_by, hash, comment
-                            FROM input
-                            WHERE NOT EXISTS (
-                                SELECT 1 FROM policies p
-                                WHERE p.system = TRUE
-                                  AND p.policy_hash IN (SELECT hash FROM input)
-                            )
-                            ORDER BY idx
-                            ON CONFLICT (policy_hash) DO UPDATE
-                                SET "order" = EXCLUDED."order",
-                                    comment = EXCLUDED.comment,
-                                    created_by = EXCLUDED.created_by,
-                                    created_at = timezone('UTC', now())
-                            RETURNING id, policy, principal, principal_group, action, resource,
-                                      to_char(created_at, 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
-                                      created_by, "order", comment, resource_prefix, policy_hash,
-                                      (xmax = 0) AS created;
-                        "#,
-                    )
-                    .await?;
-
-                let rows = client
-                    .query(
-                        &stmt,
-                        &[
-                            &actions,
-                            &principals,
-                            &resources,
-                            &policy_texts,
-                            &systems,
-                            &orders,
-                            &created_bys,
-                            &hashes,
-                            &comments,
-                            &groups,
-                            &resource_prefixes,
-                        ],
-                    )
-                    .await
-                    .map_err(|err| StorageErr {
-                        msg: format!("Failed to insert policy batch to the database: {}", err),
-                        kind: StorageErrKind::Internal,
-                    })?;
-
-                // System policies are skipped by the `WHERE system = FALSE`
-                // guard, so they never appear in `RETURNING`. Map results back
-                // to inputs by canonical hash; a missing hash means the input
-                // collided with a system policy and the whole batch is rejected.
-                let mut by_hash: std::collections::HashMap<String, PolicyUpsertResult> =
-                    std::collections::HashMap::with_capacity(rows.len());
-                for row in &rows {
-                    let result = PostgresPolicyStorage::read_upsert_row(row);
-                    by_hash.insert(result.policy.policy_hash.clone(), result);
-                }
-
-                let mut results: Vec<PolicyUpsertResult> = Vec::with_capacity(input_to_dedup.len());
-                for &dedup_idx in &input_to_dedup {
-                    match by_hash.get(&hashes[dedup_idx]) {
-                        Some(result) => results.push(result.clone()),
-                        None => {
-                            return Err(StorageErr {
-                                msg: "A system policy with the same text already exists."
-                                    .to_string(),
-                                kind: StorageErrKind::Forbidden,
-                            });
-                        }
-                    }
-                }
-                Ok::<Vec<PolicyUpsertResult>, StorageErr>(results)
-            })
-            .await??;
-
-        Ok(result)
+        self.upsert_policy_batch(batches, Some(expected_orders))
+            .await
     }
 
     #[tracing::instrument(level = "info", skip(self), fields(otel.kind = "client", db.name = self.db_name))]
@@ -764,28 +673,27 @@ impl PolicyStorage for PostgresPolicyStorage {
         created_by: &str,
         comment: Option<&str>,
     ) -> Result<Policy, StorageErr> {
-        let policy = policy.trim().to_string();
-        let canonical = canonicalize_policy(&policy).map_err(|err| StorageErr {
-            msg: err.msg,
-            kind: StorageErrKind::Constraint,
-        })?;
-        let action = action.cloned();
-        let principal = principal.cloned();
-        let group = group.cloned();
-        let resource = resource.cloned();
-        let resource_prefix = resource_prefix.cloned();
-        let created_by = created_by.to_string();
-        let comment = comment.map(|c| c.to_string());
+        let policy = Self::new_policy(
+            policy,
+            action,
+            principal,
+            group,
+            resource,
+            resource_prefix,
+            order,
+            created_by,
+            comment,
+        )?;
         let pool = self.pool.clone();
 
         let result = self
             .runtime
             .spawn(async move {
-                let action_str = action.as_ref().map(|a| a.entity_id());
-                let sub = principal.as_ref().map(|p| p.id.as_str());
-                let group_id = group.as_ref().map(|g| g.id.as_str());
-                let resource_str = resource.as_ref().map(|r| r.to_string());
-                let resource_prefix_str = resource_prefix.as_ref().map(|r| r.to_string());
+                let action_str = policy.action.as_ref().map(|a| a.entity_id());
+                let sub = policy.principal.as_ref().map(|p| p.id.as_str());
+                let group_id = policy.group.as_ref().map(|g| g.id.as_str());
+                let resource_str = policy.resource.as_ref().map(|r| r.to_string());
+                let resource_prefix_str = policy.resource_prefix.as_ref().map(|r| r.to_string());
 
                 let client = pool.get().await?;
 
@@ -805,13 +713,13 @@ impl PolicyStorage for PostgresPolicyStorage {
                                 SELECT id, policy, principal, principal_group, action, resource,
                                        created_at, created_by, "order", comment, resource_prefix, policy_hash
                                 FROM policies
-                                WHERE policy_hash = md5($9) AND id <> $1
+                                WHERE policy_hash = $9 AND id <> $1
                                 LIMIT 1
                             ),
                             upserted AS (
                                 INSERT INTO policies
                                     (id, action, principal, principal_group, resource, resource_prefix, policy, "order", created_by, policy_hash, comment)
-                                SELECT $1, $2, $3, $4, $5, $11, $6, $7, $8, md5($9), $10
+                                SELECT $1, $2, $3, $4, $5, $11, $6, $7, $8, $9, $10
                                 WHERE NOT EXISTS (SELECT 1 FROM existing)
                                 ON CONFLICT (id) DO UPDATE
                                     SET action = EXCLUDED.action,
@@ -843,15 +751,14 @@ impl PolicyStorage for PostgresPolicyStorage {
                 let row = client
                     .query_one(
                         &stmt,
-                        &[&policy_id, &action_str, &sub, &group_id, &resource_str, &policy, &order, &created_by, &canonical, &comment, &resource_prefix_str],
+                        &[&policy_id, &action_str, &sub, &group_id, &resource_str, &policy.policy, &policy.order, &policy.created_by, &policy.canonical_hash, &policy.comment, &resource_prefix_str],
                     )
                     .await
-                    .map_err(|err| StorageErr {
-                        msg: format!("Failed to update policy in the database: {}", err),
-                        kind: StorageErrKind::Internal,
+                    .map_err(|err| {
+                        map_policy_write_error(err, "Failed to update policy in the database")
                     })?;
 
-                Ok::<Policy, StorageErr>(PostgresPolicyStorage::read_row(&row))
+                PostgresPolicyStorage::read_row(&row)
             })
             .await??;
 
@@ -902,12 +809,9 @@ impl PolicyStorage for PostgresPolicyStorage {
                     .query(&stmt, &[&sub, &action_str, &resource_str, &groups, &prefixes])
                     .await?;
 
-                let mut results = Vec::new();
-                for row in rows.iter() {
-                    let policy = PostgresPolicyStorage::read_row_for_evaluation(row);
-                    results.push(policy);
-                }
-                Ok::<Vec<Policy>, StorageErr>(results)
+                rows.iter()
+                    .map(PostgresPolicyStorage::read_row_for_evaluation)
+                    .collect::<Result<Vec<Policy>, StorageErr>>()
             })
             .await??;
 
@@ -972,12 +876,9 @@ impl PolicyStorage for PostgresPolicyStorage {
                     )
                     .await?;
 
-                let mut results = Vec::new();
-                for row in rows.iter() {
-                    let policy = PostgresPolicyStorage::read_row_for_evaluation(row);
-                    results.push(policy);
-                }
-                Ok::<Vec<Policy>, StorageErr>(results)
+                rows.iter()
+                    .map(PostgresPolicyStorage::read_row_for_evaluation)
+                    .collect::<Result<Vec<Policy>, StorageErr>>()
             })
             .await??;
 
@@ -993,19 +894,20 @@ impl PolicyStorage for PostgresPolicyStorage {
         resource: Option<&Resource>,
         resource_prefixes: &[Resource],
         order: Option<i32>,
+        created_by: Option<&str>,
         page: i64,
         limit: i64,
     ) -> Result<PageResult<Policy>, StorageErr> {
         if page < 1 {
             return Err(StorageErr {
-                msg: "`page` must be greater than 1.".to_string(),
+                msg: "`page` must be at least 1.".to_string(),
                 kind: StorageErrKind::InvalidPagination,
             });
         }
 
         if limit <= 0 || limit > 50 {
             return Err(StorageErr {
-                msg: "`limit` must be in range between 0 and 50.".to_string(),
+                msg: "`limit` must be between 1 and 50.".to_string(),
                 kind: StorageErrKind::InvalidPagination,
             });
         }
@@ -1015,6 +917,7 @@ impl PolicyStorage for PostgresPolicyStorage {
         let action = action.cloned();
         let resource = resource.cloned();
         let prefixes: Vec<String> = resource_prefixes.iter().map(|r| r.to_string()).collect();
+        let created_by = created_by.map(|c| c.to_string());
         let offset = (page - 1) * limit;
         let pool = self.pool.clone();
 
@@ -1049,7 +952,10 @@ impl PolicyStorage for PostgresPolicyStorage {
 
                 match action {
                     Some(action) if action.name == "*" => {
-                        params.push(Box::new(format!("{}:%", action.service)));
+                        params.push(Box::new(format!(
+                            "{}:%",
+                            escape_like_literal(&action.service)
+                        )));
                         conditions.push(format!("(action LIKE ${})", params.len()));
                     }
                     Some(action) if action.name.is_empty() => {
@@ -1128,6 +1034,11 @@ impl PolicyStorage for PostgresPolicyStorage {
                     conditions.push(format!(r#"("order" = ${})"#, params.len()));
                 }
 
+                if let Some(created_by) = created_by {
+                    params.push(Box::new(created_by));
+                    conditions.push(format!("(created_by = ${})", params.len()));
+                }
+
                 let where_stmt = if conditions.is_empty() {
                     String::new()
                 } else {
@@ -1154,11 +1065,10 @@ impl PolicyStorage for PostgresPolicyStorage {
 
                 match result {
                     Ok(rows) => {
-                        let mut policies = Vec::new();
-                        for row in rows.iter() {
-                            let policy = PostgresPolicyStorage::read_row(row);
-                            policies.push(policy);
-                        }
+                        let policies = rows
+                            .iter()
+                            .map(PostgresPolicyStorage::read_row)
+                            .collect::<Result<Vec<Policy>, StorageErr>>()?;
                         Ok(PageResult {
                             page,
                             page_size: policies.len(),
@@ -1193,10 +1103,9 @@ impl PolicyStorage for PostgresPolicyStorage {
                     )
                     .await?;
 
-                let result = client.query_one(&stmt, &[&policy_id]).await;
-                match result {
-                    Ok(row) => Ok(PostgresPolicyStorage::read_row(&row)),
-                    Err(_) => Err(StorageErr {
+                match client.query_opt(&stmt, &[&policy_id]).await? {
+                    Some(row) => PostgresPolicyStorage::read_row(&row),
+                    None => Err(StorageErr {
                         msg: "Policy not found.".to_string(),
                         kind: StorageErrKind::DoesNotExist,
                     }),
@@ -1208,7 +1117,44 @@ impl PolicyStorage for PostgresPolicyStorage {
     }
 
     #[tracing::instrument(level = "info", skip(self), fields(otel.kind = "client", db.name = self.db_name))]
-    async fn remove_policy(&self, policy_id: &PolicyId) -> Result<(), StorageErr> {
+    async fn get_policies_by_hashes(&self, hashes: &[String]) -> Result<Vec<Policy>, StorageErr> {
+        if hashes.is_empty() {
+            return Ok(vec![]);
+        }
+
+        let hashes = hashes.to_vec();
+        let pool = self.pool.clone();
+
+        let result = self
+            .runtime
+            .spawn(async move {
+                let client = pool.get().await?;
+                let stmt = client
+                    .prepare_cached(
+                        r#"
+                            SELECT id, policy, principal, principal_group, action, resource, to_char(created_at, 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'), created_by, "order", comment, resource_prefix, policy_hash
+                            FROM policies
+                            WHERE policy_hash = ANY($1)
+                        "#,
+                    )
+                    .await?;
+
+                let rows = client.query(&stmt, &[&hashes]).await?;
+                rows.iter()
+                    .map(PostgresPolicyStorage::read_row)
+                    .collect::<Result<Vec<Policy>, StorageErr>>()
+            })
+            .await??;
+
+        Ok(result)
+    }
+
+    #[tracing::instrument(level = "info", skip(self), fields(otel.kind = "client", db.name = self.db_name))]
+    async fn remove_policy(
+        &self,
+        policy_id: &PolicyId,
+        expected_order: i32,
+    ) -> Result<(), StorageErr> {
         let policy_id = *policy_id;
         let pool = self.pool.clone();
 
@@ -1226,36 +1172,480 @@ impl PolicyStorage for PostgresPolicyStorage {
                                 SELECT system FROM policies WHERE id = $1
                             ),
                             deleted AS (
-                                DELETE FROM policies WHERE id = $1 AND system = FALSE
+                                DELETE FROM policies WHERE id = $1 AND system = FALSE AND "order" = $2
                                 RETURNING id
                             )
-                            SELECT COALESCE((SELECT system FROM existing), FALSE) AS is_system;
+                            SELECT EXISTS (SELECT 1 FROM deleted) AS deleted,
+                                   (SELECT system FROM existing) AS is_system;
                         "#,
                     )
                     .await?;
 
-                let is_system: bool = client
-                    .query_one(&stmt, &[&policy_id])
+                let row = client
+                    .query_one(&stmt, &[&policy_id, &expected_order])
                     .await
                     .map_err(|err| StorageErr {
                         msg: format!("Failed to remove policy from the database: {}", err),
                         kind: StorageErrKind::Internal,
-                    })?
-                    .get(0);
+                    })?;
+                let deleted: bool = row.get(0);
+                let is_system: Option<bool> = row.get(1);
 
-                if is_system {
-                    return Err(StorageErr {
+                match (deleted, is_system) {
+                    (true, _) | (false, None) => Ok::<(), StorageErr>(()),
+                    (false, Some(true)) => Err(StorageErr {
                         msg: "System policies cannot be deleted.".to_string(),
                         kind: StorageErrKind::Forbidden,
-                    });
+                    }),
+                    (false, Some(false)) => Err(policy_changed_concurrently()),
                 }
-
-                Ok::<(), StorageErr>(())
             })
             .await??;
 
         Ok(result)
     }
+}
+
+/// Runs the batched upsert of `policies` in `tx` and returns one result per
+/// input policy. The whole batch is rejected when a policy collides with a
+/// system policy.
+async fn upsert_policy_rows(
+    tx: &deadpool_postgres::Transaction<'_>,
+    policies: &[PolicyDbBatch],
+) -> Result<Vec<PolicyUpsertResult>, StorageErr> {
+    if policies
+        .iter()
+        .any(|policy| policy.canonical_hash.is_empty())
+    {
+        return Err(StorageErr {
+            msg: "PolicyDbBatch.canonical_hash must be set by the caller; this is a service bug."
+                .to_string(),
+            kind: StorageErrKind::Internal,
+        });
+    }
+
+    // Single batched upsert. `unnest WITH ORDINALITY` tags each row with its
+    // input position; the top-level `ORDER BY idx` forces Postgres to assign
+    // ids in input order. The `policy_hash` is supplied directly by the
+    // caller - no md5() on the server, no canonicalize_policy() on the client.
+    //
+    // `DISTINCT ON (hash)` keeps the first occurrence of each hash, because
+    // `ON CONFLICT DO UPDATE` cannot affect the same row twice in one command.
+    //
+    // The `WHERE NOT EXISTS (... system policy ...)` guard makes the whole
+    // statement atomic with respect to system policies: if any input hash
+    // matches an existing system policy, the SELECT yields no rows, so the
+    // batch inserts nothing and `RETURNING` is empty. This rejects the entire
+    // batch without partially committing the non-colliding rows.
+    let stmt = tx
+        .prepare_cached(
+            r#"
+                WITH input AS (
+                    SELECT action, principal, principal_group, resource, resource_prefix, policy,
+                           sys, ord, created_by, hash, comment, idx
+                    FROM unnest(
+                        $1::text[], $2::text[], $3::text[], $4::text[],
+                        $5::bool[], $6::int4[], $7::text[], $8::text[], $9::text[],
+                        $10::text[], $11::text[]
+                    ) WITH ORDINALITY AS t(
+                        action, principal, resource, policy,
+                        sys, ord, created_by, hash, comment, principal_group, resource_prefix, idx
+                    )
+                ),
+                deduped AS (
+                    SELECT DISTINCT ON (hash) * FROM input ORDER BY hash, idx
+                )
+                INSERT INTO policies
+                    (action, principal, principal_group, resource, resource_prefix, policy, system, "order", created_by, policy_hash, comment)
+                SELECT action, principal, principal_group, resource, resource_prefix, policy, sys, ord, created_by, hash, comment
+                FROM deduped
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM policies p
+                    WHERE p.system = TRUE
+                      AND p.policy_hash IN (SELECT hash FROM input)
+                )
+                ORDER BY idx
+                ON CONFLICT (policy_hash) DO UPDATE
+                    SET "order" = EXCLUDED."order",
+                        comment = EXCLUDED.comment,
+                        created_by = EXCLUDED.created_by,
+                        created_at = timezone('UTC', now()),
+                        system = EXCLUDED.system
+                    WHERE policies.system = FALSE
+                RETURNING id, policy, principal, principal_group, action, resource,
+                          to_char(created_at, 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
+                          created_by, "order", comment, resource_prefix, policy_hash,
+                          (xmax = 0) AS created;
+            "#,
+        )
+        .await?;
+
+    let actions: Vec<Option<String>> = policies
+        .iter()
+        .map(|policy| policy.action.as_ref().map(|action| action.entity_id()))
+        .collect();
+    let principals: Vec<Option<&str>> = policies
+        .iter()
+        .map(|policy| {
+            policy
+                .principal
+                .as_ref()
+                .map(|principal| principal.id.as_str())
+        })
+        .collect();
+    let resources: Vec<Option<String>> = policies
+        .iter()
+        .map(|policy| {
+            policy
+                .resource
+                .as_ref()
+                .map(|resource| resource.to_string())
+        })
+        .collect();
+    let policy_texts: Vec<&str> = policies
+        .iter()
+        .map(|policy| policy.policy.as_str())
+        .collect();
+    let systems: Vec<bool> = policies.iter().map(|policy| policy.system).collect();
+    let orders: Vec<i32> = policies.iter().map(|policy| policy.order).collect();
+    let created_bys: Vec<&str> = policies
+        .iter()
+        .map(|policy| policy.created_by.as_str())
+        .collect();
+    let hashes: Vec<&str> = policies
+        .iter()
+        .map(|policy| policy.canonical_hash.as_str())
+        .collect();
+    let comments: Vec<Option<&str>> = policies
+        .iter()
+        .map(|policy| policy.comment.as_deref())
+        .collect();
+    let groups: Vec<Option<&str>> = policies
+        .iter()
+        .map(|policy| policy.group.as_ref().map(|group| group.id.as_str()))
+        .collect();
+    let resource_prefixes: Vec<Option<String>> = policies
+        .iter()
+        .map(|policy| {
+            policy
+                .resource_prefix
+                .as_ref()
+                .map(|prefix| prefix.to_string())
+        })
+        .collect();
+
+    let rows = tx
+        .query(
+            &stmt,
+            &[
+                &actions,
+                &principals,
+                &resources,
+                &policy_texts,
+                &systems,
+                &orders,
+                &created_bys,
+                &hashes,
+                &comments,
+                &groups,
+                &resource_prefixes,
+            ],
+        )
+        .await
+        .map_err(map_policy_batch_write_error)?;
+
+    // System policies are skipped by the `WHERE system = FALSE` guard, so they
+    // never appear in `RETURNING`. Each input maps to the row with its hash; a
+    // missing hash means the input collided with a system policy and the whole
+    // batch is rejected.
+    let by_hash: HashMap<String, PolicyUpsertResult> = rows
+        .iter()
+        .map(|row| {
+            let result = PostgresPolicyStorage::read_upsert_row(row)?;
+            Ok((result.policy.policy_hash.clone(), result))
+        })
+        .collect::<Result<_, StorageErr>>()?;
+
+    policies
+        .iter()
+        .map(|policy| {
+            by_hash
+                .get(&policy.canonical_hash)
+                .cloned()
+                .ok_or_else(|| StorageErr {
+                    msg: "A system policy with the same text already exists.".to_string(),
+                    kind: StorageErrKind::Forbidden,
+                })
+        })
+        .collect()
+}
+
+fn map_policy_batch_write_error(err: tokio_postgres::Error) -> StorageErr {
+    if err.code() == Some(&SqlState::T_R_DEADLOCK_DETECTED) {
+        return policy_changed_concurrently();
+    }
+    map_policy_write_error(err, "Failed to insert policy batch to the database")
+}
+
+/// Maps a value that is too long for its `policies` column to a `Constraint`
+/// error, so it surfaces as a client error. Other errors become `Internal`
+/// with `context` prefixed to the message.
+pub(crate) fn map_policy_write_error(err: tokio_postgres::Error, context: &str) -> StorageErr {
+    if err.code() == Some(&SqlState::STRING_DATA_RIGHT_TRUNCATION) {
+        return StorageErr {
+            msg: format!(
+                "A policy value is too long to be stored: {}",
+                err.as_db_error()
+                    .map(|db_err| db_err.message())
+                    .unwrap_or_default()
+            ),
+            kind: StorageErrKind::Constraint,
+        };
+    }
+    StorageErr {
+        msg: format!("{context}: {err}"),
+        kind: StorageErrKind::Internal,
+    }
+}
+
+fn policy_changed_concurrently() -> StorageErr {
+    StorageErr {
+        msg: "The policy was changed concurrently; retry the request.".to_string(),
+        kind: StorageErrKind::Conflict,
+    }
+}
+
+/// Warns once per existing API policy that seeding turned into a system policy
+/// because an initial policy has the same canonical text.
+fn warn_absorbed_policies(results: &[PolicyUpsertResult]) {
+    let mut absorbed = HashSet::new();
+    for result in results.iter().filter(|result| !result.created) {
+        if absorbed.insert(result.policy.id) {
+            tracing::warn!(
+                policy_id = result.policy.id,
+                "An existing policy has the same text as an initial policy and is now a system policy"
+            );
+        }
+    }
+}
+
+impl PostgresPolicyStorage {
+    /// Checks every policy of a batch with [`Self::check_column_lengths`],
+    /// prefixing an error with the index of the policy that failed.
+    fn check_batch_column_lengths(policies: &[PolicyDbBatch]) -> Result<(), StorageErr> {
+        for (index, policy) in policies.iter().enumerate() {
+            Self::check_column_lengths(policy).map_err(|err| StorageErr {
+                msg: format!("batches.{index}: {}", err.msg),
+                kind: err.kind,
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Rejects a policy whose scopes or creator do not fit their `policies`
+    /// columns, naming the field and its stored limit. Lengths count characters
+    /// and ignore trailing spaces, matching how PostgreSQL enforces
+    /// `VARCHAR(n)` on assignment.
+    pub(crate) fn check_column_lengths(policy: &PolicyDbBatch) -> Result<(), StorageErr> {
+        let action = policy.action.as_ref().map(Action::entity_id);
+        let resource = policy.resource.as_ref().map(ToString::to_string);
+        let resource_prefix = policy.resource_prefix.as_ref().map(ToString::to_string);
+        let columns = [
+            (
+                "principal",
+                policy
+                    .principal
+                    .as_ref()
+                    .map(|principal| principal.id.as_str()),
+                Self::MAX_ID_COLUMN_LENGTH,
+            ),
+            (
+                "group",
+                policy.group.as_ref().map(|group| group.id.as_str()),
+                Self::MAX_ID_COLUMN_LENGTH,
+            ),
+            ("action", action.as_deref(), Self::MAX_ID_COLUMN_LENGTH),
+            (
+                "resource",
+                resource.as_deref(),
+                Self::MAX_RESOURCE_COLUMN_LENGTH,
+            ),
+            (
+                "resource_prefix",
+                resource_prefix.as_deref(),
+                Self::MAX_RESOURCE_COLUMN_LENGTH,
+            ),
+            (
+                "created_by",
+                Some(policy.created_by.as_str()),
+                Self::MAX_ID_COLUMN_LENGTH,
+            ),
+        ];
+        for (field, value, limit) in columns {
+            let Some(value) = value else {
+                continue;
+            };
+            if value.trim_end_matches(' ').chars().count() > limit {
+                return Err(StorageErr {
+                    msg: format!(
+                        "The policy `{field}` is {} characters long; at most {limit} characters can be stored.",
+                        value.chars().count()
+                    ),
+                    kind: StorageErrKind::Constraint,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    const MAX_ID_COLUMN_LENGTH: usize = 255;
+    const MAX_RESOURCE_COLUMN_LENGTH: usize = 4096;
+
+    /// Builds a single non-system policy write from the API arguments and
+    /// checks it with [`Self::check_column_lengths`].
+    #[allow(clippy::too_many_arguments)]
+    fn new_policy(
+        policy: &str,
+        action: Option<&Action>,
+        principal: Option<&Principal>,
+        group: Option<&Group>,
+        resource: Option<&Resource>,
+        resource_prefix: Option<&Resource>,
+        order: i32,
+        created_by: &str,
+        comment: Option<&str>,
+    ) -> Result<PolicyDbBatch, StorageErr> {
+        let policy = policy.trim().to_string();
+        let canonical = canonicalize_policy(&policy).map_err(|err| StorageErr {
+            msg: err.msg,
+            kind: StorageErrKind::Constraint,
+        })?;
+        let policy = PolicyDbBatch {
+            canonical_hash: md5_hex(&canonical),
+            policy,
+            action: action.cloned(),
+            principal: principal.cloned(),
+            group: group.cloned(),
+            resource: resource.cloned(),
+            resource_prefix: resource_prefix.cloned(),
+            order,
+            system: false,
+            created_by: created_by.to_string(),
+            comment: comment.map(|c| c.to_string()),
+        };
+        Self::check_column_lengths(&policy)?;
+        Ok(policy)
+    }
+
+    async fn upsert_policy_batch(
+        &self,
+        batches: Vec<PolicyDbBatch>,
+        expected_orders: Option<&[Option<i32>]>,
+    ) -> Result<Vec<PolicyUpsertResult>, StorageErr> {
+        if batches.is_empty() {
+            return Ok(vec![]);
+        }
+        Self::check_batch_column_lengths(&batches)?;
+
+        let expected_orders = expected_orders.map(<[Option<i32>]>::to_vec);
+        let pool = self.pool.clone();
+
+        let result = self
+            .runtime
+            .spawn(async move {
+                let mut client = pool.get().await?;
+                let tx = client.transaction().await?;
+
+                let absent_when_locked = match expected_orders {
+                    Some(expected_orders) => {
+                        let hashes: Vec<String> = batches
+                            .iter()
+                            .map(|batch| batch.canonical_hash.clone())
+                            .collect();
+                        Some(lock_and_verify_orders(&tx, &hashes, &expected_orders).await?)
+                    }
+                    None => None,
+                };
+
+                let results = upsert_policy_rows(&tx, &batches).await?;
+
+                if let Some(absent_when_locked) = absent_when_locked {
+                    let inserted_concurrently = results.iter().any(|result| {
+                        !result.created && absent_when_locked.contains(&result.policy.policy_hash)
+                    });
+                    if inserted_concurrently {
+                        return Err(policy_changed_concurrently());
+                    }
+                }
+
+                tx.commit().await.map_err(map_policy_batch_write_error)?;
+                Ok::<Vec<PolicyUpsertResult>, StorageErr>(results)
+            })
+            .await??;
+
+        Ok(result)
+    }
+}
+
+async fn lock_and_verify_orders(
+    tx: &deadpool_postgres::Transaction<'_>,
+    hashes: &[String],
+    expected: &[Option<i32>],
+) -> Result<HashSet<String>, StorageErr> {
+    let stmt = tx
+        .prepare_cached(
+            r#"
+                SELECT policy_hash, "order", system
+                FROM policies
+                WHERE policy_hash = ANY($1)
+                ORDER BY policy_hash
+                FOR UPDATE
+            "#,
+        )
+        .await?;
+    let rows = tx
+        .query(&stmt, &[&hashes])
+        .await
+        .map_err(map_policy_batch_write_error)?;
+
+    let mut locked: HashMap<String, i32> = HashMap::with_capacity(rows.len());
+    for row in &rows {
+        let system: bool = row.get(2);
+        if system {
+            return Err(StorageErr {
+                msg: "A system policy with the same text already exists.".to_string(),
+                kind: StorageErrKind::Forbidden,
+            });
+        }
+        locked.insert(row.get(0), row.get(1));
+    }
+
+    let mut absent = HashSet::new();
+    for (hash, expected_order) in hashes.iter().zip(expected) {
+        match locked.get(hash) {
+            Some(&order) if Some(order) != *expected_order => {
+                return Err(policy_changed_concurrently());
+            }
+            Some(_) => {}
+            None => {
+                absent.insert(hash.clone());
+            }
+        }
+    }
+    Ok(absent)
+}
+
+/// Escapes `value` so a `LIKE` pattern without an `ESCAPE` clause matches it
+/// literally: `%`, `_` and the default escape character `\` get a `\` prefix.
+pub(crate) fn escape_like_literal(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for c in value.chars() {
+        if matches!(c, '\\' | '%' | '_') {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
+    escaped
 }
 
 /// Smallest string strictly greater than every string starting with `prefix`,
@@ -1315,8 +1705,8 @@ impl PostgresMetadataStorage {
             .execute(
                 &format!(
                     r#"CREATE {table_stmt} IF NOT EXISTS metadata_resource_types (
-                        service VARCHAR(100) NOT NULL,
-                        type VARCHAR(100) NOT NULL,
+                        service VARCHAR(255) NOT NULL,
+                        type VARCHAR(255) NOT NULL,
                         evaluation_priority VARCHAR(30) NOT NULL,
                         PRIMARY KEY(service, type)
                     )"#
@@ -1329,8 +1719,8 @@ impl PostgresMetadataStorage {
             .execute(
                 &format!(
                     r#"CREATE {table_stmt} IF NOT EXISTS metadata_services (
-                        service VARCHAR(100) NOT NULL PRIMARY KEY,
-                        id_claim VARCHAR(20) NOT NULL
+                        service VARCHAR(255) NOT NULL PRIMARY KEY,
+                        id_claim VARCHAR(255) NOT NULL
                     )"#
                 ),
                 &[],
@@ -1341,8 +1731,8 @@ impl PostgresMetadataStorage {
             .execute(
                 &format!(
                     r#"CREATE {table_stmt} IF NOT EXISTS metadata_actions (
-                        service VARCHAR(100) NOT NULL,
-                        action VARCHAR(100) NOT NULL,
+                        service VARCHAR(255) NOT NULL,
+                        action VARCHAR(255) NOT NULL,
                         PRIMARY KEY(service, action)
                     )"#
                 ),
@@ -1373,7 +1763,28 @@ impl PostgresMetadataStorage {
 
         client
             .execute(
-                r#"ALTER TABLE metadata_resource_types ADD COLUMN IF NOT EXISTS parent_type VARCHAR(100) NULL"#,
+                r#"ALTER TABLE metadata_resource_types ADD COLUMN IF NOT EXISTS parent_type VARCHAR(255) NULL"#,
+                &[],
+            )
+            .await?;
+
+        client
+            .execute(
+                r#"ALTER TABLE metadata_services ALTER COLUMN service TYPE VARCHAR(255), ALTER COLUMN id_claim TYPE VARCHAR(255)"#,
+                &[],
+            )
+            .await?;
+
+        client
+            .execute(
+                r#"ALTER TABLE metadata_actions ALTER COLUMN service TYPE VARCHAR(255), ALTER COLUMN action TYPE VARCHAR(255)"#,
+                &[],
+            )
+            .await?;
+
+        client
+            .execute(
+                r#"ALTER TABLE metadata_resource_types ALTER COLUMN service TYPE VARCHAR(255), ALTER COLUMN type TYPE VARCHAR(255), ALTER COLUMN parent_type TYPE VARCHAR(255)"#,
                 &[],
             )
             .await?;
@@ -1438,6 +1849,8 @@ impl MetadataStorage for PostgresMetadataStorage {
 
     #[tracing::instrument(level = "info", skip(self, metadata), fields(otel.kind = "client", db.name = self.db_name))]
     async fn set_system_metadata(&self, metadata: MetadataConfig) -> Result<(), StorageErr> {
+        validate_seed_lengths(&metadata, &self.default_id_claim)?;
+
         let pool = self.pool.clone();
         let default_id_claim = self.default_id_claim.clone();
 
@@ -1527,59 +1940,45 @@ impl MetadataStorage for PostgresMetadataStorage {
                     .prepare_cached(
                         r#"
                             SELECT r.evaluation_priority, p.id_claim, r.parent_type
-                            FROM metadata_resource_types as r
-                            FULL JOIN metadata_services as p ON r.service = p.service
-                            WHERE (p.service = $1 OR r.service = $1) AND (r IS NULL OR r.type = $2 OR $2 IS NULL)
-                            LIMIT 1;
+                            FROM (SELECT $1::VARCHAR AS service) as s
+                            LEFT JOIN metadata_services as p ON p.service = s.service
+                            LEFT JOIN metadata_resource_types as r ON r.service = s.service AND r.type = $2;
                         "#,
                     )
                     .await?;
 
-                if let Some(row) = client
-                    .query_opt(&stmt, &[&action_service, &resource_type])
-                    .await?
-                {
-                    let evaluation_priority: Option<&str> = row.get(0);
-                    let evaluation_priority: EvaluationPriority = evaluation_priority
-                        .unwrap_or("forbid")
-                        .try_into()?;
+                let row = client
+                    .query_one(&stmt, &[&action_service, &resource_type])
+                    .await?;
 
-                    let id_claim = row
-                        .get::<usize, Option<&str>>(1)
-                        .filter(|claim| !claim.is_empty())
-                        .unwrap_or(&default_id_claim);
+                let evaluation_priority: Option<&str> = row.get(0);
+                let evaluation_priority: EvaluationPriority =
+                    evaluation_priority.unwrap_or("forbid").try_into()?;
 
-                    let parent_type: Option<String> = row.get(2);
-                    let has_resource = resource_type.is_some();
+                let id_claim = row
+                    .get::<usize, Option<&str>>(1)
+                    .filter(|claim| !claim.is_empty())
+                    .unwrap_or(&default_id_claim);
 
-                    Ok::<Meta, StorageErr>(Meta {
-                        service: ServiceMeta {
-                            service: action_service.clone(),
-                            id_claim: id_claim.to_string(),
+                let parent_type: Option<String> = row.get(2);
+                let has_resource = resource_type.is_some();
+
+                Ok::<Meta, StorageErr>(Meta {
+                    service: ServiceMeta {
+                        service: action_service.clone(),
+                        id_claim: id_claim.to_string(),
+                    },
+                    resource: ResourceTypeMeta {
+                        service: action_service,
+                        evaluation_priority: if has_resource {
+                            evaluation_priority
+                        } else {
+                            EvaluationPriority::default()
                         },
-                        resource: ResourceTypeMeta {
-                            service: action_service,
-                            evaluation_priority: if has_resource {
-                                evaluation_priority
-                            } else {
-                                EvaluationPriority::default()
-                            },
-                            kind: resource_type.unwrap_or_default(),
-                            parent_type: if has_resource { parent_type } else { None },
-                        },
-                    })
-                } else {
-                    Ok::<Meta, StorageErr>(Meta {
-                        service: ServiceMeta {
-                            service: action_service.clone(),
-                            id_claim: default_id_claim,
-                        },
-                        resource: ResourceTypeMeta::new(
-                            &action_service,
-                            resource_type.as_deref().unwrap_or(""),
-                        ),
-                    })
-                }
+                        kind: resource_type.unwrap_or_default(),
+                        parent_type: if has_resource { parent_type } else { None },
+                    },
+                })
             })
             .await??;
 
@@ -1670,8 +2069,14 @@ impl MetadataStorage for PostgresMetadataStorage {
         let result = self
             .runtime
             .spawn(async move {
-                let client = pool.get().await?;
-                let stmt = client
+                let mut client = pool.get().await?;
+                let tx = client.transaction().await?;
+                // Same table order as `set_system_metadata`, so the two cannot deadlock.
+                tx.batch_execute(
+                    "LOCK TABLE metadata_actions, metadata_resource_types, metadata_services IN SHARE ROW EXCLUSIVE MODE",
+                )
+                .await?;
+                let stmt = tx
                     .prepare_cached(
                         r#"
                             DELETE FROM metadata_services
@@ -1679,9 +2084,9 @@ impl MetadataStorage for PostgresMetadataStorage {
                         "#,
                     )
                     .await?;
-                client.execute(&stmt, &[&service]).await?;
+                tx.execute(&stmt, &[&service]).await?;
 
-                let stmt = client
+                let stmt = tx
                     .prepare_cached(
                         r#"
                             DELETE FROM metadata_actions
@@ -1689,9 +2094,9 @@ impl MetadataStorage for PostgresMetadataStorage {
                         "#,
                     )
                     .await?;
-                client.execute(&stmt, &[&service]).await?;
+                tx.execute(&stmt, &[&service]).await?;
 
-                let stmt = client
+                let stmt = tx
                     .prepare_cached(
                         r#"
                             DELETE FROM metadata_resource_types
@@ -1699,7 +2104,8 @@ impl MetadataStorage for PostgresMetadataStorage {
                         "#,
                     )
                     .await?;
-                client.execute(&stmt, &[&service]).await?;
+                tx.execute(&stmt, &[&service]).await?;
+                tx.commit().await?;
                 Ok::<(), StorageErr>(())
             })
             .await??;
@@ -1749,14 +2155,17 @@ impl MetadataStorage for PostgresMetadataStorage {
 
         self.runtime
             .spawn(async move {
-                let client = pool.get().await?;
-                let stmt = client
+                let mut client = pool.get().await?;
+                let tx = client.transaction().await?;
+                tx.batch_execute("LOCK TABLE metadata_actions IN SHARE ROW EXCLUSIVE MODE")
+                    .await?;
+                let stmt = tx
                     .prepare_cached(r#"DELETE FROM metadata_actions WHERE service = $1"#)
                     .await?;
 
-                client.execute(&stmt, &[&service]).await?;
+                tx.execute(&stmt, &[&service]).await?;
 
-                let stmt = client
+                let stmt = tx
                     .prepare_cached(
                         r#"
                             INSERT INTO metadata_actions (service, action)
@@ -1773,7 +2182,8 @@ impl MetadataStorage for PostgresMetadataStorage {
                     .map(|a| a.name.clone())
                     .collect::<Vec<String>>();
 
-                client.execute(&stmt, &[&services, &actions]).await?;
+                tx.execute(&stmt, &[&services, &actions]).await?;
+                tx.commit().await?;
                 Ok::<(), StorageErr>(())
             })
             .await??;
@@ -1949,6 +2359,8 @@ impl MetadataStorage for PostgresMetadataStorage {
             .spawn(async move {
                 let mut client = pool.get().await?;
                 let tx = client.transaction().await?;
+                tx.batch_execute("LOCK TABLE metadata_resource_types IN SHARE ROW EXCLUSIVE MODE")
+                    .await?;
 
                 let delete_stmt = tx
                     .prepare_cached(r#"DELETE FROM metadata_resource_types WHERE service = $1"#)
@@ -2044,3 +2456,51 @@ impl MetadataStorage for PostgresMetadataStorage {
         Ok(result)
     }
 }
+
+/// Rejects seeded names longer than the metadata columns, so startup reports
+/// the offending entry instead of a database error.
+fn validate_seed_lengths(
+    metadata: &MetadataConfig,
+    default_id_claim: &str,
+) -> Result<(), StorageErr> {
+    for service in &metadata.services {
+        let id_claim = if service.principal.id_claim.is_empty() {
+            default_id_claim
+        } else {
+            service.principal.id_claim.as_str()
+        };
+
+        let mut names = [("service", service.name.as_str()), ("idClaim", id_claim)]
+            .into_iter()
+            .chain(
+                service
+                    .actions
+                    .iter()
+                    .map(|action| ("action", action.as_str())),
+            )
+            .chain(service.resource_types.iter().flat_map(|resource_type| {
+                [
+                    ("type", Some(resource_type.kind.as_str())),
+                    ("parentType", resource_type.parent_type.as_deref()),
+                ]
+                .into_iter()
+                .filter_map(|(field, value)| value.map(|value| (field, value)))
+            }));
+
+        if let Some((field, value)) =
+            names.find(|(_, value)| value.chars().count() > METADATA_NAME_LENGTH)
+        {
+            return Err(StorageErr {
+                msg: format!(
+                    "System metadata for service '{}' has a {field} longer than {METADATA_NAME_LENGTH} characters: '{value}'",
+                    service.name
+                ),
+                kind: StorageErrKind::Constraint,
+            });
+        }
+    }
+
+    Ok(())
+}
+
+const METADATA_NAME_LENGTH: usize = 255;

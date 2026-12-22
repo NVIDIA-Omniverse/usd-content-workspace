@@ -6,7 +6,7 @@ The Permission Service exposes an HTTP/JSON API for checking authorization decis
 - `POST /v1beta/authorization/` – checks whether a principal is allowed to perform a single action on a resource;
 - `POST /v1beta/authorization/batch/` – checks whether a principal is allowed to perform several actions in one request.
 
-Both endpoints return HTTP `200` for any request that is evaluated; the authorization outcome is carried in the response body, not in the status code. Failures that prevent evaluation are reported with the error status codes listed in {ref}`Error codes <permission-api-rest-api-error-codes>`, whose body is always an {ref}`ErrorString <permission-api-rest-api-model-error-string>`.
+Both endpoints return HTTP `200` for any request that is evaluated; the authorization outcome is carried in the response body, not in the status code. Failures that prevent evaluation are reported with the error status codes listed in {ref}`Error codes <permission-api-rest-api-error-codes>`, whose body is always a plain-text {ref}`ErrorString <permission-api-rest-api-model-error-string>` message, not JSON.
 
 The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "SHOULD NOT", "RECOMMENDED",  "MAY", and "OPTIONAL" in this section are to be interpreted as described in [RFC 2119](https://datatracker.ietf.org/doc/html/rfc2119).
 
@@ -22,15 +22,19 @@ The underlying authorization system MAY allow a caller to check permissions for 
 (permission-api-rest-api-error-codes)=
 ## Error codes
 
-The following status codes report failures that prevent a request from being evaluated. The response body for every error is an {ref}`ErrorString <permission-api-rest-api-model-error-string>`.
+The following status codes report failures that prevent a request from being evaluated. The response body for every error is a plain-text {ref}`ErrorString <permission-api-rest-api-model-error-string>` message with a `text/plain` content type. Clients MUST NOT parse error bodies as JSON; the status code identifies the failure.
 
 | HTTP status | Condition |
 |-------------|-----------|
-| `400 Bad Request` | The payload was parsed but contains invalid information (for example a missing required field, duplicate `(service, name)` pairs within a batch's `actions` array, or a field that violates its constraints). |
+| `400 Bad Request` | The request body is not valid JSON, or the payload matches the request model but contains information that cannot be evaluated (for example a resource `id` the implementation cannot process). |
 | `401 Unauthorized` | Authentication credentials are missing, invalid, or expired. |
 | `403 Forbidden` | The caller is not allowed to check authorization for the specified payload. |
+| `413 Payload Too Large` | The request body is larger than the maximum allowed size. An implementation MAY limit the body size and MUST answer `413` when a body exceeds the limit. |
+| `415 Unsupported Media Type` | The `Content-Type` header is missing or is not a JSON media type such as `application/json`. |
+| `422 Unprocessable Entity` | The JSON body does not match the request model (for example a missing required field, a value of the wrong type, or an unknown `condition`), or a field violates its constraints (for example a length or pattern constraint, or a maximum number of items). |
 | `429 Too Many Requests` | The client is rate limited and MUST slow down. The service MAY include a `Retry-After` header. |
 | `500 Internal Server Error` | An unexpected server error occurred. |
+| `503 Service Unavailable` | The credentials cannot be verified right now, for example because the Identity Provider is unavailable. The credentials were not found invalid; the client MAY retry the request later. |
 
 (permission-api-rest-api-response-models)=
 ## Request and response models
@@ -49,7 +53,7 @@ The following status codes report failures that prevent a request from being eva
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `name` | string | Yes | Operation name. Max 255 characters; pattern `^[a-zA-Z0-9_.:/-]+$`. |
-| `service` | string | Yes | Name of the service where the operation is performed. Max 255 characters; pattern `^[a-zA-Z0-9_.:/-]+$`. |
+| `service` | string | Yes | Name of the service where the operation is performed. Max 255 characters; pattern `^[a-zA-Z0-9_./-]+$`. MUST NOT contain `:`. |
 
 (permission-api-rest-api-model-resource)=
 ### Resource
@@ -57,7 +61,7 @@ The following status codes report failures that prevent a request from being eva
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `id` | string | Yes | Unique resource identifier. Max 2048 characters; MUST NOT contain control characters, `"`, or `\`. |
-| `type` | string | Yes | Resource classification used for policy evaluation. Max 255 characters; pattern `^[a-zA-Z0-9_.:/-]+$`. |
+| `type` | string | Yes | Resource classification used for policy evaluation. MUST be a namespaced type name: max 255 characters, pattern `^[A-Za-z_][A-Za-z0-9_]*(::[A-Za-z_][A-Za-z0-9_]*)*$`, and no `::`-separated part MAY be a reserved word (`true`, `false`, `if`, `then`, `else`, `in`, `like`, `has`, `is`, `__cedar`). |
 | `data` | object | No | Additional resource information that MAY be used to evaluate the authorization policy. |
 
 (permission-api-rest-api-model-authorization-payload)=
@@ -70,7 +74,7 @@ Request body of `POST /v1beta/authorization/`.
 | `action` | {ref}`Action <permission-api-rest-api-model-action>` | Yes | The operation to authorize. |
 | `principal` | {ref}`Principal <permission-api-rest-api-model-principal>` | No | The identity being authorized. MAY be omitted when it is the same as the authenticated token payload. |
 | `resource` | {ref}`Resource <permission-api-rest-api-model-resource>` | No | The target of the operation. |
-| `context` | object | No | Additional request information (for example caller IP or geolocation) that the authorization policy MAY use. |
+| `context` | object | No | Additional request information (for example caller IP or geolocation) that the authorization policy MAY use. An implementation MAY reject a `context` that contains a non-integer number (for example `54.32`) or an integer outside the signed 64-bit range with `400 Bad Request`. A number with no fractional part, such as `54.0` or `1e2`, is an integer for this purpose. |
 
 (permission-api-rest-api-model-authorization-response)=
 ### AuthorizationResponse
@@ -82,7 +86,7 @@ Result of a single authorization check. No fields other than those below are per
 | `decision` | string | Yes | One of `allow`, `deny`, or `skip`. |
 | `reason` | string \| null | No | Explanation for an explicit denial. Omitted for implicit denials (no matching rule). Max 2048 characters; pattern `^[\x20-\x7E]+$`. |
 | `action` | string \| null | No | Echoes the request action name. Max 256 characters; pattern `^[a-zA-Z0-9_.:/-]+$`. |
-| `service` | string \| null | No | Echoes the request service name. Max 256 characters; pattern `^[a-zA-Z0-9_.:/-]+$`. |
+| `service` | string \| null | No | Echoes the request service name. Max 256 characters; pattern `^[a-zA-Z0-9_./-]+$`. |
 
 (permission-api-rest-api-model-authorization-batch-request)=
 ### AuthorizationBatchRequest
@@ -99,10 +103,10 @@ Request body of `POST /v1beta/authorization/batch/`.
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `actions` | array of {ref}`Action <permission-api-rest-api-model-action>` | Yes | The operations to authorize against the resource. Max 1000 items. Within a batch, each entry MUST have a distinct `(service, name)` pair; duplicate pairs make the keyed `decisions` object ambiguous and MUST be rejected with `400 Bad Request`. |
+| `actions` | array of {ref}`Action <permission-api-rest-api-model-action>` | Yes | The operations to authorize against the resource. Max 1000 items. The same `(service, name)` pair MAY appear more than once; all copies are one action with a single `<service>:<action>` key in `decisions`, and a later copy MUST NOT change the decision of an earlier evaluated copy (for example to `skip`). |
 | `principal` | {ref}`Principal <permission-api-rest-api-model-principal>` | No | The identity being authorized. MAY be omitted when it is the same as the authenticated token payload. |
 | `resource` | {ref}`Resource <permission-api-rest-api-model-resource>` | No | The target of the operations. |
-| `context` | object | No | Additional request information that the authorization policy MAY use. |
+| `context` | object | No | Additional request information that the authorization policy MAY use. An implementation MAY treat a `context` that contains a non-integer number (for example `54.32`) or an integer outside the signed 64-bit range as invalid, either rejecting the request with `400 Bad Request` or denying each action evaluated with that `context`. A number with no fractional part, such as `54.0` or `1e2`, is an integer for this purpose. |
 
 (permission-api-rest-api-model-authorization-batch-response)=
 ### AuthorizationBatchResponse
@@ -111,16 +115,19 @@ Result of a batch authorization check.
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `decisions` | array of object | Yes | One object per batch, in request order. Each object is a map keyed by `<service>:<action>` (one key per action in that batch's `actions` array) whose value is an {ref}`AuthorizationResponse <permission-api-rest-api-model-authorization-response>`. Max 100 items. |
+| `decisions` | array of object | Yes | One object per batch, in request order. Each object is a map keyed by `<service>:<action>` (one key per distinct `(service, name)` pair in that batch's `actions` array) whose value is an {ref}`AuthorizationResponse <permission-api-rest-api-model-authorization-response>`. Max 100 items. |
 | `summary` | {ref}`AuthorizationResponse <permission-api-rest-api-model-authorization-response>` \| null | No | Overall decision. Present only when `condition` is `or` or `and`; MUST be omitted (or null) for `none`. |
 
 (permission-api-rest-api-model-error-string)=
 ### ErrorString
 
-The body of every error response is a plain JSON string (not an object). Max 2048 characters; pattern `^[\x20-\x7E\r\n]+$`. For example:
+The body of every error response is a human-readable plain-text message, sent with `Content-Type: text/plain` (for example `text/plain; charset=utf-8`). It is not JSON: the message is not enclosed in quotes and is not wrapped in an object, so clients MUST NOT parse it as JSON. Max 2048 characters; pattern `^[\x20-\x7E\r\n]+$`. For example:
 
-```json
-"The principal token is expired."
+```http
+HTTP/1.1 401 Unauthorized
+Content-Type: text/plain; charset=utf-8
+
+The principal token is expired.
 ```
 
 (permission-api-rest-api-post-v1beta-authorization)=
@@ -159,7 +166,7 @@ Content-Type: application/json
   },
   "context": {
     "ip": "127.0.0.1",
-    "location": {"lat": 54.32, "lon": 33.44}
+    "location": {"country": "US", "region": "WA"}
   }
 }
 ```

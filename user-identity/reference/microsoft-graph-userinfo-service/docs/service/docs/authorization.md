@@ -15,7 +15,7 @@ authentication gateway to reject unauthenticated callers. Enabling it does not c
 service's own view of the directory — it only decides which of the directory records a given
 caller is allowed to receive.
 
-(userinfo-service-authorization-model)=
+(userinfo-service-authorization-authorization-model)=
 ## Authorization Model
 
 Authorization is evaluated per request against the caller's bearer token — the same token the
@@ -30,22 +30,25 @@ the Permission Service decide. Each check names three things:
   kind (`User` or `Group`) of that target. List actions that are not tied to a single target carry
   no resource.
 
-The Permission Service returns one of three decisions for each check:
+The service accepts three decisions in the Permission Service's response to each check and acts on
+them as follows:
 
-| Decision | Meaning | Effect |
-|---|---|---|
-| `allow` | The caller is explicitly permitted. | The request proceeds, or the item is kept. |
-| `skip` | No policy applies; the Permission Service defers to the service. | Treated as permitted — the request proceeds, or the item is kept. |
-| `deny` | The caller is explicitly refused. | The request is rejected, or the item is removed from the response. |
+| Decision | Effect |
+|---|---|
+| `allow` | The request proceeds, or the item is kept. |
+| `skip` | Treated as permitted — the request proceeds, or the item is kept. |
+| `deny` | The request is rejected, or the item is removed from the response. |
 
 Both `allow` and `skip` let the request or item through; only `deny` blocks it.
 
-(userinfo-service-authorization-actions)=
+(userinfo-service-authorization-actions-and-the-endpoints-they-guard)=
 ## Actions and the Endpoints They Guard
 
 Each endpoint maps to exactly one named action. The same action names apply to both the REST and
-gRPC surfaces, because the two APIs are equivalent. The table below lists every action, the REST
-path and gRPC method it guards, and the resource the pre-check names.
+gRPC surfaces, because the two APIs are equivalent. They also apply to both served API versions:
+the REST paths below are relative to the `/api/v1beta` and `/api/v1alpha` prefixes, and the gRPC
+methods belong to both the `v1beta` and `v1alpha` `UserInfoService`. The table below lists every
+action, the REST path and gRPC method it guards, and the resource the pre-check names.
 
 | Action | REST endpoint | gRPC method | Pre-check resource |
 |---|---|---|---|
@@ -63,7 +66,7 @@ For the membership endpoints the pre-check names the container being queried —
 — not the items that will be returned. Those returned items are authorized separately, as
 described below.
 
-(userinfo-service-authorization-request-validation)=
+(userinfo-service-authorization-how-requests-are-validated)=
 ## How Requests Are Validated
 
 Every authorized request goes through a single pre-check before the requested operation runs:
@@ -82,7 +85,7 @@ Every authorized request goes through a single pre-check before the requested op
 Because the pre-check runs before the operation, a caller who is not permitted to perform an
 operation never causes the underlying directory to be read.
 
-(userinfo-service-authorization-response-filtering)=
+(userinfo-service-authorization-how-list-responses-are-filtered)=
 ## How List Responses Are Filtered
 
 The pre-check authorizes the operation as a whole; it does not decide which individual users or
@@ -97,9 +100,8 @@ page it is about to return:
 - Filtering is applied to the current page only; pagination is unchanged. A page may therefore
   return fewer items than the requested page size while still reporting a next-page cursor.
 
-The per-item checks carry the full attributes of each candidate item, not just its identifier, so
-that Permission Service policies can decide based on the record's contents. The mapping of list
-endpoint to per-item action is:
+The per-item checks send the full attributes of each candidate item, not just its identifier. The
+mapping of list endpoint to per-item action is:
 
 | List endpoint | Per-item action | Applied to |
 |---|---|---|
@@ -114,7 +116,7 @@ not need a separate filtering step: their pre-check already authorizes the one r
 To keep per-item checks efficient, all items on a page are authorized together in a single batch
 request to the Permission Service rather than one call per item.
 
-(userinfo-service-authorization-exempt)=
+(userinfo-service-authorization-exempt-endpoints)=
 ## Exempt Endpoints
 
 Some endpoints are never subject to permission checks, regardless of whether the integration is
@@ -128,7 +130,7 @@ enabled:
   performed. See {ref}`Microsoft Entra ID Integration <userinfo-service-identity-provider-microsoft-entra-id-integration>` for how the caller is
   resolved from the token.
 
-(userinfo-service-authorization-caching)=
+(userinfo-service-authorization-decision-caching)=
 ## Decision Caching
 
 To avoid calling the Permission Service repeatedly for the same caller and operation, the service
@@ -149,7 +151,7 @@ Because decisions are cached per caller and action, a policy change on the Permi
 effect for an already-cached caller only after the cached entry expires. Choose the time-to-live to
 balance responsiveness to policy changes against the load placed on the Permission Service.
 
-(userinfo-service-authorization-failure-behavior)=
+(userinfo-service-authorization-behavior-when-the-permission-service-is-unavailable)=
 ## Behavior When the Permission Service Is Unavailable
 
 Authorization fails closed. If the service cannot obtain a decision, it refuses the request rather
@@ -157,10 +159,10 @@ than serving data the caller might not be entitled to:
 
 | Situation | Result |
 |---|---|
-| Permission Service rejects the token (`401`) | Request rejected as unauthorized (`401` / `UNAUTHENTICATED`). |
-| Permission Service reports the caller is refused (`deny`) | Request rejected as forbidden (`403` / `PERMISSION_DENIED`). |
-| Permission Service reports rate limiting (`429`) | Request rejected as rate-limited (`429` / `RESOURCE_EXHAUSTED`); the retry timing the Permission Service returns is passed back to the caller. |
-| Permission Service unreachable, times out, or returns any other error | Request rejected as an internal error (`500` / `INTERNAL`). |
+| Permission Service responds `401` | Request rejected as unauthorized (`401` / `UNAUTHENTICATED`). |
+| Permission Service returns the `deny` decision | Request rejected as forbidden (`403` / `PERMISSION_DENIED`). |
+| Permission Service responds `429` | Request rejected as rate-limited (`429` / `RESOURCE_EXHAUSTED`); the delay from its `Retry-After` header is passed back to the caller. |
+| Permission Service unreachable, times out, or responds with any other error | Request rejected as an internal error (`500` / `INTERNAL`). |
 
 During per-item filtering, a batch check that cannot be completed fails the whole list request as
 an internal error for the same reason: the service will not return a partially authorized page.
@@ -170,20 +172,21 @@ an internal error for the same reason: the service will not return a partially a
 
 The integration is configured under the `permission` section of the Helm chart's values, which the
 chart translates into the settings below. When authorization is disabled, none of the other
-settings have any effect.
+settings have any effect. The defaults are the service's built-in defaults; where the chart's own
+value differs, the description says so.
 
 | Setting | Environment variable | Helm value (`permission.*`) | Default | Description |
 |---|---|---|---|---|
 | Enable authorization | `PERMISSION_ENABLED` | `enabled` | `false` | Authorize every non-exempt request against the Permission Service. |
-| Permission Service URL | `PERMISSION_URL` | `url` | `http://permission-service:3000/` | Base URL of the Permission Service. Set it to the Permission Service address in your cluster when the default does not match. |
+| Permission Service URL | `PERMISSION_URL` | `url` | _(empty)_ | Base URL of the Permission Service. The chart's `url` defaults to `http://permission-service:3000/`; set it to the Permission Service address in your cluster when that does not match. |
 | Service name | `PERMISSION_SERVICE_NAME` | `serviceName` | `userinfo` | Name that qualifies the action in authorization requests; identifies this service in Permission Service policies. |
 | Decision cache time-to-live | `PERMISSION_CACHE_TTL` | `cacheTtl` | `5m` | How long a cached decision remains valid before it is re-evaluated. |
 | Decision cache capacity | `PERMISSION_CACHE_MAX_CAPACITY` | `cacheMaxCapacity` | `10000` | Maximum number of cached decisions before least-recently-used entries are evicted. |
 
-The Permission Service must contain policies and service metadata for the configured service name
-before the integration is enabled; otherwise every request is refused.
+Set up the Permission Service for the configured service name before enabling the integration: the
+service refuses every request for which it receives `deny` or an error.
 
-(userinfo-service-authorization-helm)=
+(userinfo-service-authorization-configuring-authorization-in-the-helm-chart)=
 ### Configuring Authorization in the Helm Chart
 
 Authorization is configured under the `permission` section of `userinfo-values.yaml`. It is off by
@@ -198,8 +201,8 @@ permission:
   cacheMaxCapacity: 10000
 ```
 
-Every value has a default as listed in the table above; `url` defaults to
-`http://permission-service:3000/`, so set it whenever the Permission Service runs at a different
+The chart's values default as listed in the table above, except `url`, which the chart defaults to
+`http://permission-service:3000/`; set it whenever the Permission Service runs at a different
 address. The chart passes these settings to the reader pods only — the writer performs background
 synchronization and does not serve the read APIs, so it makes no authorization calls. The reader
 always receives the enable switch (`PERMISSION_ENABLED`); when `enabled` is `false`, the chart
@@ -207,13 +210,12 @@ omits the other authorization environment variables from the reader, and the res
 has no effect.
 
 Install or upgrade the release with the same commands used for the synchronized directory
-deployment in {ref}`User Info Service Configuration <userinfo-service-deployment-configuration>`.
+deployment in {ref}`User Info Service Configuration <userinfo-service-deployment-user-info-service-configuration>`.
 
 When authorization is enabled together with directory scoping, the two features are complementary:
 scoping decides which groups and memberships exist in the served directory, while authorization
-decides which of those the caller may see. Because scoping aligns the served groups with the
-enterprise application's assignments, it matches the view the Permission Service itself has of the
-caller's groups; see {ref}`Directory Scoping <userinfo-service-directory-scoping-directory-scoping>` for details.
+decides which of those the caller may see. Scoping serves only the groups assigned to the enterprise
+application; see {ref}`Directory Scoping <userinfo-service-directory-scoping-directory-scoping>` for details.
 
 (userinfo-service-authorization-see-next)=
 ## See next

@@ -25,7 +25,8 @@ use permission_service_notification_proto::nvidia::omniverse::notifications::pub
 };
 use prost_types::{Struct, Timestamp, Value};
 use std::collections::BTreeMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+use tokio_util::task::TaskTracker;
 
 #[derive(Args, Clone, Debug)]
 pub struct EventPublishingArgs {
@@ -160,7 +161,8 @@ pub fn publish_metadata_event(
 }
 
 fn spawn_publish(state: AppState, event: Event) {
-    tokio::spawn(async move {
+    let tasks = state.event_tasks.clone();
+    tasks.spawn(async move {
         if let Some(client) = state.event_client {
             let event_type = event.event_type.clone();
             let request = PublishEventRequest { event: Some(event) };
@@ -209,6 +211,19 @@ fn spawn_publish(state: AppState, event: Event) {
     });
 }
 
+/// Waits up to `timeout` for the change events still being published, so the
+/// events of the last writes are not dropped when the service exits.
+pub async fn wait_for_pending_events(tasks: &TaskTracker, timeout: Duration) {
+    tasks.close();
+    if tokio::time::timeout(timeout, tasks.wait()).await.is_err() {
+        tracing::warn!(
+            "{} change events were not published within {}; dropping them",
+            tasks.len(),
+            humantime::format_duration(timeout)
+        );
+    }
+}
+
 fn now_timestamp() -> Timestamp {
     Timestamp {
         seconds: std::time::SystemTime::now()
@@ -235,7 +250,7 @@ pub enum MetadataEntity {
 }
 
 impl MetadataEntity {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             MetadataEntity::Service => "service",
             MetadataEntity::Action => "action",
@@ -256,5 +271,44 @@ impl MetadataOperation {
             MetadataOperation::Updated => "updated",
             MetadataOperation::Removed => "removed",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use tokio::time::Instant;
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_for_pending_events_lets_publishes_finish_within_timeout() {
+        let tasks = TaskTracker::new();
+        let published = Arc::new(AtomicBool::new(false));
+        let publish = published.clone();
+        tasks.spawn(async move {
+            tokio::time::sleep(TIMEOUT / 2).await;
+            publish.store(true, Ordering::Relaxed);
+        });
+        let started = Instant::now();
+
+        wait_for_pending_events(&tasks, TIMEOUT).await;
+
+        assert!(published.load(Ordering::Relaxed));
+        assert!(started.elapsed() < TIMEOUT);
+    }
+
+    const TIMEOUT: Duration = Duration::from_secs(2);
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_for_pending_events_stops_waiting_after_timeout() {
+        let tasks = TaskTracker::new();
+        tasks.spawn(std::future::pending::<()>());
+        let started = Instant::now();
+
+        wait_for_pending_events(&tasks, TIMEOUT).await;
+
+        assert_eq!(started.elapsed(), TIMEOUT);
+        assert_eq!(tasks.len(), 1);
     }
 }

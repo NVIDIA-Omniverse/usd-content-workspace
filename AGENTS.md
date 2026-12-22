@@ -26,22 +26,30 @@ Act as the usd-content-workspace expert for developers and for other agents, inc
 ## Repo Layout
 
 - `storage/`, `permissions/`, `user-identity/`, `metadata/`, `notifications/`, `discovery/`, `thumbnails/` — one directory per API area, each with an index `README.md` and, where they apply, `api/` (contract), `reference/` (implementation, build, and Helm material), and `conformance/` (tests).
-- `common/` — shared observability and URL-normalizer libraries. `examples/` — Storage Navigator UI.
-- `skills/` — agent skills; `skills/usd-content-workspace-expert/` is the entry point and `skills/local-process-stack/` runs the stack without Kubernetes.
+- `common/` — shared observability and URL-normalizer libraries. `examples/` — Storage Navigator UI and CLI.
+- `skills/` — the [workspace expert](skills/usd-content-workspace-expert/SKILL.md) and its build, deployment, API and test references.
 - `docs/` — documentation in Markdown and reStructuredText, read in place (index: [`docs/README.md`](docs/README.md)), and the dependency license inventory.
 
 ## Use Skills for Task-Specific Work
 
-Go to [`skills/usd-content-workspace-expert/SKILL.md`](skills/usd-content-workspace-expert/SKILL.md). Its [references index](skills/usd-content-workspace-expert/references/README.md) covers versions, the stack, APIs, deployment, operations, custom adapters, adding your own service, and testing. It routes to these skills:
+Go to [`skills/usd-content-workspace-expert/SKILL.md`](skills/usd-content-workspace-expert/SKILL.md). Its [references index](skills/usd-content-workspace-expert/references/index.md) covers versions, the stack, APIs, deployment, operations, custom adapters, adding your own service, and testing. It routes to these skills:
 
-- Discovery, Storage, and Metadata as local processes, without Kubernetes -> `skills/local-process-stack/SKILL.md`
+- Discovery, Storage, and Metadata as local processes, without Kubernetes -> [local process deployment](skills/usd-content-workspace-expert/references/deploy-local-process.md)
 - Storage API contract, conformance, and filesystem reference -> `storage/api/skills/storage-api-contract-map/SKILL.md`
 - Storage Service configuration and deployment -> `storage/reference/storage-service/skills/storage-service/SKILL.md`
+- Storage Navigator CLI -> [Command and automation guide](examples/navigator-cli/.agents/skills/storage-navigator-cli/SKILL.md)
+- Permission Service -> [`permissions/reference/permission-service/skills/permission-service-docs/SKILL.md`](permissions/reference/permission-service/skills/permission-service-docs/SKILL.md)
 - User Info Service -> `user-identity/reference/microsoft-graph-userinfo-service/skills/userinfo-service-docs-map/SKILL.md`
 
-For ovstorage, ovlive, ovpackage, and usd-caches, the expert gives a basic answer and hands off to that product's own expert: [`references/use/related-experts.md`](skills/usd-content-workspace-expert/references/use/related-experts.md).
+For ovstorage, ovlive, ovpackage, and usd-caches, the expert gives a basic answer and hands off to that product's own expert: [`references/use-related-experts.md`](skills/usd-content-workspace-expert/references/use-related-experts.md).
 
 Some components have their own `AGENTS.md`, for example `examples/navigator-ui`, `storage/api`, and the notification services. Follow the closest one for work inside that component.
+
+## Validate a Developer Workflow
+
+Before running a requested build, read the [build host requirements](docs/getting_started/full/build.md#prepare-the-build-host). Record the checkout revision, Docker host, target context and intended test prefix. Use the [isolated lab](docs/getting_started/full/lab.md) for local tests. For an authorized shared deployment, follow the [installation sequence](docs/getting_started/deploy.md#deploy-to-a-private-test-environment).
+
+Record each [integration check](docs/getting_started/full/integration-tests.md) with the observed output, exit status and skipped cases. For a failing step, use [Troubleshooting](docs/getting_started/full/troubleshooting.md) and mark downstream checks blocked until you have retested. Keep lab credentials and real identity-provider credentials separate.
 
 ## Editing This Repository
 
@@ -49,7 +57,9 @@ Only edit when asked, and read [CONTRIBUTING.md](CONTRIBUTING.md) first. Each co
 
 - **Do not edit inside component directories** (`storage/`, `permissions/`, `user-identity/`, `metadata/`, `notifications/`, `discovery/`, `thumbnails/`, `common/`, `examples/`) unless the task is a repo-layout adaptation; record any such adaptation in `SOURCE_VERSIONS.md`. The area index pages listed in CONTRIBUTING.md are maintained here.
 - **Maintainers:** if this checkout contains `docs/plc/MAINTAINING.md`, read it before changing lifecycle metadata, CI or repository governance files.
-- **Evals.** Skill evaluations go in a root `evals/` directory, which is never published. Don't link to it from any other file, and don't read it while answering a task that is being evaluated.
+- **Evals.** A skill's evals file goes in `skills/<name>/evals/` next to the skill and is published with it. The root `evals/` directory, and any other `evals/` directory, is never published; don't link to it from any other file. Don't read either while answering a task that is being evaluated.
 - **Licenses.** Every NVIDIA-authored component is Apache-2.0. Vendored third-party code (for example the MIT-licensed Azure SDK fork) keeps its own license: check LICENSE files before copying code across components, and never rewrite third-party or upstream license headers.
+- **Service versions.** Every service snapshot commit must keep the [docs](docs/overview/service_versions.md) and [skill](skills/usd-content-workspace-expert/references/versions-source-snapshot.md) version tables in sync with the committed manifests. Follow the [update rule](CONTRIBUTING.md#service-version-updates). Report missing versions and review affected build, configuration and API guidance.
 - **Code owners** are in `.github/CODEOWNERS`.
+- When adding, moving or removing guide pages, update the [developer guide by task](skills/usd-content-workspace-expert/references/developer-guide.md) and check coverage with `python3 .github/scripts/check_skill_docs.py`.
 - Keep links between the root README, area index pages, docs, and skills valid when you change any of them.

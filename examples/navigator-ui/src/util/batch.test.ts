@@ -53,6 +53,35 @@ describe("Batch", () => {
     expect(mockOnItemSuccess).toHaveBeenCalledWith({ key: "1", value: "a" }, "processed-a");
   });
 
+  it("processes items added after flushing an empty queue", async () => {
+    mockHandler.mockImplementation((item: TestItem) => `processed-${item.value}`);
+    const batchProcessor = new Batch(mockHandler, { onItemSuccess: mockOnItemSuccess });
+
+    await batchProcessor.flush();
+    await batchProcessor.add([{ key: "1", value: "a" }]);
+    await batchProcessor.flush();
+
+    expect(mockOnItemSuccess).toHaveBeenCalledWith({ key: "1", value: "a" }, "processed-a");
+  });
+
+  it("should process new items after an empty flush", async () => {
+    const firstItem = { key: "1", value: "a" };
+    const secondItem = { key: "2", value: "b" };
+    mockHandler.mockResolvedValue("processed");
+    const batchProcessor = new Batch(mockHandler);
+
+    await batchProcessor.add([firstItem]);
+    await batchProcessor.flush();
+    await batchProcessor.flush();
+
+    await batchProcessor.add([secondItem]);
+    await batchProcessor.flush();
+
+    expect(mockHandler).toHaveBeenCalledTimes(2);
+    expect(mockHandler).toHaveBeenNthCalledWith(1, firstItem, undefined);
+    expect(mockHandler).toHaveBeenNthCalledWith(2, secondItem, undefined);
+  });
+
   it("should handle errors gracefully", async () => {
     const items = [
       { key: "1", value: "a" },

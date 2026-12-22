@@ -72,7 +72,7 @@ impl PermissionRequestFilter {
                 (
                     az_blob_any_uri_regex(endpoint.scheme(), endpoint.hostname_port()),
                     az_blob_object_uri_regex(endpoint.scheme(), endpoint.hostname_port()),
-                    // Advertised Azure routes start at the account root without a container.
+                    // Url-remapper alias targets may name an account root without a container.
                     Some(az_blob_account_uri_regex(endpoint.scheme(), endpoint.hostname_port())),
                 )
             }))

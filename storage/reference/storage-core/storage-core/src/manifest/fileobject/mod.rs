@@ -1,8 +1,13 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+// v1alpha keeps serving the resource identity surface, deprecated in favour of v1beta2.
+#[allow(deprecated)]
 pub mod v1alpha;
+// v1beta keeps serving the resource identity surface, deprecated in favour of v1beta2.
+#[allow(deprecated)]
 pub mod v1beta;
+pub mod v1beta2;
 
 use futures::StreamExt;
 use get_size2::GetSize;
@@ -90,6 +95,34 @@ impl<S, R> ManifestService<S, R> {
         FutOnDelegate: std::future::Future<Output = crate::traits::error::Result<TReturn>> + Send,
         TReturn: for<'a> TryFrom<&'a ManifestEntryValue, Error = Error>,
     {
+        self.stat_impl_with(
+            resource_address,
+            request,
+            read_manifest_fn,
+            on_delegate,
+            |entry_value, _| TReturn::try_from(entry_value),
+        )
+        .await
+    }
+
+    /// [`stat_impl`](Self::stat_impl), with the manifest entry converted by `on_manifest`, which is
+    /// also given the overlay address the entry was looked up under.
+    pub async fn stat_impl_with<T, F, Fut, FOnDelegate, FutOnDelegate, FOnManifest, TReturn>(
+        &self,
+        resource_address: &str,
+        request: crate::traits::Request<T>,
+        read_manifest_fn: F,
+        on_delegate: FOnDelegate,
+        on_manifest: FOnManifest,
+    ) -> crate::traits::error::Result<TReturn>
+    where
+        T: Clone,
+        F: FnOnce(WorkspaceKey, MetadataMap, Extensions) -> Fut,
+        Fut: std::future::Future<Output = crate::traits::error::Result<ManifestState>> + Send,
+        FOnDelegate: FnOnce(crate::traits::Request<T>) -> FutOnDelegate,
+        FutOnDelegate: std::future::Future<Output = crate::traits::error::Result<TReturn>> + Send,
+        FOnManifest: FnOnce(&ManifestEntryValue, &str) -> std::result::Result<TReturn, Error>,
+    {
         let key = match self.classify_address(resource_address)? {
             AddressClass::NotWorkspace => return on_delegate(request).await,
             AddressClass::ManifestFile { .. } => {
@@ -122,7 +155,7 @@ impl<S, R> ManifestService<S, R> {
 
                 trace_limited!("manifest resource_identity: {}", entry_value.resource_identity());
 
-                Ok(TReturn::try_from(entry_value)?)
+                Ok(on_manifest(entry_value, resource_address)?)
             },
             ManifestState::Absent => on_delegate(request).await,
             ManifestState::Invalid => Err(ManifestService::<S>::invalid_manifest_error().into()),

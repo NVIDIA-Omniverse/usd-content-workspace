@@ -1,0 +1,508 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+openapi: 3.0.0
+info:
+  description: |-
+    NVIDIA Omniverse Storage API Metadata service.
+
+    v1beta2 has no resource identities. Metadata is keyed by a `ResourceLocation`: a `resource_address`, plain or
+    versioned, names the object or version at that address; a `content_at_resource_address` (see
+    `ContentAtResourceAddress`) names the content with a given ETag as seen at that address; a `folder_address` names
+    the folder.
+  title: nvidia.omniverse.metadata.v1beta2
+  version: 1.0.0-beta.4
+security:
+  - bearerAuth: []
+paths:
+  /metadata:
+    post:
+      summary: Read one or more metadata values in a batch.
+      operationId: get_metadata_batch
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/GetMetadataBatchRequest'
+        required: true
+      responses:
+        '200':
+          description: Successful response.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GetMetadataBatchResponse'
+    put:
+      summary: Update metadata for multiple uri/key pairs in a single request.
+      description: |
+        Apply a batch of metadata updates with best-effort, per-entry semantics.
+
+        Each entry is processed independently with the same rules as a single
+        update_metadata call (including its own optional `expected_etag` and
+        its own optional `namespace`); the server is free to fan entries out
+        concurrently. Callers must avoid conflicting writes to the same
+        (namespace, uri, key) within one batch -- the resulting state is one
+        of the conflicting writes, but which one is undefined.
+
+        The HTTP request itself is considered successful as long as the body
+        is well-formed; per-entry failures are reported via the `error` field
+        of the matching response entry, so callers can see exactly which
+        entries succeeded, which failed, and why, and retry only the failed
+        ones. The operation is not transactional.
+
+        Responses are not guaranteed to be in request order; clients match
+        responses to requests via the `request_index` field on each response
+        entry (the zero-based position of the originating entry in the
+        request's `requests` array).
+      operationId: update_metadata_batch
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateMetadataBatchRequest'
+        required: true
+      responses:
+        '200':
+          description: Successful Response, batch outcome in body.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UpdateMetadataBatchResponse'
+    delete:
+      summary: Delete one or more metadata values in a batch.
+      operationId: delete_metadata_batch
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DeleteMetadataBatchRequest'
+        required: true
+      responses:
+        '200':
+          description: Successful response.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeleteMetadataBatchResponse'
+  /metadata/query:
+    post:
+      summary: Query metadata values for a resource within a namespace.
+      operationId: query_metadata
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/QueryMetadataRequest'
+        required: true
+      responses:
+        '200':
+          description: Successful response.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QueryMetadataResponse'
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+  schemas:
+    UserMetadataValue:
+      type: object
+      properties:
+        value: {}
+        etag:
+          type: string
+          maxLength: 256
+      required:
+        - etag
+    GetMetadataBatchRequest:
+      description: A request message for the GetMetadataBatch operation.
+      type: object
+      properties:
+        requests:
+          type: array
+          maxItems: 256
+          items:
+            $ref: '#/components/schemas/GetMetadataBatchRequestEntry'
+      required:
+        - requests
+    GetMetadataBatchRequestEntry:
+      description: A request entry within a GetMetadataBatch operation.
+      type: object
+      properties:
+        resource_location:
+          $ref: '#/components/schemas/ResourceLocation'
+        user_metadata_key:
+          $ref: '#/components/schemas/UserMetadataKey'
+        namespace:
+          $ref: '#/components/schemas/NullableNamespace'
+      required:
+        - resource_location
+        - user_metadata_key
+    GetMetadataBatchResponse:
+      description: A response message for a GetMetadataBatch operation.
+      type: object
+      properties:
+        results:
+          type: array
+          maxItems: 256
+          items:
+            $ref: '#/components/schemas/GetMetadataBatchResponseEntry'
+      required:
+        - results
+    GetMetadataBatchResponseEntry:
+      description: A response entry within a GetMetadataBatch operation.
+      type: object
+      properties:
+        outcome:
+          $ref: '#/components/schemas/GetMetadataBatchResponseEntryOutcome'
+        request_index:
+          $ref: '#/components/schemas/ResponseRequestIndex'
+      required:
+        - outcome
+        - request_index
+    GetMetadataBatchResponseEntryOutcome:
+      type: object
+      properties:
+        success:
+          $ref: '#/components/schemas/UserMetadataValue'
+        error:
+          $ref: '#/components/schemas/BatchErrorEntry'
+      oneOf:
+        - required:
+            - success
+        - required:
+            - error
+    QueryMetadataRequest:
+      description: |-
+        A request message for a QueryMetadata operation. Over REST the results are returned in pages: pass
+        `max_page_size` to bound a page, and pass a response's `next_continuation_handle` back as
+        `continuation_handle` to fetch the next page, until it is null. Over gRPC the same results are streamed,
+        so the gRPC request has no paging fields.
+      type: object
+      properties:
+        resource_location:
+          $ref: '#/components/schemas/ResourceLocation'
+        namespace:
+          $ref: '#/components/schemas/NullableNamespace'
+        continuation_handle:
+          $ref: '#/components/schemas/NullableContinuationHandle'
+        max_page_size:
+          $ref: '#/components/schemas/NullableMaxPageSize'
+      required:
+        - resource_location
+    QueryMetadataResponse:
+      description: A response message for a QueryMetadata operation.
+      type: object
+      properties:
+        results:
+          type: array
+          maxItems: 1024
+          items:
+            $ref: '#/components/schemas/QueryMetadataResponseEntry'
+        next_continuation_handle:
+          $ref: '#/components/schemas/NullableContinuationHandle'
+      required:
+        - results
+    QueryMetadataResponseEntry:
+      description: A response entry within a QueryMetadata operation.
+      type: object
+      properties:
+        user_metadata_key:
+          $ref: '#/components/schemas/UserMetadataKey'
+        user_metadata:
+          $ref: '#/components/schemas/UserMetadataValue'
+      required:
+        - user_metadata_key
+        - user_metadata
+    UpdateMetadataBatchRequest:
+      description: A request message for a UpdateMetadataBatch operation.
+      type: object
+      properties:
+        requests:
+          type: array
+          maxItems: 256
+          items:
+            $ref: '#/components/schemas/UpdateMetadataBatchRequestEntry'
+      required:
+        - requests
+    UpdateMetadataBatchRequestEntry:
+      description: A request entry within a UpdateMetadataBatch operation.
+      type: object
+      properties:
+        resource_location:
+          $ref: '#/components/schemas/ResourceLocation'
+        user_metadata_key:
+          $ref: '#/components/schemas/UserMetadataKey'
+        user_metadata: {}
+        expected_etag:
+          $ref: '#/components/schemas/NullableETag'
+        namespace:
+          $ref: '#/components/schemas/NullableNamespace'
+      required:
+        - resource_location
+        - user_metadata_key
+        - user_metadata
+    UpdateMetadataBatchResponse:
+      description: A response message for an UpdateMetadataBatch operation.
+      type: object
+      properties:
+        results:
+          type: array
+          maxItems: 256
+          items:
+            $ref: '#/components/schemas/UpdateMetadataBatchResponseEntry'
+      required:
+        - results
+    UpdateMetadataBatchResponseEntry:
+      description: A response entry within an UpdateMetadataBatch operation.
+      type: object
+      properties:
+        outcome:
+          $ref: '#/components/schemas/UpdateMetadataBatchResponseEntryOutcome'
+        request_index:
+          $ref: '#/components/schemas/ResponseRequestIndex'
+      required:
+        - outcome
+        - request_index
+    UpdateMetadataBatchResponseEntryOutcome:
+      type: object
+      properties:
+        success:
+          $ref: '#/components/schemas/UpdateMetadataBatchResponseEntrySuccess'
+        error:
+          $ref: '#/components/schemas/BatchErrorEntry'
+      oneOf:
+        - required:
+            - success
+        - required:
+            - error
+    UpdateMetadataBatchResponseEntrySuccess:
+      description: Update details for a single succeeded entry within an UpdateMetadataBatch operation.
+      type: object
+      properties:
+        etag:
+          $ref: '#/components/schemas/ETag'
+      required:
+        - etag
+    DeleteMetadataBatchRequest:
+      description: A request message for a DeleteMetadataBatch operation.
+      type: object
+      properties:
+        requests:
+          type: array
+          maxItems: 256
+          items:
+            $ref: '#/components/schemas/DeleteMetadataBatchRequestEntry'
+      required:
+        - requests
+    DeleteMetadataBatchRequestEntry:
+      description: A request entry within a DeleteMetadataBatch operation.
+      type: object
+      properties:
+        resource_location:
+          $ref: '#/components/schemas/ResourceLocation'
+        user_metadata_key:
+          $ref: '#/components/schemas/UserMetadataKey'
+        expected_etag:
+          $ref: '#/components/schemas/NullableETag'
+        namespace:
+          $ref: '#/components/schemas/NullableNamespace'
+      required:
+        - resource_location
+        - user_metadata_key
+    DeleteMetadataBatchResponse:
+      description: A response message for a DeleteMetadataBatch operation.
+      type: object
+      properties:
+        results:
+          type: array
+          maxItems: 256
+          items:
+            $ref: '#/components/schemas/DeleteMetadataBatchResponseEntry'
+      required:
+        - results
+    DeleteMetadataBatchResponseEntry:
+      description: A response entry within a DeleteMetadataBatch operation.
+      type: object
+      properties:
+        outcome:
+          $ref: '#/components/schemas/DeleteMetadataBatchResponseEntryOutcome'
+        request_index:
+          $ref: '#/components/schemas/ResponseRequestIndex'
+      required:
+        - outcome
+        - request_index
+    DeleteMetadataBatchResponseEntryOutcome:
+      type: object
+      properties:
+        success:
+          $ref: '#/components/schemas/DeleteMetadataBatchResponseEntrySuccess'
+        error:
+          $ref: '#/components/schemas/BatchErrorEntry'
+      oneOf:
+        - required:
+            - success
+        - required:
+            - error
+    DeleteMetadataBatchResponseEntrySuccess:
+      description: Delete details for a single succeeded entry within an DeleteMetadataBatch operation.
+      type: object
+    ResourceLocation:
+      description: |-
+        A union of all possible resource locations: exactly one of `resource_address`, `content_at_resource_address`
+        and `folder_address`. A location with none of them is `invalid_argument`. A location with any other property,
+        such as a `resource_etag` next to `resource_address`, is `invalid_argument` too, so that it is never taken for
+        one of its fields alone.
+
+        For an object O with a version O1 whose content has the strong ETag E, the four keys O, (O, E), O1 and (O1, E)
+        name four different sets of metadata, whatever the storage derives its versioned addresses from:
+
+        - `resource_address` names the logical entry: the object at a plain address, O (for example who created it),
+          or the version at a versioned address, O1 (for example a commit message).
+        - `content_at_resource_address` names the content with that ETag as seen at that address, (O, E) or (O1, E),
+          scoped to the address (for example a hash of the content). This also holds for a versioned address: (O1, E)
+          is separate from O1, even though a version does not change.
+        - The four keys never overlap. A service never maps one key onto another. Reading by an address does not
+          imply its ETag, and a plain address with an ETag does not resolve to a version.
+        - Clients read an address both as `resource_address` and as `content_at_resource_address` with the ETag they
+          got from Stat, ListStat or other storage responses, to get both kinds of metadata.
+
+        Resource addresses, the content at resource addresses, and folder addresses are three separate keysets:
+        metadata of one kind of location is never visible through a location of another kind, whatever their addresses.
+        A trailing `/` is part of a resource address but not of a folder address; any other canonicalization of an
+        address is up to the service.
+      type: object
+      properties:
+        resource_address:
+          description: |-
+            A resource address, plain or versioned: the URI of a resource, following RFC 3986 URI syntax. Names the
+            logical entry: the object at a plain address, O, or the version at a versioned address, O1. A plain address
+            names the object currently stored there; a versioned address names that specific version of the object.
+          type: string
+          maxLength: 4096
+          format: resource_address
+        content_at_resource_address:
+          $ref: '#/components/schemas/ContentAtResourceAddress'
+        folder_address:
+          description: A folder address - the URI of a folder, following RFC 3986 URI syntax.
+          type: string
+          maxLength: 4096
+          format: folder_address
+      additionalProperties: false
+      oneOf:
+        - required:
+            - resource_address
+        - required:
+            - content_at_resource_address
+        - required:
+            - folder_address
+    ContentAtResourceAddress:
+      description: |-
+        The content with a given ETag as seen at a resource address, plain or versioned: (O, E) or (O1, E). Only a
+        resource address is paired with an ETag; a folder address never is. Any other property is
+        `invalid_argument`.
+      type: object
+      properties:
+        resource_address:
+          description: A resource address, plain or versioned.
+          type: string
+          maxLength: 4096
+          format: resource_address
+        resource_etag:
+          description: |-
+            The strong entity-tag (RFC 9110 section 8.8.3) of the content, quotes included. Passing it binds the
+            metadata to that content as seen at the address: the ETag is part of the key, separate from the metadata of
+            the address alone.
+
+            - The service does not check that the address currently has that ETag, so reads, queries, updates and
+              deletes apply to the key whether or not the content at the address still has that ETag.
+            - Pair an address with an ETag of its own content. A read of a pair that nothing was written under, and
+              whose ETag never belonged to the content at the address (for example a versioned address with the ETag
+              of another version), is unspecified: a service may return metadata recorded for that ETag at another
+              address.
+            - Value: the strong entity-tag the storage service reported for the content, quotes included (for example
+              the FileObject v1beta2 `ResourceInfo.etag`); at most 1024 characters. Services compare it in that strong
+              form. A weak entity-tag (`W/...`) or an empty value is `invalid_argument`.
+            - Content with identical bytes can report the same ETag (for example an S3 single-part MD5); at the same
+              address it then shares that metadata.
+          type: string
+          minLength: 1
+          maxLength: 1024
+      additionalProperties: false
+      required:
+        - resource_address
+        - resource_etag
+    BatchErrorEntry:
+      description: Error details for a single failed entry within a batch operation.
+      type: object
+      properties:
+        code:
+          $ref: '#/components/schemas/BatchErrorEntryCode'
+        message:
+          type: string
+          maxLength: 4096
+      required:
+        - code
+        - message
+    BatchErrorEntryCode:
+      description: Per-entry error codes.
+      type: string
+      enum:
+        - invalid_argument
+        - not_found
+        - permission_denied
+        - failed_precondition
+        - internal
+        - resource_exhausted
+        - unavailable
+    ResponseRequestIndex:
+      description: Zero-based index of the corresponding entry in the request's results list.
+      type: integer
+      format: int32
+      minimum: 0
+      maximum: 255
+    UserMetadataKey:
+      type: string
+      format: key
+      maxLength: 1024
+    ETag:
+      type: string
+      format: etag
+      maxLength: 256
+    NullableETag:
+      allOf:
+        - nullable: true
+        - $ref: '#/components/schemas/ETag'
+    NullableNamespace:
+      type: string
+      format: namespace
+      maxLength: 256
+      nullable: true
+    ContinuationHandle:
+      type: string
+      maxLength: 512
+      format: page_handle
+    NullableContinuationHandle:
+      allOf:
+        - $ref: '#/components/schemas/ContinuationHandle'
+        - nullable: true
+    NullableMaxPageSize:
+      type: integer
+      format: int32
+      minimum: 1
+      maximum: 65536
+      nullable: true

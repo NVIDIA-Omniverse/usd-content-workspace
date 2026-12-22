@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+httpProxy:
+  enabled: true
+  fqdn: {host: permissions, domain: example.com}
+  tls: {enabled: true, secretName: permissions-tls}
+  authExtension:
+    enabled: true
+    extensionRef: {name: auth-extension, namespace: storage-apis}

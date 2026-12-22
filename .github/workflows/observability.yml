@@ -40,7 +40,8 @@ jobs:
     # Unit tests only; no external dependencies. The exporters the tests drive
     # are in-process fakes, not a live collector.
     #
-    # nextest: true is mandatory here, not a style choice. Every test in this
+    # nextest is mandatory here, not a style choice (rust-test.yml runs every
+    # suite under it now). Every test in this
     # suite builds a tracing subscriber, and otel-tools' builder finishes with
     # `tracing::subscriber::set_global_default(...).expect(...)`
     # (crates/otel-tools/src/tracing/build.rs). That global can only be set once
@@ -62,5 +63,4 @@ jobs:
     uses: ./.github/workflows/rust-test.yml
     with:
       component: common/observability
-      nextest: true
       test-args: '--workspace'

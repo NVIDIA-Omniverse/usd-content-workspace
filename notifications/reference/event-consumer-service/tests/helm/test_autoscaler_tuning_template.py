@@ -32,7 +32,7 @@ from pathlib import Path
 import pytest
 import yaml
 from notification_common.scaler.scaler_settings import ScalerSettings
-from tests.helm.conftest import disable_policy_hook, select_tokenless_auth
+from tests.helm.conftest import disable_policy_hook
 
 CHART_PATH = Path(__file__).resolve().parents[2] / "helm" / "event-consumer-service"
 
@@ -45,6 +45,7 @@ ENV_POST_SCALE_UP_STABILIZATION = (
     "OMNI_EVENTS_SCALER_POST_SCALE_UP_STABILIZATION_SECONDS"
 )
 ENV_MIN_AVAILABLE_CAPACITY = "OMNI_EVENTS_SCALER_MIN_AVAILABLE_CAPACITY"
+ENV_SCALER_LOG_LEVEL = "OMNI_EVENTS_SCALER_LOG_LEVEL"
 
 VALUES_SCALE_DOWN_WINDOW = "channelPoolAutoscaling.scaleDownWindowSeconds"
 VALUES_POST_SCALE_UP_STABILIZATION = (
@@ -103,7 +104,6 @@ def _render(*extra_set: str, show_only: str | None = None) -> str:
     # Before the caller's own overrides: helm takes the last --set, so an
     # explicit policyHook setting in extra_set still wins.
     disable_policy_hook(args)
-    select_tokenless_auth(args)
     for kv in extra_set:
         args.extend(["--set", kv])
     result = subprocess.run(args, capture_output=True, text=True)
@@ -237,3 +237,47 @@ class TestEnvValuesAreStrings:
     @pytest.mark.parametrize("env_key", OWNED_ENV_KEYS)
     def test_value_renders_as_a_yaml_string(self, default_env, env_key):
         assert isinstance(default_env[env_key], str)
+
+
+class TestScalerLogLevel:
+    """The autoscaler logs at the service's level, observability.logging.level.
+
+    The deprecated top-level logging.level still applies when the
+    observability key is empty. The level renders through the same helper as
+    the service's, so it is upper-cased and alias-mapped the same way.
+    """
+
+    def test_default_render_is_info(self, default_env):
+        assert default_env[ENV_SCALER_LOG_LEVEL] == "INFO"
+
+    def test_follows_observability_logging_level(self):
+        env = _autoscaler_env("observability.logging.level=DEBUG")
+
+        assert env[ENV_SCALER_LOG_LEVEL] == "DEBUG"
+
+    def test_deprecated_logging_level_applies_when_observability_is_empty(self):
+        env = _autoscaler_env("logging.level=WARNING")
+
+        assert env[ENV_SCALER_LOG_LEVEL] == "WARNING"
+
+    def test_observability_logging_level_wins_over_deprecated_key(self):
+        env = _autoscaler_env(
+            "observability.logging.level=DEBUG", "logging.level=WARNING"
+        )
+
+        assert env[ENV_SCALER_LOG_LEVEL] == "DEBUG"
+
+    def test_null_observability_logging_renders_info(self):
+        env = _autoscaler_env("observability.logging=null")
+
+        assert env[ENV_SCALER_LOG_LEVEL] == "INFO"
+
+    def test_lowercase_level_renders_upper_case(self):
+        env = _autoscaler_env("observability.logging.level=debug")
+
+        assert env[ENV_SCALER_LOG_LEVEL] == "DEBUG"
+
+    def test_python_alias_renders_its_canonical_name(self):
+        env = _autoscaler_env("observability.logging.level=warn")
+
+        assert env[ENV_SCALER_LOG_LEVEL] == "WARNING"

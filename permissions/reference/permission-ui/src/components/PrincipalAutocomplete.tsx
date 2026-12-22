@@ -1,19 +1,18 @@
-/*
- * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
- * SPDX-License-Identifier: Apache-2.0
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+// SPDX-FileCopyrightText: Copyright 2026 NVIDIA CORPORATION & AFFILIATES
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 import {
   CloseButton,
   Combobox,
@@ -85,11 +84,13 @@ export interface PrincipalAutocompleteProps {
   idClaim?: string;
   /** When set, a special "Unscoped" option with value "NULL" is shown at the top of the dropdown. */
   unscoped?: ReactNode;
+  system?: ReactNode;
   /** Whether the principal is a user or a group. Defaults to "user". */
   principalType?: PrincipalType;
   onPrincipalTypeChange?: (type: PrincipalType) => void;
   /** When set, the type indicator is shown read-only and cannot be changed. */
   lockPrincipalType?: boolean;
+  hidePrincipalType?: boolean;
   onChange?: (value: string) => void;
   /** Called when the resolved state changes — true when an entity was selected from autocomplete. */
   onResolvedChange?: (resolved: boolean) => void;
@@ -110,9 +111,11 @@ export function PrincipalAutocomplete({
   value = "",
   idClaim,
   unscoped,
+  system,
   principalType = "user",
   onPrincipalTypeChange,
   lockPrincipalType,
+  hidePrincipalType,
   onChange,
   onResolvedChange,
 }: PrincipalAutocompleteProps) {
@@ -120,6 +123,7 @@ export function PrincipalAutocomplete({
   const auth = useAuth();
   const hasUserService = !!config.endpoints.userService;
   const isGroup = principalType === "group";
+  const isSystem = (candidate: string) => !!system && candidate === "SYSTEM";
 
   const [interaction, setInteraction] = useState<{
     search: string;
@@ -176,7 +180,8 @@ export function PrincipalAutocomplete({
       hasUserService &&
       !!auth.user &&
       !!initialValue &&
-      initialValue !== "NULL",
+      initialValue !== "NULL" &&
+      !isSystem(initialValue),
     retry: false,
     staleTime: 5 * 60 * 1000,
   });
@@ -189,7 +194,10 @@ export function PrincipalAutocomplete({
     interaction?.search ?? (selected ? selected.inputLabel : value);
 
   const [debouncedSearch] = useDebouncedValue(search, 300);
-  const effectiveSearch = debouncedSearch === "NULL" ? "" : debouncedSearch;
+  const effectiveSearch =
+    debouncedSearch === "NULL" || isSystem(debouncedSearch)
+      ? ""
+      : debouncedSearch;
 
   const isResolved = !!selected;
   useEffect(() => {
@@ -244,6 +252,7 @@ export function PrincipalAutocomplete({
 
   const searchPending =
     search !== "NULL" &&
+    !isSystem(search) &&
     search.length >= 1 &&
     !selected &&
     (search !== debouncedSearch ||
@@ -257,9 +266,9 @@ export function PrincipalAutocomplete({
 
   const handleOptionSubmit = useCallback(
     (optionValue: string) => {
-      if (optionValue === "NULL") {
-        setInteraction({ search: "NULL", selected: null });
-        onChange?.("NULL");
+      if (optionValue === "NULL" || (system && optionValue === "SYSTEM")) {
+        setInteraction({ search: optionValue, selected: null });
+        onChange?.(optionValue);
         combobox.closeDropdown();
         return;
       }
@@ -270,7 +279,7 @@ export function PrincipalAutocomplete({
       }
       combobox.closeDropdown();
     },
-    [options, onChange, combobox],
+    [options, onChange, combobox, system],
   );
 
   const handleInputChange = useCallback(
@@ -308,7 +317,7 @@ export function PrincipalAutocomplete({
     }
   }, [hasNextPage, isFetchingNextPage, fetchNextPage]);
 
-  const typeSelector = (
+  const typeSelector = hidePrincipalType ? undefined : (
     <PrincipalTypeSelector
       value={principalType}
       locked={lockPrincipalType}
@@ -317,12 +326,17 @@ export function PrincipalAutocomplete({
     />
   );
 
-  const sectionWidth = lockPrincipalType ? LOCKED_SECTION_WIDTH : SECTION_WIDTH;
+  const sectionWidth = hidePrincipalType
+    ? undefined
+    : lockPrincipalType
+      ? LOCKED_SECTION_WIDTH
+      : SECTION_WIDTH;
 
   if (!hasUserService) {
     if (unscoped) {
       return (
         <FilterInput
+          data={system ? ["SYSTEM"] : undefined}
           label={label}
           name={name}
           placeholder={placeholder}
@@ -353,7 +367,8 @@ export function PrincipalAutocomplete({
     );
   }
 
-  const isUnscoped = search === "NULL" && !!unscoped;
+  const specialLabel =
+    search === "NULL" && unscoped ? unscoped : isSystem(search) ? system : null;
 
   return (
     <Combobox
@@ -362,7 +377,7 @@ export function PrincipalAutocomplete({
       onOptionSubmit={handleOptionSubmit}
     >
       <Combobox.Target>
-        {isUnscoped ? (
+        {specialLabel ? (
           <InputBase
             component="button"
             type="button"
@@ -387,7 +402,7 @@ export function PrincipalAutocomplete({
             onFocus={() => combobox.openDropdown()}
             onBlur={() => combobox.closeDropdown()}
           >
-            {unscoped}
+            {specialLabel}
           </InputBase>
         ) : (
           <TextInput
@@ -422,14 +437,18 @@ export function PrincipalAutocomplete({
       </Combobox.Target>
 
       {search !== "NULL" &&
+        !isSystem(search) &&
         (searchPending ||
           options.length > 0 ||
-          (unscoped && !search) ||
+          ((unscoped || system) && !search) ||
           (effectiveSearch.length >= 1 && !searchPending)) && (
           <Combobox.Dropdown>
             <Combobox.Options>
               {unscoped && !search && (
                 <Combobox.Option value="NULL">{unscoped}</Combobox.Option>
+              )}
+              {system && !search && (
+                <Combobox.Option value="SYSTEM">{system}</Combobox.Option>
               )}
               <EntityOptions
                 options={options}

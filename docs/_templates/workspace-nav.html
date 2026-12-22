@@ -1,0 +1,18 @@
+{# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+   SPDX-License-Identifier: Apache-2.0 #}
+<nav class="bd-docs-nav bd-links" aria-label="{{ _('Table of Contents') }}">
+  <p class="bd-links__title" role="heading" aria-level="1">{{ _("Table of Contents") }}</p>
+  <div class="bd-toc-item navbar-nav workspace-tree">
+    {{ generate_toctree_html("sidebar", startdepth=0, show_nav_level=theme_show_nav_level | int,
+                             maxdepth=theme_navigation_depth | int, collapse=False,
+                             includehidden=True, titles_only=True) }}
+  </div>
+  <div class="bd-toc-item navbar-nav workspace-repositories">
+    <p class="caption" role="heading" aria-level="2">{{ _("Content Services repositories") }}</p>
+    <ul class="nav bd-sidenav">
+      {% for repo in ["usd-content-workspace", "ovstorage", "ovpackage", "ovlive", "usd-caches", "usd-search"] %}
+      <li class="toctree-l1"><a class="reference external" href="https://github.com/NVIDIA-Omniverse/{{ repo }}">{{ repo }}</a></li>
+      {% endfor %}
+    </ul>
+  </div>
+</nav>

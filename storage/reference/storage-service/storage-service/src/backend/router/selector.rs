@@ -29,12 +29,15 @@ use crate::{
         endpoint::EndpointUrl,
         error::PrettyPrintErrorExt,
         routing::{
-            az_blob_any_uri_regex, az_blob_object_uri_regex, s3_any_uri_regex, s3_object_uri_regex,
-            WELL_KNOWN_AZ_BLOB_ANY_URI_REGEX, WELL_KNOWN_AZ_BLOB_OBJECT_URI_REGEX, WELL_KNOWN_S3_ANY_URI_REGEX,
-            WELL_KNOWN_S3_OBJECT_URI_REGEX,
+            az_blob_any_uri_regex, az_blob_object_uri_regex, az_blob_route_regex, s3_any_uri_regex,
+            s3_object_uri_regex, s3_route_regex, WELL_KNOWN_AZ_BLOB_ANY_URI_REGEX, WELL_KNOWN_AZ_BLOB_OBJECT_URI_REGEX,
+            WELL_KNOWN_S3_ANY_URI_REGEX, WELL_KNOWN_S3_OBJECT_URI_REGEX,
         },
     },
 };
+
+const AZ_BLOB_WILDCARD_ROUTE: &str = "https://*.blob.core.windows.net/**";
+const S3_WILDCARD_ROUTES: [&str; 2] = ["https://*.s3.*.amazonaws.com/**", "https://*.s3-*.amazonaws.com/**"];
 
 #[derive(Debug, Snafu)]
 #[snafu(module, context(suffix(false)))]
@@ -58,47 +61,63 @@ pub struct RegexSelectorRoute<T> {
 
 #[derive(Debug, Clone)]
 pub struct RegexSelector {
-    request_lookup: dense::DFA<Vec<u32>>,
-    request_lookup_rules: Vec<RequestLookupRule>,
-    wildcard_routes: Vec<String>,
+    request_lookup: PatternLookup<RequestLookupRule>,
+    response_lookup: PatternLookup<ResponseLookupRule>,
 }
 
 impl RegexSelector {
     /// Create a selector for a set of azure endpoints.
     ///
     /// When `allow_unconfigured_endpoints` is set, requests to any `*.blob.core.windows.net`
-    /// account are routed to (and advertised by) this backend; otherwise only explicitly
-    /// configured endpoints match and everything else falls through to the dummy backend.
+    /// account are routed to this backend and the wildcard route covering them is advertised;
+    /// otherwise only explicitly configured endpoints match and everything else falls through
+    /// to the dummy backend.
+    ///
+    /// The routes of a visible account are advertised regardless of the account's routes
+    /// granularity.
     pub fn try_from_azure_endpoints(
         routes: impl IntoIterator<Item = RegexSelectorRoute<impl AsRef<EndpointUrl>>>,
         allow_unconfigured_endpoints: bool,
     ) -> Result<Self, BuildError> {
-        let (patterns, wildcard_routes) = if allow_unconfigured_endpoints {
+        let (request_patterns, response_patterns) = if allow_unconfigured_endpoints {
             (
                 vec![
                     (
                         Cow::Borrowed(WELL_KNOWN_AZ_BLOB_ANY_URI_REGEX),
-                        RequestLookupRule::FolderOrObjectWithHiddenTla,
+                        RequestLookupRule::FolderOrObject,
                     ),
                     (
                         Cow::Borrowed(WELL_KNOWN_AZ_BLOB_OBJECT_URI_REGEX),
                         RequestLookupRule::Object,
                     ),
                 ],
-                vec!["https://*.blob.core.windows.net/**".to_owned()],
+                vec![(
+                    Cow::Owned(get_exact_pattern(AZ_BLOB_WILDCARD_ROUTE)),
+                    ResponseLookupRule::Route,
+                )],
             )
         } else {
             Default::default()
         };
 
-        let selector = Self::try_from_routes(patterns, wildcard_routes, routes, |endpoint| {
-            (
-                az_blob_any_uri_regex(endpoint.scheme(), endpoint.hostname_port()),
-                az_blob_object_uri_regex(endpoint.scheme(), endpoint.hostname_port()),
-            )
-        })?;
+        let endpoint_patterns = routes.into_iter().map(|route| {
+            let endpoint = route.endpoint.as_ref();
+
+            EndpointPatterns {
+                folder: az_blob_any_uri_regex(endpoint.scheme(), endpoint.hostname_port()),
+                object: az_blob_object_uri_regex(endpoint.scheme(), endpoint.hostname_port()),
+                top_level_address: route
+                    .show_tla
+                    .then(|| az_blob_any_uri_regex(endpoint.scheme(), endpoint.hostname_port())),
+                route: route
+                    .show_route
+                    .then(|| az_blob_route_regex(endpoint.scheme(), endpoint.hostname_port())),
+            }
+        });
+        let selector = Self::try_from_endpoint_patterns(request_patterns, response_patterns, endpoint_patterns)?;
         info!(
-            memory_usage = selector.request_lookup.memory_usage(),
+            routing_table_memory_usage = selector.request_lookup.memory_usage(),
+            visibility_filter_memory_usage = selector.response_lookup.memory_usage(),
             "azure blob routing table created"
         );
 
@@ -108,84 +127,143 @@ impl RegexSelector {
     /// Create a selector for a set of s3 endpoints.
     ///
     /// When `allow_unconfigured_endpoints` is set, requests to any `*.amazonaws.com` bucket are
-    /// routed to (and advertised by) this backend; otherwise only explicitly configured
-    /// endpoints match and everything else falls through to the dummy backend.
+    /// routed to this backend and the wildcard routes covering them are advertised; otherwise
+    /// only explicitly configured endpoints match and everything else falls through to the
+    /// dummy backend.
     pub fn try_from_s3_endpoints(
         routes: impl IntoIterator<Item = RegexSelectorRoute<impl AsRef<EndpointUrl>>>,
         allow_unconfigured_endpoints: bool,
     ) -> Result<Self, BuildError> {
-        let (patterns, wildcard_routes) = if allow_unconfigured_endpoints {
+        let (request_patterns, response_patterns) = if allow_unconfigured_endpoints {
             (
                 vec![
                     (
                         Cow::Borrowed(WELL_KNOWN_S3_ANY_URI_REGEX),
-                        RequestLookupRule::FolderOrObjectWithHiddenTla,
+                        RequestLookupRule::FolderOrObject,
                     ),
                     (Cow::Borrowed(WELL_KNOWN_S3_OBJECT_URI_REGEX), RequestLookupRule::Object),
                 ],
-                vec![
-                    "https://*.s3.*.amazonaws.com/**".to_owned(),
-                    "https://*.s3-*.amazonaws.com/**".to_owned(),
-                ],
+                S3_WILDCARD_ROUTES
+                    .map(|route| (Cow::Owned(get_exact_pattern(route)), ResponseLookupRule::Route))
+                    .into(),
             )
         } else {
             Default::default()
         };
 
-        let selector = Self::try_from_routes(patterns, wildcard_routes, routes, |endpoint| {
-            (
-                s3_any_uri_regex(endpoint.scheme(), endpoint.hostname_port(), endpoint.path()),
-                s3_object_uri_regex(endpoint.scheme(), endpoint.hostname_port(), endpoint.path()),
-            )
-        })?;
+        let endpoint_patterns = routes.into_iter().map(|route| {
+            let endpoint = route.endpoint.as_ref();
+
+            EndpointPatterns {
+                folder: s3_any_uri_regex(endpoint.scheme(), endpoint.hostname_port(), endpoint.path()),
+                object: s3_object_uri_regex(endpoint.scheme(), endpoint.hostname_port(), endpoint.path()),
+                top_level_address: route
+                    .show_tla
+                    .then(|| s3_any_uri_regex(endpoint.scheme(), endpoint.hostname_port(), endpoint.path())),
+                route: route
+                    .show_route
+                    .then(|| s3_route_regex(endpoint.scheme(), endpoint.hostname_port(), endpoint.path())),
+            }
+        });
+        let selector = Self::try_from_endpoint_patterns(request_patterns, response_patterns, endpoint_patterns)?;
         info!(
-            memory_usage = selector.request_lookup.memory_usage(),
+            routing_table_memory_usage = selector.request_lookup.memory_usage(),
+            visibility_filter_memory_usage = selector.response_lookup.memory_usage(),
             "s3 routing table created"
         );
 
         Ok(selector)
     }
 
-    fn try_from_routes(
-        mut patterns: Vec<(Cow<'static, str>, RequestLookupRule)>,
-        mut wildcard_routes: Vec<String>,
-        routes: impl IntoIterator<Item = RegexSelectorRoute<impl AsRef<EndpointUrl>>>,
-        create_endpoint_patterns: impl Fn(&EndpointUrl) -> (String, String),
+    fn try_from_endpoint_patterns(
+        mut request_patterns: Vec<(Cow<'static, str>, RequestLookupRule)>,
+        mut response_patterns: Vec<(Cow<'static, str>, ResponseLookupRule)>,
+        endpoint_patterns: impl IntoIterator<Item = EndpointPatterns>,
     ) -> Result<Self, BuildError> {
-        for route in routes {
-            let endpoint = route.endpoint.as_ref();
-            let (folder_pattern, object_pattern) = create_endpoint_patterns(endpoint);
-            patterns.push((
-                Cow::Owned(folder_pattern),
-                if route.show_tla {
-                    RequestLookupRule::FolderOrObjectWithVisibleTla
-                } else {
-                    RequestLookupRule::FolderOrObjectWithHiddenTla
-                },
-            ));
-            patterns.push((Cow::Owned(object_pattern), RequestLookupRule::Object));
-
-            if route.show_route {
-                wildcard_routes.push(format!("{endpoint}**"));
+        for patterns in endpoint_patterns {
+            request_patterns.push((Cow::Owned(patterns.folder), RequestLookupRule::FolderOrObject));
+            request_patterns.push((Cow::Owned(patterns.object), RequestLookupRule::Object));
+            if let Some(pattern) = patterns.top_level_address {
+                response_patterns.push((Cow::Owned(pattern), ResponseLookupRule::TopLevelAddress));
+            }
+            if let Some(pattern) = patterns.route {
+                response_patterns.push((Cow::Owned(pattern), ResponseLookupRule::Route));
             }
         }
 
+        Ok(Self {
+            request_lookup: PatternLookup::try_new(request_patterns)?,
+            response_lookup: PatternLookup::try_new(response_patterns)?,
+        })
+    }
+}
+
+impl Match for RegexSelector {
+    fn match_resource_address(&self, value: &str) -> bool {
+        self.request_lookup
+            .matches(value, |rule| matches!(rule, RequestLookupRule::Object))
+    }
+
+    fn match_resource_identity(&self, value: &str) -> bool {
+        self.request_lookup
+            .matches(value, |rule| matches!(rule, RequestLookupRule::Object))
+    }
+
+    fn match_folder_address(&self, value: &str) -> bool {
+        self.request_lookup.matches(value, |_| true)
+    }
+
+    fn filter_top_level_address(&self, address: &str) -> bool {
+        self.response_lookup
+            .matches(address, |rule| matches!(rule, ResponseLookupRule::TopLevelAddress))
+    }
+
+    fn filter_route(&self, pattern: &str) -> bool {
+        self.response_lookup
+            .matches(pattern, |rule| matches!(rule, ResponseLookupRule::Route))
+    }
+}
+
+/// The patterns of a configured endpoint.
+struct EndpointPatterns {
+    /// Matches the folder or object addresses under the endpoint.
+    folder: String,
+    /// Matches the object addresses under the endpoint.
+    object: String,
+    /// Matches the top-level addresses of the endpoint, if they are visible.
+    top_level_address: Option<String>,
+    /// Matches the routes the backend advertises for the endpoint, if they are visible.
+    route: Option<String>,
+}
+
+/// A set of patterns, each with a rule telling what a match against it means.
+#[derive(Debug, Clone)]
+struct PatternLookup<R> {
+    dfa: dense::DFA<Vec<u32>>,
+    rules: Vec<R>,
+}
+
+impl<R> PatternLookup<R> {
+    fn try_new(patterns: impl IntoIterator<Item = (impl AsRef<str>, R)>) -> Result<Self, BuildError> {
         let (patterns, rules): (Vec<_>, Vec<_>) = patterns.into_iter().unzip();
 
         Ok(Self {
-            request_lookup: build_dfa(&patterns)?,
-            request_lookup_rules: rules,
-            wildcard_routes,
+            dfa: build_dfa(&patterns)?,
+            rules,
         })
     }
 
-    fn matches(&self, value: &str, accepts: impl Fn(RequestLookupRule) -> bool) -> bool {
+    fn memory_usage(&self) -> usize {
+        self.dfa.memory_usage()
+    }
+
+    fn matches(&self, value: &str, accepts: impl Fn(&R) -> bool) -> bool {
         let input = Input::new(value);
         let mut state = OverlappingState::start();
 
         loop {
-            if let Err(error) = self.request_lookup.try_search_overlapping_fwd(&input, &mut state) {
-                warn!(error = %error.pretty(), "resource uri matching failed");
+            if let Err(error) = self.dfa.try_search_overlapping_fwd(&input, &mut state) {
+                warn!(error = %error.pretty(), "pattern matching failed");
 
                 return false;
             }
@@ -194,42 +272,24 @@ impl RegexSelector {
                 return false;
             };
 
-            if accepts(self.request_lookup_rules[matched.pattern().as_usize()]) {
+            if accepts(&self.rules[matched.pattern().as_usize()]) {
                 return true;
             }
         }
     }
 }
 
-impl Match for RegexSelector {
-    fn match_resource_address(&self, value: &str) -> bool {
-        self.matches(value, |rule| matches!(rule, RequestLookupRule::Object))
-    }
-
-    fn match_resource_identity(&self, value: &str) -> bool {
-        self.matches(value, |rule| matches!(rule, RequestLookupRule::Object))
-    }
-
-    fn match_folder_address(&self, value: &str) -> bool {
-        self.matches(value, |_| true)
-    }
-
-    fn filter_top_level_address(&self, address: &str) -> bool {
-        self.matches(address, |rule| {
-            matches!(rule, RequestLookupRule::FolderOrObjectWithVisibleTla)
-        })
-    }
-
-    fn iter_wildcard_routes(&self) -> impl Iterator<Item = &str> {
-        self.wildcard_routes.iter().map(String::as_str)
-    }
-}
-
 #[derive(Debug, Clone, Copy)]
 enum RequestLookupRule {
     Object,
-    FolderOrObjectWithVisibleTla,
-    FolderOrObjectWithHiddenTla,
+    FolderOrObject,
+}
+
+/// A visible item listed on a capability.
+#[derive(Debug, Clone, Copy)]
+enum ResponseLookupRule {
+    TopLevelAddress,
+    Route,
 }
 
 fn build_dfa(patterns: &[impl AsRef<str>]) -> Result<dense::DFA<Vec<u32>>, BuildError> {
@@ -242,6 +302,10 @@ fn build_dfa(patterns: &[impl AsRef<str>]) -> Result<dense::DFA<Vec<u32>>, Build
         .syntax(syntax::Config::new().unicode(false))
         .build_many(patterns)
         .map_err(|source| build_error::RegexCreate.into_error(Box::new(source)))
+}
+
+fn get_exact_pattern(value: &str) -> String {
+    format!(r"\A{}\z", regex::escape(value))
 }
 
 #[cfg(test)]
@@ -461,22 +525,50 @@ mod tests {
 
     #[rstest]
     fn test_unconfigured_azure_wildcard_is_advertised(#[with(true)] az_selector: RegexSelector) {
-        assert_eq!(
-            az_selector.iter_wildcard_routes().collect::<Vec<_>>(),
-            ["https://*.blob.core.windows.net/**", "https://account.example/**",]
-        );
+        assert!(az_selector.filter_route("https://*.blob.core.windows.net/**"));
     }
 
     #[rstest]
-    fn test_unconfigured_s3_wildcards_are_advertised(#[with(true)] s3_selector: RegexSelector) {
-        assert_eq!(
-            s3_selector.iter_wildcard_routes().collect::<Vec<_>>(),
+    #[case("https://account.example/**")]
+    #[case("https://account.example/container/**")]
+    fn test_configured_azure_account_routes_are_advertised(az_selector: RegexSelector, #[case] pattern: &str) {
+        assert!(az_selector.filter_route(pattern));
+    }
+
+    #[test]
+    fn test_azure_account_hidden_from_routes_does_not_route_containers() {
+        let selector = RegexSelector::try_from_azure_endpoints(
             [
-                "https://*.s3.*.amazonaws.com/**",
-                "https://*.s3-*.amazonaws.com/**",
-                "https://storage.example/bucket/**",
-            ]
-        );
+                RegexSelectorRoute {
+                    endpoint: EndpointUrl::parse_azure_blob_endpoint_url("https://unlisted.example").unwrap(),
+                    show_tla: false,
+                    show_route: true,
+                },
+                RegexSelectorRoute {
+                    endpoint: EndpointUrl::parse_azure_blob_endpoint_url("https://hidden.example").unwrap(),
+                    show_tla: false,
+                    show_route: false,
+                },
+            ],
+            true,
+        )
+        .unwrap();
+
+        assert!(selector.filter_route("https://unlisted.example/container/**"));
+        assert!(!selector.filter_route("https://hidden.example/**"));
+        assert!(!selector.filter_route("https://hidden.example/container/**"));
+    }
+
+    #[rstest]
+    fn test_configured_s3_endpoint_route_is_advertised(s3_selector: RegexSelector) {
+        assert!(s3_selector.filter_route("https://storage.example/bucket/**"));
+    }
+
+    #[rstest]
+    #[case("https://*.s3.*.amazonaws.com/**")]
+    #[case("https://*.s3-*.amazonaws.com/**")]
+    fn test_unconfigured_s3_wildcards_are_advertised(#[with(true)] s3_selector: RegexSelector, #[case] pattern: &str) {
+        assert!(s3_selector.filter_route(pattern));
     }
 
     #[rstest]
@@ -499,16 +591,12 @@ mod tests {
     }
 
     #[rstest]
-    fn test_only_shown_routes_are_advertised(advertised_selector: RegexSelector) {
-        assert_eq!(
-            advertised_selector.iter_wildcard_routes().collect::<Vec<_>>(),
-            [
-                "https://*.s3.*.amazonaws.com/**",
-                "https://*.s3-*.amazonaws.com/**",
-                "https://shown.s3.us-west-2.amazonaws.com/**",
-                "https://unlisted.s3.us-west-2.amazonaws.com/**",
-            ]
-        );
+    #[case("https://*.s3.*.amazonaws.com/**")]
+    #[case("https://*.s3-*.amazonaws.com/**")]
+    #[case("https://shown.s3.us-west-2.amazonaws.com/**")]
+    #[case("https://unlisted.s3.us-west-2.amazonaws.com/**")]
+    fn test_only_shown_routes_are_advertised(advertised_selector: RegexSelector, #[case] pattern: &str) {
+        assert!(advertised_selector.filter_route(pattern));
     }
 
     #[test]
@@ -523,7 +611,7 @@ mod tests {
         )
         .unwrap();
 
-        assert!(selector.iter_wildcard_routes().next().is_none());
+        assert!(!selector.filter_route("https://hidden.s3.us-west-2.amazonaws.com/**"));
     }
 
     #[rstest]
@@ -533,6 +621,7 @@ mod tests {
         let selector = overlapping_selector(reverse_rules);
 
         assert!(selector.filter_top_level_address("https://storage.example/bucket"));
+        assert!(selector.filter_route("https://storage.example/bucket/**"));
     }
 
     #[rstest]
@@ -542,5 +631,6 @@ mod tests {
         let selector = overlapping_selector(reverse_rules);
 
         assert!(!selector.filter_top_level_address("https://storage.example"));
+        assert!(!selector.filter_route("https://storage.example/**"));
     }
 }

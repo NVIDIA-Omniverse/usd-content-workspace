@@ -97,6 +97,7 @@ mod tests {
             [
                 "v1alpha\u{1f}https://account.blob.core.windows.net/container/a%21b",
                 "v1beta\u{1f}https://account.blob.core.windows.net/container/a%21b",
+                "v1beta2\u{1f}https://account.blob.core.windows.net/container/a%21b",
             ]
         );
     }
@@ -121,6 +122,7 @@ mod tests {
             [
                 "v1alpha\u{1f}https://account.blob.core.windows.net/container/..%2Fkey",
                 "v1beta\u{1f}https://account.blob.core.windows.net/container/..%2Fkey",
+                "v1beta2\u{1f}https://account.blob.core.windows.net/container/..%2Fkey",
             ]
         );
     }

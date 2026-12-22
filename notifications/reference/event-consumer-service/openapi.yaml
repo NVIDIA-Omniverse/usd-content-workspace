@@ -7,6 +7,9 @@ info:
   description: "\n    REST API for streaming events from the notification service.\n\
     \    Use this API to stream events in real-time using Server-Sent Events (SSE)\n\
     \    "
+  license:
+    name: Apache-2.0
+    url: https://www.apache.org/licenses/LICENSE-2.0
   version: v1beta
 paths:
   /api/v1beta/events/stream:
@@ -25,7 +28,7 @@ paths:
         same queue with refreshed credentials. For non-durable queues, use the reconnect_token
         or Last-Event-ID to reconnect to the same queue. For durable queues, simply
         reconnect using the same queue_id.'
-      operationId: stream_events_api_v1beta_events_stream_get
+      operationId: consume_non_durable_events
       security:
       - HTTPBearer: []
       parameters:
@@ -384,6 +387,15 @@ paths:
         are rebuilt from the filters), so it must persist both.
 
 
+        **Authorization:**
+
+        The `consume-durable-queues` check runs before the stream opens and before
+        the queue is looked up: a caller it refuses gets a 403 response, whether or
+        not the queue exists, and only a caller it allows gets the 404 for a queue
+        that does not exist. Where the deployment enforces per-queue authorization,
+        the check names this queue.
+
+
         **Note on Authorization During Streaming:**
 
         Authorization errors (401 or 403) can occur at any time during the streaming
@@ -393,7 +405,7 @@ paths:
         same queue with refreshed credentials. For non-durable queues, use the reconnect_token
         or Last-Event-ID to reconnect to the same queue. For durable queues, simply
         reconnect using the same queue_id.'
-      operationId: stream_durable_events_api_v1beta_events_stream_durable_get
+      operationId: consume_durable_events
       security:
       - HTTPBearer: []
       parameters:
@@ -486,8 +498,9 @@ paths:
         '404':
           description: Queue not found - the queue_id is unknown, or the queue was
             auto-deleted by the broker after going without an attached consumer for
-            the idle window. Recover by calling CreateDurableQueue again with the
-            same queue_id and filter groups.
+            the idle window. Returned only to a caller permitted to consume from the
+            queue. Recover by calling CreateDurableQueue again with the same queue_id
+            and filter groups.
         '401':
           description: Unauthorized - The request requires valid authentication credentials.
             This typically indicates a missing, invalid, or expired authentication
@@ -582,23 +595,51 @@ paths:
         A client-supplied queue_id must be unique across the whole deployment. Queue
         ids share a single namespace, and this endpoint is ensure-exists: if a queue
         with the supplied id already exists - regardless of who created it or which
-        filter groups are passed - the call returns created=false along with that
-        existing queue, still bound to its existing filters. Two callers that pick
-        the same id therefore share one queue: each receives the other''s events,
-        and either can delete it. Use a UUID, or a namespaced convention such as `<service-name>-<purpose>`;
-        never a bare generic word like `events`.
+        filter groups are passed - and the caller is permitted to create it (see Authorization
+        below), the call returns created=false along with that existing queue, still
+        bound to its existing filters. Two callers that pick the same id and are both
+        permitted it therefore share one queue: each receives the other''s events,
+        and either can delete it if permitted to. Use a UUID, or a namespaced convention
+        such as `<service-name>-<purpose>`; never a bare generic word like `events`.
+
+
+        **Making an existing queue''s filters match yours:**
+
+        Because an existing queue keeps its existing filters, a client that needs
+        the queue to have exactly the filter groups it stores calls this endpoint
+        with its queue_id and those filter groups, then calls PATCH /queues/durable
+        with the same filter groups as new_filter_groups. On a deployment that uses
+        the RabbitMQ management API, the update replaces whatever filters the queue
+        has with them. On a deployment that does not (the default), the update can
+        remove only filters the request names in current_filter_groups, so a queue
+        whose real filters the client does not know is reset by deleting and re-creating
+        it, which loses the messages it holds.
 
 
         **Authorization:**
 
-        Per-queue isolation is not enforced. The three durable-queue permissions are
-        deployment-wide rather than per-queue: a principal granted `consume-durable-queues`
-        can consume from any durable queue whose id it knows, one granted `delete-durable-queues`
-        can delete any of them, and `create-durable-queues` authorizes both creating
-        a queue and updating the filters of any existing one. Operators should therefore
+        Three permissions govern durable queues: `create-durable-queues` (creating
+        a queue, attaching to an existing one, and updating a queue''s filters), `consume-durable-queues`
+        and `delete-durable-queues`. Each operation is checked before the queue is
+        looked up, so a refused call gets 403 whether or not the queue exists.
+
+
+        By default these permissions are deployment-wide: any authenticated principal
+        that knows a durable queue''s id can create (attach to), consume from, update
+        or delete that queue if it holds the deployment-wide permission, and receives
+        only the events its own event permissions allow. Operators should therefore
         grant these permissions deliberately - to service accounts rather than to
-        broad user groups.'
-      operationId: create_durable_queue_api_v1beta_queues_durable_post
+        broad user groups.
+
+
+        A deployment can instead enforce per-queue authorization, in which each check
+        names the queue as `DurableQueue::"<queue_id>"`. A principal can then do each
+        of these only if a permission-service policy grants it that permission on
+        that queue, or on every queue; knowing the id grants nothing by itself. A
+        request that omits queue_id is then checked against the id the server assigns,
+        so it needs a create grant that covers every queue; a client whose grants
+        name its queues supplies its own queue_id.'
+      operationId: create_durable_queue
       security:
       - HTTPBearer: []
       requestBody:
@@ -702,7 +743,7 @@ paths:
       description: Deletes a durable consumer queue. This is called if a durable consumer
         queue was created and used, and it is no longer required. This typically only
         happens if the consumer client is being taken down permanently.
-      operationId: delete_durable_queue_api_v1beta_queues_durable_delete
+      operationId: delete_durable_queue
       security:
       - HTTPBearer: []
       parameters:
@@ -822,11 +863,41 @@ paths:
             backoff until the error no longer occurs.
     patch:
       summary: Update Durable Queue
-      description: Updates the filtering on an existing durable queue that was created
-        using CreateDurableQueue. The filters will be updated without losing messages.
-        This may be preferable to deleting and re-creating the durable queue, which
-        may result in lost messages.
-      operationId: update_durable_queue_api_v1beta_queues_durable_patch
+      description: 'Changes the filters on an existing durable queue that was created
+        with POST /queues/durable. new_filter_groups is the complete set of filters
+        the queue should have afterwards. Messages already in the queue stay there,
+        which is why this is preferable to deleting and re-creating the queue, which
+        loses them. What the update starts from depends on whether the deployment
+        uses the RabbitMQ management API; a client cannot tell which, so it should
+        always send current_filter_groups equal to its stored record of the queue''s
+        filters.
+
+
+        **Without the management API (the default):** current_filter_groups is required
+        and must exactly match the queue''s real filters. The service binds the filters
+        new_filter_groups adds to it and unbinds the filters it has that new_filter_groups
+        lacks. A filter the queue has that current_filter_groups leaves out stays
+        in place, and the queue keeps receiving its events. The service stores no
+        filters and cannot read them back in this mode, so keep a durable record of
+        the filters you set on the queue, and send exactly that record. To reset a
+        queue whose real filters you do not know, delete and re-create it (the messages
+        it holds are lost), or ask the operator to enable the management API. Omitting
+        current_filter_groups is rejected with a 422; an empty current_filter_groups
+        removes nothing, and an empty new_filter_groups is accepted and removes every
+        filter current_filter_groups names. Sending the same request again changes
+        nothing.
+
+
+        **With the management API:** current_filter_groups is ignored. The service
+        reads the queue''s current filters from the message broker and replaces them:
+        afterwards the queue receives exactly the events new_filter_groups selects,
+        and nothing that only an earlier filter selected. Sending the same filters
+        again changes nothing. An empty new_filter_groups is rejected with a 422.
+        Updates of the same queue are not serialized: two at once can leave a mix
+        of both filter sets, and the next update leaves exactly its own filters. A
+        500 whose message says the queue''s current filters could not be read from
+        the message broker means nothing was changed, and the update can be retried.'
+      operationId: update_durable_queue
       security:
       - HTTPBearer: []
       requestBody:
@@ -847,7 +918,10 @@ paths:
         '404':
           description: Queue not found
         '422':
-          description: Invalid queue_id (failed pattern validation)
+          description: Invalid queue_id (failed pattern validation); more than 100
+            filter groups in either list; on a deployment that uses the RabbitMQ management
+            API, an empty new_filter_groups; or, on a deployment without the management
+            API, an omitted current_filter_groups
           content:
             application/json:
               schema:
@@ -927,7 +1001,7 @@ paths:
     get:
       summary: Health Check
       description: Health check endpoint for the API
-      operationId: health_check_api_v1beta_health_get
+      operationId: health_check
       responses:
         '200':
           description: Successful Response
@@ -941,7 +1015,7 @@ paths:
       description: Returns the current channel pool utilization metrics. This endpoint
         is used by the autoscaler to make scaling decisions based on the channel pool
         capacity.
-      operationId: channel_pool_metrics_api_v1beta_metrics_channel_pool_get
+      operationId: channel_pool_metrics
       responses:
         '200':
           description: Successful Response
@@ -1022,20 +1096,28 @@ components:
             A supplied queue_id must be unique across the whole deployment. Queue
             ids share a single namespace: this endpoint attaches to an existing queue
             with the supplied id regardless of who created it or which filter_groups
-            are passed, returning created=false and that queue with its existing filters.
-            Two callers that pick the same id therefore share one queue - each receives
-            the other''s events, and either can delete it. Use a UUID, or a namespaced
-            convention such as <service-name>-<purpose>; never a bare generic word
-            like ''events''.
+            are passed, provided the caller is permitted to create it, returning created=false
+            and that queue with its existing filters. Two callers that pick the same
+            id and are both permitted it therefore share one queue - each receives
+            the other''s events, and either can delete it if permitted to. Use a UUID,
+            or a namespaced convention such as <service-name>-<purpose>; never a bare
+            generic word like ''events''.
 
 
-            Per-queue isolation is not enforced. The three durable-queue permissions
-            are deployment-wide rather than per-queue: a principal granted ''consume-durable-queues''
-            can consume from any durable queue whose id it knows, one granted ''delete-durable-queues''
-            can delete any of them, and ''create-durable-queues'' authorizes both
-            creating a queue and updating the filters of any existing one. Operators
-            should grant these permissions deliberately - to service accounts rather
-            than to broad user groups.'
+            The create check runs before the queue is looked up, so a refused call
+            gets 403 whether or not the queue exists. By default the durable-queue
+            permissions are deployment-wide: any authenticated principal that knows
+            a durable queue''s id can create (attach to), consume from, update or
+            delete that queue if it holds the deployment-wide permission (''create-durable-queues'',
+            which also covers updating, ''consume-durable-queues'' or ''delete-durable-queues''),
+            and receives only the events its own event permissions allow. Operators
+            should therefore grant these permissions deliberately - to service accounts
+            rather than to broad user groups. Where the deployment enforces per-queue
+            authorization, each check names the queue as DurableQueue::"<queue_id>",
+            and a principal can do so only if a permission-service policy grants it
+            that permission on that queue, or on every queue; knowing the id grants
+            nothing by itself. An omitted queue_id is then checked against the id
+            the server assigns, so it needs a create grant that covers every queue.'
       type: object
       title: CreateDurableQueueRequest
       description: Request model for creating a durable queue.
@@ -1182,20 +1264,56 @@ components:
           type: array
           maxItems: 100
           title: Current Filter Groups
-          description: The current filters in use on the existing durable queue. These
-            will be replaced if new_filter_groups is provided.
+          description: 'The filters the durable queue has now: your client''s stored
+            record of the filter groups the queue was created or last updated with.
+            How it is used depends on whether the deployment uses the RabbitMQ management
+            API.
+
+
+            **Without the management API (the default):** required. The service binds
+            the filters new_filter_groups adds to this list and unbinds the filters
+            this list has that new_filter_groups lacks, so this list must exactly
+            match the queue''s real filters. A filter the queue has that this list
+            leaves out stays in place, and the queue keeps receiving its events. Omitting
+            the field is rejected with a 422; an empty list is accepted and removes
+            nothing.
+
+
+            **With the management API:** ignored. The service reads the queue''s current
+            filters from the message broker itself.
+
+
+            A client cannot tell which of the two a deployment uses, so always send
+            it, equal to your stored record. At most 100 filter groups, each validated
+            like those in new_filter_groups.'
         new_filter_groups:
           items:
             $ref: '#/components/schemas/FilterGroup'
           type: array
           maxItems: 100
           title: New Filter Groups
-          description: The new filters to use on the existing durable queue. They
-            will replace the existing filters.
+          description: 'The complete set of filters the durable queue should have
+            afterwards. Required non-empty when the deployment uses the RabbitMQ management
+            API; may be empty otherwise.
+
+
+            **Without the management API (the default):** the service binds the filters
+            this list adds to current_filter_groups and unbinds the filters current_filter_groups
+            has that this list lacks. An empty list unbinds every filter current_filter_groups
+            names, and the queue then receives nothing from those filters.
+
+
+            **With the management API:** these filters replace the queue''s existing
+            filters, whatever those are: afterwards the queue receives exactly the
+            events these filters select, and nothing that only an earlier filter selected.
+            An empty list is rejected with a 422.
+
+
+            Either way, sending the same request again changes nothing, and messages
+            already in the queue stay there.'
       type: object
       required:
       - queue_id
-      - current_filter_groups
       - new_filter_groups
       title: UpdateDurableQueueRequest
       description: Request model for updating a durable queue's filters.

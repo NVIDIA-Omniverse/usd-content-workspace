@@ -517,6 +517,182 @@ pass "both HPAs target their own container by name"
 grep -q "seccompProfile" "$TMP/hpa.yaml" || fail "seccompProfile missing from podSecurityContext"
 pass "hardened security defaults render"
 
+# Sync applies the worker's existing sizing heuristic to the service container.
+# Root synchronousMode remains authoritative even when extraVars disagrees.
+sync_memory_fails() {
+  local label="$1" expected="$2"
+  shift 2
+  if helm template t "$CHART" "${COMMON[@]}" \
+    --set storage.endpoint=storage:50001 --set synchronousMode=true "$@" \
+    >"$TMP/out.yaml" 2>"$TMP/err.txt"; then
+    fail "expected sync memory validation failure: $label"
+  fi
+  grep -Fq "$expected" "$TMP/err.txt" \
+    || fail "$label: wrong validation error (got: $(cat "$TMP/err.txt"))"
+  pass "$label"
+}
+
+sync_memory_fails "sync rejects the default 256Mi service limit" \
+  "thumbnailService.resources.limits.memory 256Mi"
+sync_memory_fails "sync validates service memory with the worker disabled" \
+  "thumbnailService.resources.limits.memory 256Mi" \
+  --set thumbnailWorker.enabled=false
+sync_memory_fails "extraVars cannot disable the sync memory guard" \
+  "thumbnailService.resources.limits.memory 256Mi" \
+  --set thumbnailService.extraVars.SYNCHRONOUS_MODE=false
+sync_memory_fails "sync rejects increased concurrency without sufficient service memory" \
+  "maxConcurrentConversions (8)" \
+  -f "$CHART/examples/synchronous.yaml" --set workerRuntime.maxConcurrentConversions=8
+sync_memory_fails "sync requires a service memory limit" \
+  "thumbnailService.resources.limits.memory is required" \
+  --set thumbnailService.resources.limits.memory=null
+sync_memory_fails "sync rejects a fractional service memory quantity" \
+  'cannot parse memory quantity "2.5Gi"' \
+  --set thumbnailService.resources.limits.memory=2.5Gi
+
+for setting in maxConcurrentConversions maxDecodedPixels maxTransformPeakBytes; do
+  sync_memory_fails "sync rejects workerRuntime.$setting=0" \
+    "workerRuntime.$setting must be > 0" \
+    -f "$CHART/examples/synchronous.yaml" --set "workerRuntime.$setting=0"
+done
+
+# At 16 MP the 256Mi transform is larger than the JPEG flatten peak.
+# Three concurrent transforms plus 200Mi is exactly 968Mi.
+sync_memory_fails "sync rejects one Mi below its custom conversion budget" \
+  "thumbnailService.resources.limits.memory 967Mi" \
+  --set workerRuntime.maxConcurrentConversions=3 \
+  --set workerRuntime.maxDecodedPixels=16000000 \
+  --set workerRuntime.maxTransformPeakBytes=268435456 \
+  --set thumbnailService.resources.limits.memory=967Mi
+for enabled in true false; do
+  helm template t "$CHART" "${COMMON[@]}" \
+    --set storage.endpoint=storage:50001 --set synchronousMode=true \
+    --set "thumbnailWorker.enabled=$enabled" \
+    --set workerRuntime.maxConcurrentConversions=3 \
+    --set workerRuntime.maxDecodedPixels=16000000 \
+    --set workerRuntime.maxTransformPeakBytes=268435456 \
+    --set thumbnailService.resources.limits.memory=968Mi \
+    >"$TMP/sync-memory-boundary.yaml"
+  grep -q 'memory: 968Mi' "$TMP/sync-memory-boundary.yaml" \
+    || fail "custom sync service memory limit was not rendered"
+  [[ "$(grep -c '^kind: Deployment$' "$TMP/sync-memory-boundary.yaml")" -eq 1 ]] \
+    || fail "sync boundary fixture must render only the service"
+  pass "sync accepts the exact custom memory boundary with worker enabled=$enabled"
+done
+
+# Flattening a 64 MP gray+alpha 16-bit source for JPEG holds 512,000,000
+# bytes. Two slots plus 200Mi need 1204800Ki even with a 512Ki transform limit.
+for mode in async sync; do
+  component=thumbnailWorker
+  mode_flags=()
+  if [[ "$mode" == sync ]]; then
+    component=thumbnailService
+    mode_flags=(--set synchronousMode=true)
+  fi
+  flatten_args=("${COMMON[@]}" "${mode_flags[@]}" --set storage.endpoint=storage:50001
+    --set workerRuntime.maxDecodedPixels=64000000 --set workerRuntime.maxTransformPeakBytes=524288)
+  if helm template t "$CHART" "${flatten_args[@]}" \
+    --set "$component.resources.limits.memory=1204799Ki" >"$TMP/out.yaml" 2>"$TMP/err.txt"; then
+    fail "$mode accepted a limit one Ki below the JPEG flatten budget"
+  fi
+  grep -Fq "$component.resources.limits.memory 1204799Ki" "$TMP/err.txt" \
+    || fail "$mode reported the wrong memory error: $(cat "$TMP/err.txt")"
+  helm template t "$CHART" "${flatten_args[@]}" \
+    --set "$component.resources.limits.memory=1204800Ki" >"$TMP/out.yaml"
+  pass "$mode enforces the exact JPEG flatten memory boundary on $component"
+done
+sync_memory_fails "large pixel counts cannot overflow the JPEG flatten budget check" \
+  "maxDecodedPixels (4611686018427387904)" \
+  --set-string workerRuntime.maxDecodedPixels=4611686018427387904 \
+  --set workerRuntime.maxTransformPeakBytes=524288 \
+  --set thumbnailService.resources.limits.memory=201Mi
+
+# Disabling the worker does not enable sync: neither its unused processing
+# settings nor an ignored mode extraVar can impose a decode budget on the API.
+helm template t "$CHART" "${COMMON[@]}" \
+  --set storage.endpoint=storage:50001 --set thumbnailWorker.enabled=false \
+  --set thumbnailWorker.resources.limits.memory=1Mi \
+  --set workerRuntime.maxConcurrentConversions=8 \
+  --set thumbnailService.extraVars.SYNCHRONOUS_MODE=true \
+  >"$TMP/async-memory.yaml"
+grep -A1 'name: SYNCHRONOUS_MODE' "$TMP/async-memory.yaml" | grep -q 'value: "false"' \
+  || fail "an extraVar must not enable sync or its service memory guard"
+grep -q 'memory: 256Mi' "$TMP/async-memory.yaml" \
+  || fail "async service must retain its default memory limit"
+pass "async service sizing is unchanged with worker disabled and an ignored mode extraVar"
+
+# The root mode selects one service even with inherited worker/Notification defaults.
+helm template t "$CHART" "${COMMON[@]}" \
+  -f "$CHART/examples/synchronous.yaml" \
+  --set storage.endpoint=storage:50001 \
+  --set notifications.eventConsumer.endpoint= \
+  --set notifications.eventConsumer.resourcePrefixes=null \
+  --set notifications.eventAggregation.endpoint= \
+  --set thumbnailWorker.resources.limits.memory=1Mi \
+  --set thumbnailService.autoscaling.enabled=true \
+  --set workerRuntime.maxConcurrentConversions=3 \
+  --set workerRuntime.maxSourceBytes=123456 \
+  --set workerRuntime.maxDecodedPixels=654321 \
+  --set workerRuntime.maxTransformPeakBytes=456789 \
+  --set workerRuntime.outboundRequestTimeout=17s \
+  --set thumbnailService.extraVars.SYNCHRONOUS_MODE=false \
+  --set thumbnailService.extraVars.NOTIFICATIONS_EVENT_CONSUMER_ENDPOINT=unused:50051 \
+  --set thumbnailService.extraVars.NOTIFICATIONS_EVENT_AGGREGATION_ENDPOINT=unused:50051 \
+  --set thumbnailService.extraVars.NOTIFICATIONS_QUEUE_RESOURCE_PREFIXES=https://unused.invalid/ \
+  --set thumbnailService.extraVars.EVENT_CONSUMER_SERVER=HTTP \
+  --set thumbnailService.extraVars.DISABLE_EVENT_CONSUMPTION=false \
+  >"$TMP/sync.yaml"
+RENDERED="$TMP/sync.yaml" python3 - <<'PY_SYNC' || fail "synchronous mode wiring differs from its settings"
+import os
+from pathlib import Path
+
+text = Path(os.environ["RENDERED"]).read_text()
+assert text.count("\nkind: Deployment\n") == 1
+assert text.count("\nkind: HorizontalPodAutoscaler\n") == 1  # service HPA remains available
+assert text.count("\nkind: ServiceAccount\n") == 1
+assert "thumbnail-task-worker" not in text and "component: task-worker" not in text
+assert "NOTIFICATIONS_" not in text and "EVENT_CONSUMER_SERVER" not in text
+expected = {
+    "SYNCHRONOUS_MODE": "true",
+    "DISABLE_EVENT_CONSUMPTION": "true",
+    "MAX_CONCURRENT_CONVERSIONS": "3",
+    "MAX_SOURCE_BYTES": "123456",
+    "MAX_DECODED_PIXELS": "654321",
+    "MAX_TRANSFORM_PEAK_BYTES": "456789",
+    "OUTBOUND_REQUEST_TIMEOUT": "17s",
+}
+lines = [line.strip() for line in text.splitlines()]
+for key, value in expected.items():
+    name = f"- name: {key}"
+    assert lines.count(name) == 1, key
+    assert lines[lines.index(name) + 1] == f'value: "{value}"', key
+assert "- name: ACCESS_TOKEN_FILE_PATH" in lines
+assert "memory: 2304Mi" in lines
+PY_SYNC
+pass "sync omits worker/Notifications, retains service identity and injects generation settings"
+
+# A shared Workload Identity ServiceAccount still belongs to the surviving service.
+helm template t "$CHART" "${COMMON[@]}" \
+  -f "$CHART/examples/synchronous.yaml" \
+  --set storage.endpoint=storage:50001 \
+  --set serviceAccount.name=sapi-thumbnails \
+  >"$TMP/sync-shared-sa.yaml"
+wiring="$(sa_wiring "$TMP/sync-shared-sa.yaml")"
+[[ "$wiring" == $'created: sapi-thumbnails\nreferenced: sapi-thumbnails' ]] \
+  || fail "sync did not retain its shared ServiceAccount: $wiring"
+pass "sync retains a shared ServiceAccount needed by the service"
+
+# Sync still needs Storage and an authenticated service identity.
+for invalid in storage.endpoint= serviceIdentity.accessTokenFile.enabled=false; do
+  if helm template t "$CHART" "${COMMON[@]}" \
+    -f "$CHART/examples/synchronous.yaml" \
+    --set storage.endpoint=storage:50001 --set "$invalid" \
+    >"$TMP/out.yaml" 2>"$TMP/err.txt"; then
+    fail "sync accepted invalid required setting $invalid"
+  fi
+done
+pass "sync retains Storage and identity validation"
+
 # Every rendered document must carry apiVersion. `helm lint` and `helm template`
 # both accept a manifest without one, so this escaped into a cluster once: the
 # SPDX header is YAML comments, and a following `{{- ... -}}` chain trimmed the
@@ -556,12 +732,66 @@ helm template t "$CHART" "${COMMON[@]}" \
   --set storage.endpoint=storage:50001 \
   >"$TMP/defaults.yaml"
 assert_all_docs_have_apiversion "default values" "$TMP/defaults.yaml" || exit 1
+grep -A1 'name: SYNCHRONOUS_MODE' "$TMP/defaults.yaml" | grep -q 'value: "false"' \
+  || fail "default mode must remain asynchronous"
+[[ "$(grep -c '^kind: Deployment$' "$TMP/defaults.yaml")" -eq 2 ]] \
+  || fail "default mode must retain both Deployments"
 
 helm template t "$CHART" "${COMMON[@]}" \
   --set storage.endpoint=storage:50001 \
   --set thumbnailWorker.enabled=false \
   >"$TMP/no-worker.yaml"
 assert_all_docs_have_apiversion "worker disabled" "$TMP/no-worker.yaml" || exit 1
+assert_all_docs_have_apiversion "sync mode" "$TMP/sync.yaml" || exit 1
 pass "every rendered document declares apiVersion"
+
+# Access logs are configured only on the API-serving orchestrator.
+for mode in default enabled disabled-map; do
+  args=()
+  if [[ "$mode" == enabled ]]; then
+    args+=(--set observability.logging.access.enabled=true --set observability.logging.access.headers.ip=X-Forwarded-For)
+  elif [[ "$mode" == disabled-map ]]; then
+    args+=(--set observability.logging.access.headers.ip=X-Forwarded-For)
+  fi
+  helm template t "$CHART" "${COMMON[@]}" --set storage.endpoint=storage:50001 "${args[@]}" > "$TMP/access-$mode.yaml"
+  python3 - "$TMP/access-$mode.yaml" "$mode" <<'PYFIXTURE'
+import json,sys,yaml
+path, mode = sys.argv[1:]
+for obj in yaml.safe_load_all(open(path)):
+    if not obj or obj.get("kind") != "Deployment": continue
+    for container in obj["spec"]["template"]["spec"]["containers"]:
+        env = {v["name"]:v.get("value") for v in container.get("env",[])}
+        if container["name"] == "thumbnail-service":
+            assert env["ACCESS_LOG_ENABLED"] == str(mode == "enabled").lower(), env
+            if mode == "enabled": assert json.loads(env["ACCESS_LOG_HEADERS"]) == {"ip":"X-Forwarded-For"}
+            else: assert "ACCESS_LOG_HEADERS" not in env
+        else:
+            assert "ACCESS_LOG_ENABLED" not in env and "ACCESS_LOG_HEADERS" not in env
+PYFIXTURE
+  pass "access logging: $mode"
+done
+
+# Both variables are rendered even for empty lists, only on the orchestrator.
+for mode in default configured; do
+  args=()
+  if [[ "$mode" == configured ]]; then
+    args+=(--set 'observability.headers.forward[0]=x-request-id' --set 'observability.headers.forward[1]=x-correlation-id' --set 'observability.headers.forwardToWorker[0]=x-request-id' --set 'observability.headers.forwardToWorker[1]=x-correlation-id')
+  fi
+  helm template t "$CHART" "${COMMON[@]}" --set storage.endpoint=storage:50001 "${args[@]}" > "$TMP/forward-$mode.yaml"
+  python3 - "$TMP/forward-$mode.yaml" "$mode" <<'PYFIXTURE'
+import sys,yaml
+for obj in yaml.safe_load_all(open(sys.argv[1])):
+    if not obj or obj.get("kind") != "Deployment": continue
+    for container in obj["spec"]["template"]["spec"]["containers"]:
+        env = {v["name"]:v.get("value") for v in container.get("env",[])}
+        if container["name"] == "thumbnail-service":
+            expected = "x-request-id,x-correlation-id" if sys.argv[2] == "configured" else ""
+            assert env["FORWARD_HEADERS"] == expected
+            assert env["FORWARD_HEADERS_TO_WORKER"] == expected
+        else:
+            assert "FORWARD_HEADERS" not in env and "FORWARD_HEADERS_TO_WORKER" not in env
+PYFIXTURE
+  pass "header forwarding: $mode"
+done
 
 echo "All helm render fixtures passed."

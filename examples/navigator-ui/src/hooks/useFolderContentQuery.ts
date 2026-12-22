@@ -19,6 +19,7 @@ import { useAppConfig } from "@/hooks/useAppConfig";
 import { CreateServiceApi, useServiceApi } from "@/hooks/useServiceApi";
 import { ApiOptionsConfig, getApiOptions } from "@/services/api";
 import { capabilitiesService, fileFolderService } from "@/services/storage";
+import { describeFolderContentError } from "@/services/storage/fileFolderService";
 import { Connection, rootFolderPath, useConnection } from "@/state/appStore";
 import {
   createFileListItem,
@@ -71,7 +72,10 @@ export function useFolderContentQuery(endpoint: string, resourceAddress: string,
     }
   }, [query]);
 
-  return query;
+  return {
+    ...query,
+    errorDetails: query.isError ? describeFolderContentError(query.error, resourceAddress || endpoint) : null,
+  };
 }
 
 export interface FolderContent {

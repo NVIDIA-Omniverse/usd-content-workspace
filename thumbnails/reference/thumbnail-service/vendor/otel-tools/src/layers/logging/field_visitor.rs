@@ -20,6 +20,7 @@ use tracing::field::{Field, Visit};
 pub(crate) struct FieldVisitor<'a, S> {
     pub(crate) serializer: &'a mut S,
     pub(crate) reserved: &'a [&'a str],
+    pub(crate) json_fields: &'a [&'static str],
 }
 
 impl<S> Visit for FieldVisitor<'_, S>
@@ -93,10 +94,18 @@ where
         }
     }
 
+    /// Visit a formatted value, embedding valid JSON for configured fields.
     fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
         let key = field.name();
-        if !self.reserved.contains(&key) {
-            let value = format!("{value:?}");
+        if self.reserved.contains(&key) {
+            return;
+        }
+        let value = format!("{value:?}");
+        if self.json_fields.contains(&key)
+            && let Ok(json) = serde_json::from_str::<serde_json::Value>(&value)
+        {
+            let _ = self.serializer.serialize_entry(key, &json);
+        } else {
             let _ = self.serializer.serialize_entry(key, &value);
         }
     }

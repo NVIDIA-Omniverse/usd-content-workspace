@@ -16,7 +16,6 @@
 version: v2
 modules:
   - path: protos
-    name: pb.api.nvidia.com/omniverse/userinfo
 
 lint:
   use:

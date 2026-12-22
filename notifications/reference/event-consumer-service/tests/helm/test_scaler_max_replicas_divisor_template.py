@@ -37,7 +37,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from tests.helm.conftest import disable_policy_hook, select_tokenless_auth
+from tests.helm.conftest import disable_policy_hook
 
 CHART_PATH = Path(__file__).resolve().parents[2] / "helm" / "event-consumer-service"
 
@@ -47,8 +47,8 @@ DEPLOYMENT_TEMPLATE = "templates/deployment.yaml"
 
 ENV_MAX_REPLICAS = "OMNI_EVENTS_SCALER_MAX_REPLICAS"
 
-# Chart defaults: channelPoolAutoscaling.enabled/maxReplicas at
-# values.yaml:595-612, replicaCount at values.yaml:8-19. These are the CHART's
+# Chart defaults: channelPoolAutoscaling.enabled/maxReplicas and replicaCount
+# in values.yaml. These are the CHART's
 # numbers, not the code defaults -- the chart value is what actually ships to
 # a cluster, so it is what these tests pin.
 DEFAULT_MAX_REPLICAS = "10"
@@ -77,7 +77,6 @@ def _render(*extra_set: str, show_only: str | None = None) -> str:
     # Before the caller's own overrides: helm takes the last --set, so an
     # explicit policyHook setting in extra_set still wins.
     disable_policy_hook(args)
-    select_tokenless_auth(args)
     for kv in extra_set:
         args.extend(["--set", kv])
     result = subprocess.run(args, capture_output=True, text=True)
@@ -252,8 +251,8 @@ class TestChangingTheCeilingRollsTheServicePods:
     ConfigMap -- which is what makes the new value actually reach running
     pods. Without a rolling restart the ConfigMap would update while every
     live pod kept apportioning the budget by the OLD divisor, silently, until
-    something unrelated happened to restart them. values.yaml:605-611 states
-    this consequence in prose; this test is what holds it.
+    something unrelated happened to restart them. The operator guide's
+    Operations page states this consequence; this test is what holds it.
     """
 
     @staticmethod

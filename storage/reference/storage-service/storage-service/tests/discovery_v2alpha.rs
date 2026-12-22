@@ -125,51 +125,56 @@ async fn test_list_services_rejects_invalid_page_token(
 // the resource name -- a v1beta REST path would 404. Take the capabilities endpoint out of the
 // ListServices response and issue a real request under `<base>/<name>`, asserting it is served (not
 // 404), so the advertisement is self-checking rather than a second copy of the same hand-built list.
+// `<base>/<name>/openapi.json` exists for every group at every version it serves, so a 404 means
+// discovery advertises a REST version that is not served.
 #[rstest]
 #[test_log::test(tokio::test)]
-async fn test_advertised_rest_base_path_is_served() {
-    let storage_service = StorageService::builder().enable_az(false).start();
+async fn test_every_advertised_rest_version_is_served() {
+    let storage_service = StorageService::builder()
+        .enable_az(true)
+        .enable_postgres_metadata()
+        .start();
+    let client = reqwest::Client::new();
+
     let response = storage_service
         .discovery_v2alpha_client(Interface::Grpc)
         .await
         .list_services(Default::default())
         .await
         .expect("services list failed");
-
-    let endpoint = response
+    let urls = response
         .services
         .iter()
         .flat_map(|service| service.rest_services.iter())
         .flat_map(|rest| rest.endpoints.iter())
-        .find(|endpoint| endpoint.name == "capabilities")
-        .expect("capabilities REST endpoint advertised");
-    let base = endpoint
-        .versions
-        .first()
-        .and_then(|version| version.url_detail.as_ref())
-        .map(|detail| detail.path.as_str())
-        .expect("capabilities REST base path advertised");
-    assert_eq!(base, "/v1alpha", "REST must advertise the version mount base");
+        .flat_map(|endpoint| {
+            endpoint.versions.iter().map(|version| {
+                let base = &version.url_detail.as_ref().expect("REST base path advertised").path;
 
-    // The client combines the mount base with the resource name; `<base>/<name>/services` is a real
-    // capabilities REST route, while a bogus `/v1beta/...` base would 404.
-    let name = &endpoint.name;
-    let url = format!("{}{base}/{name}/services", storage_service.rest_endpoint());
-    let status = reqwest::Client::new()
-        .get(&url)
-        .send()
-        .await
-        .expect("request to the advertised REST path failed")
-        .status();
-    assert_ne!(
-        status,
-        reqwest::StatusCode::NOT_FOUND,
-        "advertised REST base path {base} does not resolve ({url})"
-    );
+                format!(
+                    "{}{base}/{}/openapi.json",
+                    storage_service.rest_endpoint(),
+                    endpoint.name
+                )
+            })
+        })
+        .collect::<Vec<_>>();
+    let statuses = futures::future::join_all(urls.iter().map(|url| client.get(url).send())).await;
+
+    let not_served = urls
+        .iter()
+        .zip(statuses)
+        .filter(|(_, status)| {
+            status
+                .as_ref()
+                .map_or(true, |response| response.status() == reqwest::StatusCode::NOT_FOUND)
+        })
+        .map(|(url, _)| url.as_str())
+        .collect::<Vec<_>>();
+    assert!(urls.iter().any(|url| url.contains("/v1beta/fileobject/")));
+    assert_eq!(not_served, Vec::<&str>::new());
 }
 
-/// The single `storage` service entry: one endpoint per logically grouped API,
-/// each pointing at the group's base path and gRPC service name.
 fn storage_entry(metadata_enabled: bool) -> ServiceEntry {
     let mut groups = vec![
         api_group(
@@ -180,6 +185,10 @@ fn storage_entry(metadata_enabled: bool) -> ServiceEntry {
                     "nvidia.omniverse.storage.fileobject.v1alpha.FileObjectService",
                 ),
                 ("v1beta", "nvidia.omniverse.storage.fileobject.v1beta.FileObjectService"),
+                (
+                    "v1beta2",
+                    "nvidia.omniverse.storage.fileobject.v1beta2.FileObjectService",
+                ),
             ],
         ),
         api_group(
@@ -190,6 +199,10 @@ fn storage_entry(metadata_enabled: bool) -> ServiceEntry {
                     "nvidia.omniverse.storage.filefolder.v1alpha.FileFolderService",
                 ),
                 ("v1beta", "nvidia.omniverse.storage.filefolder.v1beta.FileFolderService"),
+                (
+                    "v1beta2",
+                    "nvidia.omniverse.storage.filefolder.v1beta2.FileFolderService",
+                ),
             ],
         ),
         api_group(
@@ -213,23 +226,28 @@ fn storage_entry(metadata_enabled: bool) -> ServiceEntry {
                     "nvidia.omniverse.storage.versioning.v1alpha.VersioningService",
                 ),
                 ("v1beta", "nvidia.omniverse.storage.versioning.v1beta.VersioningService"),
+                (
+                    "v1beta2",
+                    "nvidia.omniverse.storage.versioning.v1beta2.VersioningService",
+                ),
             ],
         ),
     ];
 
     if metadata_enabled {
-        // The metadata group is served under two packages: the storage-namespace
-        // `nvidia.omniverse.storage.metadata.v1alpha` and the top-level
-        // `nvidia.omniverse.metadata.v1beta`. Both are served over gRPC and REST, at
-        // `/v1alpha/metadata` and `/v1beta/metadata` respectively.
+        // The metadata group is served under the storage-namespace package
+        // `nvidia.omniverse.storage.metadata.v1alpha` and the top-level packages
+        // `nvidia.omniverse.metadata.v1beta` and `nvidia.omniverse.metadata.v1beta2`. Each is served
+        // over gRPC and REST, at `/{version}/metadata`.
         groups.push(ApiGroup {
             grpc: vec![
                 "nvidia.omniverse.storage.metadata.v1alpha.MetadataService".into(),
                 "nvidia.omniverse.metadata.v1beta.MetadataService".into(),
+                "nvidia.omniverse.metadata.v1beta2.MetadataService".into(),
             ],
             rest: RestEndpoint {
                 name: "metadata".into(),
-                versions: ["v1alpha", "v1beta"]
+                versions: ["v1alpha", "v1beta", "v1beta2"]
                     .into_iter()
                     .map(|version| RestVersion {
                         version: version.into(),
@@ -271,10 +289,9 @@ fn api_group(name: &str, versions: &[(&str, &str)]) -> ApiGroup {
         grpc: versions.iter().map(|(_, service)| (*service).into()).collect(),
         rest: RestEndpoint {
             name: name.into(),
-            // REST is a single `/v1alpha` space; v1beta is gRPC-only, so only v1alpha is advertised.
+            // Every version is served over both gRPC and REST.
             versions: versions
                 .iter()
-                .filter(|(version, _)| *version == "v1alpha")
                 .map(|(version, _)| RestVersion {
                     version: (*version).into(),
                     // The advertised path is the version mount base only; the resource name is

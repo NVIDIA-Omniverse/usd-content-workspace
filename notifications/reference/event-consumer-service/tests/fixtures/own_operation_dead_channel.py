@@ -10,8 +10,8 @@ The sequence is the one the issue measured. Two deliveries reach the client
 and stay outstanding; the next is one the authorization check denies, whose
 skip-ack raises ``ChannelInvalidStateError`` because the broker has just
 killed the channel; and a fourth is buffered behind it. The outstanding and
-buffered deliveries are what a healthy-channel cleanup would nack, so the
-assertions that it does not are not vacuous.
+buffered deliveries are what a healthy-channel cleanup would hand back, so
+the assertions that it does not are not vacuous.
 
 Everything above the broker edge is real on every surface: the servicer
 RPC or ``event_stream_generator``, ``DurableQueueConsumer.consume`` /
@@ -19,6 +19,14 @@ RPC or ``event_stream_generator``, ``DurableQueueConsumer.consume`` /
 loop and its cleanup. Only the pool channel, the queue
 (:class:`~tests.fixtures.consumer_liveness.PumpedQueue`) and the deliveries
 are doubled, plus the authorization check's verdict.
+
+Every surface's stream holds the rig's one pool channel (``channel`` in what
+:meth:`OwnOperationDeadChannelRig.run` returns), and release assertions count
+only that channel's releases, with
+:func:`~tests.fixtures.pool_release.releases_of`. The patched
+``return_channel`` is the process-wide connector's, so it also records the
+releases another test's leaked consumer schedules from ``__del__`` when the
+garbage collector frees it during this run.
 """
 
 import asyncio
@@ -39,6 +47,7 @@ from tests.fixtures.consumer_liveness import (
     IDLE_POLL_NEVER_FIRES_SECONDS,
     PumpedQueue,
 )
+from tests.fixtures.broker_returns import returns_of
 
 #: What the client is told when its stream ends because the broker took the
 #: consumer away -- the actionable text every dead-channel path converges on.
@@ -90,13 +99,13 @@ class OwnOperationDeadChannelRig:
         self.buffered = self._delivery(4, "resource-1")
         self._cleanup_tasks = []
 
-        channel = MagicMock()
-        channel.set_qos = AsyncMock()
+        self.channel = MagicMock()
+        self.channel.set_qos = AsyncMock()
         mocker.patch.object(
             rabbitmq_connector,
             "get_channel_direct",
             new_callable=AsyncMock,
-            return_value=channel,
+            return_value=self.channel,
         )
         self.return_channel = mocker.patch.object(
             rabbitmq_connector, "return_channel", new_callable=AsyncMock
@@ -124,7 +133,7 @@ class OwnOperationDeadChannelRig:
             return_value=IDLE_POLL_NEVER_FIRES_SECONDS,
         )
         # The delayed-ack loop must not ack an outstanding delivery mid-run,
-        # or a healthy-channel cleanup would have nothing left to nack.
+        # or a healthy-channel cleanup would have nothing left to hand back.
         mocker.patch.object(settings.settings, "server_ack_delay_seconds", 999.0)
 
         real_create_task = asyncio.create_task
@@ -149,7 +158,8 @@ class OwnOperationDeadChannelRig:
         Drive ``client`` -- a coroutine that runs the stream to its end and
         returns what the client saw -- through the sequence.
 
-        :returns: What ``client`` returned, with what the stream's cleanup did.
+        :returns: What ``client`` returned, with what the stream's cleanup did
+            and the pool channel whose releases count.
         """
         client_task = asyncio.ensure_future(client)
         await _within_deadline(
@@ -173,9 +183,10 @@ class OwnOperationDeadChannelRig:
         return SimpleNamespace(
             seen=seen,
             cancel=self.queue.cancel,
-            outstanding_nacks=[m.nack.await_count for m in self.outstanding],
-            buffered_nacks=self.buffered.nack.await_count,
+            outstanding_returns=[returns_of(m) for m in self.outstanding],
+            buffered_returns=returns_of(self.buffered),
             return_channel=self.return_channel,
+            channel=self.channel,
         )
 
 

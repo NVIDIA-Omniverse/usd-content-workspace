@@ -16,8 +16,11 @@
 use indexmap::IndexMap;
 use moka::Equivalent;
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
-use crate::backend::metadata::{ResourceLocation, UserMetadataValue, DEFAULT_NAMESPACE_NAME};
+use crate::backend::metadata::{
+    location::ResourceLocationRef, ResourceLocation, UserMetadataValue, DEFAULT_NAMESPACE_NAME,
+};
 
 pub type QueryValue = IndexMap<String, UserMetadataValue>;
 
@@ -111,6 +114,195 @@ pub enum PointReadValueRef<'a> {
     Missing,
 }
 
+/// A key of the L1 cache: the key of a value and the generation of the group of its location, if the location has an
+/// legacy resource URI hint. A write of any location of a group replaces the generation of the group, so that the values cached under
+/// the previous generation are no longer read.
+#[derive(Debug, Clone, Eq, PartialEq, get_size2::GetSize)]
+pub struct L1Key {
+    pub generation: Option<Generation>,
+    pub key: AnyKey,
+}
+
+impl L1Key {
+    pub fn to_view(&self) -> L1KeyRef<'_> {
+        L1KeyRef {
+            generation: self.generation,
+            key: self.key.to_view(),
+        }
+    }
+}
+
+impl std::hash::Hash for L1Key {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.to_view().hash(state);
+    }
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
+pub struct L1KeyRef<'a> {
+    pub generation: Option<Generation>,
+    pub key: AnyKeyRef<'a>,
+}
+
+impl L1KeyRef<'_> {
+    pub fn to_owned(self) -> L1Key {
+        L1Key {
+            generation: self.generation,
+            key: self.key.to_owned(),
+        }
+    }
+}
+
+impl Equivalent<L1Key> for L1KeyRef<'_> {
+    fn equivalent(&self, key: &L1Key) -> bool {
+        self == &key.to_view()
+    }
+}
+
+/// The generation of a group in the L1 cache, see [`L1Key`].
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
+pub struct Generation(Uuid);
+
+impl Generation {
+    pub fn new_random() -> Self {
+        Self(Uuid::new_v4())
+    }
+}
+
+impl get_size2::GetSize for Generation {
+    fn get_heap_size(&self) -> usize {
+        0
+    }
+}
+
+/// The cached values of the locations of a namespace that share a legacy resource URI hint, which a write or a delete of
+/// a key of any of them invalidates at once.
+#[derive(Debug, Clone, Eq, PartialEq, get_size2::GetSize)]
+pub enum GroupKey {
+    /// The values of one key.
+    PointRead {
+        hint: String,
+        namespace: Namespace<String>,
+        metadata_key: String,
+    },
+    /// The query results.
+    Query { hint: String, namespace: Namespace<String> },
+}
+
+impl GroupKey {
+    pub fn to_ref(&self) -> GroupKeyRef<'_> {
+        match self {
+            Self::PointRead {
+                hint,
+                namespace,
+                metadata_key,
+            } => GroupKeyRef::PointRead {
+                hint,
+                namespace: namespace.to_ref(),
+                metadata_key,
+            },
+            Self::Query { hint, namespace } => GroupKeyRef::Query {
+                hint,
+                namespace: namespace.to_ref(),
+            },
+        }
+    }
+}
+
+impl std::hash::Hash for GroupKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.to_ref().hash(state);
+    }
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
+pub enum GroupKeyRef<'a> {
+    PointRead {
+        hint: &'a str,
+        namespace: Namespace<&'a str>,
+        metadata_key: &'a str,
+    },
+    Query {
+        hint: &'a str,
+        namespace: Namespace<&'a str>,
+    },
+}
+
+impl<'a> GroupKeyRef<'a> {
+    pub fn to_owned(self) -> GroupKey {
+        match self {
+            Self::PointRead {
+                hint,
+                namespace,
+                metadata_key,
+            } => GroupKey::PointRead {
+                hint: hint.into(),
+                namespace: namespace.into_owned(),
+                metadata_key: metadata_key.into(),
+            },
+            Self::Query { hint, namespace } => GroupKey::Query {
+                hint: hint.into(),
+                namespace: namespace.into_owned(),
+            },
+        }
+    }
+
+    /// Returns the group of the query results of the locations of this group.
+    pub fn to_query_group(self) -> GroupKeyRef<'a> {
+        match self {
+            Self::PointRead { hint, namespace, .. } | Self::Query { hint, namespace } => {
+                GroupKeyRef::Query { hint, namespace }
+            },
+        }
+    }
+}
+
+impl Equivalent<GroupKey> for GroupKeyRef<'_> {
+    fn equivalent(&self, key: &GroupKey) -> bool {
+        self == &key.to_ref()
+    }
+}
+
+/// What a write or a delete of a key of a resource location invalidates, see [`InvalidationRef`].
+pub enum Invalidation {
+    Group(GroupKey),
+    Location(PointReadKey),
+}
+
+impl Invalidation {
+    pub fn new(resource_location: &ResourceLocation, metadata_key: &str, namespace: Option<&str>) -> Self {
+        let namespace = Namespace::from_option(namespace).into_owned();
+        match resource_location.legacy_resource_uri_hint() {
+            Some(hint) => Self::Group(GroupKey::PointRead {
+                hint: hint.as_str().to_owned(),
+                namespace,
+                metadata_key: metadata_key.to_owned(),
+            }),
+            None => Self::Location(PointReadKey {
+                location: ResourceLocationRef::new(resource_location).into(),
+                metadata_key: metadata_key.to_owned(),
+                namespace,
+            }),
+        }
+    }
+
+    pub fn to_ref(&self) -> InvalidationRef<'_> {
+        match self {
+            Self::Group(group) => InvalidationRef::Group(group.to_ref()),
+            Self::Location(key) => InvalidationRef::Location(key.to_ref()),
+        }
+    }
+}
+
+/// What a write or a delete of a key of a location invalidates: the group of the values of the key and the group of
+/// the query results if the location has a legacy resource URI hint, and otherwise the value of the key and the query of the
+/// location.
+#[derive(Debug, Clone, Copy)]
+pub enum InvalidationRef<'a> {
+    Group(GroupKeyRef<'a>),
+    Location(PointReadKeyRef<'a>),
+}
+
 #[derive(Debug, Clone, Eq, PartialEq, get_size2::GetSize)]
 pub enum AnyKey {
     PointRead(PointReadKey),
@@ -155,7 +347,7 @@ impl Equivalent<AnyKey> for AnyKeyRef<'_> {
 
 #[derive(Debug, Clone, Eq, PartialEq, get_size2::GetSize)]
 pub struct PointReadKey {
-    pub resource_uri: String,
+    pub location: ResourceLocationKey,
     pub metadata_key: String,
     pub namespace: Namespace<String>,
 }
@@ -163,7 +355,7 @@ pub struct PointReadKey {
 impl PointReadKey {
     pub fn to_ref<'a>(&'a self) -> PointReadKeyRef<'a> {
         PointReadKeyRef {
-            resource_uri: &self.resource_uri,
+            location: self.location.to_ref(),
             metadata_key: &self.metadata_key,
             namespace: self.namespace.to_ref(),
         }
@@ -172,59 +364,24 @@ impl PointReadKey {
 
 #[derive(Debug, Clone, Eq, PartialEq, get_size2::GetSize)]
 pub struct QueryKey {
-    pub resource_uri: String,
+    pub location: ResourceLocationKey,
     pub namespace: Namespace<String>,
 }
 
 impl QueryKey {
     pub fn to_ref<'a>(&'a self) -> QueryKeyRef<'a> {
         QueryKeyRef {
-            resource_uri: &self.resource_uri,
+            location: self.location.to_ref(),
             namespace: self.namespace.to_ref(),
         }
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub enum ResourceLocationRef<'a> {
-    ResourceAddress(&'a str),
-    ResourceIdentity(&'a str),
-    FolderAddress(&'a str),
-}
-
-impl<'a> ResourceLocationRef<'a> {
-    pub fn resource_uri(&self) -> &'a str {
-        match self {
-            Self::ResourceAddress(v) => v,
-            Self::ResourceIdentity(v) => v,
-            Self::FolderAddress(v) => v,
-        }
-    }
-
-    pub fn to_owned(self) -> ResourceLocation {
-        use storage_service_protos::nvidia::omniverse::storage::{
-            filefolder::v1alpha::FolderAddress, fileobject::v1alpha::ResourceIdentity,
-        };
-
-        use crate::backend::metadata::resource_location::Resource;
-
-        let resource = match self {
-            Self::ResourceAddress(v) => Resource::ResourceAddress(v.to_string()),
-            Self::ResourceIdentity(v) => Resource::ResourceIdentity(ResourceIdentity {
-                encoded_identity: v.to_string(),
-            }),
-            Self::FolderAddress(v) => Resource::FolderAddress(FolderAddress { uri: v.to_string() }),
-        };
-
-        ResourceLocation {
-            resource: Some(resource),
-        }
-    }
-}
-
+/// A key of a point read with the resource location it reads, which keeps the legacy resource URI hint for the
+/// backend.
 #[derive(Debug, Clone, Copy)]
 pub struct ExpandedPointReadKeyRef<'a> {
-    pub resource_location: ResourceLocationRef<'a>,
+    pub resource_location: &'a ResourceLocation,
     pub metadata_key: &'a str,
     pub namespace: Namespace<&'a str>,
 }
@@ -232,16 +389,26 @@ pub struct ExpandedPointReadKeyRef<'a> {
 impl<'a> ExpandedPointReadKeyRef<'a> {
     pub fn to_point_read_key_ref(self) -> PointReadKeyRef<'a> {
         PointReadKeyRef {
-            resource_uri: self.resource_location.resource_uri(),
+            location: ResourceLocationRef::new(self.resource_location),
             metadata_key: self.metadata_key,
             namespace: self.namespace,
         }
+    }
+
+    pub fn group(self) -> Option<GroupKeyRef<'a>> {
+        self.resource_location
+            .legacy_resource_uri_hint()
+            .map(|hint| GroupKeyRef::PointRead {
+                hint: hint.as_str(),
+                namespace: self.namespace,
+                metadata_key: self.metadata_key,
+            })
     }
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
 pub struct PointReadKeyRef<'a> {
-    pub resource_uri: &'a str,
+    pub location: ResourceLocationRef<'a>,
     pub metadata_key: &'a str,
     pub namespace: Namespace<&'a str>,
 }
@@ -249,39 +416,92 @@ pub struct PointReadKeyRef<'a> {
 impl PointReadKeyRef<'_> {
     pub fn to_owned(self) -> PointReadKey {
         PointReadKey {
-            resource_uri: self.resource_uri.into(),
+            location: self.location.into(),
             metadata_key: self.metadata_key.into(),
             namespace: self.namespace.into_owned(),
         }
     }
 }
 
+/// A key of a query with the resource location it queries, see [`ExpandedPointReadKeyRef`].
 #[derive(Debug, Clone, Copy)]
 pub struct ExpandedQueryKeyRef<'a> {
-    pub resource_location: ResourceLocationRef<'a>,
+    pub resource_location: &'a ResourceLocation,
     pub namespace: Namespace<&'a str>,
 }
 
 impl<'a> ExpandedQueryKeyRef<'a> {
     pub fn to_query_key_ref(self) -> QueryKeyRef<'a> {
         QueryKeyRef {
-            resource_uri: self.resource_location.resource_uri(),
+            location: ResourceLocationRef::new(self.resource_location),
             namespace: self.namespace,
         }
+    }
+
+    pub fn group(self) -> Option<GroupKeyRef<'a>> {
+        self.resource_location
+            .legacy_resource_uri_hint()
+            .map(|hint| GroupKeyRef::Query {
+                hint: hint.as_str(),
+                namespace: self.namespace,
+            })
     }
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
 pub struct QueryKeyRef<'a> {
-    pub resource_uri: &'a str,
+    pub location: ResourceLocationRef<'a>,
     pub namespace: Namespace<&'a str>,
 }
 
 impl QueryKeyRef<'_> {
     pub fn to_owned(self) -> QueryKey {
         QueryKey {
-            resource_uri: self.resource_uri.into(),
+            location: self.location.into(),
             namespace: self.namespace.into_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Eq, PartialEq, get_size2::GetSize)]
+#[allow(clippy::enum_variant_names)]
+pub enum ResourceLocationKey {
+    ResourceAddress(String),
+    ContentAtResourceAddress {
+        resource_address: String,
+        resource_etag: String,
+    },
+    FolderAddress(String),
+}
+
+impl ResourceLocationKey {
+    pub fn to_ref(&self) -> ResourceLocationRef<'_> {
+        match self {
+            Self::ResourceAddress(address) => ResourceLocationRef::ResourceAddress(address),
+            Self::ContentAtResourceAddress {
+                resource_address,
+                resource_etag,
+            } => ResourceLocationRef::ContentAtResourceAddress {
+                resource_address,
+                resource_etag,
+            },
+            Self::FolderAddress(address) => ResourceLocationRef::FolderAddress(address),
+        }
+    }
+}
+
+impl From<ResourceLocationRef<'_>> for ResourceLocationKey {
+    fn from(location: ResourceLocationRef<'_>) -> Self {
+        match location {
+            ResourceLocationRef::ResourceAddress(address) => Self::ResourceAddress(address.into()),
+            ResourceLocationRef::ContentAtResourceAddress {
+                resource_address,
+                resource_etag,
+            } => Self::ContentAtResourceAddress {
+                resource_address: resource_address.into(),
+                resource_etag: resource_etag.into(),
+            },
+            ResourceLocationRef::FolderAddress(address) => Self::FolderAddress(address.into()),
         }
     }
 }
@@ -291,4 +511,5 @@ pub enum Event {
     Reconnect,
     PointReadKeyInvalidate(PointReadKey),
     QueryKeyInvalidate(QueryKey),
+    GroupInvalidate(GroupKey),
 }

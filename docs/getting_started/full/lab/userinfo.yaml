@@ -1,0 +1,42 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Local directory lookup only. No Graph synchronization or external route.
+writer: {enabled: false}
+reader: {enabled: true, replicaCount: 1}
+image: {pullPolicy: Never}
+providers:
+  entra:
+    tenantId: "00000000-0000-0000-0000-000000000000"
+    clientId: "00000000-0000-0000-0000-000000000000"
+    clientSecret:
+      secretRef: {name: lab-directory, key: client-secret}
+  cache:
+    enabled: true
+    users: {enabled: true}
+    groups: {enabled: true}
+    memberships: {enabled: true}
+    postgres:
+      enabled: true
+      host: lab-store.ucw-lab.svc.cluster.local
+      port: 5432
+      dbname: lab_directory
+      user: postgres
+      sslMode: disable
+      password:
+        secretRef: {name: lab-client, key: LAB_DB_PASSWORD}
+permission: {enabled: false}
+httpProxy: {enabled: false}
+staticDirectory:
+  enabled: true
+  users:
+    - id: lab-user
+      display_name: Lab User
+      username: lab-user
+      email: lab@example.invalid
+  groups:
+    - id: lab-group
+      display_name: Lab Group
+  memberships:
+    - group_id: lab-group
+      user_ids: [lab-user]

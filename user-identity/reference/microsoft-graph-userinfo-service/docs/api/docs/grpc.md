@@ -1,7 +1,7 @@
 (userinfo-api-grpc-title)=
 # gRPC Specification
 
-The service is defined in the `nvidia.omniverse.userinfo.v1alpha` package and provides equivalent functionality to the REST API using Protocol Buffers.
+The service is defined in the `nvidia.omniverse.userinfo.v1beta` package and provides equivalent functionality to the REST API using Protocol Buffers. The `nvidia.omniverse.userinfo.v1alpha` package defines the identical service and messages and remains available alongside it.
 
 The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "SHOULD NOT", "RECOMMENDED", "MAY", and "OPTIONAL" in this section are to be interpreted as described in [RFC 2119](https://datatracker.ietf.org/doc/html/rfc2119).
 
@@ -16,7 +16,7 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "S
 | `ListGroups` | `ListGroupsRequest` | `ListGroupsResponse` | Lists groups in the directory. Supports optional filtering by `display_name` (prefix or substring). Results are paginated. |
 | `GetGroup` | `GetGroupRequest` | `GetGroupResponse` | Returns a single group by its unique identity provider identifier. Returns `NOT_FOUND` if the group does not exist. |
 | `ListGroupMembers` | `ListGroupMembersRequest` | `ListGroupMembersResponse` | Lists the users that are direct members of a specific group. Supports optional filtering by `email` (exact match) or `display_name` (prefix or substring). Results are paginated. |
-| `ListUserGroups` | `ListUserGroupsRequest` | `ListUserGroupsResponse` | Lists the groups that a specific user is a direct member of. Supports optional display-name filtering and pagination. |
+| `ListUserGroups` | `ListUserGroupsRequest` | `ListUserGroupsResponse` | Lists the groups that a specific user is a direct member of. Supports optional display-name filtering and pagination. Returns `NOT_FOUND` if the user does not exist. |
 | `GetUserGroup` | `GetUserGroupRequest` | `GetUserGroupResponse` | Checks whether a user is a direct member of a group. Returns the group details if the user is a member. Returns `NOT_FOUND` if the user is not a direct member or if either entity does not exist. |
 | `GetGroupMember` | `GetGroupMemberRequest` | `GetGroupMemberResponse` | Checks whether a user is a direct member of a group. Returns the user details if the user is a member. Returns `NOT_FOUND` if the user is not a member or if either entity does not exist. |
 
@@ -45,7 +45,7 @@ An implementation MAY expose the Omniverse discovery `CapabilitiesService` (`nvi
 
 | RPC | Request | Response | Description |
 |---|---|---|---|
-| `ListServices` | `ListServicesRequest` | `ListServicesResponse` | Returns a single `ServiceEntry` for the `userinfo` service type, advertising the gRPC service `nvidia.omniverse.userinfo.v1alpha.UserInfoService` and the REST endpoint `userinfo` (version `v1alpha`, path `/api/v1alpha/`). |
+| `ListServices` | `ListServicesRequest` | `ListServicesResponse` | Returns a single `ServiceEntry` for the `userinfo` service type, advertising the gRPC services `nvidia.omniverse.userinfo.v1beta.UserInfoService` and `nvidia.omniverse.userinfo.v1alpha.UserInfoService`, and the REST endpoint `userinfo` with versions `v1beta` (path `/api/v1beta/`) and `v1alpha` (path `/api/v1alpha/`), current version first. |
 
 Only `ListServices` is required when `CapabilitiesService` is implemented; other RPCs defined in the discovery schema are outside the User Info API contract.
 
@@ -53,7 +53,7 @@ Only `ListServices` is required when `CapabilitiesService` is implemented; other
 ## Protocol Buffer definition
 
 ```protobuf
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright 2026 NVIDIA CORPORATION & AFFILIATES
 // SPDX-License-Identifier: Apache-2.0
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -70,12 +70,12 @@ Only `ListServices` is required when `CapabilitiesService` is implemented; other
 
 syntax = "proto3";
 
-package nvidia.omniverse.userinfo.v1alpha;
+package nvidia.omniverse.userinfo.v1beta;
 
-option go_package = "nvidia.com/omniverse/userinfo/v1alpha;userinfov1alpha";
+option go_package = "nvidia.com/omniverse/userinfo/v1beta;userinfov1beta";
 option java_multiple_files = true;
 option java_outer_classname = "UserInfoServiceProto";
-option java_package = "com.nvidia.omniverse.userinfo.v1alpha";
+option java_package = "com.nvidia.omniverse.userinfo.v1beta";
 
 /// A user account in the organization's directory.
 message User {

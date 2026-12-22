@@ -13,6 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::time::Duration;
+
 use bytes::Bytes;
 use serde_json::json;
 use tonic::transport::Endpoint;
@@ -21,7 +23,7 @@ use crate::common::{
     clients::{fileobject, utils::grpc::connect_with_retries},
     env::get_env,
     random::get_random_path,
-    service::handle::ServiceHandle,
+    service::{handle::ServiceHandle, Service},
 };
 use toml::toml;
 
@@ -126,4 +128,20 @@ async fn assert_write_succeeds(endpoint: impl Into<String>) {
         .write_random_object(env.resource_url(get_random_path()), 32)
         .await
         .expect("object write failed");
+}
+
+#[test_log::test]
+fn test_access_log_credential_header_is_rejected() {
+    let output = Service::builder()
+        .with_access_log_config(json!({ "enabled": true, "headers": { "credentials": "authorization" } }))
+        .run_until_exit(Duration::from_secs(60));
+
+    assert!(!output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        format!("{stdout}{stderr}")
+            .contains("access log header \"authorization\" cannot be captured: credential header"),
+        "unexpected output: {stdout}\n{stderr}"
+    );
 }

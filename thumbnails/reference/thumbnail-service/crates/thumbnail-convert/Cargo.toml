@@ -22,12 +22,11 @@ rust-version.workspace = true
 license.workspace = true
 
 # Deliberately a leaf crate. It must stay free of the Notification client, the
-# HTTP stack, and any acknowledgement policy so a second caller — the approved
-# synchronous `createThumbnail` mode — can link it without dragging the worker's
-# world in. That also keeps the `image` codecs out of the `server` binary, which
-# is why it does not depend on `thumbnail-common`: `thumbnail-common` is linked
-# by `server`, and depending on it in either direction would put image decoders
-# on the API deployment.
+# HTTP stack, and any acknowledgement policy. Both the worker and synchronous
+# service generation use it through `thumbnail-image-generation`; `server`
+# therefore includes image codecs in either runtime mode. Keeping this crate
+# independent of `thumbnail-common` leaves conversion reusable and common's
+# production dependency graph codec-free.
 [dependencies]
 image = { version = "0.25", default-features = false, features = [
     "bmp",

@@ -152,3 +152,105 @@ when no issuers are configured so that `permission-auth` skips `iss` validation.
 {{-   $issuers = $issuers | sortAlpha | uniq -}}
 {{-   print (join ", " $issuers) -}}
 {{- end -}}
+
+{{/*
+Fails rendering when more than one replica can run in postgres mode without
+publishing and consuming change events. Each replica caches decisions and
+metadata in memory, and only these events invalidate them on the replicas that
+did not handle a write.
+*/}}
+{{- define "permissions.validateReplicaCacheInvalidation" -}}
+{{- if ne .Values.database.type "config-file" -}}
+{{-   $replicas := int64 .Values.replicaCount -}}
+{{-   $source := "replicaCount" -}}
+{{-   if .Values.autoscaling.enabled -}}
+{{-     $replicas = (include "permissions.autoscalingReplicas" . | fromYaml).maxReplicas | int64 -}}
+{{-     $source = "autoscaling.maxReplicas" -}}
+{{-   end -}}
+{{-   $publisherEnabled := and (kindIs "bool" .Values.notifications.publisher.enabled) .Values.notifications.publisher.enabled -}}
+{{-   $consumerEnabled := and (kindIs "bool" .Values.notifications.consumer.enabled) .Values.notifications.consumer.enabled -}}
+{{-   if and (gt $replicas 1) (not (and $publisherEnabled $consumerEnabled)) -}}
+{{-     fail (printf "%s is %d, but running more than one replica in postgres mode requires notifications.publisher.enabled and notifications.consumer.enabled set to boolean true; without them, a replica keeps serving cached decisions after another replica changes policies or metadata" $source $replicas) -}}
+{{-   end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Validated replica bounds of the HorizontalPodAutoscaler, rendered as YAML with
+`minReplicas` and `maxReplicas`.
+*/}}
+{{- define "permissions.autoscalingReplicas" -}}
+{{- range $name := list "minReplicas" "maxReplicas" -}}
+{{-   if not (include "permissions.isSet" (get $.Values.autoscaling $name)) -}}
+{{-     fail (printf "autoscaling.%s is required when autoscaling.enabled is true" $name) -}}
+{{-   end -}}
+{{- end -}}
+{{- $minReplicas := include "permissions.positiveInteger" (dict "name" "autoscaling.minReplicas" "value" .Values.autoscaling.minReplicas) | int64 -}}
+{{- $maxReplicas := include "permissions.positiveInteger" (dict "name" "autoscaling.maxReplicas" "value" .Values.autoscaling.maxReplicas) | int64 -}}
+{{- if lt $maxReplicas $minReplicas -}}
+{{-   fail (printf "autoscaling.maxReplicas (%d) must not be less than autoscaling.minReplicas (%d)" $maxReplicas $minReplicas) -}}
+{{- end -}}
+minReplicas: {{ $minReplicas }}
+maxReplicas: {{ $maxReplicas }}
+{{- end -}}
+
+{{/*
+Renders "true" when a value is set, that is, neither null nor an empty string.
+*/}}
+{{- define "permissions.isSet" -}}
+{{- if and (not (kindIs "invalid" .)) (ne (toString .) "") -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{/*
+Renders `.value` as an integer, failing rendering unless it is a whole number
+of at least 1. `.name` names the value in the error message.
+*/}}
+{{- define "permissions.positiveInteger" -}}
+{{- $value := .value -}}
+{{- if not (or (kindIs "float64" $value) (kindIs "int64" $value) (kindIs "int" $value)) -}}
+{{-   fail (printf "%s must be a positive integer, got %q" .name (toString $value)) -}}
+{{- end -}}
+{{- if or (lt (float64 $value) 1.0) (ne (float64 $value) (float64 (int64 $value))) -}}
+{{-   fail (printf "%s must be a positive integer, got %v" .name $value) -}}
+{{- end -}}
+{{- int64 $value -}}
+{{- end -}}
+
+{{/*
+Pod topology spread constraints from `topologySpreadConstraints`. A constraint
+without `labelSelector` gets one that matches the pods of this release.
+*/}}
+{{- define "permissions.topologySpreadConstraints" -}}
+{{- $constraints := list -}}
+{{- range .Values.topologySpreadConstraints -}}
+{{-   $constraint := deepCopy . -}}
+{{-   if not $constraint.labelSelector -}}
+{{-     $_ := set $constraint "labelSelector" (dict "matchLabels" (include "permissions.selectorLabels" $ | fromYaml)) -}}
+{{-   end -}}
+{{-   $constraints = append $constraints $constraint -}}
+{{- end -}}
+{{- with $constraints -}}
+{{- toYaml . -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Renders a PodDisruptionBudget `minAvailable` or `maxUnavailable` value: a whole
+number of pods of at least 0, or a quoted percentage such as "50%". `.name`
+names the value in the error message.
+*/}}
+{{- define "permissions.disruptionBudgetValue" -}}
+{{- $value := .value -}}
+{{- if kindIs "string" $value -}}
+{{-   if not (regexMatch "^(100|[1-9]?[0-9])%$" $value) -}}
+{{-     fail (printf "%s must be a number of pods or a percentage from \"0%%\" to \"100%%\", got %q" .name $value) -}}
+{{-   end -}}
+{{-   quote $value -}}
+{{- else if and (or (kindIs "float64" $value) (kindIs "int64" $value) (kindIs "int" $value)) (ge (float64 $value) 0.0) (eq (float64 $value) (float64 (int64 $value))) -}}
+{{-   int64 $value -}}
+{{- else -}}
+{{-   fail (printf "%s must be a number of pods or a percentage from \"0%%\" to \"100%%\", got %v" .name $value) -}}
+{{- end -}}
+{{- end -}}

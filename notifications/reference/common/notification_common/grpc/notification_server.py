@@ -228,7 +228,9 @@ class NotificationServer(ServerBase, ABC):
 
         server = grpc.aio.server(
             futures.ThreadPoolExecutor(max_workers=10),
-            interceptors=await interceptors.get_interceptors(),
+            interceptors=await interceptors.get_interceptors(
+                access_log_hooks=cls.access_log_hooks()
+            ),
             options=options,
         )
 

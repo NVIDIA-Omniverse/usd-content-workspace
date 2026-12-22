@@ -48,6 +48,7 @@ use thumbnail_task_worker::outcome::{FailureClass, WorkOutcome};
 use thumbnail_task_worker::pipeline::{MessageProcessor, Pipeline};
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{Request, Response, Status};
+use tracing::instrument::WithSubscriber;
 
 // --- thumbnail-service double ---------------------------------------------
 
@@ -68,6 +69,7 @@ enum AssociateBehavior {
 
 #[derive(Default)]
 struct AssociateLog {
+    headers: Vec<tonic::codegen::http::HeaderMap>,
     requests: Vec<AssociateThumbnailRequest>,
     /// The `traceparent` each request arrived with, if any. Recorded so a test can
     /// assert on what actually reached the wire rather than on what the client was
@@ -105,6 +107,7 @@ impl ThumbnailService for MockThumbnailService {
             let traceparent = header("traceparent");
             let authorization = header("authorization");
             let mut log = self.log.lock().expect("associate log must not be poisoned");
+            log.headers.push(request.metadata().clone().into_headers());
             log.traceparents.push(traceparent);
             log.authorizations.push(authorization);
             log.requests.push(request.into_inner());
@@ -284,6 +287,56 @@ impl Harness {
 
 // --- fixtures --------------------------------------------------------------
 
+#[derive(Clone, Default)]
+struct CapturedLogs(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for CapturedLogs {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
+    type Writer = Self;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+fn forwarded_header_entries(
+    entries: impl IntoIterator<Item = (String, String)>,
+) -> prost_types::Value {
+    use prost_types::{value::Kind, ListValue, Struct, Value};
+    Value {
+        kind: Some(Kind::ListValue(ListValue {
+            values: entries
+                .into_iter()
+                .map(|(name, value)| Value {
+                    kind: Some(Kind::StructValue(Struct {
+                        fields: [("name", name), ("value", value)]
+                            .into_iter()
+                            .map(|(key, value)| {
+                                (
+                                    key.to_string(),
+                                    Value {
+                                        kind: Some(Kind::StringValue(value)),
+                                    },
+                                )
+                            })
+                            .collect(),
+                    })),
+                })
+                .collect(),
+        })),
+    }
+}
+
 fn png_bytes(width: u32, height: u32) -> Vec<u8> {
     let mut image = RgbaImage::new(width, height);
     for (x, y, pixel) in image.enumerate_pixels_mut() {
@@ -325,6 +378,7 @@ fn message(source: &str, destination: &str) -> prost_types::Struct {
         },
         traceparent: trace_context.traceparent,
         tracestate: trace_context.tracestate,
+        forwarded_headers: Default::default(),
     }
     .to_struct()
 }
@@ -390,6 +444,66 @@ async fn a_published_message_is_converted_inside_the_publishers_trace() {
         "the worker's own processing span sits between them, so the conversion is \
          not parented directly to the publisher"
     );
+}
+
+/// Both the worker parent and shared download span are exported to operators.
+#[tokio::test]
+async fn generation_spans_redact_signed_addresses_and_storage_receives_the_original_identity() {
+    let harness = harness(AssociateBehavior::Succeed, |_| {}).await;
+    let probe = worker_spans();
+    let source = unique_test_address("trace-source.png");
+    let destination = unique_test_address("trace-thumb.png");
+    let signed = |address: &str| {
+        format!(
+            "{}?sig=private-signature#private-fragment",
+            address.replacen("https://", "https://private-user:private-password@", 1)
+        )
+    };
+    let signed_source = signed(&source);
+    let signed_destination = signed(&destination);
+    let identity = format!("private-opaque-identity-{source}");
+    let mut work = GenerateWorkMessage::from_struct(&message(&signed_source, &signed_destination))
+        .expect("valid generation message");
+    work.source.resource_identity = Some(identity.clone());
+    // The fixture has no blob keyed by the source address or its sanitized form.
+    mock_storage().seed_blob(&identity, png_bytes(128, 128));
+
+    let outcome = harness.pipeline.process(&work.to_struct()).await;
+    assert!(
+        matches!(outcome, WorkOutcome::Succeeded { .. }),
+        "{outcome:?}"
+    );
+    assert!(mock_storage()
+        .file_calls_for(&identity)
+        .iter()
+        .any(|call| call.op == FileOp::Read));
+    assert!(mock_storage().has_blob(&signed_destination));
+    let callbacks = harness.associate_requests();
+    let target = callbacks[0].association_target.as_ref().unwrap();
+    assert_eq!(target.resource_address, signed_source);
+    assert_eq!(target.resource_identity.as_deref(), Some(identity.as_str()));
+
+    for (name, field, expected) in [
+        ("thumbnail.generate", "source", &source),
+        ("thumbnail.generate", "destination", &destination),
+        ("thumbnail.download", "source", &source),
+        ("thumbnail.upload", "destination", &destination),
+        ("thumbnail.associate", "destination", &destination),
+    ] {
+        let span = probe.span_named(name);
+        let value = span
+            .attributes
+            .iter()
+            .find(|attr| attr.key.as_str() == field)
+            .unwrap_or_else(|| panic!("missing {name}.{field}"));
+        assert_eq!(value.value.as_str(), expected.as_str(), "{name}.{field}");
+        assert!(
+            span.attributes
+                .iter()
+                .all(|attr| !attr.value.as_str().contains("private-")),
+            "{name} contains private source or destination data"
+        );
+    }
 }
 
 /// The far end of the round trip: the worker's call back into `thumbnail-service`
@@ -617,7 +731,22 @@ async fn a_valid_message_converts_uploads_and_associates() {
     let harness = harness(AssociateBehavior::Succeed, |_| {}).await;
     let source = unique_test_address("worker-source.png");
     let destination = unique_test_address("worker-thumb.png");
-    mock_storage().seed_blob(&source, png_bytes(256, 256));
+    let source_bytes = png_bytes(256, 256);
+    let expected_bytes = thumbnail_convert::convert(
+        source_bytes.clone(),
+        &thumbnail_convert::ImageSpec {
+            width: 64,
+            height: 64,
+            format: thumbnail_convert::OutputFormat::Png,
+            transform: thumbnail_convert::Transform::Resize,
+            crop: thumbnail_convert::CropStrategy::Center,
+            quality: 85,
+            preserve_aspect_ratio: true,
+        },
+        &thumbnail_convert::DecodeLimits::default(),
+    )
+    .expect("the existing converter defines the unchanged output bytes");
+    mock_storage().seed_blob(&source, source_bytes);
 
     let outcome = harness
         .pipeline
@@ -632,6 +761,10 @@ async fn a_valid_message_converts_uploads_and_associates() {
     let written = mock_storage()
         .blob(&destination)
         .expect("the thumbnail should have been written to its destination");
+    assert_eq!(
+        written, expected_bytes,
+        "extraction must preserve output bytes"
+    );
     let decoded = image::load_from_memory(&written).expect("output must be a real image");
     assert_eq!(
         image::GenericImageView::dimensions(&decoded),
@@ -714,6 +847,7 @@ async fn a_missing_source_is_permanent() {
 #[tokio::test]
 async fn a_transient_storage_read_failure_withholds_the_ack_after_one_attempt() {
     let harness = harness(AssociateBehavior::Succeed, |_| {}).await;
+    let probe = worker_spans();
     let source = unique_test_address("flaky-source.png");
     let destination = unique_test_address("flaky-thumb.png");
     mock_storage().seed_blob(&source, png_bytes(128, 128));
@@ -742,6 +876,31 @@ async fn a_transient_storage_read_failure_withholds_the_ack_after_one_attempt() 
         reads.len(),
         1,
         "the pipeline must make a single attempt and let redelivery do the retrying"
+    );
+    assert_generation_span_error(&probe);
+}
+
+// Capture the delivery and its worker-thread stages. Pooled connections can
+// outlive the delivery, and the blocking converter closes its child span on
+// a thread outside this test subscriber. Either can hold the parent open.
+fn worker_spans() -> trace_probe::TraceProbe {
+    trace_probe::probe_with_filter(tracing_subscriber::filter::filter_fn(|metadata| {
+        matches!(
+            metadata.name(),
+            "thumbnail.generate"
+                | "thumbnail.download"
+                | "thumbnail.upload"
+                | "thumbnail.associate"
+        )
+    }))
+}
+
+fn assert_generation_span_error(probe: &trace_probe::TraceProbe) {
+    let span = probe.span_named("thumbnail.generate");
+    assert!(
+        matches!(span.status, opentelemetry::trace::Status::Error { .. }),
+        "unexpected parent status: {:?}",
+        span.status
     );
 }
 
@@ -779,6 +938,7 @@ async fn a_credential_failure_is_its_own_class_and_costs_no_storage_call() {
 #[tokio::test]
 async fn an_upload_failure_is_classified_as_upload() {
     let harness = harness(AssociateBehavior::Succeed, |_| {}).await;
+    let probe = worker_spans();
     let source = unique_test_address("upload-fail-source.png");
     let destination = unique_test_address("upload-fail-thumb.png");
     mock_storage().seed_blob(&source, png_bytes(128, 128));
@@ -795,6 +955,7 @@ async fn an_upload_failure_is_classified_as_upload() {
         harness.associate_requests().is_empty(),
         "nothing should be associated when the upload failed"
     );
+    assert_generation_span_error(&probe);
 }
 
 /// Associating a thumbnail whose write reported no identity would record
@@ -885,7 +1046,11 @@ async fn a_destination_equal_to_the_source_is_refused_after_normalization() {
 
 #[tokio::test]
 async fn a_source_over_the_decode_bound_is_permanent() {
-    let harness = harness(AssociateBehavior::Succeed, |a| a.max_decoded_pixels = 1024).await;
+    let harness = harness(AssociateBehavior::Succeed, |a| {
+        a.processing.max_decoded_pixels = 1024
+    })
+    .await;
+    let probe = worker_spans();
     let source = unique_test_address("bomb-source.png");
     let destination = unique_test_address("bomb-thumb.png");
     mock_storage().seed_blob(&source, png_bytes(512, 512));
@@ -900,11 +1065,15 @@ async fn a_source_over_the_decode_bound_is_permanent() {
         "a decode bomb must be acknowledged, or it crash-loops the replacement replica"
     );
     assert_eq!(outcome.failure_class(), Some(FailureClass::Decode));
+    assert_generation_span_error(&probe);
 }
 
 #[tokio::test]
 async fn an_oversized_source_is_refused_by_the_byte_bound() {
-    let harness = harness(AssociateBehavior::Succeed, |a| a.max_source_bytes = 64).await;
+    let harness = harness(AssociateBehavior::Succeed, |a| {
+        a.processing.max_source_bytes = 64
+    })
+    .await;
     let source = unique_test_address("large-source.png");
     let destination = unique_test_address("large-thumb.png");
     mock_storage().seed_blob(&source, png_bytes(256, 256));
@@ -1156,15 +1325,18 @@ async fn a_retryable_associate_failure_counts_no_orphan() {
 /// until the platform's delivery limit dead-letters it.
 #[tokio::test]
 async fn a_permanent_in_band_rejection_is_acknowledged() {
+    let source = format!(
+        "{}?sig=private-callback-signature",
+        unique_test_address("assoc-perm-source.png"),
+    );
     let harness = harness(
         AssociateBehavior::RejectInBandClassified(
-            "association target no longer exists".to_string(),
+            format!("the association-target-side key on {source} could not be rolled back"),
             AssociationFailureKind::Permanent,
         ),
         |_| {},
     )
     .await;
-    let source = unique_test_address("assoc-perm-source.png");
     let destination = unique_test_address("assoc-perm-thumb.png");
     mock_storage().seed_blob(&source, png_bytes(128, 128));
 
@@ -1178,6 +1350,11 @@ async fn a_permanent_in_band_rejection_is_acknowledged() {
         "a rejection retrying cannot fix must not be redelivered"
     );
     assert_eq!(outcome.failure_class(), Some(FailureClass::Associate));
+    let WorkOutcome::Permanent { detail, .. } = &outcome else {
+        panic!("expected a permanent association rejection");
+    };
+    assert!(detail.contains("PERMANENT"));
+    assert!(!detail.contains("private-callback-signature"));
 
     // Acknowledging is what strands the blob, so this must also be counted.
     let rendered = harness.pipeline.metrics.render();
@@ -1258,4 +1435,575 @@ async fn a_stalled_storage_read_is_bounded_by_the_outbound_deadline() {
         "a stalled dependency is transient: the delivery must come back"
     );
     assert_eq!(outcome.failure_class(), Some(FailureClass::Download));
+}
+
+#[tokio::test]
+async fn forwarded_event_headers_reach_download_upload_and_associate_with_owned_credentials() {
+    const REJECTED_VALUE: &str = "never-forward-or-log";
+    for enabled in [false, true] {
+        let harness = harness(AssociateBehavior::Succeed, |_| {}).await;
+        let source = unique_test_address("forward-source.png");
+        let destination = unique_test_address("forward-thumb.png");
+        mock_storage().seed_blob(&source, png_bytes(128, 128));
+        let mut event = message(&source, &destination);
+        if enabled {
+            // Model a foreign producer without going through our publisher's
+            // bounds. This reserved name survives tonic/hyper if the worker
+            // parser stops rejecting it; unlike connection or grpc-message,
+            // the transport cannot hide a regression in this assertion.
+            let entries = [
+                ("x-request-id", "first"),
+                ("x-request-id", "second"),
+                ("authorization", "Bearer inbound-credential"),
+                ("grpc-forwarding-probe", REJECTED_VALUE),
+            ];
+            event.fields.insert(
+                "forwarded_headers".into(),
+                forwarded_header_entries(
+                    entries
+                        .into_iter()
+                        .map(|(name, value)| (name.into(), value.into())),
+                ),
+            );
+        }
+        let logs = CapturedLogs::default();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(logs.clone())
+            .finish();
+        let outcome = harness
+            .pipeline
+            .process(&event)
+            .with_subscriber(thumbnail_common::test_fixtures::tracing_capture::dispatch(
+                subscriber,
+            ))
+            .await;
+        assert!(
+            matches!(outcome, WorkOutcome::Succeeded { .. }),
+            "{outcome:?}"
+        );
+        let mut received = mock_storage()
+            .file_calls_for(&source)
+            .into_iter()
+            .chain(mock_storage().file_calls_for(&destination))
+            .map(|call| call.headers)
+            .collect::<Vec<_>>();
+        received.extend(harness.associate_log.lock().unwrap().headers.clone());
+        assert!(received.len() >= 3);
+        for headers in received {
+            assert_eq!(
+                headers.get_all("x-request-id").iter().count(),
+                if enabled { 2 } else { 0 }
+            );
+            if enabled {
+                assert_eq!(headers.get("x-request-id").unwrap(), "first");
+            }
+            assert!(!headers.contains_key("grpc-forwarding-probe"));
+            assert_eq!(headers.get_all("authorization").iter().count(), 1);
+            assert_ne!(
+                headers.get("authorization").unwrap(),
+                "Bearer inbound-credential"
+            );
+        }
+        let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        let warnings = logs
+            .lines()
+            .filter(|line| line.contains("Omitting forwarded headers"))
+            .collect::<Vec<_>>();
+        assert_eq!(warnings.len(), usize::from(enabled), "{logs}");
+        if enabled {
+            let warning = warnings[0];
+            assert!(warning.contains("WARN"), "{logs}");
+            assert!(warning.contains("grpc-forwarding-probe"), "{logs}");
+            assert!(warning.contains("owned by the transport"), "{logs}");
+            assert!(
+                warning.contains(&format!("{} bytes", REJECTED_VALUE.len())),
+                "{logs}"
+            );
+        }
+        assert!(!logs.contains(REJECTED_VALUE), "{logs}");
+    }
+}
+
+/// The former per-value/count limits admitted this set, but the default HTTP/2
+/// peer rejects it after the worker adds its own request headers. A permanent
+/// 431 then looks retryable to the worker and repeats conversion on redelivery.
+#[tokio::test]
+async fn an_oversized_forwarded_set_completes_under_the_default_callback_header_limit() {
+    use thumbnail_proto::nvidia::omniverse::thumbnail::v1alpha::thumbnail_service_client::ThumbnailServiceClient;
+    use tonic::codegen::http::HeaderMap;
+
+    let harness = harness(AssociateBehavior::Succeed, |_| {}).await;
+    let source = unique_test_address("forward-budget-source.png");
+    let destination = unique_test_address("forward-budget-thumb.png");
+    mock_storage().seed_blob(&source, png_bytes(128, 128));
+
+    // Storage replaces cache-control with its shorter service-owned value, so
+    // this formerly got through download/upload before failing the callback.
+    // All 16 values fit the old 1024-byte per-value bound.
+    let entries = std::iter::once(("cache-control".to_string(), "c".repeat(1024)))
+        .chain((0..15).map(|index| (format!("x-bulk-{index:02}"), "b".repeat(1000))))
+        .collect::<Vec<_>>();
+
+    // A control call demonstrates the actual default server limit. The
+    // regression below must succeed by bounding input, not by raising it.
+    let mut unbounded = Request::new(AssociateThumbnailRequest::default());
+    let mut headers = HeaderMap::new();
+    for (name, value) in &entries {
+        headers.append(
+            name.parse::<tonic::codegen::http::HeaderName>().unwrap(),
+            value.parse().unwrap(),
+        );
+    }
+    *unbounded.metadata_mut() = tonic::metadata::MetadataMap::from_headers(headers);
+    unbounded
+        .metadata_mut()
+        .insert("authorization", "Bearer test-token".parse().unwrap());
+    unbounded.set_timeout(harness.pipeline.args.outbound_request_timeout);
+    let mut client = ThumbnailServiceClient::new(harness.pipeline.thumbnail_service.clone());
+    let rejected = client.associate_thumbnail(unbounded).await.unwrap_err();
+    assert_eq!(rejected.code(), tonic::Code::Unknown, "{rejected}");
+    assert!(rejected.message().contains("431"), "{rejected}");
+    assert!(harness.associate_requests().is_empty());
+
+    // Feed the wire body directly: a worker must protect itself from an older
+    // or foreign producer whose event has never passed through to_wire.
+    let mut event = message(&source, &destination);
+    event.fields.insert(
+        "forwarded_headers".into(),
+        forwarded_header_entries(entries),
+    );
+    let outcome = harness.pipeline.process(&event).await;
+    assert!(
+        matches!(outcome, WorkOutcome::Succeeded { .. }),
+        "work must complete instead of retrying an oversized callback: {outcome:?}"
+    );
+    assert!(outcome.should_ack());
+    assert_eq!(harness.associate_requests().len(), 1);
+
+    let bytes = mock_storage().blob(&destination).unwrap();
+    let decoded = image::load_from_memory(&bytes).expect("a complete generated image");
+    assert_eq!(image::GenericImageView::dimensions(&decoded), (64, 64));
+
+    let mut expected_deadline = Request::new(());
+    expected_deadline.set_timeout(harness.pipeline.args.outbound_request_timeout);
+    let expected_deadline = expected_deadline.metadata().get("grpc-timeout").unwrap();
+    let storage_calls = mock_storage()
+        .file_calls_for(&source)
+        .into_iter()
+        .chain(mock_storage().file_calls_for(&destination))
+        .collect::<Vec<_>>();
+    assert!(storage_calls.iter().any(|call| call.op == FileOp::Read));
+    assert!(storage_calls.iter().any(|call| call.op == FileOp::Write));
+    for call in &storage_calls {
+        assert_eq!(
+            call.headers.get("cache-control").unwrap(),
+            "no-cache, no-store"
+        );
+    }
+    let mut received = storage_calls
+        .into_iter()
+        .map(|call| call.headers)
+        .collect::<Vec<_>>();
+    received.extend(harness.associate_log.lock().unwrap().headers.clone());
+    for headers in received {
+        let bulk_count = headers
+            .keys()
+            .filter(|name| name.as_str().starts_with("x-bulk-"))
+            .count();
+        assert!(bulk_count > 0 && bulk_count < 15);
+        let forwarded_bytes = headers
+            .iter()
+            .filter(|(name, _)| {
+                name.as_str().starts_with("x-bulk-") || name.as_str() == "cache-control"
+            })
+            .map(|(name, value)| name.as_str().len() + value.as_bytes().len() + 32)
+            .sum::<usize>();
+        assert!(forwarded_bytes <= 8 * 1024, "{forwarded_bytes}");
+        assert_eq!(headers.get_all("authorization").iter().count(), 1);
+        assert_eq!(headers.get("authorization").unwrap(), "Bearer test-token");
+        assert_eq!(
+            headers.get("grpc-timeout").unwrap().as_bytes(),
+            expected_deadline.as_bytes()
+        );
+    }
+}
+
+/// Exercise the full asynchronous hop, including a real second inbound scope on
+/// AssociateThumbnail and the detached notification after that scope has ended.
+#[tokio::test]
+async fn worker_callbacks_and_associated_events_fit_an_8k_peer_with_service_credentials() {
+    use thumbnail_common::forward::ForwardArgs;
+    use thumbnail_common::test_fixtures::mock_publisher_server::MockPublisherServer;
+    use thumbnail_proto::nvidia::omniverse::thumbnail::v1alpha::thumbnail_service_client::ThumbnailServiceClient;
+
+    const PEER_LIMIT: u32 = 8 * 1024;
+    const REQUEST_ID: &str = "f91c4934-f03a-4297-a622-a6f7127f6e5f";
+    let _probe = trace_probe::probe();
+    let worker_token = "w".repeat(1455);
+    let worker_authorization = format!("Bearer {worker_token}");
+    let service_token = "s".repeat(3455);
+    let service_authorization = format!("Bearer {service_token}");
+
+    for oversized in [false, true] {
+        let mut worker = harness(AssociateBehavior::Succeed, |_| {}).await;
+        let publisher = MockPublisherServer::start_with_header_limit(PEER_LIMIT).await;
+        let storage = thumbnail_common::test_fixtures::mock_storage_server::MockStorageServer::start_with_header_limit(PEER_LIMIT).await;
+        let outbound = Arc::new(OutboundClients {
+            storage_channel: lazy_channel(storage.addr()),
+            event_publishing_channel: Some(lazy_channel(publisher.addr)),
+            ..OutboundClients::for_tests_with_token(&service_token)
+        });
+        worker.pipeline.outbound = Arc::new(OutboundClients {
+            storage_channel: lazy_channel(storage.addr()),
+            ..OutboundClients::for_tests_with_token(&worker_token)
+        });
+        let config = ForwardArgs {
+            forward_headers: "x-request-id".parse().unwrap(),
+            forward_headers_to_worker: "x-request-id".parse().unwrap(),
+        };
+        let received_callbacks = Arc::new(Mutex::new(Vec::new()));
+        let callback_log = received_callbacks.clone();
+        let service = ThumbnailServiceServer::with_interceptor(
+            thumbnail_service::grpc::ThumbnailServiceImpl::new(outbound),
+            move |request: Request<()>| {
+                callback_log
+                    .lock()
+                    .unwrap()
+                    .push(request.metadata().clone().into_headers());
+                Ok(request)
+            },
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(
+            tonic::transport::Server::builder()
+                .http2_max_header_list_size(PEER_LIMIT)
+                .layer(thumbnail_service::forward::ForwardLayer(config))
+                .add_service(service)
+                .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
+                    let _ = stopped.await;
+                })
+                .with_current_subscriber(),
+        );
+        worker.pipeline.thumbnail_service = lazy_channel(addr);
+        let mut values = vec![REQUEST_ID.to_string()];
+        if oversized {
+            values.extend((0..9).map(|index| {
+                let prefix = format!("nonsecret-{index}-");
+                format!("{prefix}{}", "b".repeat(900 - prefix.len()))
+            }));
+
+            // Prove this peer rejects the former unbounded request before the
+            // application handler. The successful worker call below must not
+            // depend on a fake accepting oversized metadata.
+            let mut request = Request::new(AssociateThumbnailRequest::default());
+            request
+                .metadata_mut()
+                .insert("authorization", worker_authorization.parse().unwrap());
+            for value in &values {
+                request
+                    .metadata_mut()
+                    .append("x-request-id", value.parse().unwrap());
+            }
+            let rejected = tokio::time::timeout(
+                Duration::from_secs(3),
+                ThumbnailServiceClient::new(lazy_channel(addr)).associate_thumbnail(request),
+            )
+            .await
+            .expect("the oversized control must be rejected promptly")
+            .unwrap_err();
+            assert_eq!(rejected.code(), tonic::Code::Unknown, "{rejected}");
+            assert!(rejected.message().contains("431"), "{rejected}");
+            assert!(received_callbacks.lock().unwrap().is_empty());
+        }
+
+        let source = unique_test_address("forward-8k-worker-source.png");
+        let destination = unique_test_address("forward-8k-worker-thumb.png");
+        storage.seed_blob(&source, png_bytes(128, 128));
+        let mut event = message(&source, &destination);
+        event.fields.insert(
+            "forwarded_headers".into(),
+            forwarded_header_entries(
+                values
+                    .iter()
+                    .cloned()
+                    .map(|value| ("x-request-id".into(), value)),
+            ),
+        );
+        let outcome = tokio::time::timeout(Duration::from_secs(5), worker.pipeline.process(&event))
+            .await
+            .expect("the worker must finish download, upload and callback");
+        assert!(
+            matches!(outcome, WorkOutcome::Succeeded { .. }),
+            "{outcome:?}"
+        );
+        assert!(outcome.should_ack());
+        let bytes = storage.blob(&destination).expect("a generated object");
+        let image = image::load_from_memory(&bytes).expect("a complete PNG");
+        assert_eq!(image::GenericImageView::dimensions(&image), (64, 64));
+
+        // This is the real service's detached associated Publish, reaching a
+        // second independent 8 KiB HTTP/2 peer with service-owned credentials.
+        let associated = publisher.await_events(1, Duration::from_secs(3)).await;
+        assert_eq!(associated.len(), 1);
+        assert_eq!(associated[0].event_type, "omni.thumbnail.associated");
+        assert_eq!(associated[0].resource_id, source);
+        let callbacks = received_callbacks.lock().unwrap().clone();
+        assert_eq!(callbacks.len(), 1);
+        let mut deadline = Request::new(());
+        deadline.set_timeout(worker.pipeline.args.outbound_request_timeout);
+        assert_eq!(
+            callbacks[0].get("grpc-timeout").unwrap().as_bytes(),
+            deadline.metadata().get("grpc-timeout").unwrap().as_bytes()
+        );
+
+        let files = storage
+            .file_calls_for(&source)
+            .into_iter()
+            .chain(storage.file_calls_for(&destination))
+            .collect::<Vec<_>>();
+        assert!(files.iter().any(|call| call.op == FileOp::Read));
+        assert!(files.iter().any(|call| call.op == FileOp::Write));
+        // Metadata helpers use the runtime's shared endpoint, independently of
+        // the injected FileObject channel. Verify their actual received wire
+        // size too, without mutating the process-global runtime fixture.
+        let metadata = mock_storage()
+            .calls_for(&source)
+            .into_iter()
+            .chain(mock_storage().calls_for(&destination))
+            .collect::<Vec<_>>();
+        for call in &metadata {
+            let method = match call.op {
+                MetadataOp::Get => "GetMetadata",
+                MetadataOp::Query => "QueryMetadata",
+                MetadataOp::Update => "UpdateMetadata",
+                MetadataOp::Delete => "DeleteMetadata",
+            };
+            let path =
+                format!("/nvidia.omniverse.storage.metadata.v1alpha.MetadataService/{method}");
+            let authority = &thumbnail_common::current_runtime_config()
+                .endpoints
+                .storage_grpc_endpoint;
+            let wire_bytes = call
+                .headers
+                .iter()
+                .map(|(name, value)| name.as_str().len() + value.as_bytes().len() + 32)
+                .chain(
+                    [
+                        (":method", "POST"),
+                        (":scheme", "http"),
+                        (":authority", authority.as_str()),
+                        (":path", path.as_str()),
+                    ]
+                    .into_iter()
+                    .map(|(name, value)| name.len() + value.len() + 32),
+                )
+                .sum::<usize>();
+            assert!(
+                wire_bytes <= PEER_LIMIT as usize,
+                "{:?} sent {wire_bytes} header-list bytes",
+                call.op
+            );
+        }
+        if oversized {
+            assert!(
+                associated[0].headers.get_all("x-request-id").iter().count()
+                    < callbacks[0].get_all("x-request-id").iter().count(),
+                "the larger publishing credential must cause a fresh budget decision"
+            );
+        }
+        assert!(metadata.iter().any(|call| call.op == MetadataOp::Update));
+        let headers = files
+            .into_iter()
+            .map(|call| call.headers)
+            .chain(metadata.into_iter().map(|call| call.headers))
+            .chain(callbacks)
+            .map(|headers| (headers, worker_authorization.as_str()))
+            .chain(
+                associated
+                    .into_iter()
+                    .map(|event| (event.headers, service_authorization.as_str())),
+            );
+        for (headers, expected_authorization) in headers {
+            assert_eq!(headers.get_all("authorization").iter().count(), 1);
+            assert_eq!(
+                headers.get("authorization").unwrap(),
+                expected_authorization
+            );
+            assert_eq!(headers.get_all("traceparent").iter().count(), 1);
+            let received = headers
+                .get_all("x-request-id")
+                .iter()
+                .map(|value| value.to_str().unwrap().to_string())
+                .collect::<Vec<_>>();
+            assert_eq!(received.first().map(String::as_str), Some(REQUEST_ID));
+            if oversized {
+                assert!(received.len() > 1 && received.len() < values.len());
+                assert_eq!(received, values[..received.len()]);
+            } else {
+                assert_eq!(received, values);
+            }
+        }
+        let _ = stop.send(());
+        server.await.unwrap().unwrap();
+        publisher.shutdown().await;
+    }
+}
+
+/// Exercise the full asynchronous hop, including a real second inbound scope on
+/// AssociateThumbnail and the detached notification after that scope has ended.
+#[tokio::test]
+async fn request_header_survives_create_queue_worker_association_and_detached_notifications() {
+    use thumbnail_common::forward::ForwardArgs;
+    use thumbnail_common::test_fixtures::mock_publisher_server::MockPublisherServer;
+    use thumbnail_proto::nvidia::omniverse::thumbnail::v1alpha::thumbnail_service_client::ThumbnailServiceClient;
+    let mut worker = harness(AssociateBehavior::Succeed, |_| {}).await;
+    let publisher = MockPublisherServer::start().await;
+    let outbound = Arc::new(OutboundClients {
+        storage_channel: worker.pipeline.outbound.storage_channel.clone(),
+        ..OutboundClients::for_tests_publishing_to(publisher.addr)
+    });
+    let config = ForwardArgs {
+        forward_headers: "x-request-id".parse().unwrap(),
+        forward_headers_to_worker: "x-request-id".parse().unwrap(),
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(
+        tonic::transport::Server::builder()
+            .layer(thumbnail_service::forward::ForwardLayer(config))
+            .add_service(ThumbnailServiceServer::new(
+                thumbnail_service::grpc::ThumbnailServiceImpl::new(outbound),
+            ))
+            .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
+                let _ = stopped.await;
+            }),
+    );
+    worker.pipeline.thumbnail_service = lazy_channel(addr);
+    let source = unique_test_address("forward-cross-hop.png");
+    mock_storage().seed_blob(&source, png_bytes(256, 256));
+    let mut client = ThumbnailServiceClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap();
+    let mut request = Request::new(CreateThumbnailsRequest {
+        resource_address: source.clone(),
+        specifications: vec![],
+    });
+    request
+        .metadata_mut()
+        .insert("authorization", "Bearer test-token".parse().unwrap());
+    request
+        .metadata_mut()
+        .insert("x-request-id", "cross-hop-correlation".parse().unwrap());
+    assert!(client
+        .create_thumbnails(request)
+        .await
+        .unwrap()
+        .into_inner()
+        .failed
+        .is_empty());
+    let events = publisher.events();
+    assert!(!events.is_empty());
+    let mut count = 0;
+    let mut destinations = Vec::new();
+    for event in events {
+        assert_eq!(event.event_type, "omni.thumbnail.generate");
+        let value = thumbnail_common::utils::json_to_prost_value(&event.message).unwrap();
+        let prost_types::value::Kind::StructValue(body) = value.kind.unwrap() else {
+            panic!("object");
+        };
+        destinations.push(
+            GenerateWorkMessage::from_struct(&body)
+                .unwrap()
+                .destination_resource_address,
+        );
+        let outcome = worker.pipeline.process(&body).await;
+        assert!(
+            matches!(outcome, WorkOutcome::Succeeded { .. }),
+            "{outcome:?}"
+        );
+        count += 1;
+    }
+    let published = publisher
+        .await_events(count * 2, Duration::from_secs(3))
+        .await;
+    assert_eq!(
+        published
+            .iter()
+            .filter(|event| event.event_type == "omni.thumbnail.associated")
+            .count(),
+        count
+    );
+    for event in published {
+        assert_eq!(
+            event.headers.get("x-request-id").unwrap(),
+            "cross-hop-correlation"
+        );
+    }
+    let writes = mock_storage()
+        .calls_for(&source)
+        .into_iter()
+        .filter(|call| call.op == MetadataOp::Update)
+        .collect::<Vec<_>>();
+    assert!(!writes.is_empty());
+    for call in writes {
+        assert_eq!(
+            call.headers.get("x-request-id").unwrap(),
+            "cross-hop-correlation"
+        );
+    }
+    // Disassociation also publishes outside the handler's task-local scope.
+    for destination in destinations {
+        let mut request = Request::new(DisassociateThumbnailRequest {
+            association_target: Some(
+                thumbnail_proto::nvidia::omniverse::thumbnail::v1alpha::Resource {
+                    resource_address: source.clone(),
+                    resource_identity: None,
+                },
+            ),
+            thumbnail: Some(
+                thumbnail_proto::nvidia::omniverse::thumbnail::v1alpha::Resource {
+                    resource_address: destination,
+                    resource_identity: None,
+                },
+            ),
+            target_type: Some(
+                thumbnail_proto::nvidia::omniverse::thumbnail::v1alpha::TargetType::File as i32,
+            ),
+        });
+        request
+            .metadata_mut()
+            .insert("authorization", "Bearer test-token".parse().unwrap());
+        request
+            .metadata_mut()
+            .insert("x-request-id", "cross-hop-disassociate".parse().unwrap());
+        assert!(client
+            .disassociate_thumbnail(request)
+            .await
+            .unwrap()
+            .into_inner()
+            .failed
+            .is_empty());
+    }
+    let events = publisher
+        .await_events(count * 3, Duration::from_secs(3))
+        .await;
+    let removed = events
+        .iter()
+        .filter(|event| event.event_type == "omni.thumbnail.disassociated")
+        .collect::<Vec<_>>();
+    assert_eq!(removed.len(), count);
+    for event in removed {
+        assert_eq!(
+            event.headers.get("x-request-id").unwrap(),
+            "cross-hop-disassociate"
+        );
+    }
+    let _ = stop.send(());
+    server.await.unwrap().unwrap();
 }

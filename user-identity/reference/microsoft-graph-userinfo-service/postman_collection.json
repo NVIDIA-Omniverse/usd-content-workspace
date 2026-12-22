@@ -87,9 +87,9 @@
 						"method": "GET",
 						"header": [],
 						"url": {
-							"raw": "{{baseUrl}}/api/v1alpha/users/me",
+							"raw": "{{baseUrl}}/api/v1beta/users/me",
 							"host": ["{{baseUrl}}"],
-							"path": ["api", "v1alpha", "users", "me"]
+							"path": ["api", "v1beta", "users", "me"]
 						},
 						"description": "Returns the user associated with the provided Bearer token."
 					},
@@ -101,9 +101,9 @@
 						"method": "GET",
 						"header": [],
 						"url": {
-							"raw": "{{baseUrl}}/api/v1alpha/users",
+							"raw": "{{baseUrl}}/api/v1beta/users",
 							"host": ["{{baseUrl}}"],
-							"path": ["api", "v1alpha", "users"],
+							"path": ["api", "v1beta", "users"],
 							"query": [
 								{
 									"key": "email",
@@ -141,9 +141,9 @@
 						"method": "GET",
 						"header": [],
 						"url": {
-							"raw": "{{baseUrl}}/api/v1alpha/users/{{userId}}",
+							"raw": "{{baseUrl}}/api/v1beta/users/{{userId}}",
 							"host": ["{{baseUrl}}"],
-							"path": ["api", "v1alpha", "users", "{{userId}}"]
+							"path": ["api", "v1beta", "users", "{{userId}}"]
 						},
 						"description": "Get a single user by their ID."
 					},
@@ -155,9 +155,9 @@
 						"method": "GET",
 						"header": [],
 						"url": {
-							"raw": "{{baseUrl}}/api/v1alpha/users/{{userId}}/groups",
+							"raw": "{{baseUrl}}/api/v1beta/users/{{userId}}/groups",
 							"host": ["{{baseUrl}}"],
-							"path": ["api", "v1alpha", "users", "{{userId}}", "groups"],
+							"path": ["api", "v1beta", "users", "{{userId}}", "groups"],
 							"query": [
 								{
 									"key": "display_name",
@@ -189,9 +189,9 @@
 						"method": "GET",
 						"header": [],
 						"url": {
-							"raw": "{{baseUrl}}/api/v1alpha/users/{{userId}}/groups/{{groupId}}",
+							"raw": "{{baseUrl}}/api/v1beta/users/{{userId}}/groups/{{groupId}}",
 							"host": ["{{baseUrl}}"],
-							"path": ["api", "v1alpha", "users", "{{userId}}", "groups", "{{groupId}}"]
+							"path": ["api", "v1beta", "users", "{{userId}}", "groups", "{{groupId}}"]
 						},
 						"description": "Get a specific group for a specific user (confirms membership)."
 					},
@@ -209,9 +209,9 @@
 						"method": "GET",
 						"header": [],
 						"url": {
-							"raw": "{{baseUrl}}/api/v1alpha/groups",
+							"raw": "{{baseUrl}}/api/v1beta/groups",
 							"host": ["{{baseUrl}}"],
-							"path": ["api", "v1alpha", "groups"],
+							"path": ["api", "v1beta", "groups"],
 							"query": [
 								{
 									"key": "display_name",
@@ -243,9 +243,9 @@
 						"method": "GET",
 						"header": [],
 						"url": {
-							"raw": "{{baseUrl}}/api/v1alpha/groups/{{groupId}}",
+							"raw": "{{baseUrl}}/api/v1beta/groups/{{groupId}}",
 							"host": ["{{baseUrl}}"],
-							"path": ["api", "v1alpha", "groups", "{{groupId}}"]
+							"path": ["api", "v1beta", "groups", "{{groupId}}"]
 						},
 						"description": "Get a single group by its ID."
 					},
@@ -257,9 +257,9 @@
 						"method": "GET",
 						"header": [],
 						"url": {
-							"raw": "{{baseUrl}}/api/v1alpha/groups/{{groupId}}/users",
+							"raw": "{{baseUrl}}/api/v1beta/groups/{{groupId}}/users",
 							"host": ["{{baseUrl}}"],
-							"path": ["api", "v1alpha", "groups", "{{groupId}}", "users"],
+							"path": ["api", "v1beta", "groups", "{{groupId}}", "users"],
 							"query": [
 								{
 									"key": "email",
@@ -297,9 +297,9 @@
 						"method": "GET",
 						"header": [],
 						"url": {
-							"raw": "{{baseUrl}}/api/v1alpha/groups/{{groupId}}/users/{{userId}}",
+							"raw": "{{baseUrl}}/api/v1beta/groups/{{groupId}}/users/{{userId}}",
 							"host": ["{{baseUrl}}"],
-							"path": ["api", "v1alpha", "groups", "{{groupId}}", "users", "{{userId}}"]
+							"path": ["api", "v1beta", "groups", "{{groupId}}", "users", "{{userId}}"]
 						},
 						"description": "Get a specific user within a group (confirms membership and returns user details). Returns 404 if the user is not a member of the group."
 					},

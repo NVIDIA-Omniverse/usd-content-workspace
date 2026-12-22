@@ -26,6 +26,7 @@ import { createFileListItem } from "@/state/path";
 import { render, userEvent } from "@/test-utils";
 import { mockGetBoundingClientRect } from "@/test-utils/element";
 import { testConnection, testEndpoints } from "@/test-utils/msw";
+import { populateSearchCacheForInvalidationTests } from "@/test-utils/searchQueries";
 import { createTestQueryClient } from "@/test-utils/utils";
 import { formatDate } from "@/util/date";
 
@@ -53,11 +54,11 @@ describe("FileVersions", () => {
     server.close();
   });
 
-  const component = () => {
+  const component = (queryClient = createTestQueryClient()) => {
     return (
-      <QueryClientProvider client={createTestQueryClient()}>
+      <QueryClientProvider client={queryClient}>
         <ContextMenuProvider>
-          <FileVersions file={file} connection={testConnection} />
+          <FileVersions connection={testConnection} file={file} />
           <Notifications withinPortal={false} />
         </ContextMenuProvider>
       </QueryClientProvider>
@@ -322,6 +323,11 @@ describe("FileVersions", () => {
   });
 
   test("restores a version", async () => {
+    const queryClient = createTestQueryClient();
+    const { searchKeys, otherEndpointKey } = populateSearchCacheForInvalidationTests(
+      queryClient,
+      testConnection.endpoint
+    );
     server.use(
       http.post("http://test-endpoint/v1alpha/fileobject/by-identity/*/copy", () => {
         return new Response(JSON.stringify({ resourceIdentity: "restored.dat" }), {
@@ -331,7 +337,7 @@ describe("FileVersions", () => {
       })
     );
 
-    render(component());
+    render(component(queryClient));
 
     const version = await screen.findByLabelText(formatDate("2024-05-15T15:00:00Z"));
     await userEvent.pointer({ keys: "[MouseRight>]", target: version });
@@ -342,6 +348,11 @@ describe("FileVersions", () => {
 
     const notifications = await screen.findAllByText("Version restored successfully.");
     expect(notifications[0]).toBeVisible();
+    for (const key of searchKeys) {
+      expect(queryClient.getQueryState(key)?.isInvalidated).toBe(true);
+    }
+    expect(queryClient.getQueryState(otherEndpointKey)?.isInvalidated).toBe(false);
+    queryClient.clear();
   });
 
   test("displays an error notification if restore fails", async () => {

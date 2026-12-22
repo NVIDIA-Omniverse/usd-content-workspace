@@ -18,10 +18,8 @@ use std::{num::NonZero, str::FromStr, time::Duration};
 use bytes::Bytes;
 use futures::future::try_join_all;
 use http::Uri;
-use opentelemetry::propagation::TextMapPropagator;
-use opentelemetry_sdk::propagation::TraceContextPropagator;
 use serde::Deserialize;
-use storage_service_grpc::codec::EncodedRequestCodec;
+use storage_service_grpc::{codec::EncodedRequestCodec, trace_context::inject_trace_context};
 use storage_service_metrics::{
     future::FutureExt as _,
     utils::{record_metric, record_metric_value},
@@ -36,7 +34,7 @@ use storage_service_util::{
     retry::{invoke_with_retry, MaybeTransient, RetryConfig, RetryStrategy},
 };
 use tonic::{
-    metadata::{MetadataKey, MetadataMap, MetadataValue},
+    metadata::MetadataMap,
     transport::{Channel, Endpoint},
     Code, Request, Response, Status,
 };
@@ -191,11 +189,9 @@ impl Client {
 
         let mut metadata = request_metadata.clone();
 
-        let propagator = TraceContextPropagator::new();
         let current_span = Span::current();
         current_span.set_attribute("otel.kind", "client");
-        let current_context = current_span.context();
-        propagator.inject_context(&current_context, &mut MetadataMapCarrier(&mut metadata));
+        inject_trace_context(&current_span, &mut metadata);
 
         invoke_with_retry(self.retry_strategy.iter_retry_intervals(), move || {
             let response_future = self.send_check_permission_batch_pre_encoded(Request::from_parts(
@@ -254,16 +250,6 @@ impl Client {
             PathAndQuery::from_static("/nvidia.omniverse.permission.v1beta.PermissionService/CheckPermissionBatch");
 
         grpc.unary(encoded_request, path, codec).await
-    }
-}
-
-struct MetadataMapCarrier<'a>(&'a mut tonic::metadata::MetadataMap);
-
-impl opentelemetry::propagation::Injector for MetadataMapCarrier<'_> {
-    fn set(&mut self, key: &str, value: String) {
-        if let (Ok(key), Ok(val)) = (MetadataKey::from_bytes(key.as_bytes()), MetadataValue::try_from(&value)) {
-            self.0.insert(key, val);
-        }
     }
 }
 

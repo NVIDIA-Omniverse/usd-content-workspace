@@ -14,12 +14,15 @@
 # limitations under the License.
 
 import sys
+from argparse import ArgumentParser
 
 import grpc
 from nvidia.omniverse.storage.fileobject.v1alpha.fileobject_service_pb2 import (
     StatRequest,
 )
+from utils import GRPC_SERVICE_ENDPOINT
 
+# isort: split
 # start example
 from nvidia.omniverse.storage.fileobject.v1alpha.fileobject_service_pb2_grpc import (
     FileObjectServiceStub,
@@ -29,18 +32,24 @@ from nvidia.omniverse.storage.fileobject.v1alpha.fileobject_service_pb2_grpc imp
 def stat(grpc_address: str, resource_address: str):
     with grpc.insecure_channel(grpc_address) as channel:
         storage_api_server = FileObjectServiceStub(channel)
-        try:
-            response = storage_api_server.Stat(StatRequest(resource_address=resource_address))
-            print(f"{resource_address}: size {response.resource_info.metadata.data_object_size}")
-        except grpc.RpcError as e:
-            print(f"Failure to stat {resource_address}: {str(e)}")
+        response = storage_api_server.Stat(StatRequest(resource_address=resource_address))
+        print(f"{resource_address}: size {response.resource_info.metadata.data_object_size}")
 
 
 # end example
 
 
+def main():
+    parser = ArgumentParser()
+    parser.add_argument("resource_address", help="The resource address of the data object to stat")
+    args = parser.parse_args()
+
+    try:
+        stat(grpc_address=GRPC_SERVICE_ENDPOINT, resource_address=args.resource_address)
+    except grpc.RpcError as e:
+        print(f"Failed to stat {args.resource_address}: {e}", file=sys.stderr)
+        sys.exit(1)
+
+
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        print("Usage: python grpc_simple.py <resource_address>")
-        exit(1)
-    stat(grpc_address="127.0.0.1:50051", resource_address=sys.argv[1])
+    main()

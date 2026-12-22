@@ -34,6 +34,13 @@ impl Capabilities for AnyCapabilities {
         None
     }
 
+    fn list_routes<'a: 'b, 'b>(
+        &'a self,
+        request: Request<ListRoutesRequest>,
+    ) -> BoxFuture<'b, Result<ListRoutesResponse>> {
+        self.inner.list_routes(request)
+    }
+
     fn list_top_level_addresses<'a: 'b, 'b>(
         &'a self,
         request: Request<ListTopLevelAddressesRequest>,

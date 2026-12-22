@@ -18,7 +18,7 @@ expected audience is the user service's own app registration — a Microsoft
 Graph-scoped Entra token would be rejected at the ingress.
 
 - **Service bearer** *(optional)* — used for every call into the user service
-  (`/healthz`, `/readyz`, `/api/v1alpha/*`, gRPC) when configured. Acquired
+  (`/healthz`, `/readyz`, `/api/v1beta/*`, gRPC) when configured. Acquired
   via the OAuth2 client-credentials flow driven by OpenID Connect Discovery,
   matching the conformance test's `serviceIdentity.clientCredentials` Helm
   block. The scope passed to the identity provider must yield a token whose
@@ -53,13 +53,13 @@ Graph-scoped Entra token would be rejected at the ingress.
    registration has the required application permissions. Skipped when the
    `AZURE_*` variables are not configured.
 4. **Public User Info REST API**
-   - `GET /api/v1alpha/users?limit=N` — one page of users.
-   - `GET /api/v1alpha/users/{userId}` — single user (using the first ID from
+   - `GET /api/v1beta/users?limit=N` — one page of users.
+   - `GET /api/v1beta/users/{userId}` — single user (using the first ID from
      the list).
-   - `GET /api/v1alpha/groups?limit=N` — one page of groups.
-   - `GET /api/v1alpha/groups/{groupId}` — single group (using the first ID
+   - `GET /api/v1beta/groups?limit=N` — one page of groups.
+   - `GET /api/v1beta/groups/{groupId}` — single group (using the first ID
      from the list).
-   - `GET /api/v1alpha/users/{userId}/groups` — group membership for the user
+   - `GET /api/v1beta/users/{userId}/groups` — group membership for the user
      picked from the list.
 5. **Public User Info gRPC API** (enabled by default; mirrors the REST cases)
    - `grpc.health.v1.Health/Check` — confirms the gRPC port is reachable and

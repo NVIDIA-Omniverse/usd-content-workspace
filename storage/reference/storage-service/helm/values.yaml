@@ -164,7 +164,18 @@ observability:
     structured:
       # Emit logs as JSON (one JSON object per line) instead of human-readable text.
       # Useful for log-aggregation pipelines that parse structured fields.
+      # Also selects the access log output format.
       enabled: false
+    access:
+      # Emit an access log record for every request and its outcome.
+      enabled: false
+      # Maps top-level access log entry properties to request header names, e.g. `ip: x-forwarded-for`.
+      headers: {}
+      operations:
+        # Operations to log; all others are dropped. Must be empty when `exclude` is set.
+        include: []
+        # Operations that are never logged. Must be empty when `include` is set.
+        exclude: []
   headers:
     # Incoming request headers to copy onto permission service requests. See docs/helm/observability.rst.
     forward: []
@@ -580,8 +591,15 @@ config:
     # Example: includeAclInAllKeys: true
     includeAclInAllKeys: false
 
-  # Metadata backends.
+  # Metadata backends. Besides the backend settings, each entry accepts
+  # `namespacePermissionsEnabled` (default false) to also require the `MetadataNamespace` permission,
+  # and `namespacePermissionsExemptNamespaces` (default []) to list namespaces that skip that check.
   metadata: ~
+
+  # Record creation and modification times and user ids as metadata. See docs/helm/storage-metadata.rst.
+  resourceAttribution:
+    enabled: false
+    userIdHeader: "user-id"
 
   # Metadata cache settings.
   metadataCache:

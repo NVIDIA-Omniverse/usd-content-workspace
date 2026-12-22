@@ -108,7 +108,6 @@ impl CapabilityEntry {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CapabilitySource {
     Grpc,
-    #[allow(dead_code)]
     OpenApi,
 }
 
@@ -156,6 +155,10 @@ pub struct GrpcBlock {
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct ServiceInfo {
     pub name: String,
+    /// Version of the discovered service (e.g. `1.2.5`), taken from its
+    /// `app.kubernetes.io/version` annotation or label. Omitted when unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
     pub capability_source: CapabilitySource,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rest: Option<RestBlock>,
@@ -172,10 +175,22 @@ impl ServiceInfo {
     ) -> Self {
         Self {
             name,
+            version: None,
             capability_source: CapabilitySource::Grpc,
             rest: rest_url.and_then(|url| build_rest_block(url, &entries)),
             grpc: grpc_url.and_then(|url| build_grpc_block(url, &entries)),
         }
+    }
+
+    pub fn with_version(mut self, version: Option<String>) -> Self {
+        self.version = version;
+        self
+    }
+
+    /// Records which Capabilities API representation the entry was built from.
+    pub fn with_capability_source(mut self, source: CapabilitySource) -> Self {
+        self.capability_source = source;
+        self
     }
 }
 
@@ -522,5 +537,38 @@ mod tests {
             "/api/v1/fileobject"
         );
         assert!(json["services"][0]["grpc"].is_null());
+        assert!(json["services"][0].get("version").is_none());
+    }
+
+    #[test]
+    fn services_response_serializes_version_when_known() {
+        let response = ServicesResponse {
+            schema_version: 2,
+            services: vec![ServiceInfo::from_capabilities(
+                "storage-service".to_string(),
+                None,
+                Some("https://grpc.storage.example.com".to_string()),
+                test_capability_entries(),
+            )
+            .with_version(Some("1.2.5-hf.5".to_string()))],
+        };
+
+        let json = serde_json::to_value(response).expect("serialize response");
+        assert_eq!(json["services"][0]["version"], "1.2.5-hf.5");
+    }
+
+    #[test]
+    fn capability_source_can_be_set_to_openapi() {
+        let info = ServiceInfo::from_capabilities(
+            "fileobject".to_string(),
+            Some("http://rest.local".to_string()),
+            None,
+            test_capability_entries(),
+        )
+        .with_capability_source(CapabilitySource::OpenApi);
+
+        let json = serde_json::to_value(&info).unwrap();
+        assert_eq!(json["capability_source"], "openapi");
+        assert!(json.get("grpc").is_none());
     }
 }

@@ -225,6 +225,7 @@ message ResourceLocation {
     // A resource address.
     string resource_address = 1;
     // A resource identity.
+    // Deprecated: address the resource by (versioned) resource_address instead.
     ResourceIdentity resource_identity = 2;
     // A folder address.
     FolderAddress folder_address = 3;
@@ -232,6 +233,7 @@ message ResourceLocation {
 }
 
 // An opaque, checkpoint-aware identity of a single resource.
+// Deprecated: address the resource by (versioned) resource_address instead.
 message ResourceIdentity {
   // The encoded resource identity.
   string encoded_identity = 1;

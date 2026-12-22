@@ -80,6 +80,21 @@ export function sanitizePathName(name: string) {
 }
 
 /**
+ * Strips the scheme and host from an absolute URL, leaving just its pathname (e.g.
+ * `https://host.example.com/a/b` -> `/a/b`). Used for display -- e.g. USD Search results carry
+ * a fully qualified blob storage URL, and showing the scheme/host in a path tooltip is noise
+ * compared to the storage account's own users. Inputs that aren't a valid absolute URL (relative
+ * paths, custom schemes the URL constructor can't parse) are returned unchanged.
+ */
+export function toUrlPathname(path: string): string {
+  try {
+    return new URL(path).pathname;
+  } catch {
+    return path;
+  }
+}
+
+/**
  * Returns the full parent path of a given URI.
  */
 export function getParentPath(path: string): string {

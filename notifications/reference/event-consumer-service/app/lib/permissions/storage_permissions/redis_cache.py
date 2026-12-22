@@ -173,11 +173,11 @@ class replace_dir:
 
         if self.files:
             pipeline.sadd(f_key, *self.files)
-        pipeline.expire(f_key, ttl)
+            pipeline.expire(f_key, ttl)
 
         if self.folders:
             pipeline.sadd(d_key, *self.folders)
-        pipeline.expire(d_key, ttl)
+            pipeline.expire(d_key, ttl)
 
         pipeline.hset(
             m_key,
@@ -270,9 +270,14 @@ async def hydrate_dir_from_redis(
         TimeoutError,
         OSError,
     ):
-        # No dir_path: it is the client's folder path, and record extras are
-        # exported as log attributes when telemetry is on.
-        logger.warning("redis hydrate failed", extra={"queue_ref": scope.queue_ref})
+        # No dir_path: it is the client's folder path, which stays out of
+        # telemetry. The queue reference is in the message text as well as
+        # the extras, because the log formatters write no record extras.
+        logger.warning(
+            "redis hydrate failed for queue %s",
+            scope.queue_ref,
+            extra={"queue_ref": scope.queue_ref},
+        )
         return None
 
     # A partial / malformed pipeline response (fewer than four results)
@@ -349,7 +354,8 @@ async def hydrate_all_dirs_from_redis(
         OSError,
     ):
         logger.warning(
-            "redis hydrate_all failed reading dirs index",
+            "redis hydrate_all failed reading dirs index for queue %s",
+            scope.queue_ref,
             extra={"queue_ref": scope.queue_ref},
         )
         return 0

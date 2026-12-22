@@ -34,9 +34,11 @@ class EnumerateVersionsResponse(_message.Message):
     def __init__(self, items: _Optional[_Iterable[_Union[VersionInfo, _Mapping]]] = ..., versions_order: _Optional[_Union[VersionsOrder, str]] = ...) -> None: ...
 
 class VersionInfo(_message.Message):
-    __slots__ = ("resource_info", "sorting_key")
+    __slots__ = ("resource_info", "sorting_key", "resource_address")
     RESOURCE_INFO_FIELD_NUMBER: _ClassVar[int]
     SORTING_KEY_FIELD_NUMBER: _ClassVar[int]
+    RESOURCE_ADDRESS_FIELD_NUMBER: _ClassVar[int]
     resource_info: _fileobject_pb2.ResourceInfo
     sorting_key: str
-    def __init__(self, resource_info: _Optional[_Union[_fileobject_pb2.ResourceInfo, _Mapping]] = ..., sorting_key: _Optional[str] = ...) -> None: ...
+    resource_address: str
+    def __init__(self, resource_info: _Optional[_Union[_fileobject_pb2.ResourceInfo, _Mapping]] = ..., sorting_key: _Optional[str] = ..., resource_address: _Optional[str] = ...) -> None: ...

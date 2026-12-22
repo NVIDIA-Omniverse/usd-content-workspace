@@ -179,24 +179,28 @@ impl Router {
     /// Resolve a metadata service that could handle requests to the specified resource location.
     fn get_metadata_service_for_resource_location_v1alpha<'a>(
         &'a self,
-        resource_location: Option<&ResourceLocation>,
+        resource_location: &ResourceLocation,
     ) -> Option<&'a AnyMetadata> {
-        use crate::backend::metadata::resource_location::Resource;
-
-        match resource_location?.resource.as_ref()? {
-            Resource::ResourceAddress(value) => self.get_metadata_service_for_uri(value, |rule| match rule {
+        match resource_location {
+            ResourceLocation::ResourceAddress(address, _)
+            | ResourceLocation::ContentAtResourceAddress(
+                ContentAtResourceAddress {
+                    resource_address: address,
+                    ..
+                },
+                _,
+            ) => self.get_metadata_service_for_uri(address, |rule| match rule {
                 RequestLookupRule::Object(service) => Some(service),
                 RequestLookupRule::FolderOrObject(_) => None,
             }),
-            Resource::ResourceIdentity(value) => {
-                self.get_metadata_service_for_uri(&value.encoded_identity, |rule| match rule {
-                    RequestLookupRule::Object(service) => Some(service),
-                    RequestLookupRule::FolderOrObject(_) => None,
+            ResourceLocation::FolderAddress(address, _) => {
+                self.get_metadata_service_for_uri(address, |rule| match rule {
+                    RequestLookupRule::FolderOrObject(service) | RequestLookupRule::Object(service) => Some(service),
                 })
             },
-            Resource::FolderAddress(value) => self.get_metadata_service_for_uri(&value.uri, |rule| match rule {
-                RequestLookupRule::FolderOrObject(service) | RequestLookupRule::Object(service) => Some(service),
-            }),
+            ResourceLocation::ResourceIdentity(_) => {
+                unreachable!("resource identity reached the metadata router")
+            },
         }
     }
 
@@ -459,7 +463,7 @@ impl Metadata for Router {
         request: Request<QueryMetadataRequest>,
         options: StreamingOptions,
     ) -> BoxFuture<'b, Result<BoxStream<QueryMetadataResponsePage>>> {
-        self.get_metadata_service_for_resource_location_v1alpha(request.get_ref().resource_location.as_ref())
+        self.get_metadata_service_for_resource_location_v1alpha(&request.get_ref().resource_location)
             .map(|service| service.query_metadata(request, options))
             .unwrap_or_else(resource_uri_not_supported)
     }

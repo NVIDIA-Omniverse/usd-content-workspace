@@ -77,12 +77,16 @@ impl Context {
     /// Remove and return the headers of the recorded requests that evaluated the specified url, in arrival
     /// order. Requests about other urls stay recorded, so concurrently running tests do not observe each other.
     pub fn take_recorded_headers(&self, uri: &str) -> Vec<HeaderMap> {
-        let uri = RuleSetGuard::encode_path_segments(uri);
+        self.take_recorded_headers_for_resource_id(&RuleSetGuard::encode_path_segments(uri))
+    }
 
+    /// Remove and return the headers of the recorded requests that evaluated the specified resource id, which is
+    /// compared verbatim, in arrival order.
+    pub fn take_recorded_headers_for_resource_id(&self, id: &str) -> Vec<HeaderMap> {
         let mut context = self.inner.write();
         let (matching, others) = std::mem::take(&mut context.recorded_requests)
             .into_iter()
-            .partition::<Vec<_>, _>(|request| request.uris.contains(&uri));
+            .partition::<Vec<_>, _>(|request| request.uris.iter().any(|uri| uri == id));
         context.recorded_requests = others;
 
         matching.into_iter().map(|request| request.headers).collect()
@@ -179,6 +183,17 @@ impl RuleSetGuard {
         self.set_decision("folder", url, "write", decision);
     }
 
+    /// Configure a permission decision for an action over a metadata namespace.
+    pub fn set_metadata_namespace_decision(
+        &self,
+        namespace: impl Into<String>,
+        action: impl Into<String>,
+        decision: Decision,
+    ) {
+        // Namespace ids are plain names rather than urls, so they are stored verbatim.
+        self.push_rule("MetadataNamespace", namespace.into(), action, decision);
+    }
+
     /// Configure a permission decision for an action over a resource.
     pub fn set_decision(
         &self,
@@ -188,7 +203,16 @@ impl RuleSetGuard {
         decision: Decision,
     ) {
         let uri = Self::encode_path_segments(&uri.into());
+        self.push_rule(kind, uri, action, decision);
+    }
 
+    /// Discard this scope with the associated rules.
+    pub fn discard(self) {
+        drop(self);
+    }
+
+    /// Add a rule for a resource id that is already in its canonical form.
+    fn push_rule(&self, kind: impl Into<String>, uri: String, action: impl Into<String>, decision: Decision) {
         let mut context = self.context.write();
         let idx = context
             .rule_sets
@@ -200,11 +224,6 @@ impl RuleSetGuard {
             uri,
             decision,
         });
-    }
-
-    /// Discard this scope with the associated rules.
-    pub fn discard(self) {
-        drop(self);
     }
 
     /// Encode path segments in the specified uri.

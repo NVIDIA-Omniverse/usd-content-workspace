@@ -160,19 +160,20 @@ def redact_principal_id(principal: str | None) -> str:
     Used to namespace a non-durable stream's storage-permissions cache by
     the principal presenting the reconnect token. It is carried inside a
     :class:`~app.lib.permissions.storage_permissions.cache_scope.CacheScope`
-    key, which reaches four sinks and no others: the Redis keys, the
-    in-process CacheWriter registry, the ``_active_queue_id_var``
-    ContextVar that binds a request to its writer, and the metrics module's
-    ``_last_queue_depth`` depth-baseline dict. All four are internal; the
-    reference reaches no log line, no span, and no exported metric
-    attribute -- there is no operator question that a principal component
-    in an exported reference answers, and every exported ``queue_ref``
-    stays queue-only so logs, spans, and metrics keep joining by exact
-    match.
+    key, which reaches three sinks and no others: the Redis keys, the
+    in-process CacheWriter registry, and the ``_active_queue_id_var``
+    ContextVar that binds a request to its writer (it holds the whole
+    ``CacheScope``, not the key; lookups read the key from it, and only the
+    scope's queue-only ``queue_ref`` is ever written down from it). All
+    three are internal; the reference reaches no log line, no span, and no exported
+    metric attribute -- there is no operator question that a principal
+    component in an exported reference answers, and every exported
+    ``queue_ref`` stays queue-only so logs, spans, and metrics keep joining
+    by exact match.
 
     The construction is :func:`redact_reconnect_token`'s. What it buys is a
     namespace separator, not a protection: a stable, recomputable value
-    that keeps the raw identity out of the four sinks above. That is why it
+    that keeps the raw identity out of the three sinks above. That is why it
     is unsalted -- every pod must derive the same key for the same
     principal for a reconnect on another pod to hydrate the state it left
     behind, and a per-process salt would break exactly that. Truncating

@@ -42,11 +42,21 @@
 {{- end }}
 {{- $postgresEnabled := ne .Values.database.type "config-file" -}}
 {{- $postgresPasswordFile := and $postgresEnabled (not .Values.database.postgres.tokenFile.enabled) }}
+{{- include "permissions.validateReplicaCacheInvalidation" . }}
 ---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: {{ include "permissions.fullname" . }}
+  annotations:
+    # CKV_K8S_35 ("prefer secrets as files over secrets as env vars"): the only
+    # Secret-backed env var here is POSTGRES_USER, and only when
+    # .Values.database.postgres.user is left unset. The Postgres password is
+    # never an env var -- it is mounted as a file
+    # (database.postgres.tokenFile / the mounted secret volume). A database
+    # user name is not a credential on its own, so this is by design.
+    # Drop this annotation if a real secret value is ever added to `env:`.
+    checkov.io/skip: CKV_K8S_35=Secrets passed as env vars by design
   labels:
     {{- include "permissions.labels" . | nindent 4 }}
 spec:
@@ -71,6 +81,7 @@ spec:
     spec:
       {{- include "permissions.imagePullSecrets" ( dict "images" (list .Values.image)) | nindent 6 }}
       serviceAccountName: {{ include "permissions.serviceAccountName" . }}
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
       containers:
@@ -95,7 +106,7 @@ spec:
           env:
             - name: DATABASE_TYPE
               value: "{{ .Values.database.type }}"
-            {{- if .Values.database.init.policies }}
+            {{- if or .Values.database.init.policies (ne .Values.database.type "config-file") }}
             - name: INIT_POLICIES_FILE
               value: "/etc/permission-config/policies.yaml"
             {{- end }}
@@ -183,12 +194,31 @@ spec:
               value: "{{ .Values.openId.principalGroupsClaim }}"
             - name: MAX_TOKEN_LENGTH
               value: "{{ .Values.openId.maxTokenLength }}"
+            - name: ENABLE_ACCESS_TOKEN_COOKIES
+              value: "{{ .Values.openId.cookies.enabled }}"
+            {{- if .Values.openId.cookies.enabled }}
+            {{- $cookieNames := .Values.openId.cookies.names }}
+            {{- if not $cookieNames }}
+            {{- fail "openId.cookies.names must list at least one cookie when openId.cookies.enabled is true" }}
+            {{- end }}
+            {{- range $cookieNames }}
+            {{- if contains "," . }}
+            {{- fail (printf "openId.cookies.names entry %q must not contain a comma" .) }}
+            {{- end }}
+            {{- end }}
+            - name: ACCESS_TOKEN_COOKIES
+              value: {{ join "," $cookieNames | quote }}
+            {{- end }}
             - name: IDP_CONNECT_TIMEOUT
               value: "{{ .Values.config.clientTimeouts.idp.connect }}"
             - name: IDP_REQUEST_TIMEOUT
               value: "{{ .Values.config.clientTimeouts.idp.request }}"
             - name: IDP_POOL_IDLE_TIMEOUT
               value: "{{ .Values.config.clientTimeouts.idp.idle }}"
+            - name: SHUTDOWN_DELAY
+              value: {{ .Values.config.shutdown.delay | quote }}
+            - name: SHUTDOWN_TIMEOUT
+              value: {{ .Values.config.shutdown.timeout | quote }}
             - name: JWT_LEEWAY
               value: "{{ .Values.config.jwtLeeway }}"
             - name: TOKEN_CACHE_SIZE
@@ -209,8 +239,40 @@ spec:
               value: "{{ .Values.observability.logging.structured.enabled }}"
             - name: ACCESS_LOG_ENABLED
               value: "{{ .Values.observability.logging.access.enabled }}"
+            {{- if .Values.observability.logging.access.enabled }}
             - name: ACCESS_LOG_HEADERS
               value: {{ .Values.observability.logging.access.headers | toJson | quote }}
+            {{- end }}
+            {{- $operations := .Values.observability.logging.access.operations | default dict }}
+            {{- if not (kindIs "map" $operations) }}
+            {{- fail "observability.logging.access.operations must be a map with include and exclude lists" }}
+            {{- end }}
+            {{- $includeOperations := get $operations "include" | default (list) }}
+            {{- $excludeOperations := get $operations "exclude" | default (list) }}
+            {{- range $setting, $names := dict "include" $includeOperations "exclude" $excludeOperations }}
+            {{- if not (kindIs "slice" $names) }}
+            {{- fail (printf "observability.logging.access.operations.%s must be a list of operation names; with --set, use {name1,name2}" $setting) }}
+            {{- end }}
+            {{- range $names }}
+            {{- if not (kindIs "string" .) }}
+            {{- fail (printf "observability.logging.access.operations.%s entry %v must be a string" $setting .) }}
+            {{- end }}
+            {{- if contains "," . }}
+            {{- fail (printf "observability.logging.access.operations.%s entry %q must not contain a comma" $setting .) }}
+            {{- end }}
+            {{- end }}
+            {{- end }}
+            {{- if and $includeOperations $excludeOperations }}
+            {{- fail "observability.logging.access.operations.include and observability.logging.access.operations.exclude must not both be set" }}
+            {{- end }}
+            {{- with $includeOperations }}
+            - name: ACCESS_LOG_INCLUDE_OPERATIONS
+              value: {{ join "," . | quote }}
+            {{- end }}
+            {{- with $excludeOperations }}
+            - name: ACCESS_LOG_EXCLUDE_OPERATIONS
+              value: {{ join "," . | quote }}
+            {{- end }}
             {{- if .Values.observability.tracing.enabled }}
             - name: TRACES_ENDPOINT
               value: "{{ .Values.observability.tracing.endpoint.grpc }}"
@@ -306,7 +368,7 @@ spec:
               value: {{ $value | quote }}
             {{- end }}
           volumeMounts:
-            {{- if or .Values.database.init.policies .Values.database.init.services $remapperManaged }}
+            {{- if or .Values.database.init.policies .Values.database.init.services $remapperManaged (ne .Values.database.type "config-file") }}
             - name: permission-config-files
               readOnly: true
               mountPath: "/etc/permission-config"
@@ -384,7 +446,7 @@ spec:
             sizeLimit: 4Mi
             medium: Memory
         {{- end }}
-        {{- if or .Values.database.init.policies .Values.database.init.services $remapperManaged }}
+        {{- if or .Values.database.init.policies .Values.database.init.services $remapperManaged (ne .Values.database.type "config-file") }}
         - name: permission-config-files
           configMap:
             name: {{ include "permissions.fullname" . }}-config-files
@@ -433,6 +495,10 @@ spec:
       {{- with .Values.affinity }}
       affinity:
         {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with include "permissions.topologySpreadConstraints" . }}
+      topologySpreadConstraints:
+        {{- . | nindent 8 }}
       {{- end }}
       {{- with .Values.tolerations }}
       tolerations:

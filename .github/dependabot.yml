@@ -1,0 +1,26 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Version updates for the GitHub Actions this repository's own workflows use.
+#
+# Component dependencies are not updated here: each component directory is a
+# snapshot of its source project, and the next release snapshot would
+# overwrite a change made here. Dependabot alerts for them are fixed in the
+# source projects, so Dependabot security-update pull requests are off.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+    # Third-party actions are pinned to the commits the enterprise allowlist
+    # names; a newer commit would not be allowed to run. Update those by hand
+    # when the allowlist changes.
+    ignore:
+      - dependency-name: "anchore/*"
+      - dependency-name: "trufflesecurity/*"

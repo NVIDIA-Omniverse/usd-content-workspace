@@ -153,4 +153,4 @@ kubectl get namespace storage-apis
 (storage-navigator-app-deployment-see-next)=
 ## See next
 
-- {ref}`Configuration <storage-navigator-app-configuration-configuration>`. The runtime `config.json` surface: default discovery, reference links, and content security policy.
+- {ref}`Configuration <storage-navigator-app-configuration-configuration>`. The runtime `config.json` surface: default discovery, reference links, feature flags, and content security policy.

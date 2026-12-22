@@ -1,19 +1,18 @@
-/*
- * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
- * SPDX-License-Identifier: Apache-2.0
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+// SPDX-FileCopyrightText: Copyright 2026 NVIDIA CORPORATION & AFFILIATES
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 import { http, HttpResponse } from "msw";
 import type { DiagnosticsBatchResponse } from "../../state/diagnostics.ts";
 import type { ResourceInfo } from "../../state/metadata.ts";
@@ -34,6 +33,7 @@ export const handlers = [
     const group = url.searchParams.get("group");
     const action = url.searchParams.get("action");
     const order = url.searchParams.get("order");
+    const createdBy = url.searchParams.get("created_by");
 
     let filteredItems = [...mockPolicyPage.items];
 
@@ -59,6 +59,14 @@ export const handlers = [
     if (order && order !== "") {
       filteredItems = filteredItems.filter(
         (policy) => policy.order === Number(order),
+      );
+    }
+
+    if (createdBy) {
+      filteredItems = filteredItems.filter((policy) =>
+        createdBy === "NULL"
+          ? !policy.created_by
+          : policy.created_by === createdBy,
       );
     }
 
@@ -116,7 +124,7 @@ export const handlers = [
     if (service) {
       return HttpResponse.json(service);
     }
-    return new HttpResponse(null, { status: 404 });
+    return HttpResponse.json({ service: params.service, id_claim: "sub" });
   }),
 
   http.get(
@@ -247,26 +255,20 @@ export const handlers = [
     },
   ),
 
-  http.get(
-    "http://localhost:9090/api/v1alpha/users/:userId",
-    ({ params }) => {
-      const user = mockUsers.find((u) => u.id === params.userId);
-      if (user) {
-        return HttpResponse.json(user);
-      }
-      return new HttpResponse(
-        JSON.stringify({ error: "not_found", message: "User not found" }),
-        { status: 404 },
-      );
-    },
-  ),
+  http.get("http://localhost:9090/api/v1alpha/users/:userId", ({ params }) => {
+    const user = mockUsers.find((u) => u.id === params.userId);
+    if (user) {
+      return HttpResponse.json(user);
+    }
+    return new HttpResponse(
+      JSON.stringify({ error: "not_found", message: "User not found" }),
+      { status: 404 },
+    );
+  }),
 
-  http.post(
-    "http://localhost:8080/v1beta/diagnostics/authorize/batch/",
-    () => {
-      return HttpResponse.json(mockDiagnosticsBatchResponse);
-    },
-  ),
+  http.post("http://localhost:8080/v1beta/diagnostics/authorize/batch/", () => {
+    return HttpResponse.json(mockDiagnosticsBatchResponse);
+  }),
 ];
 
 export const server = setupServer(...handlers);
@@ -343,18 +345,32 @@ export const mockDiagnosticsBatchResponse: DiagnosticsBatchResponse = {
         {
           service: "document-service",
           action: "read",
+          evaluation_priority: "permit",
           policies: [
             {
               id: 1,
               order: 0,
               policy:
                 'permit(\n  principal == User::"user-123",\n  action == Action::"document-service:read",\n  resource == Document::"doc-123"\n);',
+              resource: { id: "doc-123", type: "Document", data: null },
             },
             {
               id: 2,
               order: 10,
               policy:
                 'forbid(\n  principal,\n  action == Action::"document-service:delete",\n  resource == Document::"doc-456"\n);',
+            },
+            {
+              id: 3,
+              order: 20,
+              policy:
+                'permit(\n  principal,\n  action == Action::"document-service:read",\n  resource in Folder::"https://main/docs/"\n);',
+              action: { name: "read", service: "document-service" },
+              resource_prefix: {
+                id: "https://main/docs/",
+                type: "Folder",
+                data: null,
+              },
             },
           ],
         },
@@ -367,6 +383,7 @@ export const mockDiagnosticsBatchResponse: DiagnosticsBatchResponse = {
         {
           service: "document-service",
           action: "read",
+          evaluation_priority: "forbid",
           policies: [
             {
               id: 2,

@@ -26,45 +26,54 @@ use crate::{
 };
 
 impl<T: Metadata, S> UrlRemapperService<T, S> {
-    fn rewrite_object_deleted_event_data(&self, data: &ObjectDeletedEventData) -> Option<ObjectDeletedEventData> {
-        let mapped_address = self
-            .mapper
-            .rev_rewrite_unversioned_url(&data.resource_address, RewriteMode::Precise)?;
+    /// Return a copy of the event for every alias of its resource address.
+    fn rewrite_event(&self, event: &StorageEvent) -> Vec<StorageEvent> {
+        match event {
+            StorageEvent::ObjectCreated(data) => self
+                .mapper
+                .rev_rewrite_unversioned_url_with_all_rules(&data.resource_address)
+                .map(|(resource_address, rule_tag)| {
+                    let resource_identity = self
+                        .mapper
+                        .rev_rewrite_unversioned_url_with_tag(rule_tag, &data.resource_identity, RewriteMode::Precise)
+                        .unwrap_or_else(|| data.resource_identity.clone());
 
-        Some(ObjectDeletedEventData {
-            source: data.source,
-            resource_address: mapped_address,
-            sequencer: data.sequencer.clone(),
-            time: data.time,
-        })
+                    StorageEvent::ObjectCreated(ObjectCreatedEventData {
+                        source: data.source,
+                        resource_address,
+                        resource_identity,
+                        sequencer: data.sequencer.clone(),
+                        time: data.time,
+                    })
+                })
+                .collect(),
+            StorageEvent::ObjectDeleted(data) => self
+                .mapper
+                .rev_rewrite_unversioned_url_with_all_rules(&data.resource_address)
+                .map(|(resource_address, _)| {
+                    StorageEvent::ObjectDeleted(ObjectDeletedEventData {
+                        source: data.source,
+                        resource_address,
+                        sequencer: data.sequencer.clone(),
+                        time: data.time,
+                    })
+                })
+                .collect(),
+            StorageEvent::DirCreated(data) => self.rewrite_dir_event_data(data, StorageEvent::DirCreated),
+            StorageEvent::DirDeleted(data) => self.rewrite_dir_event_data(data, StorageEvent::DirDeleted),
+        }
     }
 
-    fn rewrite_object_created_event_data(&self, data: &ObjectCreatedEventData) -> Option<ObjectCreatedEventData> {
-        let mapped_address = self
-            .mapper
-            .rev_rewrite_unversioned_url(&data.resource_address, RewriteMode::Precise)?;
-        let mapped_identity = self
-            .mapper
-            .rev_rewrite_unversioned_url(&data.resource_identity, RewriteMode::Precise)
-            .unwrap_or_else(|| data.resource_identity.clone());
-
-        Some(ObjectCreatedEventData {
-            source: data.source,
-            resource_address: mapped_address,
-            resource_identity: mapped_identity,
-            sequencer: data.sequencer.clone(),
-            time: data.time,
-        })
-    }
-
-    fn rewrite_dir_event_data(&self, data: &DirEventData) -> Option<DirEventData> {
-        let mapped_address = self
-            .mapper
-            .rev_rewrite_unversioned_url(&data.resource_address, RewriteMode::Precise)?;
-        Some(DirEventData {
-            resource_address: mapped_address,
-            time: data.time,
-        })
+    fn rewrite_dir_event_data(&self, data: &DirEventData, wrap: fn(DirEventData) -> StorageEvent) -> Vec<StorageEvent> {
+        self.mapper
+            .rev_rewrite_unversioned_url_with_all_rules(&data.resource_address)
+            .map(|(resource_address, _)| {
+                wrap(DirEventData {
+                    resource_address,
+                    time: data.time,
+                })
+            })
+            .collect()
     }
 }
 
@@ -72,60 +81,34 @@ impl<T: Metadata, S> UrlRemapperService<T, S> {
 impl<T: Metadata, S: Consumer> Consumer for UrlRemapperService<T, S> {
     async fn consume(&self, mut events: ConsumeRequest) -> ConsumeResults {
         let request_count = events.len();
-        let mut mapped_indices = None;
+        // The request index of every appended alias event, in the order of appending.
+        let mut alias_request_indices = Vec::new();
         for request_index in 0..request_count {
-            let mapped = match &events[request_index] {
-                StorageEvent::ObjectCreated(original) => {
-                    self.rewrite_object_created_event_data(original).map(|mapped| {
-                        debug!(?original, ?mapped, "object created event remapped");
-                        StorageEvent::ObjectCreated(mapped)
-                    })
-                },
-                StorageEvent::ObjectDeleted(original) => {
-                    self.rewrite_object_deleted_event_data(original).map(|mapped| {
-                        debug!(?original, ?mapped, "object deleted event remapped");
-                        StorageEvent::ObjectDeleted(mapped)
-                    })
-                },
-                StorageEvent::DirCreated(original) => self.rewrite_dir_event_data(original).map(|mapped| {
-                    debug!(?original, ?mapped, "dir created event remapped");
-                    StorageEvent::DirCreated(mapped)
-                }),
-                StorageEvent::DirDeleted(original) => self.rewrite_dir_event_data(original).map(|mapped| {
-                    debug!(?original, ?mapped, "dir deleted event remapped");
-                    StorageEvent::DirDeleted(mapped)
-                }),
-            };
-
-            if let Some(mapped) = mapped {
-                let mapped_indices = mapped_indices.get_or_insert_with(|| {
-                    events.reserve(request_count);
-                    vec![None; request_count]
-                });
-                mapped_indices[request_index] = Some(events.len());
-                events.push(mapped);
+            let aliases = self.rewrite_event(&events[request_index]);
+            if aliases.is_empty() {
+                continue;
             }
+
+            debug!(original = ?events[request_index], ?aliases, "storage event remapped");
+            alias_request_indices.extend(std::iter::repeat_n(request_index, aliases.len()));
+            events.extend(aliases);
         }
 
-        let Some(mapped_indices) = mapped_indices else {
+        if alias_request_indices.is_empty() {
             return self.inner.consume(events).await;
-        };
+        }
 
         let event_count = events.len();
         let mut results = self.inner.consume(events).await;
         debug_assert_eq!(event_count, results.len());
 
-        for (request_index, mapped_index) in mapped_indices.into_iter().enumerate() {
-            let Some(mapped_index) = mapped_index else {
-                continue;
-            };
-            let mapped_result = std::mem::replace(&mut results[mapped_index], Ok(()));
-            if results[request_index].is_ok() && mapped_result.is_err() {
-                results[request_index] = mapped_result;
+        let alias_results = results.split_off(request_count);
+        for (request_index, alias_result) in alias_request_indices.into_iter().zip(alias_results) {
+            if results[request_index].is_ok() && alias_result.is_err() {
+                results[request_index] = alias_result;
             }
         }
 
-        results.truncate(request_count);
         results
     }
 }
@@ -141,6 +124,25 @@ mod tests {
         common::url_remapper::test_helpers::{make_remapper, UnreachableMetadata},
         pubsub::types::{ConsumeResult, StorageEventSource},
     };
+
+    const OVERLAPPING_RULES: &[(&str, &str)] = &[
+        (
+            "omniverse://content.example.com/a/",
+            "https://backend.example.com/bucket/",
+        ),
+        (
+            "omniverse://content.example.com/b/",
+            "https://backend.example.com/bucket/nested/",
+        ),
+        (
+            "omniverse://content.example.com/c/",
+            "https://backend.example.com/bucket/",
+        ),
+        (
+            "omniverse://content.example.com/a/nested/",
+            "https://other.example.com/bucket/",
+        ),
+    ];
 
     #[derive(Debug, thiserror::Error)]
     #[error("{0}")]
@@ -168,6 +170,36 @@ mod tests {
         })
     }
 
+    fn object_created(resource_address: &str, resource_identity: &str) -> StorageEvent {
+        StorageEvent::ObjectCreated(ObjectCreatedEventData {
+            source: StorageEventSource::S3,
+            resource_address: resource_address.into(),
+            resource_identity: resource_identity.into(),
+            sequencer: "sequencer".into(),
+            time: OffsetDateTime::UNIX_EPOCH,
+        })
+    }
+
+    fn dir_deleted(resource_address: &str) -> StorageEvent {
+        StorageEvent::DirDeleted(DirEventData {
+            resource_address: resource_address.into(),
+            time: OffsetDateTime::UNIX_EPOCH,
+        })
+    }
+
+    /// Sort events by resource address, because rules with source prefixes of equal length yield aliases in a
+    /// per-process order.
+    fn sorted_by_address(events: &[StorageEvent]) -> Vec<StorageEvent> {
+        let mut events = events.to_vec();
+        events.sort_unstable_by_key(|event| match event {
+            StorageEvent::ObjectCreated(data) => data.resource_address.clone(),
+            StorageEvent::ObjectDeleted(data) => data.resource_address.clone(),
+            StorageEvent::DirCreated(data) | StorageEvent::DirDeleted(data) => data.resource_address.clone(),
+        });
+
+        events
+    }
+
     fn failure(message: &'static str) -> ConsumeResult {
         Err(Arc::new(StubConsumerError(message)))
     }
@@ -178,13 +210,23 @@ mod tests {
         UrlRemapperService<UnreachableMetadata, StubConsumer>,
         Arc<Mutex<Vec<ConsumeRequest>>>,
     ) {
+        consumer_with_rules(
+            &[("omniverse://host/mapped/", "https://backend.example/bucket/")],
+            results,
+        )
+    }
+
+    fn consumer_with_rules(
+        rules: &[(&str, &str)],
+        results: ConsumeResults,
+    ) -> (
+        UrlRemapperService<UnreachableMetadata, StubConsumer>,
+        Arc<Mutex<Vec<ConsumeRequest>>>,
+    ) {
         let calls = Arc::new(Mutex::new(Vec::new()));
         (
             UrlRemapperService {
-                mapper: make_remapper(
-                    &[("omniverse://host/mapped/", "https://backend.example/bucket/")],
-                    false,
-                ),
+                mapper: make_remapper(rules, false),
                 address_filter: None,
                 inner: StubConsumer {
                     calls: calls.clone(),
@@ -259,5 +301,83 @@ mod tests {
         let result = consume_partially_remapped(failure("original failure"), failure("remapped failure")).await;
 
         assert_eq!(result.unwrap_err().to_string(), "original failure");
+    }
+
+    #[tokio::test]
+    async fn test_object_deleted_is_published_under_every_resolving_alias() {
+        let event = object_deleted("https://backend.example.com/bucket/nested/file.usd");
+        let expected_aliases = vec![
+            object_deleted("omniverse://content.example.com/b/file.usd"),
+            object_deleted("omniverse://content.example.com/c/nested/file.usd"),
+        ];
+        let (consumer, calls) = consumer_with_rules(OVERLAPPING_RULES, vec![Ok(()); 3]);
+
+        let results = consumer.consume(vec![event.clone()]).await;
+
+        assert_eq!(results.len(), 1);
+        assert!(results[0].is_ok());
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0][0], event);
+        assert_eq!(sorted_by_address(&calls[0][1..]), expected_aliases);
+    }
+
+    #[tokio::test]
+    async fn test_object_created_identity_is_rewritten_for_every_alias() {
+        let event = object_created(
+            "https://backend.example.com/bucket/file.usd",
+            "https://backend.example.com/bucket/file.usd?etag=1",
+        );
+        let expected_aliases = vec![
+            object_created(
+                "omniverse://content.example.com/a/file.usd",
+                "omniverse://content.example.com/a/file.usd?etag=1",
+            ),
+            object_created(
+                "omniverse://content.example.com/c/file.usd",
+                "omniverse://content.example.com/c/file.usd?etag=1",
+            ),
+        ];
+        let (consumer, calls) = consumer_with_rules(OVERLAPPING_RULES, vec![Ok(()); 3]);
+
+        let results = consumer.consume(vec![event.clone()]).await;
+
+        assert_eq!(results.len(), 1);
+        assert!(results[0].is_ok());
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0][0], event);
+        assert_eq!(sorted_by_address(&calls[0][1..]), expected_aliases);
+    }
+
+    #[tokio::test]
+    async fn test_dir_event_is_published_under_every_resolving_alias() {
+        let event = dir_deleted("https://other.example.com/bucket/folder/");
+        let (consumer, calls) = consumer_with_rules(OVERLAPPING_RULES, vec![Ok(()); 2]);
+
+        let results = consumer.consume(vec![event.clone()]).await;
+
+        assert_eq!(results.len(), 1);
+        assert!(results[0].is_ok());
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![vec![
+                event,
+                dir_deleted("omniverse://content.example.com/a/nested/folder/"),
+            ]]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_alias_failure_is_returned_for_original_event() {
+        let event = object_deleted("https://backend.example.com/bucket/nested/file.usd");
+        let (consumer, calls) =
+            consumer_with_rules(OVERLAPPING_RULES, vec![Ok(()), Ok(()), failure("second alias failure")]);
+
+        let results = consumer.consume(vec![event]).await;
+
+        assert_eq!(calls.lock().unwrap()[0].len(), 3);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].as_ref().unwrap_err().to_string(), "second alias failure");
     }
 }

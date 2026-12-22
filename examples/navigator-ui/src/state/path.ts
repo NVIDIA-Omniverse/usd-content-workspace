@@ -13,10 +13,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import { SearchResult } from "@/services/searchService";
 import { ListItem } from "@/services/storage";
 import { formatDate } from "@/util/date";
 import { formatBytes } from "@/util/file";
-import { getFileExtension, getPathName } from "@/util/url";
+import { ensureFolderPath, getFileExtension, getParentPath, getPathName, toUrlPathname } from "@/util/url";
 
 export const enum PathType {
   File = "File",
@@ -24,7 +25,7 @@ export const enum PathType {
   TopLevelAddress = "Top-level address",
 }
 
-export type Path = TopLevelAddressItem | FolderListItem | FileListItem;
+export type Path = TopLevelAddressItem | FolderListItem | FileListItem | SearchResultItem;
 export interface PathShortInfo {
   type: PathType;
   resourceAddress: string;
@@ -50,7 +51,15 @@ export type FileListItem = ListItem & {
   bytes: number;
   size: string;
   modified: string;
-  resourceIdentity: string;
+};
+
+export type SearchResultItem = Omit<FileListItem, "resourceIdentity"> & {
+  // Search results have no storage identity; resolve it by address before identity-based operations.
+  resourceIdentity?: string;
+  // Parent folder path shown in the search result's Name tooltip.
+  location: string;
+  // USD Search relevance score for this result.
+  score: number;
 };
 
 export function createFileListItem(file: ListItem): FileListItem {
@@ -83,5 +92,42 @@ export function createTopLevelAddressListItem(resourceAddress: string): TopLevel
     displayedType: "Bucket",
     isFolderLike: true,
     resourceAddress,
+  };
+}
+
+/**
+ * Maps a USD Search `SearchResult` into a `SearchResultItem` row so search results can be
+ * rendered through the existing `PathContentTable`/`PathContentGrid`/`PathContentTile` components.
+ *
+ * All of `SearchResult`'s fields besides `url`/`score` are optional/nullable per the USD Search
+ * API, so size/modified/etc. are rendered blank rather than throwing when absent.
+ *
+ * USD Search does not return a storage `resourceIdentity`. Leave it unset so operations such as
+ * copying can resolve the real identity from storage using `resourceAddress` when needed.
+ */
+export function createSearchResultListItem(result: SearchResult): SearchResultItem {
+  const size = result.metadata?.size ?? undefined;
+  const modified = result.metadata?.modified ?? undefined;
+
+  return {
+    name: getPathName(result.url),
+    // The Name tooltip shows just the path within the storage backend, not the full blob
+    // storage URL -- `result.url` is a fully qualified URL (e.g. base_key from the wire), so its
+    // scheme/host is stripped and a trailing slash added, matching how folder locations display
+    // elsewhere in the app. `getParentPath` returns undefined for a bare `scheme://host` URL with
+    // no path segments (no real parent to show); fall back to "" so this never throws.
+    location: ensureFolderPath(toUrlPathname(getParentPath(result.url) ?? "")),
+    type: PathType.File,
+    isFolderLike: false,
+    resourceAddress: result.url,
+    bytes: size ?? 0,
+    size: size != null ? formatBytes(size) : "",
+    displayedType: getFileExtension(result.url),
+    modified: formatDate(modified),
+    score: result.score,
+    metadata: {
+      dataObjectSize: size ?? 0,
+      lastModifiedTimestamp: modified,
+    },
   };
 }

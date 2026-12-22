@@ -17,7 +17,8 @@ use crate::events::publisher::publish_permission_event;
 use crate::http::middlewares::access_log::AccessLog;
 use crate::service::authorization;
 use crate::service::authorization::{
-    ensure_permissions_can_be_changed, ensure_permissions_can_be_viewed, AuthorizationRequest,
+    ensure_permissions_can_be_changed, ensure_permissions_can_be_viewed, AuthorizationErr,
+    AuthorizationRequest,
 };
 use crate::state::AppState;
 use axum::extract::{Path, Query, State};
@@ -26,15 +27,17 @@ use axum::{Extension, Json};
 use garde::Validate;
 use opentelemetry::KeyValue;
 use permission_core::{
-    infer_policy_scopes, process_policy, resource_hierarchy_ancestors, validate_policy, Action,
-    Group, PolicyId, Principal, ProcessedPolicy, Resource,
+    process_policy, resource_hierarchy_ancestors, Action, Group, PolicyId, Principal,
+    ProcessedPolicy, Resource,
 };
 use permission_db::{
     PageResult, Policy, PolicyDbBatch, PolicyUpsertResult, StorageErr, StorageErrKind,
+    MIN_POLICY_ORDER,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::sync::Arc;
 use utoipa::{IntoParams, ToSchema};
 
@@ -43,6 +46,7 @@ const POLICY_TAG: &str = "policies";
 #[utoipa::path(
     get,
     path = "/v1beta/policies/",
+    operation_id = "list_policies",
     description = "Returns policies from the database using offset pagination.",
     tag = POLICY_TAG,
     params(
@@ -52,6 +56,7 @@ const POLICY_TAG: &str = "policies";
         ("resource" = Option<String>, Query),
         ("scope" = inline(Option<PolicyScopeFilter>), Query, description = "Resource scope-matching mode. `exact` (default) returns only policies scoped directly to `resource`; `inherited` also returns hierarchy (`resource in <Type>::\"<url>/\"`) policies whose prefix is an ancestor of `resource`. Scope filter only: global policies (`permit(principal, action, resource)`) are never listed here. Use the authorization endpoint for the full evaluated set."),
         ("order" = Option<i32>, Query, description = "Filter by policy order"),
+        ("created_by" = Option<String>, Query, description = "Filter by the exact principal id that last wrote the policy. Use `NULL` to match policies with no recorded creator.", max_length = 255),
         ("page" = i64, Query, description = "Start page", minimum = 1),
         ("limit" = i64, Query, description = "Page size", minimum = 1, maximum = 50)
     ),
@@ -117,10 +122,14 @@ pub async fn get_policies_paginated_api(
     };
 
     let resource_prefixes = if query.scope == PolicyScopeFilter::Inherited {
-        resolve_inherited_prefixes(&state, resource.as_ref()).await
+        resolve_inherited_prefixes(&state, action.as_ref(), resource.as_ref()).await
     } else {
         Vec::new()
     };
+
+    let created_by = query
+        .created_by
+        .map(|c| if c == "NULL" { "".to_string() } else { c });
 
     match state
         .policies
@@ -131,6 +140,7 @@ pub async fn get_policies_paginated_api(
             resource.as_ref(),
             &resource_prefixes,
             query.order,
+            created_by.as_deref(),
             query.page,
             query.limit,
         )
@@ -179,6 +189,9 @@ fn policy_page_params(query: &PolicyPageQuery) -> Value {
     if let Some(order) = query.order {
         params.insert("order".to_string(), json!(order));
     }
+    if let Some(created_by) = &query.created_by {
+        params.insert("created_by".to_string(), json!(created_by));
+    }
     params.insert(
         "scope".to_string(),
         serde_json::to_value(query.scope).unwrap_or(Value::Null),
@@ -189,13 +202,15 @@ fn policy_page_params(query: &PolicyPageQuery) -> Value {
 }
 
 /// Computes the folder-hierarchy ancestor prefixes for a `scope=inherited`
-/// listing. Resource types are global (not tied to a service), so the parent
-/// type is resolved from the resource type metadata by its `kind` alone,
-/// independent of any `action`. Falls back to the resource's own kind when the
-/// type is unregistered or declares no `parentType`. Returns empty for wildcard
-/// or missing resources.
+/// listing. With an action filter that names a service, the parent type is
+/// resolved through `(action.service, kind)`, exactly as authorization does.
+/// Without one (or with `action=NULL`), it is resolved from the resource type
+/// registered under any service, since kinds are unique across services. Falls
+/// back to the resource's own kind when the type is unregistered or declares no
+/// `parentType`. Returns empty for wildcard or missing resources.
 async fn resolve_inherited_prefixes(
     state: &AppState,
+    action: Option<&Action>,
     resource: Option<&Resource>,
 ) -> Vec<Resource> {
     let Some(resource) = resource else {
@@ -205,6 +220,35 @@ async fn resolve_inherited_prefixes(
         return Vec::new();
     }
 
+    match action {
+        Some(action) if !action.service.is_empty() => {
+            service_inherited_prefixes(state, action, resource).await
+        }
+        _ => global_inherited_prefixes(state, resource).await,
+    }
+}
+
+async fn service_inherited_prefixes(
+    state: &AppState,
+    action: &Action,
+    resource: &Resource,
+) -> Vec<Resource> {
+    match authorization::get_meta(state, action, Some(resource)).await {
+        Ok(meta) => authorization::hierarchy_prefixes(&meta, Some(resource)),
+        Err(err) => {
+            tracing::debug!(
+                error = %err.message(),
+                service = %action.service,
+                resource_type = %resource.kind,
+                "Failed to resolve resource type metadata for inherited-scope listing; \
+                 defaulting parent type to the resource kind"
+            );
+            resource_hierarchy_ancestors(&resource.kind, &resource.id)
+        }
+    }
+}
+
+async fn global_inherited_prefixes(state: &AppState, resource: &Resource) -> Vec<Resource> {
     let parent_kind = match state
         .metadata
         .get_resource_type_by_kind(&resource.kind)
@@ -230,6 +274,7 @@ async fn resolve_inherited_prefixes(
 #[utoipa::path(
     get,
     path = "/v1beta/policies/{id}",
+    operation_id = "get_policy",
     description = "Returns a Cedar policy by its ID or HTTP404 if such ID does not exist.",
     tag = POLICY_TAG,
     params(
@@ -239,6 +284,7 @@ async fn resolve_inherited_prefixes(
         (status = OK, body = PolicyResponse),
         (status = NOT_FOUND, body = String),
         (status = UNPROCESSABLE_ENTITY, body = String),
+        (status = INTERNAL_SERVER_ERROR, body = String),
     )
 )]
 #[tracing::instrument(level = "info", skip(access, state))]
@@ -256,16 +302,27 @@ pub async fn get_policy_api(
 
     match state.policies.get_policy_by_id(&id).await {
         Ok(policy) => Ok(Json(PolicyResponse::from(policy))),
-        Err(_) => Err(access.fail(
+        Err(StorageErr {
+            kind: StorageErrKind::DoesNotExist,
+            ..
+        }) => Err(access.fail(
             StatusCode::NOT_FOUND,
             format!("Policy with ID '{}' could not be found.", id),
         )),
+        Err(err) => {
+            tracing::error!(error = %err, "Failed to get the policy from the database");
+            Err(access.fail(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to get the policy".to_string(),
+            ))
+        }
     }
 }
 
 #[utoipa::path(
     put,
     path = "/v1beta/policies/",
+    operation_id = "put_policy",
     description = "Adds a single Cedar policy. Policy scopes are inferred from policy text. \
                    Returns HTTP 201 when the policy was newly inserted and HTTP 200 when an \
                    existing policy with the same canonical text was updated in place; the \
@@ -276,6 +333,7 @@ pub async fn get_policy_api(
         (status = CREATED, body = PutPolicyResponse, description = "Policy was newly inserted"),
         (status = OK, body = PutPolicyResponse, description = "Existing policy was updated in place"),
         (status = BAD_REQUEST, body = String),
+        (status = CONFLICT, body = String, description = "Policy was changed concurrently; retry the request"),
         (status = UNPROCESSABLE_ENTITY, body = String),
     )
 )]
@@ -305,8 +363,12 @@ pub async fn put_policy_api(
             }
         };
     }
-    let scopes = match infer_policy_scopes(&policy) {
-        Ok(scopes) => scopes,
+    let ProcessedPolicy {
+        text: policy,
+        scopes,
+        canonical_hash,
+    } = match process_policy(&policy, state.config.policies.policy_validation) {
+        Ok(processed) => processed,
         Err(err) => {
             record_policy_mutation(&state, "create", "invalid");
             return Err(access.fail(StatusCode::BAD_REQUEST, err.to_string()));
@@ -318,13 +380,30 @@ pub async fn put_policy_api(
     let resource = scopes.resource;
     let resource_prefix = scopes.resource_prefix;
 
-    let edit_context =
-        authorization::build_edit_context(principal.as_ref(), group.as_ref(), action.as_ref());
-    if let Err(err) = ensure_permissions_can_be_changed(
+    let order = payload
+        .order
+        .unwrap_or(state.config.policies.default_policy_order);
+    let expected_order =
+        match existing_policy_orders(&state, std::slice::from_ref(&canonical_hash)).await {
+            Ok(existing) => existing.get(&canonical_hash).copied(),
+            Err(err) => {
+                record_policy_mutation(&state, "create", "error");
+                tracing::error!(error = %err, "Failed to look up the existing policy");
+                return Err(access.fail(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Failed to add the policy".to_string(),
+                ));
+            }
+        };
+
+    if let Err(err) = ensure_policy_can_be_replaced(
         &state,
         &requester,
         resource.as_ref().or(resource_prefix.as_ref()),
-        Some(edit_context),
+        principal.as_ref(),
+        group.as_ref(),
+        action.as_ref(),
+        &touched_orders(order, expected_order),
     )
     .await
     {
@@ -332,25 +411,6 @@ pub async fn put_policy_api(
         return Err(access.fail_err(&err));
     }
 
-    if state.config.policies.policy_validation {
-        match validate_policy(
-            &policy,
-            action.as_ref(),
-            principal.as_ref().map(|p| p.id.as_str()),
-            group.as_ref().map(|g| g.id.as_str()),
-            resource.as_ref(),
-        ) {
-            Ok(validated_policy) => policy = validated_policy,
-            Err(err) => {
-                record_policy_mutation(&state, "create", "invalid");
-                return Err(access.fail(StatusCode::BAD_REQUEST, err.to_string()));
-            }
-        }
-    }
-
-    let order = payload
-        .order
-        .unwrap_or(state.config.policies.default_policy_order);
     let comment = normalize_comment(payload.comment);
 
     match state
@@ -363,6 +423,7 @@ pub async fn put_policy_api(
             resource.as_ref(),
             resource_prefix.as_ref(),
             order,
+            expected_order,
             &requester.id,
             comment.as_deref(),
         )
@@ -377,7 +438,8 @@ pub async fn put_policy_api(
 
             state
                 .evaluation_cache
-                .invalidate(&(principal, action, resource));
+                .invalidate(&(principal, action, resource))
+                .await;
 
             publish_permission_event(
                 &state,
@@ -401,6 +463,13 @@ pub async fn put_policy_api(
         }) => {
             record_policy_mutation(&state, "create", "forbidden");
             Err(access.fail(StatusCode::FORBIDDEN, msg))
+        }
+        Err(StorageErr {
+            kind: StorageErrKind::Conflict,
+            msg,
+        }) => {
+            record_policy_mutation(&state, "create", "conflict");
+            Err(access.fail(StatusCode::CONFLICT, msg))
         }
         Err(StorageErr {
             kind: StorageErrKind::NotSupported,
@@ -446,9 +515,47 @@ fn put_policy_params(payload: &PutPolicyPayload) -> Value {
     Value::Object(params)
 }
 
+async fn existing_policy_orders(
+    state: &AppState,
+    canonical_hashes: &[String],
+) -> Result<HashMap<String, i32>, StorageErr> {
+    let existing = state
+        .policies
+        .get_policies_by_hashes(canonical_hashes)
+        .await?;
+    Ok(existing
+        .into_iter()
+        .map(|policy| (policy.policy_hash, policy.order))
+        .collect())
+}
+
+async fn ensure_policy_can_be_replaced(
+    state: &AppState,
+    requester: &Principal,
+    resource: Option<&Resource>,
+    principal: Option<&Principal>,
+    group: Option<&Group>,
+    action: Option<&Action>,
+    orders: &[i32],
+) -> Result<(), AuthorizationErr> {
+    for &order in orders {
+        let edit_context = authorization::build_edit_context(principal, group, action, order);
+        ensure_permissions_can_be_changed(state, requester, resource, Some(edit_context)).await?;
+    }
+    Ok(())
+}
+
+fn touched_orders(order: i32, existing_order: Option<i32>) -> Vec<i32> {
+    match existing_order {
+        Some(existing_order) if existing_order != order => vec![existing_order, order],
+        _ => vec![order],
+    }
+}
+
 #[utoipa::path(
     put,
     path = "/v1beta/policies/batch/",
+    operation_id = "put_policy_batch",
     description = "Batched version of /policies/ API. Each item must contain exactly one Cedar \
                    policy and scopes are inferred from policy text. At most 100 items per request. \
                    Always returns HTTP 200; each `results[i].created` indicates whether that \
@@ -459,6 +566,7 @@ fn put_policy_params(payload: &PutPolicyPayload) -> Value {
     responses(
         (status = OK, body = PutPolicyBatchResponse),
         (status = BAD_REQUEST, body = String),
+        (status = CONFLICT, body = String, description = "A policy was changed concurrently; retry the request"),
         (status = UNPROCESSABLE_ENTITY, body = String),
     )
 )]
@@ -557,17 +665,35 @@ pub async fn put_policy_batch_api(
         .policy_mutation_batch_size
         .record(processed_batches.len() as u64, &[]);
 
-    for batch in processed_batches.iter() {
-        let edit_context = authorization::build_edit_context(
-            batch.principal.as_ref(),
-            batch.group.as_ref(),
-            batch.action.as_ref(),
-        );
-        if let Err(err) = ensure_permissions_can_be_changed(
+    let canonical_hashes: Vec<String> = processed_batches
+        .iter()
+        .map(|batch| batch.canonical_hash.clone())
+        .collect();
+    let existing_orders = match existing_policy_orders(&state, &canonical_hashes).await {
+        Ok(existing_orders) => existing_orders,
+        Err(err) => {
+            record_policy_mutation(&state, "batch", "error");
+            tracing::error!(error = %err, "Failed to look up the existing policies");
+            return Err(access.fail(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to add the policy".to_string(),
+            ));
+        }
+    };
+    let expected_orders: Vec<Option<i32>> = canonical_hashes
+        .iter()
+        .map(|hash| existing_orders.get(hash).copied())
+        .collect();
+
+    for (batch, &expected_order) in processed_batches.iter().zip(&expected_orders) {
+        if let Err(err) = ensure_policy_can_be_replaced(
             &state,
             &requester,
             batch.resource.as_ref().or(batch.resource_prefix.as_ref()),
-            Some(edit_context),
+            batch.principal.as_ref(),
+            batch.group.as_ref(),
+            batch.action.as_ref(),
+            &touched_orders(batch.order, expected_order),
         )
         .await
         {
@@ -576,7 +702,11 @@ pub async fn put_policy_batch_api(
         }
     }
 
-    match state.policies.add_policy_batch(processed_batches).await {
+    match state
+        .policies
+        .add_policy_batch(processed_batches, &expected_orders)
+        .await
+    {
         Ok(results) => {
             access.zip_details(
                 results
@@ -591,11 +721,14 @@ pub async fn put_policy_batch_api(
                     "success",
                 );
 
-                state.evaluation_cache.invalidate(&(
-                    result.policy.principal.clone(),
-                    result.policy.action.clone(),
-                    result.policy.resource.clone(),
-                ));
+                state
+                    .evaluation_cache
+                    .invalidate(&(
+                        result.policy.principal.clone(),
+                        result.policy.action.clone(),
+                        result.policy.resource.clone(),
+                    ))
+                    .await;
 
                 publish_permission_event(
                     &state,
@@ -615,6 +748,13 @@ pub async fn put_policy_batch_api(
         }) => {
             record_policy_mutation(&state, "batch", "forbidden");
             Err(access.fail(StatusCode::FORBIDDEN, msg))
+        }
+        Err(StorageErr {
+            kind: StorageErrKind::Conflict,
+            msg,
+        }) => {
+            record_policy_mutation(&state, "batch", "conflict");
+            Err(access.fail(StatusCode::CONFLICT, msg))
         }
         Err(StorageErr {
             kind: StorageErrKind::NotSupported,
@@ -649,12 +789,18 @@ pub async fn put_policy_batch_api(
 #[utoipa::path(
     delete,
     path = "/v1beta/policies/{id}",
+    operation_id = "delete_policy",
     description = "Removes a Cedar policy with the specified ID from the database.",
     tag = POLICY_TAG,
     params(
         ("id" = i64, Path, description = "Policy ID")
     ),
-    responses((status = NO_CONTENT))
+    responses(
+        (status = NO_CONTENT),
+        (status = CONFLICT, body = String, description = "Policy was changed concurrently; retry the request"),
+        (status = INTERNAL_SERVER_ERROR, body = String),
+        (status = NOT_IMPLEMENTED, body = String, description = "The storage backend is read-only"),
+    )
 )]
 #[tracing::instrument(level = "info", skip(access, state))]
 pub async fn delete_policy_api(
@@ -665,7 +811,21 @@ pub async fn delete_policy_api(
 ) -> Result<StatusCode, (StatusCode, String)> {
     access.params(json!({ "id": id }));
 
-    let result = state.policies.get_policy_by_id(&id).await.ok();
+    let result = match state.policies.get_policy_by_id(&id).await {
+        Ok(policy) => Some(policy),
+        Err(StorageErr {
+            kind: StorageErrKind::DoesNotExist,
+            ..
+        }) => None,
+        Err(err) => {
+            record_policy_mutation(&state, "delete", "error");
+            tracing::error!(error = %err, "Failed to look up the policy to remove");
+            return Err(access.fail(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to remove the policy".to_string(),
+            ));
+        }
+    };
 
     // Canonicalize the stored scope the same way the authorize path does
     // (remap aliases, then encode) so an edit grant scoped to the canonical
@@ -687,6 +847,7 @@ pub async fn delete_policy_api(
             policy.principal.as_ref(),
             policy.group.as_ref(),
             policy.action.as_ref(),
+            policy.order,
         )
     });
 
@@ -700,18 +861,28 @@ pub async fn delete_policy_api(
 
     let result = match result {
         Some(policy) => policy,
+        None if !state.policies.supports_writes() => {
+            record_policy_mutation(&state, "delete", "error");
+            return Err(access.fail(
+                StatusCode::NOT_IMPLEMENTED,
+                "Operation not supported".to_string(),
+            ));
+        }
         None => return Ok(StatusCode::NO_CONTENT),
     };
 
-    match state.policies.remove_policy(&id).await {
+    match state.policies.remove_policy(&id, result.order).await {
         Ok(_) => {
             record_policy_mutation(&state, "delete", "success");
 
-            state.evaluation_cache.invalidate(&(
-                result.principal.clone(),
-                result.action.clone(),
-                result.resource.clone(),
-            ));
+            state
+                .evaluation_cache
+                .invalidate(&(
+                    result.principal.clone(),
+                    result.action.clone(),
+                    result.resource.clone(),
+                ))
+                .await;
 
             publish_permission_event(
                 &state,
@@ -728,6 +899,13 @@ pub async fn delete_policy_api(
         }) => {
             record_policy_mutation(&state, "delete", "forbidden");
             Err(access.fail(StatusCode::FORBIDDEN, msg))
+        }
+        Err(StorageErr {
+            kind: StorageErrKind::Conflict,
+            msg,
+        }) => {
+            record_policy_mutation(&state, "delete", "conflict");
+            Err(access.fail(StatusCode::CONFLICT, msg))
         }
         Err(StorageErr {
             kind: StorageErrKind::NotSupported,
@@ -755,7 +933,8 @@ pub struct PutPolicyPayload {
     #[garde(length(max = 65535))]
     pub policy: String,
 
-    #[garde(skip)]
+    #[garde(range(min = MIN_POLICY_ORDER))]
+    #[schema(minimum = 0)]
     pub order: Option<i32>,
 
     /// Optional free-form note describing what the policy does or who it was
@@ -776,7 +955,7 @@ fn normalize_comment(comment: Option<String>) -> Option<String> {
 /// Records one `policy.mutation.count` event for a single create/update/delete/batch
 /// attempt. `operation` is `"create"`, `"update"`, `"delete"`, or `"batch"` (the latter
 /// for whole-batch failures that occur before per-item results exist); `outcome` is
-/// `"success"`, `"invalid"`, `"forbidden"`, or `"error"`.
+/// `"success"`, `"invalid"`, `"forbidden"`, `"conflict"`, or `"error"`.
 fn record_policy_mutation(state: &AppState, operation: &'static str, outcome: &'static str) {
     state.metrics.policy_mutation_count.add(
         1,
@@ -869,6 +1048,8 @@ pub struct PolicyPageQuery {
     resource: Option<String>,
     #[garde(skip)]
     order: Option<i32>,
+    #[garde(length(chars, max = 255))]
+    created_by: Option<String>,
 
     /// Controls how a concrete `resource` filter matches policy scopes. This is
     /// a scope filter, not an authorization decision: global policies

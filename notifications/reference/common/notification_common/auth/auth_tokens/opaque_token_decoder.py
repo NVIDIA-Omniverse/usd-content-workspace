@@ -7,7 +7,6 @@ import time
 
 from aiohttp import ClientError, ClientResponseError
 from tenacity import (
-    before_sleep_log,
     retry,
     retry_if_exception,
     stop_after_attempt,
@@ -18,6 +17,10 @@ from notification_common.auth import openid_discovery
 from notification_common.config.auth_settings import auth_settings
 from notification_common.errors.errors import AuthenticationError, ServerError
 from notification_common.http_client.http_client import http_client
+from notification_common.observability.safe_exceptions import (
+    log_before_retry,
+    log_exception,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -44,8 +47,13 @@ async def get_user_id(token: str) -> tuple[str, float] | None:
         return user, token_exp
 
     except ClientResponseError as e:
-        logger.exception(
-            f"[Auth] HTTP status error {e.status} calling userinfo endpoint: {e}"
+        # The status only: the exception's text holds the userinfo URL.
+        log_exception(
+            logger,
+            logging.ERROR,
+            "[Auth] The userinfo endpoint returned HTTP %s",
+            e.status,
+            exc=e,
         )
 
         if e.status == 401:
@@ -66,7 +74,7 @@ def _should_retry_userinfo(exc: BaseException) -> bool:
     stop=stop_after_attempt(4),
     wait=wait_random_exponential(multiplier=1, max=60),
     retry=retry_if_exception(_should_retry_userinfo),
-    before_sleep=before_sleep_log(logger, logging.WARNING),
+    before_sleep=log_before_retry(logger, logging.WARNING),
     reraise=True,
 )
 async def _fetch_userinfo_with_retry(token: str) -> dict:
@@ -82,7 +90,7 @@ async def _fetch_userinfo_with_retry(token: str) -> dict:
 
     headers = {"Authorization": f"Bearer {token}"}
 
-    logger.debug(f"[Auth] Calling userinfo endpoint: {userinfo_endpoint}")
+    logger.debug("[Auth] Calling the userinfo endpoint")
 
     async with http_client.session.get(userinfo_endpoint, headers=headers) as response:
         response.raise_for_status()

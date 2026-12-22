@@ -32,8 +32,8 @@ Three arms, one claim
 - ``TestSixHundredStreamsOnALiveBroker`` (SKIPS without a broker) proves a real
   broker accepts 75 real channels on one connection at the shipped packing
   density and fans one publish out to all 600 consumers. It runs in CI's
-  ``integration:`` job (``.gitlab-ci.yml``), which starts a ``rabbitmq:4.1.3``
-  service and sets ``OMNI_EVENTS_REQUIRE_LIVE_BROKER=1`` so a missing broker
+  ``integration:`` job (``.gitlab-ci.yml``) against each broker in the job's
+  matrix, with ``OMNI_EVENTS_REQUIRE_LIVE_BROKER=1`` so a missing broker
   HARD-fails there; no broker is reachable in the dev sandbox, so it skips
   locally with the ``live_broker_connection`` fixture's message.
 
@@ -92,6 +92,7 @@ from notification_common.rabbitmq.rabbitmq_connector import RabbitMQConnector
 
 from app.config import settings
 from app.lib.rabbitmq.capacity_guard import CapacityGuard
+from tests.integration_tests.rabbitmq.rig_queue_shape import rig_queue_kwargs
 
 # --- Module constants: each a literal with its derivation in a comment ----
 
@@ -145,7 +146,7 @@ def _mock_connection():
     The pool grows by calling ``connection.channel()``; a connection that
     returned one shared channel would collapse the 75-channel packing this file
     asserts into a single object. Mirrors the ``mock_channel_factory`` idiom in
-    ``tests/app/lib/rabbitmq/test_durable_pool_isolation.py``.
+    ``tests/app/lib/rabbitmq/durable_pool_isolation/conftest.py``.
     """
     connection = MagicMock()
     connection.is_closed = False
@@ -190,8 +191,8 @@ class TestShippedDefaultsGuard:
     Read from ``model_fields[...].default`` rather than a resolved ``settings``
     instance: a developer's untracked ``.env`` re-seeds these vars on reload, so
     a resolved-value assertion would be green in CI and red on that machine (the
-    hazard recorded in ``tests/app/config/test_settings.py``). Without this the
-    file could silently stop testing "default settings".
+    hazard recorded in ``tests/app/config/settings/test_consume_settings.py``).
+    Without this the file could silently stop testing "default settings".
     """
 
     def test_pool_size_matches_the_declared_default(self):
@@ -403,12 +404,12 @@ class TestSixHundredStreamsOnALiveBroker:
     A real broker accepts 75 channels on one connection and fans out to 600.
 
     Skips cleanly when no broker is reachable (the ``live_broker_connection``
-    fixture's documented skip); CI's ``integration:`` job runs it against a
-    ``rabbitmq:4.1.3`` service (hard-failing on a missing broker). One publish
-    fanning out to 600 auto-delete queues is deliberately the cheap shape, and
-    it mirrors the production fan-out that caused the 2026-08-11 incident. Every
-    resource is uuid-named so ``pytest-xdist`` workers do not collide, and every
-    wait is bounded.
+    fixture's documented skip); CI's ``integration:`` job runs it against each
+    broker in the job's matrix (hard-failing on a missing broker). One publish
+    fanning out to 600 auto-delete queues (``rig_queue_shape``) is deliberately
+    the cheap shape, and it mirrors the production fan-out that caused the
+    2026-08-11 incident. Every resource is uuid-named so ``pytest-xdist``
+    workers do not collide, and every wait is bounded.
     """
 
     @pytest.mark.asyncio
@@ -444,7 +445,7 @@ class TestSixHundredStreamsOnALiveBroker:
             for _unused_stream in range(WORST_CASE_CLIENT_BURST):
                 channel = await pool.get_channel()
                 queue = await channel.declare_queue(
-                    f"ac1-q-{uuid.uuid4()}", durable=False, auto_delete=True
+                    f"ac1-q-{uuid.uuid4()}", **rig_queue_kwargs()
                 )
                 await queue.bind(exchange_name, routing_key)
                 await queue.consume(_on_message, no_ack=True)

@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+{{ include "storage-navigator.validateConfig" . -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -51,5 +52,9 @@ data:
   config.json: |
     {
       "defaultDiscovery": {{ .Values.config.defaultDiscovery | toJson }},
-      "references": {{ .Values.config.references | default list | toJson }}
+      "references": {{ .Values.config.references | default list | toJson }},
+      "features": {{ .Values.config.features | default dict | toJson }}
+      {{- with .Values.config.usdSearch }},
+      "usdSearch": {{ . | toJson }}
+      {{- end }}
     }

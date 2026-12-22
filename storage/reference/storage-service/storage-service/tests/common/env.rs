@@ -219,6 +219,12 @@ impl PostgresBackendEnv {
         .unwrap()
     }
 
+    /// Runs `f` with a synchronous client on a thread of its own, so it can be called from async tests.
+    pub fn with_client<R: Send + 'static>(&self, f: impl FnOnce(&mut postgres::Client) -> R + Send + 'static) -> R {
+        let mut client = self.create_client();
+        std::thread::spawn(move || f(&mut client)).join().unwrap()
+    }
+
     pub fn create_schema(&self, schema: &str) {
         let query = format!("CREATE SCHEMA IF NOT EXISTS {schema}");
         let mut client = self.create_client();

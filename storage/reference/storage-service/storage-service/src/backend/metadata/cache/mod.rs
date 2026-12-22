@@ -28,10 +28,8 @@ use uuid::Uuid;
 
 use crate::{
     backend::metadata::{
-        cache::{
-            error::{Error, InitError},
-            types::*,
-        },
+        cache::{error::InitError, types::*},
+        location::ResourceLocationRef,
         *,
     },
     common::{error::PrettyPrintErrorExt as _, request::RequestExt},
@@ -45,7 +43,7 @@ mod types;
 pub mod config;
 
 const DEFAULT_PAGE_SIZE: usize = 100;
-const DEFAULT_CACHE_KEY_PREFIX: &str = "metadata-cache:";
+const DEFAULT_CACHE_KEY_PREFIX: &str = "metadata-cache-v2:";
 
 #[derive(Debug)]
 pub struct MetadataCache {
@@ -65,11 +63,18 @@ impl MetadataCache {
 
         let cache_entry_ttl = config.cache_time_to_live.unwrap_or(config::DEFAULT_CACHE_TIME_TO_LIVE);
 
+        let cache_capacity = config.cache_capacity.unwrap_or(config::DEFAULT_CACHE_CAPACITY).as_u64();
         let cache = moka::future::Cache::builder()
             .eviction_policy(EvictionPolicy::tiny_lfu())
             .time_to_live(cache_entry_ttl)
-            .max_capacity(config.cache_capacity.unwrap_or(config::DEFAULT_CACHE_CAPACITY).as_u64())
-            .weigher(|k: &AnyKey, v: &ClaimedCacheValue| (k.get_size() + v.get_size()) as u32)
+            .max_capacity(cache_capacity)
+            .weigher(|k: &L1Key, v: &ClaimedCacheValue| (k.get_size() + v.get_size()) as u32)
+            .build();
+        let generations = moka::future::Cache::builder()
+            .eviction_policy(EvictionPolicy::tiny_lfu())
+            .time_to_live(cache_entry_ttl)
+            .max_capacity(cache_capacity)
+            .weigher(|k: &GroupKey, v: &Generation| (k.get_size() + v.get_size()) as u32)
             .build();
 
         let redis_cache = if let (Some(redis), true) = (redis, config.l2_enabled) {
@@ -77,14 +82,18 @@ impl MetadataCache {
                 .map(|prefix| format!("{prefix}:{DEFAULT_CACHE_KEY_PREFIX}"))
                 .unwrap_or_else(|| DEFAULT_CACHE_KEY_PREFIX.into());
 
-            Some(l2::Cache::new(
+            let cache = l2::Cache::new(
                 redis,
                 key_prefix,
                 cache_entry_ttl,
                 config
                     .l2_claim_time_to_live
                     .unwrap_or(config::DEFAULT_L2_CLAIM_TIME_TO_LIVE),
-            ))
+            )
+            .await
+            .map_err(|source| error::init_error::L2Init.into_error(source))?;
+
+            Some(cache)
         } else {
             None
         };
@@ -96,6 +105,7 @@ impl MetadataCache {
                 .unwrap_or(config::DEFAULT_PAGE_SIZE_LIMIT)
                 .as_u64() as usize,
             cache,
+            generations,
             redis_cache,
         });
 
@@ -140,13 +150,10 @@ impl<S: Metadata> Metadata for MetadataCacheService<S> {
         let response = self
             .inner
             .get_metadata_batch_through_cache(
-                request.requests.iter().map(|request| {
-                    let resource_location = create_resource_location_ref(request.resource_location.as_ref())?;
-                    Ok(ExpandedPointReadKeyRef {
-                        resource_location,
-                        metadata_key: &request.user_metadata_key,
-                        namespace: Namespace::from_option(request.namespace.as_deref()),
-                    })
+                request.requests.iter().map(|request| ExpandedPointReadKeyRef {
+                    resource_location: &request.resource_location,
+                    metadata_key: &request.user_metadata_key,
+                    namespace: Namespace::from_option(request.namespace.as_deref()),
                 }),
                 |request| {
                     self.service
@@ -168,7 +175,7 @@ impl<S: Metadata> Metadata for MetadataCacheService<S> {
             .inner
             .query_metadata_through_cache(
                 ExpandedQueryKeyRef {
-                    resource_location: create_resource_location_ref(request.resource_location.as_ref())?,
+                    resource_location: &request.resource_location,
                     namespace: Namespace::from_option(request.namespace.as_deref()),
                 },
                 options,
@@ -193,10 +200,10 @@ impl<S: Metadata> Metadata for MetadataCacheService<S> {
             .requests
             .iter()
             .map(|request| {
-                (
-                    request.resource_location.clone(),
-                    request.user_metadata_key.clone(),
-                    Namespace::from_option(request.namespace.as_deref()).into_owned(),
+                Invalidation::new(
+                    &request.resource_location,
+                    &request.user_metadata_key,
+                    request.namespace.as_deref(),
                 )
             })
             .collect();
@@ -204,25 +211,24 @@ impl<S: Metadata> Metadata for MetadataCacheService<S> {
         debug_assert_eq!(response.results.len(), keys_to_invalidate.len());
 
         self.inner
-            .l1_l2_invalidate_and_update_metrics(response.results.iter().filter_map(|result| {
-                debug_assert!(result.outcome.is_some());
-                debug_assert!(keys_to_invalidate.len() > result.request_index as usize);
+            .l1_l2_invalidate_and_update_metrics(
+                response
+                    .results
+                    .iter()
+                    .filter_map(|result| {
+                        debug_assert!(result.outcome.is_some());
+                        debug_assert!(keys_to_invalidate.len() > result.request_index as usize);
 
-                if matches!(result.outcome, Some(Outcome::Success(_)))
-                    || matches!(result.outcome, Some(Outcome::Error(ref e)) if batch_error_invalidates_cache(e))
-                {
-                    let (resource_location, metadata_key, namespace) =
-                        &keys_to_invalidate[result.request_index as usize];
-                    Some(PointReadKeyRef {
-                        resource_uri: get_resource_uri_from_resource_location(resource_location.as_ref())
-                            .unwrap_or_default(),
-                        metadata_key,
-                        namespace: namespace.to_ref(),
+                        if matches!(result.outcome, Some(Outcome::Success(_)))
+                            || matches!(result.outcome, Some(Outcome::Error(ref e)) if batch_error_invalidates_cache(e))
+                        {
+                            Some(&keys_to_invalidate[result.request_index as usize])
+                        } else {
+                            None
+                        }
                     })
-                } else {
-                    None
-                }
-            }))
+                    .map(Invalidation::to_ref),
+            )
             .await;
 
         Ok(response)
@@ -239,10 +245,10 @@ impl<S: Metadata> Metadata for MetadataCacheService<S> {
             .requests
             .iter()
             .map(|request| {
-                (
-                    request.resource_location.clone(),
-                    request.user_metadata_key.clone(),
-                    Namespace::from_option(request.namespace.as_deref()).into_owned(),
+                Invalidation::new(
+                    &request.resource_location,
+                    &request.user_metadata_key,
+                    request.namespace.as_deref(),
                 )
             })
             .collect();
@@ -251,25 +257,24 @@ impl<S: Metadata> Metadata for MetadataCacheService<S> {
         debug_assert_eq!(response.results.len(), keys_to_invalidate.len());
 
         self.inner
-            .l1_l2_invalidate_and_update_metrics(response.results.iter().filter_map(|result| {
-                debug_assert!(result.outcome.is_some());
-                debug_assert!(keys_to_invalidate.len() > result.request_index as usize);
+            .l1_l2_invalidate_and_update_metrics(
+                response
+                    .results
+                    .iter()
+                    .filter_map(|result| {
+                        debug_assert!(result.outcome.is_some());
+                        debug_assert!(keys_to_invalidate.len() > result.request_index as usize);
 
-                if matches!(result.outcome, Some(Outcome::Success(_)))
-                    || matches!(result.outcome, Some(Outcome::Error(ref e)) if batch_error_invalidates_cache(e))
-                {
-                    let (resource_location, metadata_key, namespace) =
-                        &keys_to_invalidate[result.request_index as usize];
-                    Some(PointReadKeyRef {
-                        resource_uri: get_resource_uri_from_resource_location(resource_location.as_ref())
-                            .unwrap_or_default(),
-                        metadata_key,
-                        namespace: namespace.to_ref(),
+                        if matches!(result.outcome, Some(Outcome::Success(_)))
+                            || matches!(result.outcome, Some(Outcome::Error(ref e)) if batch_error_invalidates_cache(e))
+                        {
+                            Some(&keys_to_invalidate[result.request_index as usize])
+                        } else {
+                            None
+                        }
                     })
-                } else {
-                    None
-                }
-            }))
+                    .map(Invalidation::to_ref),
+            )
             .await;
 
         Ok(response)
@@ -279,7 +284,9 @@ impl<S: Metadata> Metadata for MetadataCacheService<S> {
 #[derive(Debug)]
 struct MetadataCacheInner {
     metrics: metrics::Metrics,
-    cache: moka::future::Cache<AnyKey, ClaimedCacheValue>,
+    cache: moka::future::Cache<L1Key, ClaimedCacheValue>,
+    /// The generation of each group in `cache`, see [`L1Key`].
+    generations: moka::future::Cache<GroupKey, Generation>,
     page_size_byte_limit: usize,
     redis_cache: Option<l2::Cache>,
 }
@@ -300,8 +307,14 @@ impl MetadataCacheInner {
     {
         debug!(?key, "querying cached metadata");
 
+        let group = key.group();
+        let l1_key = L1KeyRef {
+            generation: self.l1_get_generation(group).await,
+            key: AnyKeyRef::Query(key.to_query_key_ref()),
+        };
+
         // Satisfy the query from the L1 cache.
-        let l1_token = match self.l1_fetch_or_claim(AnyKeyRef::Query(key.to_query_key_ref())).await {
+        let l1_token = match self.l1_fetch_or_claim(l1_key).await {
             ValueOrToken::Value(value) => match value {
                 CacheValue::Query(values) => {
                     trace!(?key, "value resolved from l1");
@@ -322,7 +335,7 @@ impl MetadataCacheInner {
         // Satisfy the query from the L2 cache.
         let maybe_l2_token = if let Some(ref cache) = self.redis_cache {
             let maybe_values = cache
-                .read_query_value(key.to_query_key_ref())
+                .read_query_value(group, key.to_query_key_ref())
                 .await
                 .inspect_err(|error| error!(error = %error.pretty(), "redis cache read failed"));
 
@@ -331,10 +344,8 @@ impl MetadataCacheInner {
                     trace!(?key, "value resolved from l2");
 
                     let values = Arc::new(values);
-                    self.l1_write(AnyKey::Query(key.to_query_key_ref().to_owned()), l1_token, || {
-                        CacheValue::Query(values.clone())
-                    })
-                    .await;
+                    self.l1_write(l1_key.to_owned(), l1_token, || CacheValue::Query(values.clone()))
+                        .await;
 
                     self.update_cache_size_metrics();
 
@@ -352,26 +363,20 @@ impl MetadataCacheInner {
 
         // Query everything.
         let values = Arc::new(
-            self.query_all_metadata(
-                key.resource_location.to_owned(),
-                key.namespace.into_owned(),
-                make_request,
-            )
-            .await?,
+            self.query_all_metadata(key.resource_location.clone(), key.namespace.into_owned(), make_request)
+                .await?,
         );
 
         // Populate the L1 cache.
-        self.l1_write(AnyKey::Query(key.to_query_key_ref().to_owned()), l1_token, || {
-            CacheValue::Query(values.clone())
-        })
-        .await;
+        self.l1_write(l1_key.to_owned(), l1_token, || CacheValue::Query(values.clone()))
+            .await;
 
         self.update_cache_size_metrics();
 
         // Populate the L2 cache.
         if let (Some(cache), Some(token)) = (self.redis_cache.as_ref(), maybe_l2_token) {
             let _ = cache
-                .write_query_value(key.to_query_key_ref(), &values, token)
+                .write_query_value(group, key.to_query_key_ref(), &values, token)
                 .await
                 .inspect_err(|error| error!(error = %error.pretty(), "redis cache write failed"));
         }
@@ -398,7 +403,7 @@ impl MetadataCacheInner {
         let mut results = IndexMap::new();
         let mut stream = make_request(
             QueryMetadataRequest {
-                resource_location: Some(resource_location),
+                resource_location,
                 namespace: match namespace {
                     Namespace::Default => None,
                     Namespace::Explicit(namespace) => {
@@ -475,7 +480,7 @@ impl MetadataCacheInner {
 
     async fn get_metadata_batch_through_cache<'a, 'b, F>(
         &self,
-        keys: impl Iterator<Item = Result<ExpandedPointReadKeyRef<'a>, Error>> + 'a,
+        keys: impl Iterator<Item = ExpandedPointReadKeyRef<'a>> + 'a,
         make_request: F,
     ) -> Result<GetMetadataBatchResponse>
     where
@@ -486,18 +491,21 @@ impl MetadataCacheInner {
 
         #[derive(Debug)]
         enum RequestStatus<'b> {
-            /// Request has been rejected.
-            Rejected(Error),
             /// User metadata value has been resolved.
             Resolved(UserMetadataValue),
             /// User metadata value has been resolved as not found.
             ResolvedNotFound,
             /// User metadata value has not been resolved. Use the writeback token to populate
             /// the L1 cache results.
-            NotResolved(ExpandedPointReadKeyRef<'b>, ClaimToken),
+            NotResolved(ExpandedPointReadKeyRef<'b>, Option<Generation>, ClaimToken),
             /// User metadata value has not been resolved. Use the writeback tokens to populate
             /// the L1 and L2 cache results.
-            NotResolvedL2(ExpandedPointReadKeyRef<'b>, ClaimToken, l2::ClaimToken),
+            NotResolvedL2(
+                ExpandedPointReadKeyRef<'b>,
+                Option<Generation>,
+                ClaimToken,
+                l2::ClaimToken,
+            ),
         }
 
         let mut request_statuses = if let (_, Some(capacity)) = keys.size_hint() {
@@ -507,17 +515,13 @@ impl MetadataCacheInner {
         };
 
         // Resolve keys from the L1 cache.
-        for maybe_key in keys {
-            let key = match maybe_key {
-                Ok(key) => key,
-                Err(error) => {
-                    request_statuses.push(RequestStatus::Rejected(error));
-                    continue;
-                },
-            };
-
+        for key in keys {
+            let generation = self.l1_get_generation(key.group()).await;
             let maybe_point_read_value = self
-                .l1_fetch_or_claim(AnyKeyRef::PointRead(key.to_point_read_key_ref()))
+                .l1_fetch_or_claim(L1KeyRef {
+                    generation,
+                    key: AnyKeyRef::PointRead(key.to_point_read_key_ref()),
+                })
                 .await;
             let token = match maybe_point_read_value {
                 ValueOrToken::Value(value) => match value {
@@ -544,12 +548,7 @@ impl MetadataCacheInner {
                 },
             };
 
-            let maybe_query_value = self
-                .l1_fetch(AnyKeyRef::Query(QueryKeyRef {
-                    resource_uri: key.resource_location.resource_uri(),
-                    namespace: key.namespace,
-                }))
-                .await;
+            let maybe_query_value = self.l1_fetch_query_of_point_read(key).await;
             if let Some(CacheValue::Query(query_value)) = maybe_query_value {
                 if let Some(value) = query_value.get(key.metadata_key) {
                     request_statuses.push(RequestStatus::Resolved(value.clone()));
@@ -559,7 +558,7 @@ impl MetadataCacheInner {
                 continue;
             }
 
-            request_statuses.push(RequestStatus::NotResolved(key, token));
+            request_statuses.push(RequestStatus::NotResolved(key, generation, token));
         }
 
         // Resolve keys from the L2 cache, if possible.
@@ -568,14 +567,11 @@ impl MetadataCacheInner {
                 .read_point_read_values(request_statuses.iter().filter_map(|status| {
                     debug_assert!(matches!(
                         status,
-                        RequestStatus::Rejected(_)
-                            | RequestStatus::NotResolved(_, _)
-                            | RequestStatus::Resolved(_)
-                            | RequestStatus::ResolvedNotFound
+                        RequestStatus::NotResolved(..) | RequestStatus::Resolved(_) | RequestStatus::ResolvedNotFound
                     ));
 
-                    if let RequestStatus::NotResolved(key, _token) = status {
-                        Some(key.to_point_read_key_ref())
+                    if let RequestStatus::NotResolved(key, _, _) = status {
+                        Some((key.group(), key.to_point_read_key_ref()))
                     } else {
                         None
                     }
@@ -586,33 +582,31 @@ impl MetadataCacheInner {
             if let Ok(read_results) = maybe_read_results {
                 for (request_status, read_result) in request_statuses
                     .iter_mut()
-                    .filter(|status| matches!(status, RequestStatus::NotResolved(_, _)))
+                    .filter(|status| matches!(status, RequestStatus::NotResolved(..)))
                     .zip(read_results)
                 {
-                    let RequestStatus::NotResolved(key, l1_token) = request_status else {
+                    let RequestStatus::NotResolved(key, generation, l1_token) = request_status else {
                         unreachable!("unexpected request status");
+                    };
+                    let l1_key = L1KeyRef {
+                        generation: *generation,
+                        key: AnyKeyRef::PointRead(key.to_point_read_key_ref()),
                     };
 
                     match read_result {
                         ValueOrToken::Value(value) => match value {
                             PointReadValue::Missing => {
                                 trace!(?key, "absent resolved from l2");
-                                self.l1_write(
-                                    AnyKey::PointRead(key.to_point_read_key_ref().to_owned()),
-                                    *l1_token,
-                                    || CacheValue::PointReadNotFound,
-                                )
-                                .await;
+                                self.l1_write(l1_key.to_owned(), *l1_token, || CacheValue::PointReadNotFound)
+                                    .await;
 
                                 *request_status = RequestStatus::ResolvedNotFound;
                             },
                             PointReadValue::Value(value) => {
                                 trace!(?key, "value resolved from l2");
-                                self.l1_write(
-                                    AnyKey::PointRead(key.to_point_read_key_ref().to_owned()),
-                                    *l1_token,
-                                    || CacheValue::PointReadFound(Arc::new(value.clone())),
-                                )
+                                self.l1_write(l1_key.to_owned(), *l1_token, || {
+                                    CacheValue::PointReadFound(Arc::new(value.clone()))
+                                })
                                 .await;
 
                                 *request_status = RequestStatus::Resolved(value);
@@ -620,7 +614,7 @@ impl MetadataCacheInner {
                         },
                         ValueOrToken::Token(l2_token) => {
                             trace!(?key, ?l2_token, "key not found in l2");
-                            *request_status = RequestStatus::NotResolvedL2(*key, *l1_token, l2_token)
+                            *request_status = RequestStatus::NotResolvedL2(*key, *generation, *l1_token, l2_token)
                         },
                     };
                 }
@@ -633,7 +627,7 @@ impl MetadataCacheInner {
         for (request_index, request_status) in request_statuses.iter().enumerate() {
             if matches!(
                 request_status,
-                RequestStatus::NotResolved(_, _) | RequestStatus::NotResolvedL2(_, _, _)
+                RequestStatus::NotResolved(..) | RequestStatus::NotResolvedL2(..)
             ) {
                 response_map.push(request_index as u32);
             }
@@ -670,13 +664,13 @@ impl MetadataCacheInner {
                 .iter()
                 .filter_map(|status| {
                     let key = match status {
-                        RequestStatus::NotResolved(key, _) => key,
-                        RequestStatus::NotResolvedL2(key, _, _) => key,
+                        RequestStatus::NotResolved(key, _, _) => key,
+                        RequestStatus::NotResolvedL2(key, _, _, _) => key,
                         _ => return None,
                     };
 
                     Some(GetMetadataBatchRequestEntry {
-                        resource_location: Some(key.resource_location.to_owned()),
+                        resource_location: key.resource_location.clone(),
                         namespace: match key.namespace {
                             Namespace::Default => None,
                             Namespace::Explicit(value) => Some(value.into()),
@@ -700,26 +694,21 @@ impl MetadataCacheInner {
             debug_assert!((result.request_index as usize) < request_statuses.len());
             debug_assert!(result.outcome.is_some());
 
-            let (key, token) = match &request_statuses[result.request_index as usize] {
-                RequestStatus::NotResolved(key, token) => (key, token),
-                RequestStatus::NotResolvedL2(key, token, _) => (key, token),
+            let (key, generation, token) = match &request_statuses[result.request_index as usize] {
+                RequestStatus::NotResolved(key, generation, token) => (key, generation, token),
+                RequestStatus::NotResolvedL2(key, generation, token, _) => (key, generation, token),
                 _ => continue,
+            };
+            let l1_key = L1Key {
+                generation: *generation,
+                key: AnyKey::PointRead(key.to_point_read_key_ref().to_owned()),
             };
 
             if let Some(Outcome::Success(ref value)) = result.outcome {
-                self.l1_write(
-                    AnyKey::PointRead(key.to_point_read_key_ref().to_owned()),
-                    *token,
-                    || CacheValue::PointReadFound(Arc::new(value.clone())),
-                )
-                .await;
+                self.l1_write(l1_key, *token, || CacheValue::PointReadFound(Arc::new(value.clone())))
+                    .await;
             } else if matches!(result.outcome, Some(Outcome::Error(ref e)) if e.code == Code::NotFound as i32) {
-                self.l1_write(
-                    AnyKey::PointRead(key.to_point_read_key_ref().to_owned()),
-                    *token,
-                    || CacheValue::PointReadNotFound,
-                )
-                .await;
+                self.l1_write(l1_key, *token, || CacheValue::PointReadNotFound).await;
             }
         }
 
@@ -732,11 +721,11 @@ impl MetadataCacheInner {
                     debug_assert!((result.request_index as usize) < request_statuses.len());
                     debug_assert!(result.outcome.is_some());
 
-                    if let RequestStatus::NotResolvedL2(key, _, token) = &request_statuses[result.request_index as usize] {
+                    if let RequestStatus::NotResolvedL2(key, _, _, token) = &request_statuses[result.request_index as usize] {
                         if let Some(Outcome::Success(ref value)) = result.outcome {
-                            Some((key.to_point_read_key_ref(), PointReadValueRef::Value(value), *token))
+                            Some((key.group(), key.to_point_read_key_ref(), PointReadValueRef::Value(value), *token))
                         } else if matches!(result.outcome, Some(Outcome::Error(ref e)) if e.code == Code::NotFound as i32) {
-                            Some((key.to_point_read_key_ref(), PointReadValueRef::Missing, *token))
+                            Some((key.group(), key.to_point_read_key_ref(), PointReadValueRef::Missing, *token))
                         } else {
                             None
                         }
@@ -757,7 +746,6 @@ impl MetadataCacheInner {
                     let outcome = match status {
                         RequestStatus::Resolved(value) => Outcome::Success(value),
                         RequestStatus::ResolvedNotFound => Outcome::Error(create_not_found_batch_error_entry()),
-                        RequestStatus::Rejected(error) => Outcome::Error(create_batch_error_entry_from_error(&error)),
                         _ => return None,
                     };
 
@@ -774,33 +762,47 @@ impl MetadataCacheInner {
     /// Invalidate cache entries in the L1 and L2 caches and update cache metrics.
     async fn l1_l2_invalidate_and_update_metrics<'a>(
         &self,
-        items: impl Iterator<Item = PointReadKeyRef<'a>> + Clone + 'a,
+        items: impl Iterator<Item = InvalidationRef<'a>> + Clone + 'a,
     ) {
         if let Some(ref redis) = self.redis_cache {
             let _ = redis
-                .invalidate_keys(items.clone().flat_map(|item| {
-                    [
-                        AnyKeyRef::Query(QueryKeyRef {
-                            resource_uri: item.resource_uri,
-                            namespace: item.namespace,
-                        }),
-                        AnyKeyRef::PointRead(item),
-                    ]
-                }))
+                .invalidate(items.clone())
                 .await
                 .inspect_err(|error| error!(error = %error.pretty(), "redis cache invalidate failed"));
         }
 
         for item in items {
-            self.l1_invalidate_one(item.resource_uri, item.metadata_key, item.namespace)
-                .await;
+            match item {
+                InvalidationRef::Group(group) => {
+                    self.l1_invalidate_group(group).await;
+                    self.l1_invalidate_group(group.to_query_group()).await;
+                },
+                InvalidationRef::Location(key) => {
+                    self.l1_invalidate_one(key.location, key.metadata_key, key.namespace)
+                        .await
+                },
+            }
         }
 
         self.update_cache_size_metrics();
     }
 
+    /// Returns the generation of a group in the L1 cache, or none for a location without a group.
+    async fn l1_get_generation(&self, group: Option<GroupKeyRef<'_>>) -> Option<Generation> {
+        let group = group?;
+        if let Some(generation) = self.generations.get(&group).await {
+            return Some(generation);
+        }
+
+        Some(
+            self.generations
+                .get_with(group.to_owned(), async { Generation::new_random() })
+                .await,
+        )
+    }
+
     /// Read from the L1 cache and obtain a write slot on a miss.
-    async fn l1_fetch_or_claim(&self, key: AnyKeyRef<'_>) -> ValueOrToken<CacheValue, ClaimToken> {
+    async fn l1_fetch_or_claim(&self, key: L1KeyRef<'_>) -> ValueOrToken<CacheValue, ClaimToken> {
         use moka::ops::compute::Op;
 
         self.metrics.cache_access_count.add(1);
@@ -839,8 +841,35 @@ impl MetadataCacheInner {
         result
     }
 
+    /// Read the query results of the location of a point read from the L1 cache.
+    async fn l1_fetch_query_of_point_read(&self, key: ExpandedPointReadKeyRef<'_>) -> Option<CacheValue> {
+        // No query results are cached for a group without a generation, so there is no need to create one.
+        let generation = match key.group() {
+            Some(group) => {
+                let Some(generation) = self.generations.get(&group.to_query_group()).await else {
+                    self.metrics.cache_access_count.add(1);
+                    self.metrics.cache_miss_count.add(1);
+
+                    return None;
+                };
+
+                Some(generation)
+            },
+            None => None,
+        };
+
+        self.l1_fetch(L1KeyRef {
+            generation,
+            key: AnyKeyRef::Query(QueryKeyRef {
+                location: ResourceLocationRef::new(key.resource_location),
+                namespace: key.namespace,
+            }),
+        })
+        .await
+    }
+
     /// Read from the L1 cache.
-    async fn l1_fetch(&self, key: AnyKeyRef<'_>) -> Option<CacheValue> {
+    async fn l1_fetch(&self, key: L1KeyRef<'_>) -> Option<CacheValue> {
         self.metrics.cache_access_count.add(1);
 
         if let Some(cache_value) = self.cache.get(&key).await {
@@ -855,7 +884,7 @@ impl MetadataCacheInner {
     }
 
     /// Write back into the L1 cache if the claim slot is still valid.
-    async fn l1_write(&self, key: AnyKey, expected_token: ClaimToken, with: impl FnOnce() -> CacheValue + Send + Sync) {
+    async fn l1_write(&self, key: L1Key, expected_token: ClaimToken, with: impl FnOnce() -> CacheValue + Send + Sync) {
         use moka::ops::compute::Op;
 
         self.cache
@@ -874,23 +903,38 @@ impl MetadataCacheInner {
             .await;
     }
 
-    /// Invalidate a cache entry.
-    async fn l1_invalidate_one(&self, resource_uri: &str, metadata_key: &str, namespace: Namespace<&str>) {
-        trace!(?resource_uri, ?metadata_key, ?namespace, "invalidating cache entries");
+    /// Invalidate the cache entries of a key of a location without a group.
+    async fn l1_invalidate_one(
+        &self,
+        location: ResourceLocationRef<'_>,
+        metadata_key: &str,
+        namespace: Namespace<&str>,
+    ) {
+        trace!(?location, ?metadata_key, ?namespace, "invalidating cache entries");
 
         self.cache
-            .invalidate(&AnyKeyRef::PointRead(PointReadKeyRef {
-                resource_uri,
-                metadata_key,
-                namespace,
-            }))
+            .invalidate(&L1KeyRef {
+                generation: None,
+                key: AnyKeyRef::PointRead(PointReadKeyRef {
+                    location,
+                    metadata_key,
+                    namespace,
+                }),
+            })
             .await;
         self.cache
-            .invalidate(&AnyKeyRef::Query(QueryKeyRef {
-                resource_uri,
-                namespace,
-            }))
+            .invalidate(&L1KeyRef {
+                generation: None,
+                key: AnyKeyRef::Query(QueryKeyRef { location, namespace }),
+            })
             .await;
+    }
+
+    /// Invalidate the cache entries of every location of a group by dropping its generation.
+    async fn l1_invalidate_group(&self, group: GroupKeyRef<'_>) {
+        trace!(?group, "invalidating cache entries of a group");
+
+        self.generations.invalidate(&group).await;
     }
 
     async fn l2_subscribe_and_process_events(self: Arc<Self>, cancel: CancellationToken) -> Result<(), InitError> {
@@ -924,9 +968,15 @@ impl MetadataCacheInner {
         let key_ref = match event {
             Event::PointReadKeyInvalidate(ref key) => AnyKeyRef::PointRead(key.to_ref()),
             Event::QueryKeyInvalidate(ref key) => AnyKeyRef::Query(key.to_ref()),
+            Event::GroupInvalidate(ref group) => {
+                self.l1_invalidate_group(group.to_ref()).await;
+
+                return;
+            },
             Event::Reconnect => {
                 debug!("reconnect event received, invalidating the entire l1 cache");
                 self.cache.invalidate_all();
+                self.generations.invalidate_all();
 
                 return;
             },
@@ -934,7 +984,12 @@ impl MetadataCacheInner {
 
         trace!(?event, ?key_ref, "invalidating cache key");
 
-        self.cache.invalidate(&key_ref).await;
+        self.cache
+            .invalidate(&L1KeyRef {
+                generation: None,
+                key: key_ref,
+            })
+            .await;
     }
 
     fn update_cache_size_metrics(&self) {
@@ -1018,16 +1073,6 @@ impl Iterator for QueryMetadataResponseEntryIter<'_> {
 
 impl FusedIterator for QueryMetadataResponseEntryIter<'_> {}
 
-fn get_resource_uri_from_resource_location(value: Option<&ResourceLocation>) -> Option<&str> {
-    use resource_location::Resource;
-
-    match value?.resource.as_ref()? {
-        Resource::ResourceAddress(value) => Some(value),
-        Resource::ResourceIdentity(value) => Some(&value.encoded_identity),
-        Resource::FolderAddress(value) => Some(&value.uri),
-    }
-}
-
 fn batch_error_invalidates_cache(error: &BatchErrorEntry) -> bool {
     use batch_error_entry::Code;
 
@@ -1078,32 +1123,4 @@ fn create_batch_error_entry(code: batch_error_entry::Code, message: impl Into<St
 
 fn create_not_found_batch_error_entry() -> BatchErrorEntry {
     create_batch_error_entry(batch_error_entry::Code::NotFound, "metadata key not found")
-}
-
-fn create_batch_error_entry_from_error(error: &Error) -> BatchErrorEntry {
-    use batch_error_entry::Code;
-
-    match error {
-        Error::ResourceLocationMissing { .. } => create_batch_error_entry(Code::InvalidArgument, error.to_string()),
-    }
-}
-
-fn create_resource_location_ref<'a>(
-    resource_location: Option<&'a ResourceLocation>,
-) -> Result<ResourceLocationRef<'a>, Error> {
-    use error::error::ResourceLocationMissing;
-    use resource_location::Resource;
-
-    let result = match resource_location
-        .ok_or_else(|| ResourceLocationMissing.build())?
-        .resource
-        .as_ref()
-        .ok_or_else(|| ResourceLocationMissing.build())?
-    {
-        Resource::ResourceAddress(value) => ResourceLocationRef::ResourceAddress(value),
-        Resource::ResourceIdentity(value) => ResourceLocationRef::ResourceIdentity(&value.encoded_identity),
-        Resource::FolderAddress(value) => ResourceLocationRef::FolderAddress(&value.uri),
-    };
-
-    Ok(result)
 }

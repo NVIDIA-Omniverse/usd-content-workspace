@@ -17,7 +17,7 @@ openapi: 3.0.0
 info:
   description: NVIDIA Omniverse Storage API Versioning service
   title: nvidia.omniverse.storage.versioning.v1beta
-  version: 1.0.0-beta.6.dev26+gfa7f6fe
+  version: 1.0.0-beta.11
 security:
   - bearerAuth: []
 paths:
@@ -34,6 +34,7 @@ paths:
             format: resource_address
             title: ResourceAddress
           name: resource_address
+          description: The resource address of the data object whose versions to list. Its format is storage-backend specific.
           in: path
         - $ref: '#/components/parameters/max_page_size'
         - $ref: '#/components/parameters/continuation_handle'
@@ -60,11 +61,17 @@ components:
           format: key_handle
           nullable: true
           description: The optional sorting_key for sorting
+        resource_address:
+          type: string
+          maxLength: 4096
+          format: resource_address
+          nullable: true
+          description: 'The resource address of this version, to read it with fileobject read by address (or v1beta2 read): the address v1beta2 reports as the version''s versioned_resource_address. Its form is storage specific and opaque to clients, for example <address>?version-id=<id> on object stores with versions and <address>?&<N> for checkpoints of aliased (omniverse://) storage. Absent or null on storage without versions, where the plain resource address already names the only instance, and from services that predate this property: read the version through the resource identity in resource_info then.'
       type: object
       required:
         - resource_info
       title: VersionInfo
-      description: Resource version wrapper containing ResourceInfo and an optional sorting_key.
+      description: Resource version wrapper containing ResourceInfo, an optional sorting_key and, on storage with versions, the resource address of the version.
     VersionInfoPage:
       properties:
         next_continuation_handle:
@@ -73,9 +80,11 @@ components:
           format: page_handle
           nullable: true
           title: The optional continuation_handle to retrieve the next page of versions
+          description: 'Opaque handle for the next page: pass it as the continuation_handle query parameter of the next request. Null or absent on the last page.'
         items:
           type: array
           title: A single page of results.
+          description: One page of the versions of the data object, in the order given by versions_order.
           maxItems: 65536
           items:
             $ref: '#/components/schemas/VersionInfo'
@@ -93,9 +102,11 @@ components:
       title: VersionInfoPage
       description: A page of VersionInfo objects.
     ResourceIdentity:
+      deprecated: true
       type: string
       maxLength: 4096
       format: resource_identity
+      description: 'Deprecated: use v1beta2, which addresses resources by resource_address + etag.'
     Metadata:
       properties:
         data_object_size:
@@ -103,12 +114,14 @@ components:
           minimum: 0
           maximum: 9007199254740991
           title: The size of the asset, in bytes.
+          description: Total size of the data object, in bytes.
           format: int64
         last_modified_timestamp:
           type: string
           format: date-time
           maxLength: 32
           title: Timestamp (ISO-8601 UTC) of the last modification of the object. Exact semantics and precision are storage-type specific. This field may be omitted.
+          description: Time of the last modification of the data object, an ISO 8601 date-time in UTC. Exact semantics and precision are storage-type specific, and the field may be omitted.
       type: object
       required:
         - data_object_size

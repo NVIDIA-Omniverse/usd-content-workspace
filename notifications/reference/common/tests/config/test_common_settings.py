@@ -4,9 +4,11 @@
 
 import importlib
 import os
+import warnings
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from notification_common.config import (
     auth_settings,
@@ -18,6 +20,9 @@ from notification_common.config.common_settings import (
     validate_cors_origins,
 )
 from notification_common.errors.errors import ServerError
+from tests.conftest import refused_fields
+
+FORWARD_HEADERS_ENV = "OMNI_EVENTS_FORWARD_HEADERS"
 
 
 @pytest.fixture
@@ -104,6 +109,29 @@ class TestPermissionsEnabled:
         assert common_settings.common_settings.permissions_enabled is True
 
 
+class TestStructuredLogging:
+    @pytest.fixture(autouse=True)
+    def clear_structured_logging_env(self, monkeypatch):
+        monkeypatch.delenv("OMNI_EVENTS_STRUCTURED_LOGGING", raising=False)
+
+    def test_defaults_to_false(self):
+        assert CommonSettings().structured_logging is False
+
+    def test_env_var_override_enables(self, monkeypatch):
+        monkeypatch.setenv("OMNI_EVENTS_STRUCTURED_LOGGING", "true")
+
+        assert CommonSettings().structured_logging is True
+
+
+class TestOtlpLogsEndpoint:
+    """The removed OTLP log export setting."""
+
+    def test_leftover_env_var_is_ignored(self, monkeypatch):
+        monkeypatch.setenv("OMNI_EVENTS_OTLP_LOGS_ENDPOINT", "collector:4317")
+
+        assert not hasattr(CommonSettings(), "otlp_logs_endpoint")
+
+
 class TestDurableChannelPoolSettings:
     """Behavior-preserving defaults for the durable / DLQ-browse pool."""
 
@@ -132,7 +160,7 @@ class TestDurableChannelPoolSettings:
 class TestNonDurableChannelPoolSettings:
     """
     Shipped defaults for the pre-existing (now non-durable) channel pool.
-    Epic t1.tj2.xn landed the packing flip: client_limit 1 -> 8 and prefetch
+    A later release raised the packing defaults: client_limit 1 -> 8 and prefetch
     500 -> 15. The remaining values are unchanged (pool_size 100,
     pool_min_size 75, wait_ms 500, overflow_enabled True); a failure on those
     would be a silent drift, not an expected update.
@@ -185,6 +213,407 @@ class TestDefaultSignalFlagsToTelemetry:
         settings = CommonSettings(tracing_enabled=True)
         assert settings.tracing_enabled is True
         assert settings.metrics_enabled is False
+
+    def test_legacy_flag_alone_emits_no_warning(self):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+
+            settings = CommonSettings(telemetry_enabled=True)
+
+        assert (settings.metrics_enabled, settings.tracing_enabled) == (True, True)
+
+
+class TestTraceSamplingRatio:
+    """OMNI_EVENTS_TRACE_SAMPLING_RATIO: 0 to 1, with blank meaning unset."""
+
+    ENV = "OMNI_EVENTS_TRACE_SAMPLING_RATIO"
+
+    @pytest.fixture(autouse=True)
+    def clear_env(self, monkeypatch):
+        monkeypatch.delenv(self.ENV, raising=False)
+
+    def test_defaults_to_none(self):
+        assert CommonSettings().trace_sampling_ratio is None
+
+    def test_reads_the_env_var(self, monkeypatch):
+        monkeypatch.setenv(self.ENV, "0.25")
+
+        assert CommonSettings().trace_sampling_ratio == 0.25
+
+    @pytest.mark.parametrize("value", ["", "  "], ids=["empty", "whitespace"])
+    def test_blank_is_unset(self, monkeypatch, value):
+        monkeypatch.setenv(self.ENV, value)
+
+        assert CommonSettings().trace_sampling_ratio is None
+
+    @pytest.mark.parametrize("value", ["1.5", "-0.1", "nan"])
+    def test_value_outside_zero_to_one_fails_at_load(self, monkeypatch, value):
+        monkeypatch.setenv(self.ENV, value)
+
+        with pytest.raises(ValidationError):
+            CommonSettings()
+
+
+KEEPALIVE_FIELDS = ("grpc_keepalive_time_ms", "grpc_keepalive_timeout_ms")
+PREFETCH_FIELDS = (
+    "rabbitmq_channel_prefetch_count",
+    "rabbitmq_durable_channel_prefetch_count",
+)
+
+
+class TestGrpcKeepaliveBounds:
+    """
+    Both keepalive settings are integers from 1 to 2147483647, checked at load.
+
+    gRPC raises a smaller keepalive time to a 1 ms ping and runs a negative
+    timeout as 0, and grpcio cannot pass a value above the C-int ceiling to the
+    server; 2147483647 itself means never. Each value is set through the
+    environment, as a deployment without a chart sets it.
+    """
+
+    @pytest.mark.parametrize("field", KEEPALIVE_FIELDS)
+    @pytest.mark.parametrize("value", [1, 2147483647])
+    def test_accepts_the_bounds(self, setting_env, field, value):
+        setting_env(field, str(value))
+
+        assert getattr(CommonSettings(), field) == value
+
+    @pytest.mark.parametrize("field", KEEPALIVE_FIELDS)
+    @pytest.mark.parametrize("value", ["0", "2147483648"])
+    def test_refuses_one_past_the_bounds_naming_the_field(
+        self, setting_env, field, value
+    ):
+        setting_env(field, value)
+
+        assert refused_fields(CommonSettings) == [field]
+
+
+class TestRabbitmqPrefetchCountBounds:
+    """
+    Both prefetch settings are integers from 0 to 65535, checked at load.
+
+    AMQP basic.qos carries the prefetch count as an unsigned 16-bit field, so a
+    value outside that range would fail every channel the pool opens; 0 means
+    unlimited and stays accepted. Each value is set through the environment.
+    """
+
+    @pytest.mark.parametrize("field", PREFETCH_FIELDS)
+    @pytest.mark.parametrize("value", [0, 65535])
+    def test_accepts_the_bounds(self, setting_env, field, value):
+        setting_env(field, str(value))
+
+        assert getattr(CommonSettings(), field) == value
+
+    @pytest.mark.parametrize("field", PREFETCH_FIELDS)
+    @pytest.mark.parametrize("value", ["-1", "65536"])
+    def test_refuses_one_past_the_bounds_naming_the_field(
+        self, setting_env, field, value
+    ):
+        setting_env(field, value)
+
+        assert refused_fields(CommonSettings) == [field]
+
+
+class TestShutdownTimingBounds:
+    """
+    The shutdown settle delay, drain window and drain poll interval are finite.
+
+    The settle delay and the drain window may be 0, which turns each off; the
+    poll interval must be above 0, as a non-positive one busy-loops the drain.
+    An infinite delay or window never ends, so the pod waits for the kubelet's
+    SIGKILL, and an infinite poll interval reads the stream count only once, at
+    the end of the window. Each value is set through the environment.
+    """
+
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            ("shutdown_settle_delay_seconds", 0.0),
+            ("shutdown_drain_window_seconds", 0.0),
+            ("shutdown_drain_poll_interval_seconds", 0.001),
+        ],
+    )
+    def test_accepts_the_lowest_value(self, setting_env, field, value):
+        setting_env(field, str(value))
+
+        assert getattr(CommonSettings(), field) == value
+
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            ("shutdown_settle_delay_seconds", "-0.001"),
+            ("shutdown_settle_delay_seconds", "inf"),
+            ("shutdown_drain_window_seconds", "-0.001"),
+            ("shutdown_drain_window_seconds", "inf"),
+            ("shutdown_drain_poll_interval_seconds", "0"),
+            ("shutdown_drain_poll_interval_seconds", "inf"),
+        ],
+    )
+    def test_refuses_a_value_out_of_range_naming_the_field(
+        self, setting_env, field, value
+    ):
+        setting_env(field, value)
+
+        assert refused_fields(CommonSettings) == [field]
+
+
+class TestServiceName:
+    """OMNI_EVENTS_SERVICE_NAME: stripped, with blank meaning unset."""
+
+    ENV = "OMNI_EVENTS_SERVICE_NAME"
+
+    @pytest.fixture(autouse=True)
+    def clear_env(self, monkeypatch):
+        monkeypatch.delenv(self.ENV, raising=False)
+
+    def test_defaults_to_none(self):
+        assert CommonSettings().service_name is None
+
+    @pytest.mark.parametrize("value", ["svc", "  svc  "], ids=["bare", "padded"])
+    def test_reads_the_stripped_env_var(self, monkeypatch, value):
+        monkeypatch.setenv(self.ENV, value)
+
+        assert CommonSettings().service_name == "svc"
+
+    @pytest.mark.parametrize("value", ["", "   "], ids=["empty", "whitespace"])
+    def test_blank_is_unset(self, monkeypatch, value):
+        monkeypatch.setenv(self.ENV, value)
+
+        assert CommonSettings().service_name is None
+
+
+class TestAccessLogEnabled:
+    """OMNI_EVENTS_ACCESS_LOG_ENABLED: off unless turned on."""
+
+    ENV = "OMNI_EVENTS_ACCESS_LOG_ENABLED"
+
+    @pytest.fixture(autouse=True)
+    def clear_env(self, monkeypatch):
+        monkeypatch.delenv(self.ENV, raising=False)
+
+    def test_defaults_to_false(self):
+        assert CommonSettings().access_log_enabled is False
+
+    def test_reads_the_env_var(self, monkeypatch):
+        monkeypatch.setenv(self.ENV, "true")
+
+        assert CommonSettings().access_log_enabled is True
+
+
+class TestParseAccessLogHeaders:
+    """OMNI_EVENTS_ACCESS_LOG_HEADERS: a JSON object of field to header names."""
+
+    ENV = "OMNI_EVENTS_ACCESS_LOG_HEADERS"
+
+    @pytest.fixture(autouse=True)
+    def clear_env(self, monkeypatch):
+        monkeypatch.delenv(self.ENV, raising=False)
+
+    def test_defaults_to_empty(self):
+        assert CommonSettings().access_log_headers == {}
+
+    def test_parses_a_json_object(self, monkeypatch):
+        monkeypatch.setenv(self.ENV, '{"ip": "x-forwarded-for", "ua": "user-agent"}')
+
+        assert CommonSettings().access_log_headers == {
+            "ip": "x-forwarded-for",
+            "ua": "user-agent",
+        }
+
+    @pytest.mark.parametrize("value", ["", "  \t"], ids=["empty", "whitespace"])
+    def test_blank_is_empty(self, monkeypatch, value):
+        monkeypatch.setenv(self.ENV, value)
+
+        assert CommonSettings().access_log_headers == {}
+
+    @pytest.mark.parametrize(
+        "value",
+        ["{not json", '["x-request-id"]', '{"ip": 1}', '{"ip": null}'],
+        ids=["invalid-json", "array", "number-value", "null-value"],
+    )
+    def test_anything_but_an_object_of_strings_fails_at_load(self, monkeypatch, value):
+        monkeypatch.setenv(self.ENV, value)
+
+        with pytest.raises(ValidationError):
+            CommonSettings()
+
+    def test_invalid_json_names_the_env_var(self, monkeypatch):
+        monkeypatch.setenv(self.ENV, "{not json")
+
+        with pytest.raises(ValidationError, match=self.ENV):
+            CommonSettings()
+
+    def test_mapping_given_directly_is_kept(self):
+        assert CommonSettings(
+            access_log_headers={"rid": "x-request-id"}
+        ).access_log_headers == {"rid": "x-request-id"}
+
+
+#: Each operation-filter field, by the env var that sets it.
+OPERATION_FILTER_ENVS = {
+    "access_log_include_operations": "OMNI_EVENTS_ACCESS_LOG_INCLUDE_OPERATIONS",
+    "access_log_exclude_operations": "OMNI_EVENTS_ACCESS_LOG_EXCLUDE_OPERATIONS",
+}
+
+
+@pytest.fixture
+def operations_env(monkeypatch):
+    """
+    Clear both operation-filter env vars; return a setter for one of them.
+
+    The setter takes the field name, so a test parametrized over the two fields
+    sets the env var that the field is documented to read.
+    """
+    for env in OPERATION_FILTER_ENVS.values():
+        monkeypatch.delenv(env, raising=False)
+
+    def _set(field, value):
+        monkeypatch.setenv(OPERATION_FILTER_ENVS[field], value)
+
+    return _set
+
+
+@pytest.mark.parametrize("field", list(OPERATION_FILTER_ENVS))
+class TestSplitOperations:
+    """The two operation-filter lists: comma-separated, never JSON."""
+
+    def test_defaults_to_empty(self, operations_env, field):
+        assert getattr(CommonSettings(), field) == []
+
+    def test_reads_its_own_env_var(self, operations_env, field):
+        operations_env(field, "publish_event")
+
+        assert getattr(CommonSettings(), field) == ["publish_event"]
+
+    def test_splits_on_commas(self, operations_env, field):
+        operations_env(field, "publish_event,batch_publish")
+
+        assert getattr(CommonSettings(), field) == ["publish_event", "batch_publish"]
+
+    def test_json_looking_value_is_split_not_parsed(self, operations_env, field):
+        operations_env(field, '["a","b"]')
+
+        assert getattr(CommonSettings(), field) == ['["a"', '"b"]']
+
+    def test_accepts_a_list_given_directly(self, operations_env, field):
+        assert getattr(CommonSettings(**{field: ["a", " b "]}), field) == ["a", "b"]
+
+
+@pytest.mark.parametrize("field", list(OPERATION_FILTER_ENVS))
+class TestNormalizeOperations:
+    @pytest.mark.parametrize(
+        "value", ["", " , ,", "   "], ids=["empty", "commas", "whitespace"]
+    )
+    def test_blank_is_empty(self, operations_env, field, value):
+        operations_env(field, value)
+
+        assert getattr(CommonSettings(), field) == []
+
+    def test_strips_drops_blanks_and_duplicates_in_order(self, operations_env, field):
+        operations_env(field, " a, b,,c ,a")
+
+        assert getattr(CommonSettings(), field) == ["a", "b", "c"]
+
+    def test_keeps_the_case(self, operations_env, field):
+        operations_env(field, "Publish_event,publish_event")
+
+        assert getattr(CommonSettings(), field) == ["Publish_event", "publish_event"]
+
+
+class TestOperationFilterSettings:
+    def test_both_lists_set_load_without_error(self, operations_env):
+        # Refusing both is check_operation_filter's job, at startup, and only
+        # while access logs are on; the autoscaler loads these settings too.
+        for field in OPERATION_FILTER_ENVS:
+            operations_env(field, "publish_event")
+
+        settings = CommonSettings()
+
+        assert (
+            settings.access_log_include_operations,
+            settings.access_log_exclude_operations,
+        ) == (["publish_event"], ["publish_event"])
+
+
+@pytest.fixture
+def forward_headers_env(monkeypatch):
+    """Return a callable that sets OMNI_EVENTS_FORWARD_HEADERS, cleared first."""
+    monkeypatch.delenv(FORWARD_HEADERS_ENV, raising=False)
+
+    def _set(value):
+        monkeypatch.setenv(FORWARD_HEADERS_ENV, value)
+
+    return _set
+
+
+class TestParseForwardHeaders:
+    """OMNI_EVENTS_FORWARD_HEADERS: a comma-separated list, never JSON."""
+
+    def test_defaults_to_empty(self, forward_headers_env):
+        assert CommonSettings().forward_headers == []
+
+    def test_reads_a_plain_value_without_parsing_json(self, forward_headers_env):
+        forward_headers_env("x-request-id")
+
+        assert CommonSettings().forward_headers == ["x-request-id"]
+
+    def test_splits_on_commas(self, forward_headers_env):
+        forward_headers_env("x-request-id,x-forwarded-for")
+
+        assert CommonSettings().forward_headers == ["x-request-id", "x-forwarded-for"]
+
+    def test_accepts_a_list_given_directly(self):
+        assert CommonSettings(forward_headers=["x-request-id"]).forward_headers == [
+            "x-request-id"
+        ]
+
+
+class TestValidateForwardHeaders:
+    @pytest.mark.parametrize(
+        "value", ["", " , ,", "  "], ids=["empty", "commas", "whitespace"]
+    )
+    def test_blank_is_empty(self, forward_headers_env, value):
+        forward_headers_env(value)
+
+        assert CommonSettings().forward_headers == []
+
+    def test_strips_lower_cases_and_drops_blanks_and_duplicates(
+        self, forward_headers_env
+    ):
+        forward_headers_env(" X-Request-Id , ,User-Agent,x-request-id,X-REQUEST-ID ")
+
+        assert CommonSettings().forward_headers == ["x-request-id", "user-agent"]
+
+    def test_keeps_a_never_forwarded_name(self, forward_headers_env):
+        # The never-forwarded names are dropped, with a warning, when the list
+        # is first used, not while the settings load.
+        forward_headers_env("Authorization")
+
+        assert CommonSettings().forward_headers == ["authorization"]
+
+    @pytest.mark.parametrize(
+        "entry",
+        ["x request id", '["x-request-id"]', '"x-request-id"', "x-request-id:"],
+        ids=["space", "json-array", "quoted", "colon"],
+    )
+    def test_refuses_an_entry_that_is_not_a_header_name(
+        self, forward_headers_env, entry
+    ):
+        forward_headers_env(f"x-forwarded-for,{entry}")
+
+        with pytest.raises(ValidationError):
+            CommonSettings()
+
+    def test_refusal_names_the_env_var_and_the_entry(self, forward_headers_env):
+        forward_headers_env("x-forwarded-for,x request id")
+
+        with pytest.raises(ValidationError) as error:
+            CommonSettings()
+
+        assert (
+            FORWARD_HEADERS_ENV in str(error.value),
+            "'x request id'" in str(error.value),
+        ) == (True, True)
 
 
 class TestParseCorsAllowOrigins:

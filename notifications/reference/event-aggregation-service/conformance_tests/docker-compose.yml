@@ -4,8 +4,12 @@
 # docker-compose for running conformance tests locally against the service.
 #
 # Quick start:
-#   # Build the conformance tests image first (from this directory):
-#   docker build -t event-aggregation-conformance-tests:local .
+#   # Build the conformance tests image first (from this directory; the build
+#   # context is its parent, the directory that contains conformance_tests/):
+#   docker build -f Dockerfile -t event-aggregation-conformance-tests:local ..
+#
+#   # The image runs as UID 1000; on Linux, make ./reports writable by it:
+#   mkdir -p reports && chmod a+w reports
 #
 #   # Set the service image and run:
 #   SERVICE_IMAGE=nvcr.io/nvidia/omniverse/event-aggregation-service:1.0.0 \
@@ -16,6 +20,11 @@
 #   CONFORMANCE_IMAGE         - conformance tests image (default: event-aggregation-conformance-tests:local)
 #   CONFORMANCE_AUTH_TOKEN    - Bearer token (if the service has auth enabled)
 #   CONFORMANCE_AUTH_REQUIRED - set to "true" to run auth-error tests
+#   CONFORMANCE_REST_MAX_REQUEST_BYTES
+#                             - REST request-body limit in bytes (default: 4194304).
+#                               Sets both the service's limit
+#                               (OMNI_EVENTS_REST_MAX_REQUEST_BYTES) and the limit
+#                               the suite tests for, so the two always agree.
 
 services:
   rabbitmq:
@@ -42,6 +51,7 @@ services:
       # The image's REST server binds 8000 by default; the port mapping above and
       # CONFORMANCE_REST_ENDPOINT below use 8001.
       OMNI_EVENTS_REST_PORT: "8001"
+      OMNI_EVENTS_REST_MAX_REQUEST_BYTES: "${CONFORMANCE_REST_MAX_REQUEST_BYTES:-4194304}"
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -56,6 +66,7 @@ services:
       CONFORMANCE_HEALTH_ENDPOINT: http://event-aggregation-service:8001/api/v1beta/health
       CONFORMANCE_AUTH_TOKEN: "${CONFORMANCE_AUTH_TOKEN:-}"
       CONFORMANCE_AUTH_REQUIRED: "${CONFORMANCE_AUTH_REQUIRED:-false}"
+      CONFORMANCE_REST_MAX_REQUEST_BYTES: "${CONFORMANCE_REST_MAX_REQUEST_BYTES:-4194304}"
     depends_on:
       - event-aggregation-service
     networks:

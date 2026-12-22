@@ -5,7 +5,7 @@
 
 A library crate from the permission-service workspace.
 
-This is an unmodified copy of `permission-core` 0.0.54-rc.3 from NVIDIA's permission-service workspace, vendored so that
+This is an unmodified copy of `permission-core` 0.0.54 from NVIDIA's permission-service workspace, vendored so that
 envoy-auth-extension builds without NVIDIA's internal Cargo registry. Only the license headers,
 this README and the manifest metadata (`license`, `publish`, `repository`, `readme`, and
 path dependencies on the other vendored crates) differ from the released crate.

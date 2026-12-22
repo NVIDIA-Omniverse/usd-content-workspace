@@ -3,6 +3,7 @@
 
 """Unit tests for non-durable events stream handler."""
 
+import copy
 import logging
 from unittest.mock import AsyncMock, MagicMock
 
@@ -25,6 +26,14 @@ from app.rest.handlers.non_durable_events_stream_handler import (
 
 from tests.fixtures.reconnect_token import (
     RECONNECT_TOKEN as SECRET_RECONNECT_TOKEN,
+)
+from tests.fixtures.span_events import (
+    SENTINEL_EVENT,
+    SENTINEL_EVENT_TYPE,
+    SENTINELS,
+    carries_any,
+    span_event_values,
+    streamed_event_attributes,
 )
 
 
@@ -226,7 +235,9 @@ class TestNonDurableStreamSecretHygiene:
         mocker.patch.object(
             NonDurableQueueConsumer, "get_instance", return_value=consumer
         )
-        return consumer
+        yield consumer
+        # Leave nothing for ``__del__`` to release into a later test's loop.
+        consumer.channel = None
 
     @pytest.fixture
     def span_attributes(self, mocker):
@@ -436,3 +447,60 @@ class TestNonDurableSseMetrics:
             metadata=connection_metadata,
             is_error_disconnect=True,
         )
+
+
+@pytest.mark.asyncio
+class TestNonDurableStreamSpanEvents:
+    """
+    With tracing on, each frame the stream sends adds a span event that
+    carries its kind, the published type and a size, and nothing of the
+    event's body, resource path or principal, nor the reconnect token the
+    ``connected`` frame hands the client.
+    """
+
+    @pytest.fixture
+    def streamed(self, recorded_spans, mock_request, connection_metadata):
+        """Stream ``SENTINEL_EVENT`` to completion; return the span exporter."""
+
+        async def _run():
+            consumer = MagicMock()
+            consumer.queue_id = SECRET_RECONNECT_TOKEN
+            consumer.cleanup_channel = AsyncMock()
+            consumer.consume.return_value = AsyncIterator(
+                [EventMessage(copy.deepcopy(SENTINEL_EVENT))]
+            )
+            await _consume_events(mock_request, consumer, connection_metadata)
+            return recorded_spans
+
+        return _run
+
+    async def test_each_frame_reports_its_kind(self, streamed):
+        exporter = await streamed()
+
+        assert [e["sse_event"] for e in streamed_event_attributes(exporter)] == [
+            "connected",
+            "event",
+        ]
+
+    async def test_the_event_frame_names_the_published_type(self, streamed):
+        exporter = await streamed()
+
+        assert streamed_event_attributes(exporter)[1]["event_type"] == (
+            SENTINEL_EVENT_TYPE
+        )
+
+    async def test_the_span_counts_the_frames(self, streamed):
+        exporter = await streamed()
+
+        [span] = exporter.get_finished_spans()
+        assert span.attributes["message_count"] == 2
+
+    async def test_no_span_event_carries_the_body_path_or_principal(self, streamed):
+        exporter = await streamed()
+
+        assert not carries_any(span_event_values(exporter), SENTINELS)
+
+    async def test_no_span_event_carries_the_reconnect_token(self, streamed):
+        exporter = await streamed()
+
+        assert not carries_any(span_event_values(exporter), (SECRET_RECONNECT_TOKEN,))

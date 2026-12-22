@@ -31,20 +31,20 @@ export interface PathContentGridProps {
   connection: Connection;
   data: Path[];
   thumbnailSize?: number;
-  tileWidth?: number;
+  tileGap?: number;
   tileHeight?: number;
   tilePadding?: number;
-  tileGap?: number;
+  tileWidth?: number;
 }
 
 export function PathContentGrid({
   connection,
   data,
   thumbnailSize = 128,
-  tileWidth = 150,
+  tileGap = 10,
   tileHeight = 172,
   tilePadding = 5,
-  tileGap = 10,
+  tileWidth = 150,
 }: PathContentGridProps) {
   const { ref: sizeRef, width } = useElementSize<HTMLDivElement>();
   const scrollRef = useRef<HTMLDivElement>(null);

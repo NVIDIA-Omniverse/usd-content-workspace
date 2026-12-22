@@ -5,15 +5,15 @@
 """Tests for the header_lint module.
 
 Drives the in-repo Apache-2.0 header lint against small ``tmp_path`` fixture
-trees (never the live repo tree) so the pass/fail behaviour is demonstrable per
-SR-3.3 and the tests stay order-independent under ``--random-order``.
+trees (never the live repo tree) so that both the pass and the fail behaviour
+are demonstrable and the tests stay order-independent under ``--random-order``.
 """
 
 import pytest
 
 from notification_common.scripts import header_lint
 
-# The exact wrapped 3-physical-line Apache-2.0 header standardized by Task 2.
+# The exact wrapped 3-physical-line Apache-2.0 header the relicensing settled on.
 # Byte-identical to what the license swap emits and to the matcher in the lint
 # under test; each physical line stays <= 88 chars (a single-line copyright is
 # 98 chars and would itself trip flake8 on this module).
@@ -41,23 +41,6 @@ CODING_LINE = "# -*- coding: utf-8 -*-\n"
 
 
 @pytest.fixture
-def write_py(tmp_path):
-    """Return a helper that writes a ``.py`` file under ``tmp_path``.
-
-    The helper creates any missing parent directories and returns the written
-    path, so tests build a mini source tree without hardcoding line numbers.
-    """
-
-    def _write(relpath, content):
-        path = tmp_path / relpath
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8")
-        return path
-
-    return _write
-
-
-@pytest.fixture
 def compliant_file(write_py):
     """Write a compliant sample under the ``notification_common`` root."""
     return write_py("notification_common/sample.py", COMPLIANT_HEADER + BODY)
@@ -70,7 +53,7 @@ def noncompliant_file(write_py):
 
 
 class TestCompliantHeaderFixture:
-    """Lock the compliant fixture to Task 2's exact wrapped header form."""
+    """Lock the compliant fixture to the exact wrapped header form."""
 
     def test_header_lines_are_the_wrapped_apache_form(self):
         expected = (

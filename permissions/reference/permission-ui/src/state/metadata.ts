@@ -1,19 +1,18 @@
-/*
- * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
- * SPDX-License-Identifier: Apache-2.0
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+// SPDX-FileCopyrightText: Copyright 2026 NVIDIA CORPORATION & AFFILIATES
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 import type { User } from "oidc-client-ts";
 import z from "zod";
 import type { Config } from "../context/ConfigContext";
@@ -360,3 +359,54 @@ export async function deleteService({
     );
   }
 }
+
+export function validateServiceName(value: string): string | undefined {
+  if (value.length > NAME_MAX_LENGTH) {
+    return `Service name must be at most ${NAME_MAX_LENGTH} characters.`;
+  }
+  if (!/^[a-zA-Z0-9_./-]+$/.test(value)) {
+    return "Service name must only contain alphanumeric characters, underscores, dots, slashes, and dashes.";
+  }
+}
+
+const NAME_MAX_LENGTH = 255;
+
+export function validateActionName(value: string): string | undefined {
+  if (value.length > NAME_MAX_LENGTH) {
+    return `Action name must be at most ${NAME_MAX_LENGTH} characters.`;
+  }
+  if (!/^[a-zA-Z0-9_.:/-]+$/.test(value)) {
+    return "Action name must only contain alphanumeric characters, underscores, dots, colons, slashes, and dashes.";
+  }
+}
+
+export function validateResourceTypeName(value: string): string | undefined {
+  if (value.length > NAME_MAX_LENGTH) {
+    return `Resource type must be at most ${NAME_MAX_LENGTH} characters.`;
+  }
+  if (!CEDAR_ENTITY_TYPE_PATTERN.test(value)) {
+    return "Resource type must be a Cedar entity type name: letters, digits, and underscores, not starting with a digit, with optional :: namespaces, such as Document or Storage::Folder.";
+  }
+  const reserved = value
+    .split("::")
+    .find((component) => CEDAR_RESERVED_WORDS.includes(component));
+  if (reserved) {
+    return `Resource type must not use the Cedar reserved word "${reserved}".`;
+  }
+}
+
+const CEDAR_ENTITY_TYPE_PATTERN =
+  /^[A-Za-z_][A-Za-z0-9_]*(::[A-Za-z_][A-Za-z0-9_]*)*$/;
+
+const CEDAR_RESERVED_WORDS = [
+  "true",
+  "false",
+  "if",
+  "then",
+  "else",
+  "in",
+  "like",
+  "has",
+  "is",
+  "__cedar",
+];

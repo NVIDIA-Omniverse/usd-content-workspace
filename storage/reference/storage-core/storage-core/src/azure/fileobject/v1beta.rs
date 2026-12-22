@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::utils::{check_pinned_etag, instance_etag, mismatch_is_missing, stream_mismatch_is_missing};
 use storage_core_util::additional_headers::AdditionalHeaders;
 use storage_core_util::api_types::ResourceInfo;
 use storage_core_util::debug_limited;
@@ -39,12 +40,16 @@ impl FileObjectTrait for Storage {
     async fn stat(&self, mut request: Request<StatRequest>) -> Result<StatResponse> {
         debug_limited!(?request);
         let additional_headers = request.extensions_mut().remove::<AdditionalHeaders>();
+        let resource_address = request.into_inner().resource_address;
+        let resource_info = self.stat_internal(&resource_address, additional_headers).await?;
+        // An etag-versioned address names the instance only while the blob still has that etag.
+        check_pinned_etag(
+            &resource_address,
+            &instance_etag(&resource_info),
+            super::pinned_instance_gone,
+        )?;
         let response = StatResponse {
-            resource_info: Some(
-                self.stat_internal(request.into_inner().resource_address, additional_headers)
-                    .await?
-                    .into(),
-            ),
+            resource_info: Some(resource_info.into()),
         };
         debug_limited!(?response);
         Ok(response)
@@ -71,12 +76,23 @@ impl FileObjectTrait for Storage {
                 resource_info.try_into().map_err(Error::from)?
             },
             None => {
-                self.stat_internal(request.resource_address, additional_headers.clone())
+                self.stat_internal(&request.resource_address, additional_headers.clone())
                     .await?
             },
         };
 
         debug_limited!(?resource_info);
+        // An etag-versioned address names the instance only while the blob still has that etag. The
+        // GET is pinned to the etag of the stat checked here, so an overwrite after it cannot serve
+        // other bytes.
+        check_pinned_etag(
+            &request.resource_address,
+            &instance_etag(&resource_info),
+            super::pinned_instance_gone,
+        )?;
+        // The GET is pinned to that etag: an overwrite after the check fails it with
+        // FAILED_PRECONDITION, which for an etag-versioned address means the instance is gone.
+        let pinned = storage_core_util::api_types::pinned_etag(&request.resource_address).is_some();
 
         let download_preference = Self::parse_download_preference(request.download_preference)?;
 
@@ -98,6 +114,8 @@ impl FileObjectTrait for Storage {
             },
         )
         .await
+        .map(|stream| stream_mismatch_is_missing(pinned, stream, super::pinned_instance_gone))
+        .map_err(|error| mismatch_is_missing(pinned, error, super::pinned_instance_gone))
     }
 
     #[instrument(name = "azure::read", skip_all)]
@@ -140,6 +158,9 @@ impl FileObjectTrait for Storage {
             },
         };
         let resource_info = ResourceInfo {
+            resource_address: String::new(),
+            versioned_resource_address: None,
+            etag: String::new(),
             native_metadata: Default::default(),
             encoded_identity: Identity::create_url(
                 identity.resource_address.resource_address.clone(),

@@ -34,10 +34,11 @@ service:
     enabled: true
 
 ## Logging configuration for local development
-logging:
-  ## @param logging.level Debug logging level for local development
-  ## Type: string. Set to DEBUG for detailed local logs.
-  level: DEBUG
+observability:
+  logging:
+    ## @param observability.logging.level Debug logging level for local
+    ## development. Type: string. Set to DEBUG for detailed local logs.
+    level: DEBUG
 
 ## @param envSecretName Name of the Kubernetes secret for local environment
 ## Type: string. Must be created locally with rabbitmq_uri and redis_uri.
@@ -128,23 +129,43 @@ rabbitmq:
   ## shed threshold 14 (= 8 + (20 - 8) // 2), cap 20. The override wins
   ## unconditionally, so this triple is exact.
   max_non_durable_streams_per_pod: 20
+  ## The service's use of the RabbitMQ management API stays at the chart
+  ## default, off, so a local install needs no management credential. To turn
+  ## it on locally, create a read-only user on the broker the rabbitmq_uri in
+  ## the event-consumer-env Secret names, and a Secret for it that is never the
+  ## policy hook's policymaker Secret:
+  ##   rabbitmqctl add_user ecs-bindings-reader <password>
+  ##   rabbitmqctl set_user_tags ecs-bindings-reader management
+  ##   rabbitmqctl set_permissions -p / ecs-bindings-reader '' '' ''
+  ##   kubectl create secret generic rabbitmq-bindings-reader -n storage-api \
+  ##     --from-literal=username=ecs-bindings-reader \
+  ##     --from-literal=password=<password>
+  ## then set the switch, the dev-compose broker's management API URL as seen
+  ## from the pods, and the Secret name here, e.g.:
+  ##   managementApi:
+  ##     enabled: true
+  ##     baseUrl: "http://rabbitmq.default.svc.cluster.local:15672"
+  ##     existingSecret:
+  ##       name: rabbitmq-bindings-reader
 
-## Event-queue bounds policy hook.
+## Queue policy hook: the event-queue bounds policy and the dead-letter-queue
+## policy.
 policyHook:
-  ## @param policyHook.enabled Apply the event-queue bounds policy on install and upgrade
+  ## @param policyHook.enabled Apply the event-queue and dead-letter-queue policies on install and upgrade
   ## Type: boolean. Chart default: true. Deliberate dev override: the hook is
   ## fail-closed and would fail every local release, because it needs a
   ## management-API base URL and a Secret holding a policymaker credential that
   ## the local Docker Desktop setup does not provision. Local runs exercise the
-  ## service, not broker policy.
+  ## service, not broker policy, so the local dead-letter queue has RabbitMQ's
+  ## default delivery limit. With rabbitmq.managementApi.enabled turned on, the
+  ## service also logs a warning about it when a browse session opens.
   ##
   ## To exercise the hook locally against the dev-compose broker, set this back
-  ## to true and supply the three required values, e.g.:
+  ## to true and supply the two required values, e.g.:
   ##   policyHook:
   ##     enabled: true
   ##     managementApi:
   ##       baseUrl: "http://rabbitmq.default.svc.cluster.local:15672"
-  ##       vhost: "/"
   ##       existingSecret:
   ##         name: rabbitmq-admin
   enabled: false

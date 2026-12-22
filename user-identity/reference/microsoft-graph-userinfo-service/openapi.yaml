@@ -19,11 +19,11 @@ info:
   description: >-
     Read-only identity service providing user and group information
     from the organization's directory for the NVIDIA Omniverse platform.
-  version: v1alpha
+  version: v1beta
   contact:
     name: NVIDIA Omniverse
 paths:
-  /api/v1alpha/users/me:
+  /api/v1beta/users/me:
     get:
       summary: Get current user
       description: >-
@@ -43,8 +43,16 @@ paths:
                 $ref: "#/components/schemas/User"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "502":
+          $ref: "#/components/responses/BadGateway"
 
-  /api/v1alpha/users:
+  /api/v1beta/users:
     get:
       summary: List users
       description: >-
@@ -66,10 +74,20 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/UserPage"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "502":
+          $ref: "#/components/responses/BadGateway"
 
-  /api/v1alpha/users/{userId}:
+  /api/v1beta/users/{userId}:
     get:
       summary: Get user by ID
       description: Returns a single user by their unique identity provider identifier.
@@ -86,12 +104,22 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/User"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "502":
+          $ref: "#/components/responses/BadGateway"
 
-  /api/v1alpha/users/{userId}/groups:
+  /api/v1beta/users/{userId}/groups:
     get:
       summary: List groups for a user
       description: Lists the groups that the specified user is a direct member of.
@@ -111,12 +139,22 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/GroupPage"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "502":
+          $ref: "#/components/responses/BadGateway"
 
-  /api/v1alpha/users/{userId}/groups/{groupId}:
+  /api/v1beta/users/{userId}/groups/{groupId}:
     get:
       summary: Check user group membership
       description: >-
@@ -136,12 +174,22 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Group"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "502":
+          $ref: "#/components/responses/BadGateway"
 
-  /api/v1alpha/groups:
+  /api/v1beta/groups:
     get:
       summary: List groups
       description: Lists groups in the directory with optional display-name filtering.
@@ -160,10 +208,20 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/GroupPage"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "502":
+          $ref: "#/components/responses/BadGateway"
 
-  /api/v1alpha/groups/{groupId}:
+  /api/v1beta/groups/{groupId}:
     get:
       summary: Get group by ID
       description: Returns a single group by its unique identity provider identifier.
@@ -180,12 +238,22 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Group"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "502":
+          $ref: "#/components/responses/BadGateway"
 
-  /api/v1alpha/groups/{groupId}/users:
+  /api/v1beta/groups/{groupId}/users:
     get:
       summary: List group members
       description: Lists the users that are direct members of the specified group.
@@ -206,12 +274,22 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/UserPage"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "502":
+          $ref: "#/components/responses/BadGateway"
 
-  /api/v1alpha/groups/{groupId}/users/{userId}:
+  /api/v1beta/groups/{groupId}/users/{userId}:
     get:
       summary: Get group member
       description: >-
@@ -231,10 +309,20 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/User"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "502":
+          $ref: "#/components/responses/BadGateway"
 
 components:
   securitySchemes:
@@ -378,14 +466,49 @@ components:
           description: Human-readable error description.
 
   responses:
+    BadRequest:
+      description: The request is malformed, for example an unparseable pagination cursor.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
     Unauthorized:
       description: Missing or invalid bearer token.
       content:
         application/json:
           schema:
             $ref: "#/components/schemas/Error"
+    Forbidden:
+      description: The caller is not permitted to perform this operation.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
     NotFound:
       description: The requested resource does not exist.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    RateLimited:
+      description: A rate limit has been exceeded.
+      headers:
+        Retry-After:
+          description: Number of seconds to wait before retrying.
+          schema:
+            type: integer
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    InternalServerError:
+      description: An unexpected internal error occurred.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    BadGateway:
+      description: The identity provider returned an unexpected error.
       content:
         application/json:
           schema:

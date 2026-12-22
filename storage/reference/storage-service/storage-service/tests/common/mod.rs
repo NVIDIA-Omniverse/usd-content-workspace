@@ -21,6 +21,7 @@ pub mod headers;
 pub mod metrics;
 pub mod random;
 pub mod service;
+pub mod trace_context;
 pub mod types;
 pub mod url;
 

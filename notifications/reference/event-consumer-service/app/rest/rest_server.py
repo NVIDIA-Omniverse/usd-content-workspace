@@ -4,12 +4,14 @@
 """FastAPI application for the EventConsumer service."""
 
 from fastapi.openapi.utils import get_openapi
+from notification_common.access_log import AccessLogHooks
 from notification_common.rest.notification_rest_server import NotificationRestServer
 
+from app.config import settings
 from app.config.app_metadata import api_path_prefix, api_version
-from app.config.settings import settings
 from app.lib.models.filter_group import FilterGroup
 from app.lib.models.resource_filter import ResourceFilter
+from app.lib.observability.access_log_hooks import ACCESS_LOG_HOOKS
 from app.lib.observability.access_log_redaction import install_access_log_redaction
 from app.rest.routes import router
 
@@ -58,6 +60,12 @@ VALIDATION_ERROR_SCHEMA = {
 class RestServer(NotificationRestServer):
     """REST server for the Event Consumer service."""
 
+    @classmethod
+    def access_log_hooks(cls) -> AccessLogHooks:
+        # The same object the gRPC server returns, so both transports report
+        # the same operation names and params (see access_log_hooks).
+        return ACCESS_LOG_HOOKS
+
 
 # Paths that don't require authentication (internal/health and generated-docs
 # endpoints).
@@ -98,7 +106,11 @@ AUTH_EXCLUDED_PATHS = [
 # redacting filter here, at construction: this module is imported to get the
 # app, so the filter is in place before uvicorn is handed that app and long
 # before it can log a request. See `access_log_redaction` for why the access
-# log is filtered rather than turned off.
+# log is filtered rather than turned off. While the service's own access
+# records are on (OMNI_EVENTS_ACCESS_LOG_ENABLED), the library turns uvicorn's
+# access line off, so the filter matters only while they are off. The records
+# never carry the reconnect token either, but they do list the stream's filter
+# groups, bounded (see ACCESS_LOG_HOOKS).
 install_access_log_redaction()
 
 # Create and configure the REST server
@@ -111,11 +123,19 @@ rest_server = RestServer.create_app(
     auth_excluded_paths=AUTH_EXCLUDED_PATHS,
     # CORS admits only these explicit origins (OMNI_EVENTS_CORS_ALLOW_ORIGINS);
     # empty, the default, adds no CORS middleware, and "*" fails at startup.
-    cors_allow_origins=settings.cors_allow_origins,
+    cors_allow_origins=settings.settings.cors_allow_origins,
 )
 
 rest_server.version = api_version()
+# Published as the OpenAPI info.license.
+rest_server.license_info = {
+    "name": "Apache-2.0",
+    "url": "https://www.apache.org/licenses/LICENSE-2.0",
+}
 
+# Both mounts serve every route, and both share each route's operation_id. The
+# OpenAPI document must name each operationId once, so it shows only the
+# api_path_prefix() mount's paths; the /api/v1 copies stay out of the schema.
 rest_server.include_router(router, prefix="/api/v1", include_in_schema=False)
 rest_server.include_router(router, prefix=api_path_prefix())
 
@@ -134,6 +154,7 @@ def custom_openapi():
         title=rest_server.title,
         version=rest_server.version,
         description=rest_server.description,
+        license_info=rest_server.license_info,
         routes=rest_server.routes,
     )
 

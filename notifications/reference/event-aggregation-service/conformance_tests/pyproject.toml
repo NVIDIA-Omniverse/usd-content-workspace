@@ -5,10 +5,16 @@
 name = "event-aggregation-conformance-tests"
 version = "0.0.0"
 description = "Blackbox conformance tests for the Event Aggregation Service (gRPC + REST)"
+license = "Apache-2.0"
 requires-python = ">=3.11"
+# The grpcio and protobuf floors cover what the gRPC stubs bundled under src/nvidia/
+# need at import: grpcio 1.71.2 or later and protobuf 5.29.0 or later, the versions
+# that grpcio-tools 1.71.2 stamps into them. Never lower a floor below what the
+# stubs stamp, and never regenerate the stubs with a toolchain that stamps above the
+# floors.
 dependencies = [
     "grpcio>=1.75.0",
-    "protobuf>=5.0.0",
+    "protobuf>=5.29.0",
     "googleapis-common-protos",
     "httpx>=0.28.0",
     "pytest>=8.0.0",
@@ -23,6 +29,34 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/conformance_tests", "src/nvidia"]
+
+# The container image installs this lock, and it must carry nothing beyond
+# the service image's own packages except pytest and its dependencies. So
+# every package this lock shares with the service's ../uv.lock (the service's
+# dev-only pytest packages included) is pinned here to the service's exact
+# version; tests/scripts/test_conformance_lock.py fails when they drift.
+# Update these and re-lock with the uv the Dockerfile pins whenever the
+# service's lock moves. The pins are uv-only; the wheel's metadata keeps the
+# ranges above.
+[tool.uv]
+constraint-dependencies = [
+    "anyio==4.15.1",
+    "certifi==2026.10.19",
+    "colorama==0.4.6",
+    "googleapis-common-protos==1.73.0",
+    "grpcio==1.80.0",
+    "h11==0.16.0",
+    "httpcore==1.0.9",
+    "httpx==0.28.1",
+    "idna==3.16",
+    "iniconfig==2.3.0",
+    "packaging==26.3",
+    "pluggy==1.6.0",
+    "protobuf==6.33.6",
+    "pygments==2.20.0",
+    "pytest==9.0.3",
+    "typing-extensions==4.16.0",
+]
 
 # Conformance tests are shipped to external customers, so dependencies
 # must resolve from public PyPI. Declaring PyPI explicitly as the

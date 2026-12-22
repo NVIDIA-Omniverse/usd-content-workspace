@@ -1,6 +1,11 @@
 .git
 .gitignore
 .cursor
+.agents
+.claude
+/skills
+AGENTS.md
+CLAUDE.md
 .pre-commit-cache
 .pytest_cache
 target

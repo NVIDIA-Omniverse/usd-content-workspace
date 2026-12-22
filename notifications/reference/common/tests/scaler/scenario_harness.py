@@ -20,12 +20,12 @@ cooldown/window/stabilization state all run. Only the Kubernetes and metrics
 client boundary is mocked. ``_main_loop`` is never used -- it awaits a real
 ``asyncio.wait_for`` timeout and would put wall-clock sleeps in the suite.
 
-**Two time idioms coexist in this package on purpose.** ``test_autoscaler.py``
-uses the ``freezer`` fixture; this harness patches ``time.time`` directly with
-a callable clock. freezegun also patches ``time.monotonic``, which is the
-asyncio event loop's clock, and a scenario runs hundreds of ``await``s -- there
-is no reason to take that on when the code under test only ever reads
-``time.time()``. Do not "harmonize" the two.
+**Two time idioms coexist in this package on purpose.** The
+``tests/scaler/autoscaler/`` tests use the ``freezer`` fixture; this harness
+patches ``time.time`` directly with a callable clock. freezegun also patches
+``time.monotonic``, which is the asyncio event loop's clock, and a scenario runs
+hundreds of ``await``s -- there is no reason to take that on when the code under
+test only ever reads ``time.time()``. Do not "harmonize" the two.
 
 **All scenario-facing times are relative to the scenario start (t0).**
 ``LoadPoint.at``, ``ScenarioDriver.run_until``'s ``t_end``, ``TickRecord.t``
@@ -48,12 +48,11 @@ production.
 two-tier admission band (``channels_in_use > channels_total``, and with it
 negative per-pod availability from routine overflow rather than from a
 zero-capacity reporter) is not reachable here. That limitation is accepted for
-this Epic's structural tests; the retuning before-picture is Epic 6's
-(``t1.tj2.wi``) concern.
+these structural tests; the retuning before-picture is a separate concern.
 
 **The tick predicate flags are a non-vacuity discriminator, not an oracle.**
 ``TickRecord.below_min_capacity`` and
-``TickRecord.unsmoothed_scale_down_eligible`` are the pre-Epic-4 branch
+``TickRecord.unsmoothed_scale_down_eligible`` are the legacy branch
 predicates evaluated at the LANDED ``pod_capacity`` (the max any reporter
 published). They exist so a scenario can prove it actually drove the system
 into the dangerous state rather than passing vacuously. They are NOT a
@@ -63,16 +62,18 @@ what the old predicate would have said. A scenario about the zero-capacity
 reporter must compute that predicate by hand from ``TickRecord.metrics``.
 
 **Fixtures.** ``fake_clock``, ``scenario_settings`` and ``scenario`` live here.
-A scenario file must import ALL THREE, one per line so flake8's per-line
-``noqa`` applies::
+A scenario module, or the ``conftest.py`` of a scenario package (as in
+``tests/scaler/autoscaler_scenarios/``), must import ALL THREE, one per line so
+flake8's per-line ``noqa`` applies::
 
     from tests.scaler.scenario_harness import fake_clock  # noqa: F401
     from tests.scaler.scenario_harness import scenario  # noqa: F401
     from tests.scaler.scenario_harness import scenario_settings  # noqa: F401
 
 Only ``scenario`` is requested directly, but pytest resolves a fixture's own
-dependencies against the REQUESTING module's namespace, not against the module
-the fixture was defined in, so the other two have to be visible there too.
+dependencies against the REQUESTING module's namespace (or a conftest above it),
+not against the module the fixture was defined in, so the other two have to be
+visible there too.
 """
 
 import inspect
@@ -87,16 +88,16 @@ from notification_common.scaler.autoscaler import Autoscaler
 from notification_common.scaler.k8s_client import PodInfo
 from notification_common.scaler.metrics_client import ChannelPoolMetrics
 from notification_common.scaler.scaler_settings import ScalerSettings, scaler_settings
-from tests.scaler.test_autoscaler import make_metrics, make_pod_info
+from tests.scaler.autoscaler.conftest import make_metrics, make_pod_info
 
 # Per-pod ``channels_total`` as the fleet reports it today: the channel pool
 # size minus the reserve the service keeps back for its own use. This is the
 # reported metric, NOT the raw pool size.
 CHANNEL_UNIT_POD_CAPACITY = 80
 
-# Per-pod ``channels_total`` after the Epic-3 change of accounting unit, where
-# one unit is a client stream rather than a broker channel: 800 minus the same
-# 80-unit reserve. Recorded as a hard input on the Epic.
+# Per-pod ``channels_total`` after the change of accounting unit, where one
+# unit is a client stream rather than a broker channel: 800 minus the same
+# 80-unit reserve.
 STREAM_UNIT_POD_CAPACITY = 720
 
 # How long after ``scale_deployment`` a new pod first appears in ``list_pods``.
@@ -259,9 +260,9 @@ class ScenarioDriver:
     ``first=True`` to move a pod to fleet position 0, which is how a scenario
     puts a zero-capacity reporter at ``metrics[0]``.
 
-    Per-pod capacity is a constructor parameter, never a constant, so Epic 6
-    (``t1.tj2.wi``) can re-drive every scenario at stream-unit values without
-    restructuring anything.
+    Per-pod capacity is a constructor parameter, never a constant, so every
+    scenario can be re-driven at stream-unit values without restructuring
+    anything.
     """
 
     def __init__(
@@ -777,12 +778,12 @@ def scenario_settings(mocker) -> None:
     to the default DECLARED on ScalerSettings rather than to a literal. That
     keeps the fixture hermetic against a stray OMNI_EVENTS_* in the
     environment while still meaning "the values we actually ship" -- which is
-    what an incident replay has to run with. Epic 6 (``t1.tj2.wi``) owns any
-    retune of these, so a failure here after a retune is an intentional update
-    to make, not a regression.
+    what an incident replay has to run with. A failure here after a retune of
+    these is an intentional update to make, not a regression.
 
-    This fixture neither modifies nor depends on ``test_autoscaler.py``'s
-    ``mock_settings``, which deliberately pins the OLD defaults.
+    This fixture neither modifies nor depends on the ``mock_settings`` fixture
+    in ``tests/scaler/autoscaler/conftest.py``, which deliberately pins the OLD
+    defaults.
     """
     mocker.patch.object(scaler_settings, "scaler_target_deployment", "scenario-target")
     mocker.patch.object(scaler_settings, "scaler_target_namespace", "scenario-ns")

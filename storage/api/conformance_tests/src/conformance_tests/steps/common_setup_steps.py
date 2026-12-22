@@ -37,6 +37,7 @@ from .fileobject.native_metadata_helpers import (
     NativeMetadataSupportProbeResult,
     probe_fileobject_native_metadata_support,
 )
+from .utils.etag_header import assert_strong_etag
 from .utils.structured_api_call import structured_api_call
 
 
@@ -682,28 +683,14 @@ def a_blob_of_zero_size():
     return b""
 
 
-@given(parsers.parse("the '{protocol}' service supports optimistic locking for '{operation}'"))
-def determine_optimistic_locking_support(protocol: str, operation: str, scenario_state, sapi_test_server_launch):
-    """Check if the server supports optimistic locking for the specified operation.
+def query_optimistic_locking_support(protocol: str, scenario_state):
+    """Return the server's advertised optimistic-locking flags as {'write','delete','copy','move': bool}.
 
-    This step checks if the server supports conditional execution (previous_version parameter)
-    for the specified operation. If the GetOptimisticLockingSupport API is not available
-    (e.g., on older servers), optimistic locking support is assumed (it was required behavior).
-    The test is only skipped if the API is available and explicitly reports no support.
-
-    Args:
-        protocol: Either 'GRPC' or 'REST'
-        operation: One of 'write', 'delete', 'copy', or 'move'
-        scenario_state: Test state fixture
-        sapi_test_server_launch: Server launch fixture
+    Returns None when the capability cannot be queried. Old servers lack GetOptimisticLockingSupport but DO
+    support optimistic locking (it was required behavior), so callers treat None as "supported".
     """
     import urllib.parse
 
-    operation = operation.lower()
-    if operation not in ["write", "delete", "copy", "move"]:
-        pytest.fail(f"Unknown operation '{operation}'. Must be one of: write, delete, copy, move")
-
-    # Use the current namespace's resource address for the capability query
     resource_address = scenario_state.namespaces.get(scenario_state.current_namespace, "")
 
     def grpc_call():
@@ -719,30 +706,53 @@ def determine_optimistic_locking_support(protocol: str, operation: str, scenario
 
     try:
         response = structured_api_call(protocol, grpc_call=grpc_call, rest_call=rest_call)
-    except (grpc.RpcError, NotImplementedError, AssertionError):
-        # Old servers don't have GetOptimisticLockingSupport but DO support optimistic locking
-        # (it was required behavior). Assume support is available for backward compatibility.
-        return
     except Exception:
-        # Same as above - assume optimistic locking is supported if we can't query
-        return
-
-    # Extract support flags from response
+        return None
     if protocol == "GRPC":
-        support = {
+        return {
             "write": response.supports_write,
             "delete": response.supports_delete,
             "copy": response.supports_copy,
             "move": response.supports_move,
         }
-    else:  # REST
-        data = response.json()
-        support = {
-            "write": data.get("supports_write", False),
-            "delete": data.get("supports_delete", False),
-            "copy": data.get("supports_copy", False),
-            "move": data.get("supports_move", False),
-        }
+    data = response.json()
+    return {
+        "write": data.get("supports_write", False),
+        "delete": data.get("supports_delete", False),
+        "copy": data.get("supports_copy", False),
+        "move": data.get("supports_move", False),
+    }
+
+
+def assert_etag_reported(etag, address: str, operation: str) -> None:
+    """A v1beta2 etag is always reported, and always a strong entity-tag."""
+    assert_strong_etag(etag, f"{operation} for {address}")
+
+
+@given(parsers.parse("the '{protocol}' service supports optimistic locking for '{operation}'"))
+def determine_optimistic_locking_support(protocol: str, operation: str, scenario_state, sapi_test_server_launch):
+    """Check if the server supports optimistic locking for the specified operation.
+
+    This step checks if the server supports conditional execution (previous_version parameter)
+    for the specified operation. If the GetOptimisticLockingSupport API is not available
+    (e.g., on older servers), optimistic locking support is assumed (it was required behavior).
+    The test is only skipped if the API is available and explicitly reports no support.
+
+    Args:
+        protocol: Either 'GRPC' or 'REST'
+        operation: One of 'write', 'delete', 'copy', or 'move'
+        scenario_state: Test state fixture
+        sapi_test_server_launch: Server launch fixture
+    """
+    operation = operation.lower()
+    if operation not in ["write", "delete", "copy", "move"]:
+        pytest.fail(f"Unknown operation '{operation}'. Must be one of: write, delete, copy, move")
+
+    support = query_optimistic_locking_support(protocol, scenario_state)
+    if support is None:
+        # Old servers don't have GetOptimisticLockingSupport but DO support optimistic locking
+        # (it was required behavior). Assume support is available for backward compatibility.
+        return
 
     if not support.get(operation, False):
         pytest.skip(f"Server does not support optimistic locking for {operation} operations")

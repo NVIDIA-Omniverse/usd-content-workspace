@@ -15,7 +15,7 @@ from app.config import settings as _settings_module
 from app.lib.rabbitmq import rabbitmq_base
 from app.lib.rabbitmq.rabbitmq_base import RabbitMQBase
 from app.lib.models.event_message import EventMessage
-from tests.app.lib.rabbitmq.test_rabbitmq_base import (
+from tests.app.lib.rabbitmq.mock_messages import (
     MockMessage,
     MockMessageWithXDeath,
 )
@@ -31,7 +31,7 @@ from tests.fixtures.mock_filter_group import filter_group
 
 # Re-export so DLQ test modules can import the canonical shape straight from
 # the rabbitmq-layer conftest. ``MockMessageWithXDeath`` remains defined once,
-# in ``test_rabbitmq_base.py``; this conftest is the single import point for
+# in ``mock_messages.py``; this conftest is the single import point for
 # the dead-lettered-message fixtures/factory built on top of it.
 __all__ = ["MockMessageWithXDeath"]
 
@@ -205,19 +205,31 @@ def _finalize_leaked_consumers():
 
     ``NonDurableQueueConsumer.__del__`` is a safety net that, when the
     instance is collected while an event loop is running, schedules
-    ``cleanup_channel()`` — which calls the module-global
-    ``rabbitmq_connector.return_channel``. Tests patch that global
-    (see ``mock_return_channel``), so a consumer leaked by an *earlier* test
-    (e.g. ``test_del_warns_when_the_loop_lookup_raises``, which leaves
+    ``cleanup_channel()`` as a task — which calls the module-global
+    ``rabbitmq_connector.return_channel``. A consumer leaked by an *earlier*
+    test (e.g. ``test_del_warns_when_the_loop_lookup_raises``, which leaves
     ``channel`` set) and collected part-way through a *later* test's event
-    loop lands a stray ``return_channel`` call on the later test's mock. That
-    breaks ``assert_called_once`` nondeterministically under ``--random-order``.
+    loop would run that task inside the later test.
+
+    Release counts no longer depend on this fixture: every release assertion
+    counts only the releases of its own channel
+    (:func:`tests.fixtures.pool_release.releases_of`), so a stray release of
+    a leaked consumer's channel is not counted wherever it lands. The
+    fixture still keeps that stray task out of later tests' loops, which the
+    observables other than release counts rely on: the ``background_tasks``
+    capture below that takes the last created task to be the cleanup, the
+    tests that mock ``asyncio.create_task``, and the ``logger`` assertions.
 
     Collecting garbage here — before and after each test, while no loop is
     running — makes any such ``__del__`` fire on the no-task warning branch
-    (``loop.is_running()`` is False), so it never touches ``return_channel``.
-    This contains each test's leaked consumers to its own boundary instead of
-    bleeding across tests. Same order-dependence rationale as
+    (``loop.is_running()`` is False), so it schedules nothing. This contains
+    each test's leaked consumers to its own boundary instead of bleeding
+    across tests. A consumer still held past the post-test collection (a
+    fixture value, for one) is reached only by the next test's pre-test
+    collection, and only when that next test is also in this directory; when
+    it runs elsewhere, nothing here reaches it. Nor does this reach one
+    leaked and collected within the same test. Same order-dependence
+    rationale as
     ``no_op_dead_letter_topology`` above.
     """
     gc.collect()
@@ -307,9 +319,9 @@ def mock_queue(mock_chan, mock_temp_chan_for_queue, mocker):
 # ---------------------------------------------------------------------------
 # Consumer-liveness fixtures (issue b.9gj)
 #
-# Shared by the two durable consume loops in ``test_rabbitmq_base.py`` and the
-# DLQ browse loop in ``test_dead_letter_consumer.py``. The doubles they build
-# on live in ``tests/fixtures/consumer_liveness.py``.
+# Shared by the tests of the two durable consume loops in ``rabbitmq_base/``
+# and of the DLQ browse loop in ``dead_letter_consumer/``. The doubles they
+# build on live in ``tests/fixtures/consumer_liveness.py``.
 # ---------------------------------------------------------------------------
 
 

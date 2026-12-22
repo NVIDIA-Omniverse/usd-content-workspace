@@ -13,8 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::api::{rest_api_prefix, rest_api_version};
-use crate::grpc::proto::user_info_service_server::SERVICE_NAME as USERINFO_GRPC_SERVICE_NAME;
+use crate::api::{REST_API_VERSIONS, rest_api_prefix};
+use crate::grpc::proto::USER_INFO_SERVICE_NAMES;
 use microsoft_graph_userinfo_capabilities_proto::nvidia::omniverse::discovery::capabilities::v2alpha::capabilities_service_server::CapabilitiesService;
 use microsoft_graph_userinfo_capabilities_proto::nvidia::omniverse::discovery::capabilities::v2alpha::{
     GrpcEndpoint, GrpcService, ListServicesRequest, ListServicesResponse, RestEndpoint,
@@ -23,8 +23,6 @@ use microsoft_graph_userinfo_capabilities_proto::nvidia::omniverse::discovery::c
 use tonic::{Request, Response, Status};
 
 const SERVICE_TYPE: &str = "userinfo";
-const REST_API_VERSION: &str = rest_api_version!();
-const REST_API_PREFIX: &str = rest_api_prefix!();
 
 #[derive(Default)]
 pub struct CapabilitiesServiceImpl;
@@ -38,19 +36,25 @@ impl CapabilitiesService for CapabilitiesServiceImpl {
         let service = ServiceEntry {
             service_name: SERVICE_TYPE.to_owned(),
             grpc_services: vec![GrpcService {
-                endpoints: vec![GrpcEndpoint {
-                    service_name: USERINFO_GRPC_SERVICE_NAME.to_owned(),
-                }],
+                endpoints: USER_INFO_SERVICE_NAMES
+                    .into_iter()
+                    .map(|service_name| GrpcEndpoint {
+                        service_name: service_name.to_owned(),
+                    })
+                    .collect(),
             }],
             rest_services: vec![RestService {
                 endpoints: vec![RestEndpoint {
                     name: SERVICE_TYPE.to_owned(),
-                    versions: vec![RestVersion {
-                        version: REST_API_VERSION.to_owned(),
-                        url_detail: Some(RestVersionDetail {
-                            path: format!("{REST_API_PREFIX}/"),
-                        }),
-                    }],
+                    versions: REST_API_VERSIONS
+                        .into_iter()
+                        .map(|version| RestVersion {
+                            version: version.to_owned(),
+                            url_detail: Some(RestVersionDetail {
+                                path: format!("{}/", rest_api_prefix(version)),
+                            }),
+                        })
+                        .collect(),
                 }],
             }],
         };
@@ -82,25 +86,41 @@ mod tests {
         assert_eq!(entry.service_name, "userinfo");
 
         assert_eq!(entry.grpc_services.len(), 1);
-        assert_eq!(entry.grpc_services[0].endpoints.len(), 1);
+        let grpc_names: Vec<&str> = entry.grpc_services[0]
+            .endpoints
+            .iter()
+            .map(|endpoint| endpoint.service_name.as_str())
+            .collect();
         assert_eq!(
-            entry.grpc_services[0].endpoints[0].service_name,
-            "nvidia.omniverse.userinfo.v1alpha.UserInfoService"
+            grpc_names,
+            [
+                "nvidia.omniverse.userinfo.v1beta.UserInfoService",
+                "nvidia.omniverse.userinfo.v1alpha.UserInfoService",
+            ]
         );
 
         assert_eq!(entry.rest_services.len(), 1);
         assert_eq!(entry.rest_services[0].endpoints.len(), 1);
         let rest_endpoint = &entry.rest_services[0].endpoints[0];
         assert_eq!(rest_endpoint.name, "userinfo");
-        assert_eq!(rest_endpoint.versions.len(), 1);
-        assert_eq!(rest_endpoint.versions[0].version, "v1alpha");
+        let rest_versions: Vec<(&str, &str)> = rest_endpoint
+            .versions
+            .iter()
+            .map(|version| {
+                (
+                    version.version.as_str(),
+                    version
+                        .url_detail
+                        .as_ref()
+                        .expect("url_detail should be set")
+                        .path
+                        .as_str(),
+                )
+            })
+            .collect();
         assert_eq!(
-            rest_endpoint.versions[0]
-                .url_detail
-                .as_ref()
-                .expect("url_detail should be set")
-                .path,
-            "/api/v1alpha/"
+            rest_versions,
+            [("v1beta", "/api/v1beta/"), ("v1alpha", "/api/v1alpha/")]
         );
     }
 }

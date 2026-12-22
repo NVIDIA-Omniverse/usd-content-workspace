@@ -17,6 +17,7 @@ from typing import (
     Any,
     Dict,
     Mapping,
+    Optional,
 )
 
 from conformance_tests.storage_testdata_generator import AbstractTestDataGenerator
@@ -28,6 +29,7 @@ from pytest_bdd import (
 )
 
 from ..common_fixtures import identity_from_fixture
+from ..common_memory_steps import get_resource_address
 from ..utils.structured_api_call import structured_api_call
 from .call_write import _call_write
 from .native_metadata_helpers import (
@@ -43,11 +45,6 @@ from .native_metadata_helpers import (
     non_object_rest_native_metadata_header,
     shared_key_native_metadata,
 )
-
-
-@given("a version-like resource address for that address")
-def version_like_resource_address_for_that_address(scenario_state):
-    scenario_state.resource_address = f"{scenario_state.resource_address};1"
 
 
 @then(
@@ -74,8 +71,12 @@ def native_metadata_support_returns_flag(protocol, return_code, supports, scenar
 
 @then(parsers.parse("calling '{protocol}' native metadata support on that address returns '{return_code}'"))
 @when(parsers.parse("calling '{protocol}' native metadata support on that address returns '{return_code}'"))
-def native_metadata_support_returns(protocol, return_code, scenario_state, sapi_test_server_launch):
-    _call_native_metadata_support(protocol, return_code, scenario_state)
+@then(parsers.parse("calling '{protocol}' native metadata support on memorized '{memory_name}' returns '{return_code}'"))
+def native_metadata_support_returns(protocol, return_code, scenario_state, sapi_test_server_launch, memory_name=None):
+    # Only the memorized form goes through get_resource_address: the plain form must pass an empty
+    # TEST_INVALID_RESOURCE_ADDRESS through to the service unchanged.
+    resource_address = get_resource_address(scenario_state, memory_name) if memory_name else None
+    _call_native_metadata_support(protocol, return_code, scenario_state, resource_address)
 
 
 @then(parsers.parse("calling '{protocol}' write on that address with '{metadata_case}' native metadata returns '{return_code}'"))
@@ -260,18 +261,19 @@ def last_response_contains_native_metadata_key_value(key, value, scenario_state)
     assert native_metadata.get(key) == value
 
 
-def _call_native_metadata_support(protocol: str, return_code: str, scenario_state) -> Any:
+def _call_native_metadata_support(protocol: str, return_code: str, scenario_state, resource_address: Optional[str] = None) -> Any:
+    if resource_address is None:
+        resource_address = scenario_state.resource_address
+
     def grpc_call():
         version = scenario_state.version_under_test["fileobject"]
         return scenario_state.sapi_test_client.fileobject_grpc_client(version).GetNativeMetadataSupport(
-            scenario_state.sapi_test_client.fileobject_pb2(version).GetNativeMetadataSupportRequest(
-                resource_address=scenario_state.resource_address
-            )
+            scenario_state.sapi_test_client.fileobject_pb2(version).GetNativeMetadataSupportRequest(resource_address=resource_address)
         )
 
     def rest_call():
         return scenario_state.sapi_test_client.rest_client().get_native_metadata_support(
-            scenario_state.resource_address,
+            resource_address,
             scenario_state.version_under_test["fileobject"],
         )
 

@@ -129,6 +129,69 @@ impl ManifestEntryValue {
     pub(crate) fn canonical_resource_identity(&self) -> Result<String, Error> {
         Ok(canonicalize_resource_identity(self.resource_identity())?.to_string())
     }
+
+    /// Returns the backing object's address, validator and version-pinned address carried by the
+    /// entry's canonical resource identity.
+    pub(crate) fn backing_validators(&self) -> Result<BackingValidators, Error> {
+        Ok(BackingValidators::from_identity(&canonicalize_resource_identity(
+            self.resource_identity(),
+        )?))
+    }
+}
+
+/// The parts of a manifest entry's resource identity that pin the backing object instance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BackingValidators {
+    /// The backing address with identity metadata (etag, content-length, last-modified) removed and
+    /// the version and any other backend URL parameters retained.
+    pub backing_address: String,
+    /// The backing object's etag, or empty when the identity carries none.
+    pub etag: String,
+    /// `backing_address` when the identity carries a version id, otherwise `None`.
+    pub versioned_resource_address: Option<String>,
+}
+
+impl BackingValidators {
+    /// The entry's etag as the strong, quoted entity-tag v1beta2 reports, compares and forwards.
+    /// A bare etag is quoted. v1beta2 always reports an ETag, so an entry without one, or with a
+    /// weak or malformed one, is invalid for every v1beta2 operation, not only Stat.
+    pub(crate) fn strong_etag(&self) -> Result<String, Error> {
+        if self.etag.is_empty() {
+            return Err(Error::invalid_resource_identity(format!(
+                "manifest entry for {} has no ETag, which v1beta2 requires",
+                self.backing_address
+            )));
+        }
+        storage_core_util::api_types::v1beta2::strong_etag(&self.etag, &self.backing_address)
+            .map_err(|e| Error::invalid_resource_identity(e.to_string()))
+    }
+
+    fn from_identity(identity: &Url) -> Self {
+        let mut url = identity.clone();
+        let mut etag = String::new();
+        let mut has_version = false;
+        let mut address_params = Vec::new();
+        for (name, value) in identity.query_pairs() {
+            match name.to_ascii_lowercase().as_str() {
+                "etag" => etag = value.into_owned(),
+                CONTENT_LENGTH | LAST_MODIFIED => {},
+                lowered => {
+                    has_version |= lowered == "version-id";
+                    address_params.push((name.into_owned(), value.into_owned()));
+                },
+            }
+        }
+        url.set_query(None);
+        if !address_params.is_empty() {
+            url.query_pairs_mut().extend_pairs(&address_params);
+        }
+        let backing_address = url.to_string();
+        Self {
+            versioned_resource_address: has_version.then(|| backing_address.clone()),
+            backing_address,
+            etag,
+        }
+    }
 }
 
 /// The expected format version for manifest files.
@@ -256,6 +319,7 @@ pub struct WorkspaceKey {
 struct ParsedMetadata {
     resource_identity: String,
     resource_address: String,
+    versioned_resource_address: Option<String>,
     data_object_size: Option<u64>,
     last_modified_timestamp: Option<google::protobuf::Timestamp>,
 }
@@ -420,10 +484,12 @@ fn parse_metadata_from_resource_identity(resource_identity: &str) -> Result<Pars
     }
 
     let resource_address = resource_address_from_identity(&url);
+    let validators = BackingValidators::from_identity(&url);
 
     Ok(ParsedMetadata {
         resource_identity: url.to_string(),
         resource_address,
+        versioned_resource_address: validators.versioned_resource_address,
         data_object_size: content_length,
         last_modified_timestamp: last_modified,
     })
@@ -434,6 +500,7 @@ fn parse_metadata_from_resource_info(info: &ManifestResourceInfo) -> Result<Pars
     let url = canonicalize_resource_identity(&info.resource_identity)?;
 
     let resource_address = resource_address_from_identity(&url);
+    let validators = BackingValidators::from_identity(&url);
 
     // Parse the modified_time if present (RFC 3339 format from protobuf JSON serialization)
     let last_modified_timestamp = info
@@ -445,6 +512,7 @@ fn parse_metadata_from_resource_info(info: &ManifestResourceInfo) -> Result<Pars
     Ok(ParsedMetadata {
         resource_identity: url.to_string(),
         resource_address,
+        versioned_resource_address: validators.versioned_resource_address,
         data_object_size: info.size,
         last_modified_timestamp,
     })
@@ -477,6 +545,8 @@ impl ManifestEntryValue {
     }
 }
 
+// v1alpha keeps serving the resource identity surface, deprecated in favour of v1beta2.
+#[allow(deprecated)]
 pub mod v1alpha {
     use super::{Error, ManifestEntryValue};
     use crate::traits::{
@@ -532,6 +602,8 @@ pub mod v1alpha {
     }
 }
 
+// v1beta keeps serving the resource identity surface, deprecated in favour of v1beta2.
+#[allow(deprecated)]
 pub mod v1beta {
     use super::{Error, ManifestEntryValue};
     use crate::traits::{
@@ -563,6 +635,53 @@ pub mod v1beta {
                 resource_identity: Some(ResourceIdentity {
                     encoded_identity: parsed.resource_identity,
                 }),
+                metadata: Some(Metadata {
+                    data_object_size: parsed.data_object_size,
+                    last_modified_timestamp: parsed.last_modified_timestamp,
+                }),
+            })
+        }
+    }
+
+    impl TryFrom<&ManifestEntryValue> for VersionInfo {
+        type Error = Error;
+
+        fn try_from(value: &ManifestEntryValue) -> Result<Self, Self::Error> {
+            // The backing object's versioned address; empty when the backing storage has no
+            // versions.
+            let resource_address = value
+                .backing_validators()?
+                .versioned_resource_address
+                .unwrap_or_default();
+            Ok(Self {
+                resource_info: Some(ResourceInfo::try_from(value)?),
+                sorting_key: None,
+                resource_address,
+            })
+        }
+    }
+}
+
+pub mod v1beta2 {
+    use super::{Error, ManifestEntryValue};
+    use crate::traits::{
+        fileobject::v1beta2::{Metadata, ResourceInfo},
+        versioning::v1beta2::VersionInfo,
+    };
+
+    // This reports the backing object's address. The manifest layer replaces it with the overlay
+    // address, which is the one a client writes or deletes through. v1beta2 always reports a strong
+    // ETag, so an entry whose identity carries none is rejected rather than served without one.
+    impl TryFrom<&ManifestEntryValue> for ResourceInfo {
+        type Error = Error;
+
+        fn try_from(value: &ManifestEntryValue) -> Result<Self, Self::Error> {
+            let etag = value.backing_validators()?.strong_etag()?;
+            let parsed = value.parse_metadata()?;
+            Ok(Self {
+                resource_address: parsed.resource_address,
+                etag,
+                versioned_resource_address: parsed.versioned_resource_address,
                 metadata: Some(Metadata {
                     data_object_size: parsed.data_object_size,
                     last_modified_timestamp: parsed.last_modified_timestamp,

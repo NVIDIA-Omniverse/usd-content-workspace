@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+// These helpers drive the v1alpha-shaped clients, which keep the deprecated identity surface.
+#![allow(deprecated)]
+
 use crate::fixture::*;
 use bytes::{Bytes, BytesMut};
 use std::collections::HashMap;
@@ -362,15 +365,30 @@ pub async fn perform_upload(
     }
 
     builder = builder.body(write_data.to_vec());
-    let http_response = builder.send().await.unwrap();
+    let http_response = builder
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("Upload to {} failed: {}", redact_query(url), e.without_url()));
+    let status = http_response.status();
 
     if let Some(c) = expected_failure {
-        assert_eq!(http_response.status(), reqwest::StatusCode::from(c));
+        let expected = reqwest::StatusCode::from(c);
+        if status != expected {
+            let body = response_body_excerpt(http_response).await;
+            panic!(
+                "Upload to {} returned {status}, expected {expected}; body: {body}",
+                redact_query(url)
+            );
+        }
         None
     } else {
-        assert!(
-            http_response.status() == reqwest::StatusCode::CREATED || http_response.status() == reqwest::StatusCode::OK
-        );
+        if status != reqwest::StatusCode::CREATED && status != reqwest::StatusCode::OK {
+            let body = response_body_excerpt(http_response).await;
+            panic!(
+                "Upload to {} returned {status}, expected 200 or 201; body: {body}",
+                redact_query(url)
+            );
+        }
 
         // Gather response headers
         let mut headers = Vec::new();
@@ -792,6 +810,38 @@ pub async fn get_latest_version_id(resource_address: impl Into<String>, client: 
     }
 }
 
+/// Drops the query string of an upload URL, so presigned signatures don't end up in CI logs.
+fn redact_query(url: &str) -> &str {
+    url.split_once('?').map_or(url, |(base, _)| base)
+}
+
+/// Reads up to 2 KiB of an error response body for a panic message. Stops after a short
+/// timeout, so a stalled body still lets the caller report the status it already has.
+async fn response_body_excerpt(mut response: reqwest::Response) -> String {
+    const MAX_LEN: usize = 2048;
+    const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+    let mut body = Vec::new();
+    let read = tokio::time::timeout(READ_TIMEOUT, async {
+        while body.len() < MAX_LEN {
+            match response.chunk().await? {
+                Some(chunk) => body.extend_from_slice(&chunk),
+                None => return Ok(true),
+            }
+        }
+        Ok::<bool, reqwest::Error>(false)
+    })
+    .await;
+
+    let text = String::from_utf8_lossy(&body[..body.len().min(MAX_LEN)]);
+    match read {
+        Ok(Ok(true)) => text.into_owned(),
+        Ok(Ok(false)) => format!("{text}... (truncated at {MAX_LEN} bytes)"),
+        Ok(Err(e)) => format!("{text}<failed to read the rest of the body: {}>", e.without_url()),
+        Err(_) => format!("{text}<body read timed out after {}s>", READ_TIMEOUT.as_secs()),
+    }
+}
+
 /// Asserts that two byte slices are equal, providing useful diagnostics on failure
 /// without printing the entire buffer contents.
 pub fn assert_data_eq(expected: &[u8], actual: &[u8]) {
@@ -820,5 +870,49 @@ pub fn assert_data_eq(expected: &[u8], actual: &[u8]) {
             exp,
             act
         );
+    }
+}
+
+/// GETs a presigned redirect target the way a client follows a Read redirect, returning the
+/// status and body of the last attempt.
+///
+/// A storage service answers a burst of identical GETs with an occasional 500 or 503 (S3's
+/// documented "SlowDown"/"InternalError", which its SDKs retry). The read tests fetch the same
+/// presigned URL up to ten times in a row, so this retries those two statuses a few times with
+/// a short backoff, as the SDK would, and logs the backend request ids of each retried answer.
+/// Every other status, including 412 for a stale If-Match, is returned at once.
+pub async fn get_presigned(url: &str, headers: reqwest::header::HeaderMap) -> (reqwest::StatusCode, Bytes) {
+    const ATTEMPTS: u32 = 4;
+    let client = reqwest::Client::new();
+    let mut attempt = 1;
+    loop {
+        let response = client
+            .get(url)
+            .headers(headers.clone())
+            .send()
+            .await
+            .expect("presigned GET should reach the storage service");
+        let status = response.status();
+        let request_ids = ["x-amz-request-id", "x-amz-id-2", "x-ms-request-id"]
+            .iter()
+            .filter_map(|name| {
+                response
+                    .headers()
+                    .get(*name)
+                    .map(|value| format!("{name}={}", value.to_str().unwrap_or("?")))
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let body = response.bytes().await.expect("presigned GET body");
+        let retryable = matches!(
+            status,
+            reqwest::StatusCode::SERVICE_UNAVAILABLE | reqwest::StatusCode::INTERNAL_SERVER_ERROR
+        );
+        if !retryable || attempt == ATTEMPTS {
+            return (status, body);
+        }
+        tracing::warn!(%status, attempt, request_ids, "presigned GET answered a retryable status; retrying");
+        tokio::time::sleep(std::time::Duration::from_millis(250 << attempt)).await;
+        attempt += 1;
     }
 }

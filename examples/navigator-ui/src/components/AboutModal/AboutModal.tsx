@@ -16,10 +16,14 @@
 import { Anchor, Button, Image, Stack, Text } from "@mantine/core";
 import { ContextModalProps, modals } from "@mantine/modals";
 import logo from "@/assets/logo.png";
+import { useAppStore } from "@/state/appStore";
+import { ConnectionServices } from "./ConnectionServices";
 
-export type AboutModalProps = ContextModalProps<Record<string, never>>;
+export type AboutModalProps = ContextModalProps<{ endpoint?: string }>;
 
-export function AboutModal({ id }: AboutModalProps) {
+export function AboutModal({ id, innerProps }: AboutModalProps) {
+  const connection = useAppStore((state) => (innerProps.endpoint ? state.connections[innerProps.endpoint] : undefined));
+
   function close() {
     modals.close(id);
   }
@@ -33,6 +37,7 @@ export function AboutModal({ id }: AboutModalProps) {
       <Text c="dimmed" fz="sm">
         {__APP_VERSION__}
       </Text>
+      {connection && <ConnectionServices connection={connection} />}
       <Anchor href="/ATTRIBUTIONS.md" target="_blank" fz="sm" mt="lg">
         Third-party licenses
       </Anchor>

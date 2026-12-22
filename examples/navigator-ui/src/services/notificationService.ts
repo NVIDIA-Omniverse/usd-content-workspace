@@ -33,8 +33,10 @@ const createTypedEventSource =
       onMessage?: (event: OmniEvent) => void;
     }
   ): EventSourceClient => {
+    let currentPath = options.path;
     let reconnectToken: string | null = null;
     let connectAttempts = 0;
+    let client: EventSourceClient | undefined;
 
     const handleEventSourceMessage = (event: EventSourceMessage) => {
       let data;
@@ -158,16 +160,18 @@ const createTypedEventSource =
 
     const handleClose = (reconnect: boolean) => {
       if (reconnect) {
-        client = create(options.path);
+        client?.close();
+        client = create(currentPath);
       }
     };
 
-    let client = create(options.path);
+    client = create(currentPath);
 
     return {
       connect: (path: string) => {
         client?.close();
-        client = create(path);
+        currentPath = path;
+        client = create(currentPath);
       },
       close: () => {
         client?.close();

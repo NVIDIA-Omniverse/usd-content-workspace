@@ -14,10 +14,10 @@ in place, so the wrapper's own state cannot say whether the channel a consumer
 was started on has since died.
 
 They live here rather than in one test module because three loops share the
-behaviour -- the two durable consume loops in ``rabbitmq_base`` and the DLQ
-browse loop in ``dead_letter_consumer`` -- and their test modules cannot
-import from each other. The pytest fixtures built on these doubles are in
-``tests/app/lib/rabbitmq/conftest.py``.
+behaviour -- the two durable consume loops in ``delayed_ack_loop`` and
+``client_ack_loop`` and the DLQ browse loop in ``dead_letter_consumer`` -- and
+their test modules cannot import from each other. The pytest fixtures built on
+these doubles are in ``tests/app/lib/rabbitmq/conftest.py``.
 
 ``PumpedQueue`` is the queue end of the rigs that drive those loops end to
 end, from the gRPC servicer tests and the REST stream tests alike.

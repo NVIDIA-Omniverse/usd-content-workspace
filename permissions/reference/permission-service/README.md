@@ -98,7 +98,7 @@ See [Database Configuration](docs/service/docs/database-configuration.md) for th
      permission-service
    ```
 
-   In config-file mode, all write operations (adding, updating, or deleting policies and metadata) return HTTP 501. To update the configuration, edit the mounted files on the host — the service detects file changes automatically without a restart.
+   In config-file mode, all write operations (adding, updating, or deleting policies and metadata) return HTTP 501. The service reads the mounted files once, at startup. To update the configuration, edit the files on the host and restart the container (for example, `docker restart permission-service`).
 
 ## Meta Permissions
 
@@ -167,8 +167,7 @@ Use `cargo run --bin permission-service -- --help` to see help for environment v
 
 ## License generation
 
-To generate `ATTRIBUTIONS.md`, run the following commands:
-
-1. `cargo install dd-rust-license-tool`
-2. `dd-rust-license-tool write`
-3. `python tools/generate_attributions.py` (Python 3.10+ is required; the script is only in NVIDIA's repository)
+`osrb-cargo.csv` lists the third-party crates that ship in the service's images, and `ATTRIBUTIONS.md` holds
+their license texts, including the notices of third-party code embedded in those crates. Both files are generated
+with NVIDIA-internal license tooling, which is only in NVIDIA's repository. Regenerate them after every dependency
+change instead of editing them by hand.

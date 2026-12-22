@@ -31,14 +31,15 @@ async def durable_events_stream(
     to deliver them to the client. Client-side acks are only
     available via gRPC (ConsumeDurableEventsWithAcks).
 
-    This validates the queue exists before starting the stream,
-    so authentication and queue-not-found errors are returned
-    as HTTP errors rather than SSE error events.
+    Before the stream starts, ``DurableQueueConsumer.authorize_consume``
+    validates the id, runs the consume permission check and only then checks
+    that the queue exists. A refused caller therefore gets an HTTP 403 whether
+    or not the queue exists, and a permitted caller naming a missing queue an
+    HTTP 404, rather than a 200 stream that opens and then carries the error
+    as an SSE ``error`` event. Authentication has already run, in the route's
+    dependencies.
     """
-    from app.lib.rabbitmq.rabbitmq_base import RabbitMQBase
-
-    async with RabbitMQBase.connector.get_channel(durable_pool=True) as channel:
-        await DurableQueueConsumer.get_queue(channel, queue_id)
+    await DurableQueueConsumer.authorize_consume(queue_id)
 
     common_tracing.add_current_span_attributes(
         queue_id=queue_id,

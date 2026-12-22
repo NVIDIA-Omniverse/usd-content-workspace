@@ -160,9 +160,9 @@ class FilterUpdateAck(google.protobuf.message.Message):
     @property
     def applied_filter_groups(self) -> google.protobuf.internal.containers.RepeatedCompositeFieldContainer[Global___FilterGroup]:
         """A verbatim copy of the "filter_groups" of the request being acknowledged.
-        The server holds no filter state and cannot read a queue's bindings back
-        from the broker, so this echoes what the client sent rather than
-        reporting what the broker holds.
+        The server holds no filter state and does not read a non-durable queue's
+        bindings back from the broker, so this echoes what the client sent rather
+        than reporting what the broker holds.
         """
 
     def __init__(
@@ -350,21 +350,30 @@ class CreateDurableQueueRequest(google.protobuf.message.Message):
     or empty, the server generates a uuid for the queue.
 
     A supplied id must be unique across the whole deployment. Queue ids share
-    a single namespace, so supplying an id that is already in use attaches the
-    call to that existing queue regardless of who created it or which
-    "filter_groups" are supplied, and the queue is returned with its existing
-    filters and "created" set to false. Two callers that pick the same id
+    a single namespace, so supplying an id that is already in use, by a caller
+    permitted to create it, attaches the call to that existing queue
+    regardless of who created it or which "filter_groups" are supplied, and
+    the queue is returned with its existing filters and "created" set to
+    false. Two callers that pick the same id and are both permitted it
     therefore share one queue: each receives the other's events, and either
-    can delete it. Use a UUID, or a namespaced convention such as
-    "<service-name>-<purpose>"; never a bare generic word such as "events".
+    can delete it if permitted to. Use a UUID, or a namespaced convention such
+    as "<service-name>-<purpose>"; never a bare generic word such as "events".
 
-    Per-queue isolation is not enforced. The three durable-queue permissions
-    are deployment-wide rather than per-queue: a principal granted
-    "consume-durable-queues" can consume from any durable queue whose id it
-    knows, one granted "delete-durable-queues" can delete any of them, and
-    "create-durable-queues" authorizes both creating a queue and updating the
-    filters of any existing one. Operators should grant these permissions
-    deliberately, to service accounts rather than to broad user groups.
+    The create check runs before the queue is looked up, so a refused call
+    returns PERMISSION_DENIED whether or not the queue exists. By default the
+    durable-queue permissions are deployment-wide: any authenticated principal
+    that knows a durable queue's id can create (attach to), consume from,
+    update or delete that queue if it holds the deployment-wide permission
+    ("create-durable-queues", which also covers updating,
+    "consume-durable-queues" or "delete-durable-queues"), and receives only
+    the events its own event permissions allow. Operators should grant these
+    permissions deliberately, to service accounts rather than to broad user
+    groups. Where the deployment enforces per-queue authorization, each check
+    names the queue as DurableQueue::"<queue_id>", and a principal can do so
+    only if a permission-service policy grants it that permission on that
+    queue, or on every queue; knowing the id grants nothing by itself. An
+    omitted id is then checked against the id the server assigns, so it needs
+    a create permission that covers every queue.
     """
     @property
     def filter_groups(self) -> google.protobuf.internal.containers.RepeatedCompositeFieldContainer[Global___FilterGroup]:
@@ -446,7 +455,7 @@ Global___DeleteDurableQueueRequest: typing_extensions.TypeAlias = DeleteDurableQ
 
 @typing.final
 class UpdateDurableQueueRequest(google.protobuf.message.Message):
-    """UpdateDurableQueueRequest specifies how to update filters for an existing durable queue."""
+    """UpdateDurableQueueRequest names a durable queue and the complete filter set it should have."""
 
     DESCRIPTOR: google.protobuf.descriptor.Descriptor
 
@@ -464,14 +473,38 @@ class UpdateDurableQueueRequest(google.protobuf.message.Message):
     """
     @property
     def current_filter_groups(self) -> google.protobuf.internal.containers.RepeatedCompositeFieldContainer[Global___FilterGroup]:
-        """The current filters in use on the existing durable queue.
-        These will be replaced if new_filter_groups is provided.
+        """The filters the durable queue has now: your client's stored record of the
+        filter groups the queue was created or last updated with. Always send it.
+
+        Without the RabbitMQ management API (the default), it is required in
+        practice and must exactly match the queue's real filters: the service
+        binds the filters "new_filter_groups" adds to it and unbinds the filters
+        it has that "new_filter_groups" lacks. A filter the queue has that this
+        list leaves out stays in place. An empty list removes nothing. A
+        malformed filter group is rejected with INVALID_ARGUMENT.
+
+        With the management API, it is ignored: the service reads the queue's
+        current filters from the message broker itself.
         """
 
     @property
     def new_filter_groups(self) -> google.protobuf.internal.containers.RepeatedCompositeFieldContainer[Global___FilterGroup]:
-        """The new filters to use on the existing durable queue.
-        They will replace the existing filters.
+        """The complete set of filters the durable queue should have afterwards.
+        Required non-empty when the deployment uses the RabbitMQ management API;
+        may be empty otherwise.
+
+        Without the management API (the default), the service binds the filters
+        this list adds to "current_filter_groups" and unbinds the filters
+        "current_filter_groups" has that this list lacks. An empty list unbinds
+        every filter "current_filter_groups" names.
+
+        With the management API, these filters replace the queue's existing
+        filters, whatever those are: afterwards the queue receives exactly the
+        events these filters select, and nothing that only an earlier filter
+        selected. An empty list is rejected with INVALID_ARGUMENT.
+
+        Either way, sending the same request again changes nothing, and messages
+        already in the queue stay there.
         """
 
     def __init__(
@@ -540,7 +573,11 @@ class ManageDeadLetteredEventsResponse(google.protobuf.message.Message):
         class _ReasonEnumTypeWrapper(google.protobuf.internal.enum_type_wrapper._EnumTypeWrapper[ManageDeadLetteredEventsResponse.DeadLetteredEvent._Reason.ValueType], builtins.type):
             DESCRIPTOR: google.protobuf.descriptor.EnumDescriptor
             REASON_UNSPECIFIED: ManageDeadLetteredEventsResponse.DeadLetteredEvent._Reason.ValueType  # 0
-            """REASON_UNSPECIFIED is the default, unspecified dead-letter reason."""
+            """REASON_UNSPECIFIED is the default, unspecified dead-letter reason. It is
+            reported when the message carries no x-death record, as for a message
+            published straight to the dead-letter exchange, or when the broker
+            reports an x-death reason that no other value maps.
+            """
             REASON_DELIVERY_LIMIT: ManageDeadLetteredEventsResponse.DeadLetteredEvent._Reason.ValueType  # 1
             """REASON_DELIVERY_LIMIT indicates the message exceeded its redelivery limit.
             It maps to the x-death reason "delivery_limit".
@@ -560,7 +597,11 @@ class ManageDeadLetteredEventsResponse(google.protobuf.message.Message):
             """
 
         REASON_UNSPECIFIED: ManageDeadLetteredEventsResponse.DeadLetteredEvent.Reason.ValueType  # 0
-        """REASON_UNSPECIFIED is the default, unspecified dead-letter reason."""
+        """REASON_UNSPECIFIED is the default, unspecified dead-letter reason. It is
+        reported when the message carries no x-death record, as for a message
+        published straight to the dead-letter exchange, or when the broker
+        reports an x-death reason that no other value maps.
+        """
         REASON_DELIVERY_LIMIT: ManageDeadLetteredEventsResponse.DeadLetteredEvent.Reason.ValueType  # 1
         """REASON_DELIVERY_LIMIT indicates the message exceeded its redelivery limit.
         It maps to the x-death reason "delivery_limit".
@@ -574,6 +615,95 @@ class ManageDeadLetteredEventsResponse(google.protobuf.message.Message):
         configured maximum length. It maps to the x-death reason "maxlen".
         """
 
+        @typing.final
+        class UndecodableBody(google.protobuf.message.Message):
+            """UndecodableBody describes a dead-lettered message whose body could not
+            be decoded into an event. It never carries the body itself.
+            """
+
+            DESCRIPTOR: google.protobuf.descriptor.Descriptor
+
+            class _Problem:
+                ValueType = typing.NewType("ValueType", builtins.int)
+                V: typing_extensions.TypeAlias = ValueType
+
+            class _ProblemEnumTypeWrapper(google.protobuf.internal.enum_type_wrapper._EnumTypeWrapper[ManageDeadLetteredEventsResponse.DeadLetteredEvent.UndecodableBody._Problem.ValueType], builtins.type):
+                DESCRIPTOR: google.protobuf.descriptor.EnumDescriptor
+                PROBLEM_UNSPECIFIED: ManageDeadLetteredEventsResponse.DeadLetteredEvent.UndecodableBody._Problem.ValueType  # 0
+                """PROBLEM_UNSPECIFIED indicates the body could not be decoded for a
+                reason no other value describes.
+                """
+                PROBLEM_NOT_UTF8: ManageDeadLetteredEventsResponse.DeadLetteredEvent.UndecodableBody._Problem.ValueType  # 1
+                """PROBLEM_NOT_UTF8 indicates the body is not valid UTF-8. JSON encoded
+                as UTF-16 or UTF-32 with a byte-order mark is reported this way;
+                without one it is usually reported as PROBLEM_NOT_JSON.
+                """
+                PROBLEM_NOT_JSON: ManageDeadLetteredEventsResponse.DeadLetteredEvent.UndecodableBody._Problem.ValueType  # 2
+                """PROBLEM_NOT_JSON indicates the body is valid UTF-8 but not JSON. An
+                empty body is reported this way.
+                """
+                PROBLEM_NOT_AN_OBJECT: ManageDeadLetteredEventsResponse.DeadLetteredEvent.UndecodableBody._Problem.ValueType  # 3
+                """PROBLEM_NOT_AN_OBJECT indicates the body is JSON whose top-level
+                value is not an object, such as an array, a string, a number, a
+                boolean, or null.
+                """
+                PROBLEM_INVALID_STRING: ManageDeadLetteredEventsResponse.DeadLetteredEvent.UndecodableBody._Problem.ValueType  # 4
+                """PROBLEM_INVALID_STRING indicates the body is a JSON object holding a
+                string, in a key or a value at any depth, that cannot be encoded as
+                UTF-8, such as a lone surrogate escape like "\\ud800".
+                """
+                PROBLEM_PARSER_LIMIT: ManageDeadLetteredEventsResponse.DeadLetteredEvent.UndecodableBody._Problem.ValueType  # 5
+                """PROBLEM_PARSER_LIMIT indicates the body exceeds the server's parser
+                limits: it nests too deeply, or holds an integer with too many
+                digits.
+                """
+
+            class Problem(_Problem, metaclass=_ProblemEnumTypeWrapper):
+                """Problem enumerates why the body could not be decoded."""
+
+            PROBLEM_UNSPECIFIED: ManageDeadLetteredEventsResponse.DeadLetteredEvent.UndecodableBody.Problem.ValueType  # 0
+            """PROBLEM_UNSPECIFIED indicates the body could not be decoded for a
+            reason no other value describes.
+            """
+            PROBLEM_NOT_UTF8: ManageDeadLetteredEventsResponse.DeadLetteredEvent.UndecodableBody.Problem.ValueType  # 1
+            """PROBLEM_NOT_UTF8 indicates the body is not valid UTF-8. JSON encoded
+            as UTF-16 or UTF-32 with a byte-order mark is reported this way;
+            without one it is usually reported as PROBLEM_NOT_JSON.
+            """
+            PROBLEM_NOT_JSON: ManageDeadLetteredEventsResponse.DeadLetteredEvent.UndecodableBody.Problem.ValueType  # 2
+            """PROBLEM_NOT_JSON indicates the body is valid UTF-8 but not JSON. An
+            empty body is reported this way.
+            """
+            PROBLEM_NOT_AN_OBJECT: ManageDeadLetteredEventsResponse.DeadLetteredEvent.UndecodableBody.Problem.ValueType  # 3
+            """PROBLEM_NOT_AN_OBJECT indicates the body is JSON whose top-level
+            value is not an object, such as an array, a string, a number, a
+            boolean, or null.
+            """
+            PROBLEM_INVALID_STRING: ManageDeadLetteredEventsResponse.DeadLetteredEvent.UndecodableBody.Problem.ValueType  # 4
+            """PROBLEM_INVALID_STRING indicates the body is a JSON object holding a
+            string, in a key or a value at any depth, that cannot be encoded as
+            UTF-8, such as a lone surrogate escape like "\\ud800".
+            """
+            PROBLEM_PARSER_LIMIT: ManageDeadLetteredEventsResponse.DeadLetteredEvent.UndecodableBody.Problem.ValueType  # 5
+            """PROBLEM_PARSER_LIMIT indicates the body exceeds the server's parser
+            limits: it nests too deeply, or holds an integer with too many
+            digits.
+            """
+
+            SIZE_BYTES_FIELD_NUMBER: builtins.int
+            PROBLEM_FIELD_NUMBER: builtins.int
+            size_bytes: builtins.int
+            """The size of the message body, in bytes."""
+            problem: Global___ManageDeadLetteredEventsResponse.DeadLetteredEvent.UndecodableBody.Problem.ValueType
+            """Why the body could not be decoded."""
+            def __init__(
+                self,
+                *,
+                size_bytes: builtins.int = ...,
+                problem: Global___ManageDeadLetteredEventsResponse.DeadLetteredEvent.UndecodableBody.Problem.ValueType = ...,
+            ) -> None: ...
+            def ClearField(self, field_name: typing.Literal["problem", b"problem", "size_bytes", b"size_bytes"]) -> None: ...
+
         REASON_FIELD_NUMBER: builtins.int
         ORIGIN_QUEUE_FIELD_NUMBER: builtins.int
         DELIVERY_COUNT_FIELD_NUMBER: builtins.int
@@ -581,10 +711,14 @@ class ManageDeadLetteredEventsResponse(google.protobuf.message.Message):
         EVENT_FIELD_NUMBER: builtins.int
         RESOURCE_ID_FIELD_NUMBER: builtins.int
         DELIVERY_TAG_FIELD_NUMBER: builtins.int
+        UNDECODABLE_BODY_FIELD_NUMBER: builtins.int
         reason: Global___ManageDeadLetteredEventsResponse.DeadLetteredEvent.Reason.ValueType
         """The reason the message was dead-lettered."""
         origin_queue: builtins.str
-        """The name of the origin queue from which the message was dead-lettered."""
+        """The name of the origin queue from which the message was dead-lettered.
+        It is empty when the message carries no x-death record, as for a message
+        published straight to the dead-letter exchange.
+        """
         delivery_count: builtins.int
         """The number of times the broker attempted to deliver the message before
         it was dead-lettered.
@@ -593,6 +727,8 @@ class ManageDeadLetteredEventsResponse(google.protobuf.message.Message):
         """The resource id associated with the dead-lettered event. The resource id
         is not carried on the Event message itself, so it is surfaced here
         explicitly for operator triage.
+
+        It is empty when undecodable_body is set.
         """
         delivery_tag: builtins.int
         """The session-scoped delivery tag for this dead-lettered message. The
@@ -602,12 +738,36 @@ class ManageDeadLetteredEventsResponse(google.protobuf.message.Message):
         """
         @property
         def dead_lettered_at(self) -> google.protobuf.timestamp_pb2.Timestamp:
-            """The time at which the message was dead-lettered."""
+            """The time at which the message was dead-lettered. It is not set when the
+            message carries no x-death record, as for a message published straight to
+            the dead-letter exchange, or when that record has no usable time.
+            """
 
         @property
         def event(self) -> Global___Event:
             """The dead-lettered event itself, carrying its event_type,
             principal_identity, and payload. This is a single event, not a batch.
+
+            It is not set when undecodable_body is set: the message's body could not
+            be decoded into an event.
+            """
+
+        @property
+        def undecodable_body(self) -> Global___ManageDeadLetteredEventsResponse.DeadLetteredEvent.UndecodableBody:
+            """Set only when the server could not decode the message's body into an
+            event; problem says why. Such a message can reach the
+            dead-letter queue by expiring or overflowing on a durable queue before a
+            consumer takes it, or by being published straight to the dead-letter
+            exchange.
+
+            When it is set, event is not set and resource_id is empty. reason,
+            origin_queue, delivery_count, dead_lettered_at, and delivery_tag are
+            filled in as for any other dead-lettered message. The body itself is never
+            returned.
+
+            ACTION_DISCARD and ACTION_LEAVE work on such a message as on any other.
+            ACTION_REPLAY is refused with OUTCOME_REPLAY_REFUSED, because the message
+            could never be delivered from its origin queue.
             """
 
         def __init__(
@@ -620,9 +780,10 @@ class ManageDeadLetteredEventsResponse(google.protobuf.message.Message):
             event: Global___Event | None = ...,
             resource_id: builtins.str = ...,
             delivery_tag: builtins.int = ...,
+            undecodable_body: Global___ManageDeadLetteredEventsResponse.DeadLetteredEvent.UndecodableBody | None = ...,
         ) -> None: ...
-        def HasField(self, field_name: typing.Literal["dead_lettered_at", b"dead_lettered_at", "event", b"event"]) -> builtins.bool: ...
-        def ClearField(self, field_name: typing.Literal["dead_lettered_at", b"dead_lettered_at", "delivery_count", b"delivery_count", "delivery_tag", b"delivery_tag", "event", b"event", "origin_queue", b"origin_queue", "reason", b"reason", "resource_id", b"resource_id"]) -> None: ...
+        def HasField(self, field_name: typing.Literal["dead_lettered_at", b"dead_lettered_at", "event", b"event", "undecodable_body", b"undecodable_body"]) -> builtins.bool: ...
+        def ClearField(self, field_name: typing.Literal["dead_lettered_at", b"dead_lettered_at", "delivery_count", b"delivery_count", "delivery_tag", b"delivery_tag", "event", b"event", "origin_queue", b"origin_queue", "reason", b"reason", "resource_id", b"resource_id", "undecodable_body", b"undecodable_body"]) -> None: ...
 
     @typing.final
     class ActionOutcome(google.protobuf.message.Message):
@@ -658,16 +819,36 @@ class ManageDeadLetteredEventsResponse(google.protobuf.message.Message):
             """OUTCOME_ORIGIN_QUEUE_DELETED indicates the replay could not proceed because the
             origin queue no longer exists. This outcome is no-loss: the dead-letter
             copy is left in place exactly as for an ACTION_LEAVE action, so the message can
-            still be triaged.
+            still be triaged. It is also the outcome of replaying a message whose
+            origin_queue is empty, such as one published straight to the
+            dead-letter exchange: such a message has no replay target, so discard
+            it or leave it.
             """
             OUTCOME_REPLAY_FAILED: ManageDeadLetteredEventsResponse.ActionOutcome._Outcome.ValueType  # 5
             """OUTCOME_REPLAY_FAILED indicates the replay could not be confirmed. This outcome
             is no-loss: the dead-letter copy is left in place exactly as for a
             ACTION_LEAVE action, so the message is never dropped on a failed replay.
             """
+            OUTCOME_REPLAY_REFUSED: ManageDeadLetteredEventsResponse.ActionOutcome._Outcome.ValueType  # 6
+            """OUTCOME_REPLAY_REFUSED indicates the replay was refused because the
+            dead-lettered message's undecodable_body is set, so the message could
+            never be delivered from its origin queue. Nothing changed: the session
+            still holds the message under the same delivery_tag. Follow up with
+            ACTION_DISCARD or ACTION_LEAVE on that delivery_tag. If the stream ends
+            first, the message returns to the dead-letter queue like any other
+            message the session holds. A client whose generated code predates this
+            value should treat it, like any outcome value it does not recognize, as
+            "not applied".
+            """
 
         class Outcome(_Outcome, metaclass=_OutcomeEnumTypeWrapper):
-            """Outcome enumerates the possible results of a requested action."""
+            """Outcome enumerates the possible results of a requested action.
+
+            Values may be added. A client whose generated code predates a value
+            receives it as a number its code does not name, and should treat an
+            outcome value it does not recognize as "not applied": the requested action
+            did not take effect.
+            """
 
         OUTCOME_UNSPECIFIED: ManageDeadLetteredEventsResponse.ActionOutcome.Outcome.ValueType  # 0
         """OUTCOME_UNSPECIFIED is the default, unspecified outcome."""
@@ -688,12 +869,26 @@ class ManageDeadLetteredEventsResponse(google.protobuf.message.Message):
         """OUTCOME_ORIGIN_QUEUE_DELETED indicates the replay could not proceed because the
         origin queue no longer exists. This outcome is no-loss: the dead-letter
         copy is left in place exactly as for an ACTION_LEAVE action, so the message can
-        still be triaged.
+        still be triaged. It is also the outcome of replaying a message whose
+        origin_queue is empty, such as one published straight to the
+        dead-letter exchange: such a message has no replay target, so discard
+        it or leave it.
         """
         OUTCOME_REPLAY_FAILED: ManageDeadLetteredEventsResponse.ActionOutcome.Outcome.ValueType  # 5
         """OUTCOME_REPLAY_FAILED indicates the replay could not be confirmed. This outcome
         is no-loss: the dead-letter copy is left in place exactly as for a
         ACTION_LEAVE action, so the message is never dropped on a failed replay.
+        """
+        OUTCOME_REPLAY_REFUSED: ManageDeadLetteredEventsResponse.ActionOutcome.Outcome.ValueType  # 6
+        """OUTCOME_REPLAY_REFUSED indicates the replay was refused because the
+        dead-lettered message's undecodable_body is set, so the message could
+        never be delivered from its origin queue. Nothing changed: the session
+        still holds the message under the same delivery_tag. Follow up with
+        ACTION_DISCARD or ACTION_LEAVE on that delivery_tag. If the stream ends
+        first, the message returns to the dead-letter queue like any other
+        message the session holds. A client whose generated code predates this
+        value should treat it, like any outcome value it does not recognize, as
+        "not applied".
         """
 
         DELIVERY_TAG_FIELD_NUMBER: builtins.int
@@ -708,8 +903,11 @@ class ManageDeadLetteredEventsResponse(google.protobuf.message.Message):
         """The outcome of the requested action."""
         detail: builtins.str
         """A human-readable note providing additional context about the outcome,
-        for example the name of the missing origin queue for an
-        OUTCOME_ORIGIN_QUEUE_DELETED outcome.
+        for example the class of the failure for an OUTCOME_REPLAY_FAILED
+        outcome, or why the replay was refused for an OUTCOME_REPLAY_REFUSED
+        outcome. It may be empty. The origin queue a replay targets is not
+        repeated here; it is the origin_queue of the dead_lettered_event that
+        carried this delivery_tag.
         """
         def __init__(
             self,
@@ -765,7 +963,9 @@ class ManageDeadLetteredEventsRequest(google.protobuf.message.Message):
         ACTION_REPLAY: ManageDeadLetteredEventsRequest._Action.ValueType  # 1
         """ACTION_REPLAY republishes the message to its origin queue. The dead-letter copy
         is removed only after the publish to the origin queue is confirmed, so a
-        failed replay never drops the message.
+        failed replay never drops the message. A replay of a message whose
+        undecodable_body is set is refused with OUTCOME_REPLAY_REFUSED, and the
+        session keeps holding the message.
         """
         ACTION_DISCARD: ManageDeadLetteredEventsRequest._Action.ValueType  # 2
         """ACTION_DISCARD acknowledges the message and drops it from the dead-letter queue."""
@@ -784,7 +984,9 @@ class ManageDeadLetteredEventsRequest(google.protobuf.message.Message):
     ACTION_REPLAY: ManageDeadLetteredEventsRequest.Action.ValueType  # 1
     """ACTION_REPLAY republishes the message to its origin queue. The dead-letter copy
     is removed only after the publish to the origin queue is confirmed, so a
-    failed replay never drops the message.
+    failed replay never drops the message. A replay of a message whose
+    undecodable_body is set is refused with OUTCOME_REPLAY_REFUSED, and the
+    session keeps holding the message.
     """
     ACTION_DISCARD: ManageDeadLetteredEventsRequest.Action.ValueType  # 2
     """ACTION_DISCARD acknowledges the message and drops it from the dead-letter queue."""

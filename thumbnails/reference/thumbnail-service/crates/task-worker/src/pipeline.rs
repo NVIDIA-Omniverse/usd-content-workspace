@@ -30,18 +30,14 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use prost_types::Struct;
-use thumbnail_common::spec_enums::{CropStrategy, EncodingFormat, TransformType};
-use thumbnail_common::storage::{read_object, write_object, StorageIoError};
+use thumbnail_common::access_log_config::redact_address_for_log;
 use thumbnail_common::work_events::{
     canonicalize_address, is_absolute_address, set_remote_parent, GenerateMessageRejection,
-    GenerateWorkMessage, ResolvedGenerateSpec,
+    GenerateWorkMessage,
 };
 use thumbnail_common::OutboundClients;
-use thumbnail_convert::{
-    ConversionError, ConversionFailureClass, CropStrategy as ConvertCropStrategy, ImageSpec,
-    OutputFormat, Transform,
-};
-use tracing::{debug, error, info, Instrument as _};
+use thumbnail_image_generation::{GenerationCredentials, Pipeline as ImagePipeline};
+use tracing::{error, info, Instrument as _};
 
 use crate::associate::associate_thumbnail;
 use crate::config::WorkerArgs;
@@ -110,8 +106,8 @@ impl Pipeline {
 
         let span = tracing::info_span!(
             "thumbnail.generate",
-            destination = %destination,
-            source = %message.source.resource_address,
+            destination = %redact_address_for_log(&destination),
+            source = %redact_address_for_log(&message.source.resource_address),
             // Filled in at the end so Tempo shows ok/error on the root span.
             "otel.status_code" = tracing::field::Empty,
             "otel.status_message" = tracing::field::Empty,
@@ -121,9 +117,12 @@ impl Pipeline {
             message.traceparent.as_deref(),
             message.tracestate.as_deref(),
         );
-        self.run(&message, destination, started)
-            .instrument(span)
-            .await
+        thumbnail_common::forward::scope(
+            message.forwarded_headers.clone(),
+            self.run(&message, destination, started),
+        )
+        .instrument(span)
+        .await
     }
 
     async fn run(
@@ -157,140 +156,29 @@ impl Pipeline {
             }
         };
 
-        let source_identity = message
-            .source
-            .resource_identity
-            .as_deref()
-            .unwrap_or_default();
-
-        let source_bytes = match read_object(
-            &self.outbound,
-            source_identity,
-            &auth_token,
-            self.args.max_source_bytes,
+        let generated = match ImagePipeline::new(
+            self.outbound.clone(),
+            self.args.processing.clone(),
             self.args.outbound_request_timeout,
         )
-        .instrument(tracing::info_span!(
-            "thumbnail.download",
-            source = %message.source.resource_address,
-            source_identity = %source_identity,
-        ))
-        .await
-        {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                let class = match error {
-                    // Usually a deleted object racing its own CREATE event, and
-                    // a different problem from storage being unreachable.
-                    StorageIoError::NotFound => FailureClass::SourceMissing,
-                    // Caught during the transfer only because that is the
-                    // cheapest place to notice it. It is the same bound the
-                    // conversion library enforces on bytes it is handed, so it
-                    // carries the same label wherever it happens to fire —
-                    // otherwise one condition reports as two.
-                    StorageIoError::SourceTooLarge { .. } => FailureClass::Decode,
-                    // Nothing to do with storage: the token could not be turned
-                    // into a header at all.
-                    StorageIoError::AuthHeaders(_) => FailureClass::Credential,
-                    // `MissingWriteIdentity` cannot arise on a read; it is here
-                    // to keep the match exhaustive, so a new variant has to be
-                    // classified rather than defaulting into this bucket.
-                    StorageIoError::UnsupportedRedirect
-                    | StorageIoError::MissingWriteIdentity
-                    | StorageIoError::Rpc { .. } => FailureClass::Download,
-                };
-                tracing::Span::current()
-                    .record("otel.status_code", "ERROR")
-                    .record("otel.status_message", class.as_label());
-                return classified(error.is_retryable(), class, destination, error);
-            }
-        };
-
-        // Conversion is CPU-bound and would otherwise stall this task's whole
-        // runtime thread while other conversions wait for their turn on it.
-        let spec = convert_spec(&message.specification);
-        debug!(
-            destination = %destination,
-            source = %message.source.resource_address,
-            transform = ?spec.transform,
-            crop_strategy = ?spec.crop,
-            target_width = spec.width,
-            target_height = spec.height,
-            preserve_aspect_ratio = spec.preserve_aspect_ratio,
-            "Resolved thumbnail conversion specification"
-        );
-        if spec.crop == ConvertCropStrategy::Smart
-            && !matches!(spec.transform, Transform::Crop | Transform::ScaleAndCrop)
-        {
-            debug!(
-                destination = %destination,
-                transform = ?spec.transform,
-                crop_strategy = ?spec.crop,
-                "Smart crop strategy does not apply to selected transform; smartcrop2 will not run"
-            );
-        }
-        let limits = self.args.decode_limits();
-        let convert_span = tracing::info_span!(
-            "thumbnail.convert",
-            width = spec.width,
-            height = spec.height,
-            format = ?spec.format,
-            transform = ?spec.transform,
-        );
-        let converted = match tokio::task::spawn_blocking(move || {
-            let _guard = convert_span.entered();
-            thumbnail_convert::convert(source_bytes, &spec, &limits)
-        })
-        .await
-        {
-            Ok(Ok(bytes)) => bytes,
-            Ok(Err(error)) => {
-                tracing::Span::current()
-                    .record("otel.status_code", "ERROR")
-                    .record("otel.status_message", "conversion failed");
-                return conversion_outcome(error, destination);
-            }
-            // A panicked decode is a bug, not a property of the input, so it
-            // is worth one more delivery on a healthy replica.
-            Err(join_error) => {
-                tracing::Span::current()
-                    .record("otel.status_code", "ERROR")
-                    .record("otel.status_message", "conversion panicked");
-                return WorkOutcome::retryable(FailureClass::Decode, destination, join_error);
-            }
-        };
-
-        debug!(
-            destination = %destination,
-            bytes = converted.len(),
-            "Converted thumbnail"
-        );
-
-        let thumbnail_identity = match write_object(
-            &self.outbound,
+        .process(
+            &message.source,
+            &message.specification,
             &destination,
-            converted,
-            &auth_token,
-            self.args.outbound_request_timeout,
+            GenerationCredentials {
+                read_token: &auth_token,
+                write_token: &auth_token,
+            },
+            None,
         )
-        .instrument(tracing::info_span!(
-            "thumbnail.upload",
-            destination = %destination,
-        ))
         .await
         {
-            Ok(identity) => identity,
+            Ok(generated) => generated,
             Err(error) => {
-                let class = match error {
-                    StorageIoError::AuthHeaders(_) => FailureClass::Credential,
-                    _ => FailureClass::Upload,
-                };
-                tracing::Span::current()
-                    .record("otel.status_code", "ERROR")
-                    .record("otel.status_message", class.as_label());
-                return classified(error.is_retryable(), class, destination, error);
+                return classified(error.retryable, error.class, destination, error.detail)
             }
         };
+        let thumbnail_identity = generated.resource_identity;
 
         if let Err(error) = associate_thumbnail(
             self.thumbnail_service.clone(),
@@ -302,8 +190,7 @@ impl Pipeline {
         )
         .instrument(tracing::info_span!(
             "thumbnail.associate",
-            destination = %destination,
-            thumbnail_identity = %thumbnail_identity,
+            destination = %redact_address_for_log(&destination),
         ))
         .await
         {
@@ -329,12 +216,12 @@ impl Pipeline {
             // lost". In the second case a delete would break a live association —
             // strictly worse than an orphan, which the next regeneration of the
             // same destination overwrites anyway.
+            let detail = error.log_detail();
             if !error.is_retryable() {
                 self.metrics.blob_orphaned();
                 error!(
-                    destination = %destination,
-                    thumbnail_identity = %thumbnail_identity,
-                    %error,
+                    destination = %redact_address_for_log(&destination),
+                    %detail,
                     "Uploaded thumbnail is orphaned: associate failed permanently, so the \
                      delivery is acknowledged and nothing will retry. The blob is not \
                      referenced by any association metadata and the storage-deleted sweep \
@@ -346,13 +233,13 @@ impl Pipeline {
                 error.is_retryable(),
                 FailureClass::Associate,
                 destination,
-                error,
+                detail,
             );
         }
 
         info!(
-            destination = %destination,
-            source = %message.source.resource_address,
+            destination = %redact_address_for_log(&destination),
+            source = %redact_address_for_log(&message.source.resource_address),
             elapsed_ms = started.elapsed().as_millis(),
             "Thumbnail generated and associated"
         );
@@ -442,134 +329,14 @@ fn rejection_outcome(rejection: GenerateMessageRejection) -> WorkOutcome {
     classified(withhold, class, destination, rejection)
 }
 
-fn conversion_outcome(error: ConversionError, destination: String) -> WorkOutcome {
-    // Every conversion failure is a property of the bytes or the specification,
-    // so all of them are permanent. Only the label differs — and it maps one to
-    // one, because an encode failure means the requested output format could not
-    // be written, which is a different thing to investigate than bytes that
-    // would not decode.
-    let class = match error.failure_class() {
-        ConversionFailureClass::Specification => FailureClass::Validation,
-        ConversionFailureClass::UnsupportedFormat => FailureClass::UnsupportedFormat,
-        ConversionFailureClass::Bounds | ConversionFailureClass::Decode => FailureClass::Decode,
-        ConversionFailureClass::Encode => FailureClass::Encode,
-    };
-    WorkOutcome::permanent(class, destination, error)
-}
-
-/// Map the contract's specification onto the conversion crate's own.
-///
-/// Exhaustive by construction: a new variant in `thumbnail-common` breaks this
-/// build rather than silently falling through to a default, which is the whole
-/// reason the conversion crate declares its own enums instead of sharing these.
-fn convert_spec(spec: &ResolvedGenerateSpec) -> ImageSpec {
-    ImageSpec {
-        width: spec.width,
-        height: spec.height,
-        format: match spec.encoding_format {
-            EncodingFormat::Png => OutputFormat::Png,
-            EncodingFormat::Jpeg => OutputFormat::Jpeg,
-            EncodingFormat::Gif => OutputFormat::Gif,
-            EncodingFormat::Webp => OutputFormat::Webp,
-        },
-        transform: match spec.transform_type {
-            TransformType::Square => Transform::Square,
-            TransformType::ScaleByWidth => Transform::ScaleByWidth,
-            TransformType::ScaleByHeight => Transform::ScaleByHeight,
-            TransformType::Crop => Transform::Crop,
-            TransformType::Fit => Transform::Fit,
-            TransformType::ScaleAndCrop => Transform::ScaleAndCrop,
-            TransformType::Thumbnail => Transform::Thumbnail,
-            TransformType::Resize => Transform::Resize,
-        },
-        crop: match spec.crop_strategy {
-            CropStrategy::Center => ConvertCropStrategy::Center,
-            CropStrategy::Top => ConvertCropStrategy::Top,
-            CropStrategy::Bottom => ConvertCropStrategy::Bottom,
-            CropStrategy::Left => ConvertCropStrategy::Left,
-            CropStrategy::Right => ConvertCropStrategy::Right,
-            CropStrategy::TopLeft => ConvertCropStrategy::TopLeft,
-            CropStrategy::TopRight => ConvertCropStrategy::TopRight,
-            CropStrategy::BottomLeft => ConvertCropStrategy::BottomLeft,
-            CropStrategy::BottomRight => ConvertCropStrategy::BottomRight,
-            CropStrategy::Smart => ConvertCropStrategy::Smart,
-        },
-        quality: spec.quality,
-        preserve_aspect_ratio: spec.preserve_aspect_ratio,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn spec_with(transform: TransformType, crop: CropStrategy) -> ResolvedGenerateSpec {
-        ResolvedGenerateSpec {
-            width: 64,
-            height: 64,
-            encoding_format: EncodingFormat::Png,
-            transform_type: transform,
-            crop_strategy: crop,
-            quality: 85,
-            preserve_aspect_ratio: true,
-        }
-    }
+    use thumbnail_convert::{ConversionError, OutputFormat};
 
-    /// Every contract transform and crop direction has a conversion counterpart.
-    /// A gap here would be a silent substitution, which the spec forbids.
-    #[test]
-    fn every_transform_and_crop_strategy_maps() {
-        let transforms = [
-            (TransformType::Square, Transform::Square),
-            (TransformType::ScaleByWidth, Transform::ScaleByWidth),
-            (TransformType::ScaleByHeight, Transform::ScaleByHeight),
-            (TransformType::Crop, Transform::Crop),
-            (TransformType::Fit, Transform::Fit),
-            (TransformType::ScaleAndCrop, Transform::ScaleAndCrop),
-            (TransformType::Thumbnail, Transform::Thumbnail),
-            (TransformType::Resize, Transform::Resize),
-        ];
-        for (contract, expected) in transforms {
-            assert_eq!(
-                convert_spec(&spec_with(contract, CropStrategy::Center)).transform,
-                expected,
-                "{contract} must map to a conversion transform"
-            );
-        }
-
-        let crops = [
-            (CropStrategy::Center, ConvertCropStrategy::Center),
-            (CropStrategy::Top, ConvertCropStrategy::Top),
-            (CropStrategy::Bottom, ConvertCropStrategy::Bottom),
-            (CropStrategy::Left, ConvertCropStrategy::Left),
-            (CropStrategy::Right, ConvertCropStrategy::Right),
-            (CropStrategy::TopLeft, ConvertCropStrategy::TopLeft),
-            (CropStrategy::TopRight, ConvertCropStrategy::TopRight),
-            (CropStrategy::BottomLeft, ConvertCropStrategy::BottomLeft),
-            (CropStrategy::BottomRight, ConvertCropStrategy::BottomRight),
-            // The shipped chart default, and the one this loop used to skip.
-            (CropStrategy::Smart, ConvertCropStrategy::Smart),
-        ];
-        for (contract, expected) in crops {
-            assert_eq!(
-                convert_spec(&spec_with(TransformType::Crop, contract)).crop,
-                expected,
-                "{contract} must map to a crop anchor"
-            );
-        }
-    }
-
-    #[test]
-    fn every_output_encoding_maps() {
-        for (contract, expected) in [
-            (EncodingFormat::Png, OutputFormat::Png),
-            (EncodingFormat::Jpeg, OutputFormat::Jpeg),
-            (EncodingFormat::Gif, OutputFormat::Gif),
-            (EncodingFormat::Webp, OutputFormat::Webp),
-        ] {
-            let mut spec = spec_with(TransformType::Resize, CropStrategy::Center);
-            spec.encoding_format = contract;
-            assert_eq!(convert_spec(&spec).format, expected);
-        }
+    fn conversion_outcome(error: ConversionError, destination: String) -> WorkOutcome {
+        let error = thumbnail_image_generation::GenerationError::from(error);
+        classified(error.retryable, error.class, destination, error.detail)
     }
 
     /// Conversion failures never withhold an acknowledgement: none of them

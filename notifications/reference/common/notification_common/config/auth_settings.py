@@ -26,14 +26,6 @@ class AuthSettings(NotificationBaseSettings):
     # is required. It is the single first-class gate for authentication
     # behavior.
     principal_source: PrincipalSource = PrincipalSource.JWT_UNVERIFIED
-    # allow_unverified_jwt is the explicit opt-in for the jwtUnverified
-    # principal source, which reads the principal from a JWT without checking
-    # its signature, issuer, audience, or expiry. It is safe only when every
-    # path to the service passes a proxy that has already verified the token,
-    # including in-cluster callers that could otherwise reach the service
-    # directly, so it defaults to false and the validator below refuses
-    # jwtUnverified (including the default principal_source) unless it is set.
-    allow_unverified_jwt: bool = False
     # user_info_service_uri is consulted only when principal_source is
     # USER_INFO_SERVICE.
     user_info_service_uri: str = ""
@@ -70,24 +62,6 @@ class AuthSettings(NotificationBaseSettings):
                 "permissions_enabled requires authentication, but "
                 "principal_source is disabled. Either set a non-disabled "
                 "principal_source or disable permissions_enabled."
-            )
-
-        if (
-            self.principal_source == PrincipalSource.JWT_UNVERIFIED
-            and not self.allow_unverified_jwt
-        ):
-            raise ServerError(
-                "principal_source is jwtUnverified (also the default when "
-                "OMNI_EVENTS_PRINCIPAL_SOURCE is unset), which accepts a "
-                "bearer token without verifying its signature, issuer, "
-                "audience, or expiry. Set principal_source to jwt with "
-                "openid_configuration_uri and jwt_audiences so the service "
-                "verifies tokens itself, or to disabled (with "
-                "permissions_enabled false) for a local tokenless run. Set "
-                "allow_unverified_jwt "
-                "(OMNI_EVENTS_ALLOW_UNVERIFIED_JWT=true) only when every path "
-                "to the service verifies tokens first, including in-cluster "
-                "callers that reach it without passing through a proxy."
             )
 
         if self.principal_source == PrincipalSource.JWT:

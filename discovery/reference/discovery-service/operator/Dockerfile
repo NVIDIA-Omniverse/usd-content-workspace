@@ -38,7 +38,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     tar -cf - /root/.cache/vendor | pbzip2 -c > /vendor/vendor.tar.bz2
 
 
-FROM nvcr.io/nvidia/distroless/cc:v4.1.6
+FROM nvcr.io/nvidia/distroless/cc:v4.2.6
 
 WORKDIR /app
 COPY --from=builder /usr/src/app/target/release/auto-discovery-service /app/auto-discovery-service

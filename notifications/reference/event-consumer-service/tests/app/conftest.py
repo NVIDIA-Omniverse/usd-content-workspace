@@ -5,14 +5,21 @@ import copy
 import logging
 from unittest.mock import MagicMock
 import pytest
+from notification_common.config.common_settings import common_settings
+from notification_common.header_forwarding import forward_header_names
 from opentelemetry import trace
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+    InMemorySpanExporter,
+)
 
 from notification_common.rabbitmq.rabbitmq_connector import RabbitMQConnector
 
 from app.config import settings
 from app.lib.permissions.storage_permissions import storage_permissions_cache
 from app.rest.models.connection_metadata import ConnectionMetadata
-from tests.fixtures.dropped_storage_events import DROP_REPORT_MESSAGE
+from tests.fixtures.dropped_storage_events import DROP_REPORT_MESSAGE, opens_with
 
 # A per-pod stream cap chosen to sit far above any capacity a test fixture can
 # express (the largest is ``max_pool_size`` 100 x ``client_limit`` 16 = 1600),
@@ -46,7 +53,7 @@ def non_binding_stream_memory_cap(mocker):
     prefetch 15, 10 replicas) that is **3,342 streams per pod**. At the shipped
     prefetch the cap sits ABOVE the stream counts the ``tests/app/`` fixtures
     express -- the ``client_limit`` 8 and 16 tables in
-    ``tests/app/lib/rabbitmq/test_capacity_guard.py`` describe pools whose
+    ``tests/app/lib/rabbitmq/capacity_guard/`` describe pools whose
     ``max_client_capacity`` is 800/1600 and walk stream counts up to and just
     past those -- so at the shipped shape the computed cap would NOT bind on
     those rows. But the cap is a function of the ambient prefetch, budget and
@@ -95,8 +102,8 @@ def non_binding_stream_memory_cap(mocker):
 
     - (a) Exercise a *binding absolute cap*: patch
       ``settings.settings.max_non_durable_streams_per_pod`` to a small value
-      (the cap tests in ``test_capacity_guard.py`` and the surface-isolation
-      tests do this). Refuses every class at that value.
+      (the cap tests in ``capacity_guard/test_memory_safe_stream_cap.py`` and
+      the surface-isolation tests do this). Refuses every class at that value.
     - (b) Exercise the *computed cap path*: patch
       ``settings.settings.max_non_durable_streams_per_pod`` to ``None`` and set
       ``settings.settings.broker_stream_memory_budget_mib`` /
@@ -135,6 +142,45 @@ def mock_span():
 
 
 @pytest.fixture
+def forwarded_header_names(mocker):
+    """
+    Set the header names the service forwards (OMNI_EVENTS_FORWARD_HEADERS)
+    for the test; returns a callable taking the lower-cased names.
+
+    notification-common reads the list once and caches it, so the cache is
+    cleared when the list is set and again after the test.
+    """
+
+    def _set(*names: str) -> None:
+        mocker.patch.object(common_settings, "forward_headers", list(names))
+        forward_header_names.cache_clear()
+
+    yield _set
+
+    forward_header_names.cache_clear()
+
+
+@pytest.fixture
+def recorded_spans(mocker):
+    """
+    Turn tracing on and record the spans the service starts with the OTel
+    SDK, in memory; return the exporter (see ``tests/fixtures/span_events.py``).
+
+    The service gets its tracer from ``trace.get_tracer``, which is pointed
+    at a provider of this fixture's own, so no process-wide provider is set.
+    """
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    mocker.patch.object(common_settings, "tracing_enabled", True)
+    mocker.patch.object(trace, "get_tracer", side_effect=provider.get_tracer)
+
+    yield exporter
+
+    provider.shutdown()
+
+
+@pytest.fixture
 def connection_metadata():
     return ConnectionMetadata("/api/v1/events/stream")
 
@@ -147,7 +193,7 @@ def drop_reports(caplog):
     ``tests/fixtures/dropped_storage_events.py``).
     """
     caplog.set_level(logging.DEBUG, logger=storage_permissions_cache.logger.name)
-    return lambda: [r for r in caplog.records if r.getMessage() == DROP_REPORT_MESSAGE]
+    return lambda: [r for r in caplog.records if opens_with(r, DROP_REPORT_MESSAGE)]
 
 
 # An idle, freshly initialized non-durable pool as ``ChannelPool.pool_stats()``

@@ -156,7 +156,9 @@ pub mod v1alpha {
 
         #[derive(Serialize, Deserialize, Debug)]
         pub enum Outcome<T> {
+            #[serde(rename = "error")]
             Error(BatchErrorEntry),
+            #[serde(rename = "success")]
             Success(T),
         }
 
@@ -755,7 +757,9 @@ pub mod v1beta {
 
         #[derive(Serialize, Deserialize, Debug)]
         pub enum Outcome<T> {
+            #[serde(rename = "error")]
             Error(BatchErrorEntry),
+            #[serde(rename = "success")]
             Success(T),
         }
 
@@ -1093,6 +1097,540 @@ pub mod v1beta {
                 .json(&models::QueryMetadataRequest {
                     namespace: request.namespace,
                     resource_location: request.resource_location.unwrap().into(),
+                    continuation_handle,
+                    max_page_size,
+                })
+                .send_with_retry()
+                .await
+                .expect("query metadata request failed");
+
+            if response.status() != StatusCode::OK {
+                return Err(response.to_tonic_status());
+            }
+
+            let response: models::QueryMetadataResponse = response.json().await.expect("failed to read response body");
+
+            Ok((
+                QueryMetadataResponse {
+                    results: response
+                        .results
+                        .into_iter()
+                        .map(|entry| QueryMetadataResponseEntry {
+                            user_metadata_key: entry.user_metadata_key,
+                            user_metadata: Some(entry.user_metadata.into()),
+                        })
+                        .collect(),
+                },
+                response.next_continuation_handle,
+            ))
+        }
+    }
+}
+
+pub mod v1beta2 {
+    use crate::common::clients::metadata::types::v1beta2::*;
+    use crate::common::clients::utils::{
+        get_headers,
+        rest::{RequestBuilderExt, ResponseExt},
+    };
+    use async_stream::{stream, try_stream};
+    use futures::stream::BoxStream;
+    use reqwest::StatusCode;
+    use tonic::Status;
+    use tracing::debug;
+
+    pub mod models {
+        use serde::{Deserialize, Serialize};
+        use storage_service_protos::{google::protobuf::Value, nvidia::omniverse::metadata::v1beta2};
+
+        pub type GetMetadataBatchRequest = BatchRequest<GetMetadataBatchRequestEntry>;
+
+        pub type GetMetadataBatchResponse = BatchResponse<MetadataValue>;
+
+        pub type UpdateMetadataBatchRequest = BatchRequest<UpdateMetadataBatchRequestEntry>;
+
+        pub type UpdateMetadataBatchResponse = BatchResponse<UpdateMetadataBatchResponseEntrySuccess>;
+
+        pub type DeleteMetadataBatchRequest = BatchRequest<DeleteMetadataBatchRequestEntry>;
+
+        pub type DeleteMetadataBatchResponse = BatchResponse<DeleteMetadataBatchResponseEntrySuccess>;
+
+        impl From<v1beta2::GetMetadataBatchRequest> for GetMetadataBatchRequest {
+            fn from(value: v1beta2::GetMetadataBatchRequest) -> Self {
+                Self {
+                    requests: value.requests.into_iter().map(Into::into).collect(),
+                }
+            }
+        }
+
+        impl From<GetMetadataBatchResponse> for v1beta2::GetMetadataBatchResponse {
+            fn from(value: GetMetadataBatchResponse) -> Self {
+                Self {
+                    results: value
+                        .results
+                        .into_iter()
+                        .map(|entry| v1beta2::GetMetadataBatchResponseEntry {
+                            request_index: entry.request_index,
+                            outcome: Some(match entry.outcome {
+                                Outcome::Success(value) => {
+                                    v1beta2::get_metadata_batch_response_entry::Outcome::Success(value.into())
+                                },
+                                Outcome::Error(value) => {
+                                    v1beta2::get_metadata_batch_response_entry::Outcome::Error(value.into())
+                                },
+                            }),
+                        })
+                        .collect(),
+                }
+            }
+        }
+
+        impl From<v1beta2::UpdateMetadataBatchRequest> for UpdateMetadataBatchRequest {
+            fn from(value: v1beta2::UpdateMetadataBatchRequest) -> Self {
+                Self {
+                    requests: value.requests.into_iter().map(Into::into).collect(),
+                }
+            }
+        }
+
+        impl From<UpdateMetadataBatchResponse> for v1beta2::UpdateMetadataBatchResponse {
+            fn from(value: UpdateMetadataBatchResponse) -> Self {
+                Self {
+                    results: value
+                        .results
+                        .into_iter()
+                        .map(|entry| v1beta2::UpdateMetadataBatchResponseEntry {
+                            request_index: entry.request_index,
+                            outcome: Some(match entry.outcome {
+                                Outcome::Success(value) => {
+                                    v1beta2::update_metadata_batch_response_entry::Outcome::Success(value.into())
+                                },
+                                Outcome::Error(value) => {
+                                    v1beta2::update_metadata_batch_response_entry::Outcome::Error(value.into())
+                                },
+                            }),
+                        })
+                        .collect(),
+                }
+            }
+        }
+
+        impl From<v1beta2::DeleteMetadataBatchRequest> for DeleteMetadataBatchRequest {
+            fn from(value: v1beta2::DeleteMetadataBatchRequest) -> Self {
+                Self {
+                    requests: value.requests.into_iter().map(Into::into).collect(),
+                }
+            }
+        }
+
+        impl From<DeleteMetadataBatchResponse> for v1beta2::DeleteMetadataBatchResponse {
+            fn from(value: DeleteMetadataBatchResponse) -> Self {
+                Self {
+                    results: value
+                        .results
+                        .into_iter()
+                        .map(|entry| v1beta2::DeleteMetadataBatchResponseEntry {
+                            request_index: entry.request_index,
+                            outcome: Some(match entry.outcome {
+                                Outcome::Success(value) => {
+                                    v1beta2::delete_metadata_batch_response_entry::Outcome::Success(value.into())
+                                },
+                                Outcome::Error(value) => {
+                                    v1beta2::delete_metadata_batch_response_entry::Outcome::Error(value.into())
+                                },
+                            }),
+                        })
+                        .collect(),
+                }
+            }
+        }
+
+        #[derive(Serialize, Deserialize, Debug)]
+        pub struct MetadataValue {
+            pub etag: String,
+            pub value: Value,
+        }
+
+        impl From<MetadataValue> for v1beta2::UserMetadataValue {
+            fn from(value: MetadataValue) -> Self {
+                Self {
+                    etag: value.etag,
+                    value: Some(value.value),
+                }
+            }
+        }
+
+        #[derive(Serialize, Deserialize, Debug)]
+        pub enum Outcome<T> {
+            #[serde(rename = "error")]
+            Error(BatchErrorEntry),
+            #[serde(rename = "success")]
+            Success(T),
+        }
+
+        #[derive(Serialize, Deserialize, Debug, Default)]
+        pub struct ResourceLocation {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub resource_address: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub content_at_resource_address: Option<ContentAtResourceAddress>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub folder_address: Option<String>,
+        }
+
+        impl From<v1beta2::ResourceLocation> for ResourceLocation {
+            fn from(value: v1beta2::ResourceLocation) -> Self {
+                use v1beta2::resource_location::Location;
+
+                match value.location {
+                    Some(Location::ResourceAddress(value)) => Self {
+                        resource_address: Some(value),
+                        ..Default::default()
+                    },
+                    Some(Location::ContentAtResourceAddress(value)) => Self {
+                        content_at_resource_address: Some(value.into()),
+                        ..Default::default()
+                    },
+                    Some(Location::FolderAddress(value)) => Self {
+                        folder_address: Some(value),
+                        ..Default::default()
+                    },
+                    None => Self::default(),
+                }
+            }
+        }
+
+        #[derive(Serialize, Deserialize, Debug)]
+        pub struct ContentAtResourceAddress {
+            pub resource_address: String,
+            pub resource_etag: String,
+        }
+
+        impl From<v1beta2::ContentAtResourceAddress> for ContentAtResourceAddress {
+            fn from(value: v1beta2::ContentAtResourceAddress) -> Self {
+                Self {
+                    resource_address: value.resource_address,
+                    resource_etag: value.resource_etag,
+                }
+            }
+        }
+
+        #[derive(Serialize, Deserialize, Debug)]
+        pub struct BatchResponseEntry<T> {
+            pub request_index: u32,
+            pub outcome: Outcome<T>,
+        }
+
+        #[derive(Serialize, Deserialize, Debug)]
+        pub enum BatchErrorEntryCode {
+            #[serde(rename = "invalid_argument")]
+            InvalidArgument,
+            #[serde(rename = "not_found")]
+            NotFound,
+            #[serde(rename = "permission_denied")]
+            PermissionDenied,
+            #[serde(rename = "failed_precondition")]
+            FailedPrecondition,
+            #[serde(rename = "internal")]
+            Internal,
+            #[serde(rename = "resource_exhausted")]
+            ResourceExhausted,
+            #[serde(rename = "unavailable")]
+            Unavailable,
+        }
+
+        impl From<BatchErrorEntryCode> for v1beta2::batch_error_entry::Code {
+            fn from(value: BatchErrorEntryCode) -> Self {
+                match value {
+                    BatchErrorEntryCode::InvalidArgument => Self::InvalidArgument,
+                    BatchErrorEntryCode::NotFound => Self::NotFound,
+                    BatchErrorEntryCode::PermissionDenied => Self::PermissionDenied,
+                    BatchErrorEntryCode::FailedPrecondition => Self::FailedPrecondition,
+                    BatchErrorEntryCode::Internal => Self::Internal,
+                    BatchErrorEntryCode::ResourceExhausted => Self::ResourceExhausted,
+                    BatchErrorEntryCode::Unavailable => Self::Unavailable,
+                }
+            }
+        }
+
+        impl From<BatchErrorEntryCode> for i32 {
+            fn from(value: BatchErrorEntryCode) -> Self {
+                v1beta2::batch_error_entry::Code::from(value) as i32
+            }
+        }
+
+        #[derive(Serialize, Deserialize, Debug)]
+        pub struct BatchErrorEntry {
+            pub code: BatchErrorEntryCode,
+            pub message: String,
+        }
+
+        impl From<BatchErrorEntry> for v1beta2::BatchErrorEntry {
+            fn from(value: BatchErrorEntry) -> Self {
+                Self {
+                    code: value.code.into(),
+                    message: value.message,
+                }
+            }
+        }
+
+        #[derive(Serialize, Deserialize, Debug)]
+        pub struct BatchRequest<T> {
+            pub requests: Vec<T>,
+        }
+
+        #[derive(Serialize, Deserialize, Debug)]
+        pub struct BatchResponse<T> {
+            pub results: Vec<BatchResponseEntry<T>>,
+        }
+
+        #[derive(Serialize, Deserialize, Debug)]
+        pub struct GetMetadataBatchRequestEntry {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub resource_location: Option<ResourceLocation>,
+            pub user_metadata_key: String,
+            pub namespace: Option<String>,
+        }
+
+        impl From<v1beta2::GetMetadataBatchRequestEntry> for GetMetadataBatchRequestEntry {
+            fn from(value: v1beta2::GetMetadataBatchRequestEntry) -> Self {
+                Self {
+                    resource_location: value.resource_location.map(Into::into),
+                    user_metadata_key: value.user_metadata_key,
+                    namespace: value.namespace,
+                }
+            }
+        }
+
+        #[derive(Serialize, Deserialize, Debug)]
+        pub struct UpdateMetadataBatchRequestEntry {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub resource_location: Option<ResourceLocation>,
+            pub user_metadata_key: String,
+            pub user_metadata: Value,
+            pub expected_etag: Option<String>,
+            pub namespace: Option<String>,
+        }
+
+        impl From<v1beta2::UpdateMetadataBatchRequestEntry> for UpdateMetadataBatchRequestEntry {
+            fn from(value: v1beta2::UpdateMetadataBatchRequestEntry) -> Self {
+                Self {
+                    resource_location: value.resource_location.map(Into::into),
+                    user_metadata_key: value.user_metadata_key,
+                    user_metadata: value.user_metadata.unwrap(),
+                    expected_etag: value.expected_etag,
+                    namespace: value.namespace,
+                }
+            }
+        }
+
+        #[derive(Serialize, Deserialize, Debug)]
+        pub struct UpdateMetadataBatchResponseEntrySuccess {
+            pub etag: String,
+        }
+
+        impl From<UpdateMetadataBatchResponseEntrySuccess> for v1beta2::UpdateMetadataBatchResponseEntrySuccess {
+            fn from(value: UpdateMetadataBatchResponseEntrySuccess) -> Self {
+                Self { etag: value.etag }
+            }
+        }
+
+        #[derive(Serialize, Deserialize, Debug)]
+        pub struct DeleteMetadataBatchRequestEntry {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub resource_location: Option<ResourceLocation>,
+            pub user_metadata_key: String,
+            pub expected_etag: Option<String>,
+            pub namespace: Option<String>,
+        }
+
+        impl From<v1beta2::DeleteMetadataBatchRequestEntry> for DeleteMetadataBatchRequestEntry {
+            fn from(value: v1beta2::DeleteMetadataBatchRequestEntry) -> Self {
+                Self {
+                    resource_location: value.resource_location.map(Into::into),
+                    user_metadata_key: value.user_metadata_key,
+                    expected_etag: value.expected_etag,
+                    namespace: value.namespace,
+                }
+            }
+        }
+
+        #[derive(Serialize, Deserialize, Debug)]
+        pub struct DeleteMetadataBatchResponseEntrySuccess {}
+
+        impl From<DeleteMetadataBatchResponseEntrySuccess> for v1beta2::DeleteMetadataBatchResponseEntrySuccess {
+            fn from(_value: DeleteMetadataBatchResponseEntrySuccess) -> Self {
+                Self {}
+            }
+        }
+
+        #[derive(Serialize, Deserialize, Debug)]
+        pub struct QueryMetadataRequest {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub resource_location: Option<ResourceLocation>,
+            pub namespace: Option<String>,
+            pub continuation_handle: Option<String>,
+            pub max_page_size: Option<usize>,
+        }
+
+        #[derive(Serialize, Deserialize, Debug)]
+        pub struct QueryMetadataResponse {
+            pub results: Vec<QueryMetadataResponseEntry>,
+            pub next_continuation_handle: Option<String>,
+        }
+
+        #[derive(Serialize, Deserialize, Debug)]
+        pub struct QueryMetadataResponseEntry {
+            pub user_metadata_key: String,
+            pub user_metadata: MetadataValue,
+        }
+
+        impl From<QueryMetadataResponseEntry> for v1beta2::QueryMetadataResponseEntry {
+            fn from(value: QueryMetadataResponseEntry) -> Self {
+                Self {
+                    user_metadata_key: value.user_metadata_key,
+                    user_metadata: Some(value.user_metadata.into()),
+                }
+            }
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct Client {
+        client: reqwest::Client,
+        base_url: String,
+    }
+
+    impl Client {
+        pub fn new(client: reqwest::Client, base_url: impl Into<String>) -> Self {
+            Self {
+                client,
+                base_url: base_url.into(),
+            }
+        }
+
+        pub fn get_metadata_batch(
+            &self,
+            request: GetMetadataBatchRequest,
+        ) -> BoxStream<'static, Result<GetMetadataBatchResponse, Status>> {
+            let request = self
+                .client
+                .post(format!("{}/v1beta2/metadata", self.base_url))
+                .headers(get_headers())
+                .json(&models::GetMetadataBatchRequest::from(request));
+            Box::pin(stream! {
+                let response = request
+                    .send_with_retry()
+                    .await
+                    .expect("get metadata batch request failed");
+                debug!(?response);
+
+                if response.status() != StatusCode::OK {
+                    yield Err(response.to_tonic_status());
+                    return;
+                }
+
+                let response: models::GetMetadataBatchResponse =
+                    response.json().await.expect("failed to read response body");
+
+                yield Ok(response.into());
+            })
+        }
+
+        pub fn query_metadata(
+            &self,
+            request: QueryMetadataRequest,
+            max_page_size: Option<usize>,
+        ) -> BoxStream<'static, Result<QueryMetadataResponse, Status>> {
+            let client = self.clone();
+            Box::pin(try_stream! {
+                let mut continuation_handle = None;
+                loop {
+                    let (response, next_continuation_handle) = client.query_metadata_page(
+                        request.clone(),
+                        std::mem::take(&mut continuation_handle),
+                        max_page_size,
+                    ).await?;
+                    yield response;
+
+                    if next_continuation_handle.is_none() {
+                        return;
+                    }
+
+                    continuation_handle = next_continuation_handle;
+                }
+            })
+        }
+
+        pub fn update_metadata_batch(
+            &self,
+            request: UpdateMetadataBatchRequest,
+        ) -> BoxStream<'static, Result<UpdateMetadataBatchResponse, Status>> {
+            let request = self
+                .client
+                .put(format!("{}/v1beta2/metadata", self.base_url))
+                .headers(get_headers())
+                .json(&models::UpdateMetadataBatchRequest::from(request));
+            Box::pin(stream! {
+                let response = request
+                    .send_with_retry()
+                    .await
+                    .expect("update metadata batch request failed");
+                debug!(?response);
+
+                if response.status() != StatusCode::OK {
+                    yield Err(response.to_tonic_status());
+                    return;
+                }
+
+                let response: models::UpdateMetadataBatchResponse =
+                    response.json().await.expect("failed to read response body");
+
+                yield Ok(response.into());
+            })
+        }
+
+        pub fn delete_metadata_batch(
+            &self,
+            request: DeleteMetadataBatchRequest,
+        ) -> BoxStream<'static, Result<DeleteMetadataBatchResponse, Status>> {
+            let request = self
+                .client
+                .delete(format!("{}/v1beta2/metadata", self.base_url))
+                .headers(get_headers())
+                .json(&models::DeleteMetadataBatchRequest::from(request));
+            Box::pin(stream! {
+                let response = request
+                    .send_with_retry()
+                    .await
+                    .expect("delete metadata batch request failed");
+                debug!(?response);
+
+                if response.status() != StatusCode::OK {
+                    yield Err(response.to_tonic_status());
+                    return;
+                }
+
+                let response: models::DeleteMetadataBatchResponse =
+                    response.json().await.expect("failed to read response body");
+
+                yield Ok(response.into());
+            })
+        }
+
+        async fn query_metadata_page(
+            &self,
+            request: QueryMetadataRequest,
+            continuation_handle: Option<String>,
+            max_page_size: Option<usize>,
+        ) -> Result<(QueryMetadataResponse, Option<String>), Status> {
+            let response = self
+                .client
+                .post(format!("{}/v1beta2/metadata/query", self.base_url))
+                .headers(get_headers())
+                .json(&models::QueryMetadataRequest {
+                    namespace: request.namespace,
+                    resource_location: request.resource_location.map(Into::into),
                     continuation_handle,
                     max_page_size,
                 })

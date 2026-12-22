@@ -25,6 +25,10 @@
 # There is no `common:` wrapper. See helm/thumbnail-service/README.md for the
 # current values layout.
 
+## @param synchronousMode Generate image thumbnails in the service without workers or Notifications.
+## Default false preserves asynchronous queue dispatch. See examples/synchronous.yaml.
+synchronousMode: false
+
 ## Image settings shared by both Deployments. The repositories remain
 ## component-specific because the orchestrator and worker are different binaries.
 image:
@@ -242,36 +246,37 @@ thumbnailConfig:
   preserveAspectRatio: "true"
 
 ## Worker process runtime configuration. Kubernetes deployment settings remain
-## under thumbnailWorker; these values are injected into the worker process.
+## under thumbnailWorker. In synchronous mode, maxConcurrentConversions, maxSourceBytes,
+## maxDecodedPixels, maxTransformPeakBytes and outboundRequestTimeout also configure the service.
 workerRuntime:
   ## @param workerRuntime.healthPort Worker health and metrics listener port.
   healthPort: 8080
   ## @param workerRuntime.maxConcurrentConversions Conversions in flight per replica.
   ##
-  ## Two, not four: the memory limit is this times maxTransformPeakBytes plus
-  ## idle, so each additional concurrent conversion costs a gigabyte of ceiling.
+  ## With the default decode and transform settings, each additional concurrent
+  ## conversion adds 1 GiB to the required memory limit.
   ## The HPA (2-20 replicas) buys throughput more cheaply by scaling out.
   maxConcurrentConversions: 2
   ## @param workerRuntime.redeliveryRecycleInterval Maximum age of a withheld acknowledgement before reconnect.
   redeliveryRecycleInterval: "60s"
-  ## @param workerRuntime.outboundRequestTimeout Deadline on storage and association calls.
+  ## @param workerRuntime.outboundRequestTimeout Deadline on worker outbound calls; in sync mode,
+  ## one deadline covers each output, including capacity waiting, generation and association.
   outboundRequestTimeout: "30s"
   ## @param workerRuntime.shutdownDrainTimeout Grace period for in-flight conversions on SIGTERM.
   shutdownDrainTimeout: "30s"
   ## @param workerRuntime.maxSourceBytes Largest source the worker downloads.
   maxSourceBytes: 67108864
-  ## @param workerRuntime.maxDecodedPixels Largest decoded image the worker allocates.
+  ## @param workerRuntime.maxDecodedPixels Maximum source pixel count for decoding.
+  ## The decoder's allocation limit in bytes is four times this pixel count.
   maxDecodedPixels: 64000000
   ## @param workerRuntime.maxTransformPeakBytes Largest peak allocation one resample may reach.
   ##
-  ## This, not maxDecodedPixels, is what the memory limit is sized against.
   ## `imageops::resize` allocates a working buffer of source_width x new_height
   ## at 16 B/px on top of the source and the result, so a source inside the
-  ## decode bound can still peak in gigabytes for a small thumbnail. 1 GiB
-  ## gives 1.8x headroom over the realistic worst case (a 64 MP source reduced
-  ## to 512 with a flatten, ~553 MiB) while still refusing the shapes that
-  ## motivated the bound. worker.validate fails the render if
-  ## maxConcurrentConversions x this + 200Mi exceeds limits.memory.
+  ## decode bound can still peak in gigabytes for a small thumbnail.
+  ## For each concurrent conversion, the chart requires
+  ## room for the larger of this budget and the JPEG flattening peak (8 bytes
+  ## per allowed pixel for the decoded image and its RGBA8 copy).
   maxTransformPeakBytes: 1073741824
 
 ## Service identity (M2M authentication) used to authenticate outbound calls
@@ -340,11 +345,38 @@ serviceIdentity:
 
 ## Logging and telemetry shared by both components.
 observability:
+  ## -- Request header forwarding.
+  ## Configured on the orchestrator only. While serving a REST or gRPC request,
+  ## it copies listed incoming headers to storage and notifications calls.
+  ## Headers set by the service itself take precedence over forwarded values.
+  ## Only the forwardToWorker subset crosses the generate queue to the worker.
+  headers:
+    ## @param observability.headers.forward Names of incoming request headers to forward to other Omniverse services.
+    ## Matched case-insensitively. Example: ["x-request-id", "x-forwarded-for"].
+    forward: []
+    ## @param observability.headers.forwardToWorker Subset of forward persisted across the generate queue. Startup rejects Authorization, Proxy-Authorization, Cookie, and Set-Cookie. Omit other credentials and client-attribution headers.
+    forwardToWorker: []
+
   logging:
     ## @param observability.logging.level RUST_LOG filter for both the orchestrator and the worker.
     ## See [RUST_LOG](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html)
     ## (e.g. "info", "debug", "warn", "error", "thumbnail_service=debug").
     level: "info"
+    ## -- API access logs.
+    ## One structured record per business REST/gRPC call (who called which
+    ## operation, its identifying parameters, and the response status/outcome),
+    ## separate from the operational logs above. Disabled by default.
+    access:
+      ## @param observability.logging.access.enabled Emit an access-log record for each business REST/gRPC call.
+      ## When false (default), no access records are produced.
+      enabled: false
+
+      ## @param observability.logging.access.headers Map of access-record field name to request header name.
+      ## Each present header is copied as a top-level field on the record (e.g. `ip: "x-forwarded-for"`).
+      ## Credential headers (`Authorization`, `Cookie`) are never copied, and the reserved field names
+      ## `transport`, `operation`, `endpoint`, `request`, and `response` are ignored. Header names match case-insensitively.
+      headers: {}
+
     ## No `structured.enabled` here on purpose: JSON log output is unconditional on both
     ## binaries, and a value that cannot change anything only invites the belief that it can.
 
@@ -503,13 +535,16 @@ thumbnailService:
   ## only active guard. That check is stateless (pure function of the configured
   ## root `thumbnailPathTemplate` and the event's address), so unlike an earlier revision of this
   ## design it does not depend on which replica handles a given event — replicaCount is not
-  ## constrained by recursion-prevention correctness. See ADR 0001
-  ## (docs/adr/0001-thumbnail-storage.md) and helm/DEPLOYMENT_ARCHITECTURE.md.
-  ## Note: `GENERATED_THUMBNAIL_PRINCIPAL_IDENTITY` is no longer chart-configurable (see ADR 0001);
+  ## constrained by recursion-prevention correctness. See
+  ## docs/service/docs/destination-path-template.md and helm/DEPLOYMENT_ARCHITECTURE.md.
+  ## Note: `GENERATED_THUMBNAIL_PRINCIPAL_IDENTITY` is no longer chart-configurable;
   ## inject via thumbnailService.extraVars only if an environment needs it before Helm support returns.
   replicaCount: 1
 
   ## @param thumbnailService.resources CPU and memory for the `thumbnail-service` container only.
+  ## These defaults are for async orchestration; override for inline decoding (see examples/synchronous.yaml).
+  ## Sync rendering requires limits.memory >= maxConcurrentConversions x
+  ## max(8 x maxDecodedPixels, maxTransformPeakBytes) + 200Mi, as for the worker.
   ## The token-provisioner sidecar (see serviceIdentity.accessTokenFile.provisionerSidecar)
   ## carries no resources of its own; the HPA's ContainerResource metric targets this
   ## container by name, so sidecar resources don't affect autoscaling.
@@ -535,9 +570,8 @@ thumbnailService:
   ## Off by default — operators must explicitly opt in.
   autoscaling:
     ## @param thumbnailService.autoscaling.enabled Enable HorizontalPodAutoscaler for the deployment
-    ## Do not enable with event consumption on (see the replicaCount warning above) until storage
-    ## propagates the writer principal — the HPA can silently scale past the single replica the
-    ## in-process recursion-prevention cache requires.
+    ## Recursion prevention uses stateless template-output matching; it does not impose
+    ## a single-replica limit. See the replicaCount note above for storage signal limitations.
     enabled: false
     ## @param thumbnailService.autoscaling.minReplicas Minimum number of replicas the HPA may scale down to
     minReplicas: 1
@@ -613,8 +647,9 @@ thumbnailService:
 ## contexts, serviceIdentity/secret, storage.endpoint, streaming, log format)
 ## live at the chart root — see the top of this file.
 thumbnailWorker:
-  ## @param thumbnailWorker.enabled Render the task-worker Deployment (and its HPA, ServiceAccount, Secret)
-  ## as part of this release. Set false to install the orchestrator only — e.g. an orchestrator-only
+  ## @param thumbnailWorker.enabled Render the task-worker Deployment, HPA and ServiceAccount when synchronousMode=false.
+  ## Synchronous mode omits all worker resources regardless of this value.
+  ## Set false to install the asynchronous orchestrator only — e.g. an orchestrator-only
   ## values file with no other `thumbnailWorker.*` overrides. When true (the default), the worker's
   ## required fields (`notifications.eventConsumer.endpoint`, `notifications.eventConsumer.resourcePrefixes`,
   ## and `storage.endpoint`) have no usable default and the chart fails at render time until they're set.
@@ -698,51 +733,24 @@ thumbnailWorker:
   # ~200Mi settled idle). That run was 0.3-3.2MB JPEGs and never approached
   # worst case.
   #
-  # Worst case is set by the *resample*, not the decode. `imageops::resize` runs
+  # At the default budgets, the resample sets the memory minimum. `imageops::resize` runs
   # two passes and the first allocates a working buffer of source_width ×
   # new_height at 16 B/px (Rgba32F) while the source and the result are both
-  # resident. Its width comes from the source, so it does not shrink with the
-  # request: a 1,000,000×64 source is exactly 64 MP and passes every decode
-  # check, yet a 100×100 thumbnail of it allocates 1.6 GB. No transform is safe
-  # merely because its output dimensions are fixed.
+  # resident. A 1,000,000×64 source meets the 64 MP pixel bound, yet resizing
+  # it to exactly 100×100 would need 1.6 GB for the working buffer alone.
   #
-  # The largest conversion the contract permits — a 64 MP source at 8000×8000
-  # resampled to the 8192×8192 MAX_DIMENSION ceiling — costs:
-  #
-  #   source   64e6 px × 8 B/px      =  488 MiB   (512 MB decimal)
-  #   working  8000 × 8192 × 16 B    = 1000 MiB
-  #   result   8192 × 8192 × 4 B     =  256 MiB
-  #                                    --------
-  #                                    1744 MiB
-  #
-  # That ceiling is reachable only through the CreateThumbnails API — the
-  # configured THUMBNAIL_SIZES are 256×256 and 512×512, whose realistic worst
-  # case is a 64 MP source with a flatten at ~553 MiB. So the budget is sized on
-  # the workload, not the ceiling:
-  #
-  #   maxTransformPeakBytes 1 GiB × 2 concurrent + ~200 MiB idle ≈ 2.2 GiB → 2304Mi
-  #
-  # It was never safe to serve that 1768 MiB ceiling here: at the previous
-  # 2560Mi it fit only on an idle replica and OOM-killed under any concurrency.
-  # It is now a deterministic permanent failure instead of an intermittent pod
-  # death. Raise maxTransformPeakBytes and the limit together if the API
-  # genuinely needs to serve 8192×8192.
-  #
-  # The previous 2560Mi came from `conc × pixels × 8`, which counted one buffer
-  # per conversion and so described the decode, not the conversion. Anything
-  # over the budget is now a permanent ConversionError rather than an OOM kill,
-  # so lowering maxTransformPeakBytes trades rejected extremes for a smaller
-  # pod: the configured THUMBNAIL_SIZES (256×256, 512×512) peak in tens of MB.
-  #
-  # The 8 B/px source term is the La16-at-full-bound case: decode is 4 B/px
-  # (16-bit RGBA is refused by max_alloc, La16 is not) and flatten allocates a
-  # second 4 B/px RGBA8 buffer while the original is alive. Chart-default PNG
-  # output skips flatten. Source bytes are freed after decode.
+  # With the default 512×512 thumbnail size, resampling an 8000×8000 RGBA8
+  # source takes about 308 MiB (244 MiB source + 62.5 MiB working buffer +
+  # 1 MiB result). Resampling the same source to 8192×8192 takes about
+  # 1500 MiB, which exceeds the default 1 GiB transform budget.
+  # Lowering maxTransformPeakBytes can reject a conversion even at the
+  # configured thumbnail sizes. Size it for the source shapes and transforms
+  # the deployment must serve, and adjust the pod memory limit with it.
   #
   # The 750Mi request is the typical JPEG working set from the load test, not
-  # this worst case — the gap is left on purpose so HPA packs on observed draw.
+  # the conversion budget — the gap is left on purpose so HPA packs on observed draw.
   # worker.validate fails the render if limits.memory cannot cover
-  # conc × maxTransformPeakBytes + 200 Mi idle.
+  # maxConcurrentConversions × max(8 × maxDecodedPixels, maxTransformPeakBytes) + 200Mi idle.
   #
   # Throughput for reference: ~600 conversions/min per worker, ~84/s across ten.
   resources:

@@ -1223,3 +1223,164 @@ fn quality_build_and_parse_rules_agree_for_every_format() {
         "specification quality must be between 1 and 100 for JPEG/WebP"
     );
 }
+
+#[tokio::test]
+async fn forwarding_preserves_publish_owned_headers_and_replaces_prepopulated_queue_headers() {
+    crate::test_fixtures::init_test_runtime_config("thumbnail-common-forward-publish-tests");
+    use crate::forward::{self, ForwardedHeaders};
+    let _probe = crate::test_fixtures::trace_probe::probe();
+    let publisher = MockPublisherServer::start().await;
+    let outbound = publisher.outbound();
+    let mut headers = tonic::codegen::http::HeaderMap::new();
+    for (name, value) in [
+        ("authorization", "Bearer inbound"),
+        ("cache-control", "inbound-cache"),
+        (
+            "traceparent",
+            "00-11111111111111111111111111111111-1111111111111111-01",
+        ),
+        ("x-id", "first"),
+        ("x-id", "second"),
+    ] {
+        headers.append(name, value.parse().unwrap());
+    }
+    let forwarded = ForwardedHeaders(headers);
+    let mut message = valid_message();
+    message.forwarded_headers = forwarded.clone();
+    // Background CREATE delivery cannot preserve a caller-populated field.
+    publish_generate_event(&outbound, &message).await.unwrap();
+    assert!(publisher.events()[0]
+        .message
+        .get("forwarded_headers")
+        .is_none());
+    for names in ["", "x-id"] {
+        forward::scope_request(forwarded.clone(), names.parse().unwrap(), async {
+            publish_generate_event(&outbound, &message)
+                .instrument(tracing::info_span!("test.forwarded_publish"))
+                .await
+                .unwrap();
+        })
+        .await;
+    }
+    let published = publisher.await_events(3, Duration::from_secs(3)).await;
+    for event in &published[1..] {
+        assert_eq!(event.headers.get_all("authorization").iter().count(), 1);
+        assert_ne!(
+            event.headers.get("authorization").unwrap(),
+            "Bearer inbound"
+        );
+        assert_eq!(event.headers.get("cache-control").unwrap(), "inbound-cache");
+        assert_eq!(event.headers.get_all("traceparent").iter().count(), 1);
+        assert_ne!(
+            event.headers.get("traceparent").unwrap(),
+            forwarded.0.get("traceparent").unwrap()
+        );
+        assert_eq!(event.headers.get_all("x-id").iter().count(), 2);
+    }
+    assert!(published[1].message.get("forwarded_headers").is_none());
+    let values = published[2].message["forwarded_headers"]
+        .as_array()
+        .unwrap();
+    assert_eq!(values.len(), 2);
+    assert_eq!(values[0]["name"], "x-id");
+    assert_eq!(values[0]["value"], "first");
+    assert_eq!(values[1]["value"], "second");
+    assert_eq!(
+        published[2].message["schema_version"].as_f64(),
+        Some(f64::from(GENERATE_SCHEMA_VERSION))
+    );
+}
+
+#[tokio::test]
+async fn generate_publish_omits_oversized_context_without_logging_its_value() {
+    use crate::forward::{self, ForwardArgs, ForwardedHeaders};
+    use std::sync::{Arc, Mutex};
+    use tracing::instrument::WithSubscriber as _;
+
+    const CONTEXT_BYTES: usize = 1500;
+    const PRIVATE_PREFIX: &str = "sensitive-publish-";
+
+    struct LogWriter(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for LogWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    crate::test_fixtures::init_test_runtime_config("thumbnail-common-forward-publish-tests");
+    let publisher = MockPublisherServer::start().await;
+    let outbound = publisher.outbound();
+    let config = ForwardArgs {
+        forward_headers: "authorization,x-context,x-request-id".parse().unwrap(),
+        forward_headers_to_worker: "x-context,x-request-id".parse().unwrap(),
+    };
+    config.validate().unwrap();
+    let context = format!(
+        "{PRIVATE_PREFIX}{}",
+        "s".repeat(CONTEXT_BYTES - PRIVATE_PREFIX.len())
+    );
+    let mut inbound = tonic::codegen::http::HeaderMap::new();
+    inbound.insert("authorization", "Bearer caller-token".parse().unwrap());
+    inbound.insert("x-context", context.parse().unwrap());
+    inbound.insert("x-request-id", "publish-regression".parse().unwrap());
+    let selected = ForwardedHeaders::select(&inbound, &config.forward_headers);
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let writer = Arc::clone(&captured);
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(move || LogWriter(Arc::clone(&writer)))
+        .finish();
+    let mut message = valid_message();
+    // Publishing replaces this field before encoding it. Discarded caller
+    // data must neither leak into the event nor emit another omission warning.
+    message
+        .forwarded_headers
+        .0
+        .insert("x-prepopulated", "discarded-".repeat(200).parse().unwrap());
+
+    // Bind the capture to each poll of this request, so parallel async tests
+    // cannot inherit a thread-local subscriber while this RPC is suspended.
+    forward::scope_request(selected, config.forward_headers_to_worker, async {
+        publish_generate_event(&outbound, &message).await.unwrap();
+    })
+    .with_subscriber(crate::test_fixtures::tracing_capture::dispatch(subscriber))
+    .await;
+
+    let published = publisher.await_events(1, Duration::from_secs(3)).await;
+    assert_eq!(published.len(), 1);
+    let event = &published[0];
+    assert_eq!(
+        event.message["forwarded_headers"],
+        serde_json::json!([{"name": "x-request-id", "value": "publish-regression"}]),
+        "the queue body must retain correlation and omit the credential and oversized context"
+    );
+    assert_eq!(event.headers.get_all("authorization").iter().count(), 1);
+    assert_eq!(
+        event.authorization.as_deref(),
+        Some(format!("Bearer {}", crate::outbound::OutboundClients::TEST_TOKEN).as_str()),
+        "the publisher RPC must retain its service-owned authorization"
+    );
+
+    let warnings = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+    assert_eq!(
+        warnings.lines().count(),
+        1,
+        "one aggregate warning for this request"
+    );
+    assert!(warnings.contains("WARN"));
+    assert!(warnings.contains("x-context"));
+    assert!(warnings.contains("more than 1024 bytes"));
+    assert!(warnings.contains(&format!("{CONTEXT_BYTES} bytes")));
+    assert!(!warnings.contains(PRIVATE_PREFIX));
+    assert!(!warnings.contains("x-prepopulated"));
+    assert!(!warnings.contains("discarded-"));
+
+    publisher.shutdown().await;
+}

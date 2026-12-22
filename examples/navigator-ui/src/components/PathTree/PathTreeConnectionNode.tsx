@@ -14,9 +14,10 @@
 // limitations under the License.
 
 import React, { useCallback, useMemo } from "react";
-import { IconCircleXFilled, IconCloudFilled, IconLogout } from "@tabler/icons-react";
+import { IconCircleXFilled, IconCloudFilled, IconInfoCircle, IconLogout } from "@tabler/icons-react";
 import { ContextMenuItemOptions, useContextMenu } from "mantine-contextmenu";
 import { Text } from "@mantine/core";
+import { openAboutModal } from "@/components/AboutModal";
 import { PathTreeNode, PathTreeNodeProps } from "@/components/PathTree/PathTreeNode";
 import { PathTreeConnectionData } from "@/components/PathTree/types";
 import { useAppConfig } from "@/hooks/useAppConfig";
@@ -69,9 +70,14 @@ export function PathTreeConnectionNode({ node, item }: PathTreeNodeProps<PathTre
         });
       }
 
-      if (items.length === 0) {
-        return;
-      }
+      items.push({
+        key: "about",
+        title: "About...",
+        icon: <IconInfoCircle size={16} />,
+        onClick: () => {
+          openAboutModal(node.id);
+        },
+      });
 
       setHighlightedNode(node.id);
       return contextMenu.showContextMenu(items)(event);

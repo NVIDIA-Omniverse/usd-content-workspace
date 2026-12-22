@@ -28,11 +28,14 @@ placeholder) to support various storage backend semantics via HTTP endpoints.
 """
 
 import asyncio
+import inspect
 from typing import (
     Annotated,
     Any,
     Dict,
     Optional,
+    Union,
+    cast,
 )
 
 from fastapi import (
@@ -51,6 +54,7 @@ from pydantic import WithJsonSchema
 from starlette import status
 
 from . import rest_messages
+from .fileobject import addresses_and_etag
 from .rest_messages import (
     FOLDER_ADDRESS_TYPE,
     MAX_PAGE_SIZE_SCHEMA,
@@ -59,12 +63,16 @@ from .rest_messages import (
     GetFolderModeResponse,
     HTTPValidationError,
     ListItem,
+    ListItemV1Beta2,
     ListResponse,
     ListStatResponse,
+    ListStatResponseV1Beta2,
 )
 from .routes import (
+    ENCODED_SEGMENT,
     filefolder_service_alpha,
     filefolder_service_beta,
+    filefolder_service_beta2,
 )
 
 
@@ -91,7 +99,23 @@ def _build_full_uri(base_uri: str, path: str, entry: str) -> str:
         status.HTTP_422_UNPROCESSABLE_ENTITY: {"content": {"application/json": HTTPValidationError.model_json_schema()}},
     },
 )
-async def create_folder_v1alpha(folder_address: FOLDER_ADDRESS_TYPE):
+@filefolder_service_beta2.put(
+    f"/{{folder_address:{ENCODED_SEGMENT}}}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    responses={
+        status.HTTP_204_NO_CONTENT: {
+            "description": "Folder created successfully or already exists (idempotent)",
+        },
+        status.HTTP_400_BAD_REQUEST: {
+            "description": "Invalid resource address",
+        },
+        status.HTTP_409_CONFLICT: {
+            "description": "Conflict - resource already exists as a file",
+        },
+        status.HTTP_422_UNPROCESSABLE_ENTITY: {"content": {"application/json": HTTPValidationError.model_json_schema()}},
+    },
+)
+async def create_folder(folder_address: FOLDER_ADDRESS_TYPE):
     """Create a folder at the given resource address.
 
     This operation is idempotent - creating a folder that already exists succeeds.
@@ -113,7 +137,7 @@ async def create_folder_v1alpha(folder_address: FOLDER_ADDRESS_TYPE):
         HTTPException(500): If folder creation fails for other reasons
 
     Note:
-        This is a v1alpha endpoint. The folder mode behavior may differ
+        Served by v1alpha and v1beta2. The folder mode behavior may differ
         depending on the FILESERVICE_TEST_FOLDER_MODE environment variable.
     """
     backend = get_backend()
@@ -135,6 +159,15 @@ async def create_folder_v1alpha(folder_address: FOLDER_ADDRESS_TYPE):
 
 @filefolder_service_alpha.get(
     "/get-folder-mode/{folder_address:path}",
+    responses={
+        status.HTTP_200_OK: {
+            "description": "Success response.",
+        },
+        status.HTTP_422_UNPROCESSABLE_ENTITY: {"content": {"application/json": HTTPValidationError.model_json_schema()}},
+    },
+)
+@filefolder_service_beta2.get(
+    f"/{{folder_address:{ENCODED_SEGMENT}}}/folder-mode",
     responses={
         status.HTTP_200_OK: {
             "description": "Success response.",
@@ -184,6 +217,11 @@ async def get_folder_mode(folder_address: FOLDER_ADDRESS_TYPE) -> GetFolderModeR
         return GetFolderModeResponse(folder_mode=FolderMode.HYBRID)
     else:
         raise HTTPException(status_code=500, detail=f"Unknown folder mode: {backend_folder_mode}")
+
+
+def _v1beta2_route(route: Dict[str, Any], sub_operation: str) -> Dict[str, Any]:
+    """The route at its v1beta2 path, /{folder_address}<sub_operation>, with the address as one encoded segment."""
+    return dict(route, path=f"/{{folder_address:{ENCODED_SEGMENT}}}{sub_operation}")
 
 
 list_root_route: Dict[str, Any] = {
@@ -302,6 +340,19 @@ async def list_api(
 for api in [filefolder_service_alpha, filefolder_service_beta]:
     api.add_api_route(**list_route, endpoint=list_api, methods=["GET"])
 
+
+async def list_api_beta2(
+    folder_address: FOLDER_ADDRESS_TYPE,
+    # No declared default, as the v1beta2 specification declares none: an unset page size means the service's choice.
+    max_page_size: Annotated[Optional[int], WithJsonSchema(MAX_PAGE_SIZE_SCHEMA)] = None,
+    continuation_handle: PAGE_HANDLE_TYPE = None,
+) -> ListResponse:
+    """list_api() for v1beta2."""
+    return await list_api(folder_address, max_page_size=max_page_size, continuation_handle=continuation_handle)
+
+
+filefolder_service_beta2.add_api_route(**_v1beta2_route(list_route, "/list"), endpoint=list_api_beta2, methods=["GET"])
+
 delete_folder_route: Dict[str, Any] = {
     "path": "/list/{folder_address:path}",
     "responses": {
@@ -351,6 +402,7 @@ async def delete_folder_api(
 
 for api in [filefolder_service_alpha, filefolder_service_beta]:
     api.add_api_route(**delete_folder_route, endpoint=delete_folder_api, methods=["DELETE"])
+filefolder_service_beta2.add_api_route(**_v1beta2_route(delete_folder_route, ""), endpoint=delete_folder_api, methods=["DELETE"])
 
 liststat_route: Dict[str, Any] = {
     "path": "/liststat/{folder_address:path}",
@@ -369,6 +421,23 @@ async def liststat_api(
     max_page_size: Annotated[Optional[int], WithJsonSchema(MAX_PAGE_SIZE_SCHEMA)] = 1000,
     continuation_handle: PAGE_HANDLE_TYPE = None,
     include_native_metadata: bool = False,
+) -> ListStatResponse:
+    """_liststat() for v1alpha, which can include FileObject-native metadata."""
+    return await _liststat(
+        folder_address,
+        max_page_size=max_page_size,
+        continuation_handle=continuation_handle,
+        include_native_metadata=include_native_metadata,
+    )
+
+
+async def _liststat(
+    folder_address: str,
+    max_page_size: Optional[int] = 1000,
+    continuation_handle: Optional[str] = None,
+    include_native_metadata: bool = False,
+    # v1beta2 only: report the address+etag surface on each entry.
+    first_class: bool = False,
 ) -> ListStatResponse:
     """List folder contents with metadata in a single operation.
 
@@ -431,18 +500,33 @@ async def liststat_api(
             files_to_include = page_size - len(subfolder_addresses)
             file_metadata = file_metadata[:files_to_include]
 
-    sub_resources = []
+    sub_resources: list[Union[ListItem, ListItemV1Beta2]] = []
     for file in file_metadata:
         resource_address = _build_full_uri(base_uri, path, file.resource_address)
+        last_modified_timestamp = file.metadata.last_modified_timestamp.isoformat() if file.metadata.last_modified_timestamp else None
+        if first_class:
+            # The same etag and versioned address a fileobject v1beta2 Stat reports for this file; resource_address
+            # is already the plain address of the listed file. The v1beta2 Metadata has no native_metadata.
+            _, versioned, etag = addresses_and_etag(backend, file.resource_identity)
+            sub_resources.append(
+                ListItemV1Beta2(
+                    resource_address=resource_address,
+                    metadata=rest_messages.MetadataV1Beta2(
+                        data_object_size=file.metadata.data_object_size,
+                        last_modified_timestamp=last_modified_timestamp,
+                    ),
+                    versioned_resource_address=versioned,
+                    etag=etag,
+                )
+            )
+            continue
         sub_resources.append(
             ListItem(
                 resource_address=resource_address,
                 resource_identity=file.resource_identity,
                 metadata=rest_messages.Metadata(
                     data_object_size=file.metadata.data_object_size,
-                    last_modified_timestamp=(
-                        file.metadata.last_modified_timestamp.isoformat() if file.metadata.last_modified_timestamp else None
-                    ),
+                    last_modified_timestamp=last_modified_timestamp,
                     native_metadata=(
                         native_metadata_for_response(
                             file.metadata.native_metadata,
@@ -458,14 +542,22 @@ async def liststat_api(
 
     next_handle = str(start_index + page_size) if has_more else None
 
+    if first_class:
+        return ListStatResponseV1Beta2(
+            subfolder_addresses=subfolder_addresses,
+            entries=cast(list[ListItemV1Beta2], sub_resources),
+            next_continuation_handle=next_handle,
+        )
     return ListStatResponse(
         subfolder_addresses=subfolder_addresses,
-        entries=sub_resources,
+        entries=cast(list[ListItem], sub_resources),
         next_continuation_handle=next_handle,
     )
 
 
-filefolder_service_alpha.add_api_route(**liststat_route, endpoint=liststat_api, methods=["GET"])
+filefolder_service_alpha.add_api_route(
+    **liststat_route, description=inspect.cleandoc(_liststat.__doc__ or ""), endpoint=liststat_api, methods=["GET"]
+)
 
 
 async def liststat_api_beta(
@@ -474,7 +566,7 @@ async def liststat_api_beta(
     continuation_handle: PAGE_HANDLE_TYPE = None,
 ) -> ListStatResponse:
     """ListStat v1beta does not expose FileObject-native metadata."""
-    return await liststat_api(
+    return await _liststat(
         folder_address,
         max_page_size=max_page_size,
         continuation_handle=continuation_handle,
@@ -483,3 +575,25 @@ async def liststat_api_beta(
 
 
 filefolder_service_beta.add_api_route(**liststat_route, endpoint=liststat_api_beta, methods=["GET"])
+
+
+async def liststat_api_beta2(
+    folder_address: FOLDER_ADDRESS_TYPE,
+    # No declared default, as the v1beta2 specification declares none: an unset page size means the service's choice.
+    max_page_size: Annotated[Optional[int], WithJsonSchema(MAX_PAGE_SIZE_SCHEMA)] = None,
+    continuation_handle: PAGE_HANDLE_TYPE = None,
+) -> ListStatResponseV1Beta2:
+    """ListStat v1beta2: each entry also carries the file's plain resource address, etag and versioned address."""
+    return cast(
+        ListStatResponseV1Beta2,
+        await _liststat(
+            folder_address,
+            max_page_size=max_page_size,
+            continuation_handle=continuation_handle,
+            include_native_metadata=False,
+            first_class=True,
+        ),
+    )
+
+
+filefolder_service_beta2.add_api_route(**_v1beta2_route(liststat_route, "/liststat"), endpoint=liststat_api_beta2, methods=["GET"])

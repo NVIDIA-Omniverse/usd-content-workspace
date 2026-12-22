@@ -29,7 +29,7 @@
 
 use opentelemetry::trace::{SpanId, TraceId, TracerProvider as _};
 use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider, SpanData};
-use tracing_subscriber::layer::{Layer as _, SubscriberExt as _};
+use tracing_subscriber::layer::SubscriberExt as _;
 
 /// Holds the thread-local subscriber, the provider, and the exported spans.
 ///
@@ -193,33 +193,35 @@ pub fn exported_duration(span: &SpanData) -> std::time::Duration {
 /// Install a sampling OTel-backed subscriber on the current thread.
 ///
 /// Thread-local by `set_default` rather than global: the workspace runs tests in
-/// parallel, and a global subscriber can only be set once per process. The
-/// documented flake shape in this repo involves a thread-local subscriber and a
-/// handler running on *another* thread; that does not apply here, because a span
-/// context is captured synchronously on the thread that opened the span, and
-/// `#[tokio::test]` drives its future on that same thread.
+/// parallel, and a global subscriber can only be set once per process. Span
+/// context is captured synchronously on this thread, and `#[tokio::test]` drives
+/// its future on the same thread. The shared capture helper separately prevents
+/// another test from disabling a callsite's process-wide interest cache.
 pub fn probe() -> TraceProbe {
+    // Use the deployed INFO threshold. Long-lived h2 TRACE spans could
+    // otherwise keep their request ancestors open until a pooled connection closes.
+    probe_with_filter(tracing_subscriber::filter::LevelFilter::INFO)
+}
+
+/// Capture a subset of spans, for example just the application spans when a
+/// pooled connection could keep its enclosing operation open beyond the test.
+pub fn probe_with_filter(
+    filter: impl tracing_subscriber::Layer<tracing_subscriber::Registry> + Send + Sync + 'static,
+) -> TraceProbe {
     let exporter = InMemorySpanExporter::default();
     let provider = SdkTracerProvider::builder()
         .with_simple_exporter(exporter.clone())
         .build();
     let tracer = provider.tracer("thumbnail-trace-probe");
 
-    // Filtered to INFO, which is what the deployed default is, and not merely for
-    // noise: `tracing_subscriber::Registry` keeps a span alive while any
-    // descendant is open, and h2 opens connection-scoped spans at TRACE that live
-    // as long as the pooled connection. Unfiltered, those descendants hold every
-    // ancestor open, so the root span of the operation under test never closes and
-    // never exports — the span tree looks truncated at exactly the span the test
-    // wants to read.
-    let subscriber = tracing_subscriber::registry().with(
+    let subscriber = tracing_subscriber::registry().with(filter).with(
         tracing_opentelemetry::layer()
             .with_tracer(tracer)
-            .with_tracked_inactivity(false)
-            .with_filter(tracing_subscriber::filter::LevelFilter::INFO),
+            .with_tracked_inactivity(false),
     );
 
-    let guard = tracing::subscriber::set_default(subscriber);
+    let dispatch = super::tracing_capture::dispatch(subscriber);
+    let guard = tracing::dispatcher::set_default(&dispatch);
 
     TraceProbe {
         provider,

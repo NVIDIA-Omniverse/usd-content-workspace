@@ -24,6 +24,7 @@ pub(super) struct FakeService {
     pub code: Option<tonic::Code>,
     pub delay: Duration,
     pub reject_png_quality: bool,
+    pub disassociate_response: Option<proto::DisassociateThumbnailResponse>,
     pub(super) thumbnails_seen: Arc<Mutex<Vec<String>>>,
     pub(super) associations: Arc<Mutex<Vec<proto::Resource>>>,
     pub(super) create_requests: Arc<Mutex<Vec<proto::CreateThumbnailsRequest>>>,
@@ -59,10 +60,10 @@ impl ThumbnailService for FakeService {
         {
             return Err(tonic::Status::invalid_argument("invalid association"));
         }
-        self.associations
-            .lock()
-            .unwrap()
-            .push(request.thumbnail.unwrap());
+        let thumbnail = request.thumbnail.unwrap();
+        let mut associations = self.associations.lock().unwrap();
+        associations.retain(|existing| existing.resource_address != thumbnail.resource_address);
+        associations.push(thumbnail);
         Ok(tonic::Response::new(proto::AssociateThumbnailResponse {
             success: true,
             ..Default::default()
@@ -73,6 +74,9 @@ impl ThumbnailService for FakeService {
         _: Request<proto::DisassociateThumbnailRequest>,
     ) -> Result<tonic::Response<proto::DisassociateThumbnailResponse>, tonic::Status> {
         self.fault().await?;
+        if let Some(response) = &self.disassociate_response {
+            return Ok(tonic::Response::new(response.clone()));
+        }
         let succeeded = self
             .associations
             .lock()
@@ -127,7 +131,20 @@ impl ThumbnailService for FakeService {
         &self,
         _: Request<proto::GetThumbnailsRequest>,
     ) -> Result<tonic::Response<proto::GetThumbnailsResponse>, tonic::Status> {
-        Err(tonic::Status::unimplemented("not used by this client"))
+        self.fault().await?;
+        Ok(tonic::Response::new(proto::GetThumbnailsResponse {
+            thumbnails: self
+                .associations
+                .lock()
+                .unwrap()
+                .iter()
+                .cloned()
+                .map(|thumbnail| proto::GetThumbnailsThumbnailEntry {
+                    thumbnail: Some(thumbnail),
+                    ..Default::default()
+                })
+                .collect(),
+        }))
     }
 }
 
@@ -228,7 +245,7 @@ mod orchestration_tests {
             let creates = creates.lock().unwrap();
             if expect_grpc {
                 assert_eq!(creates.len(), super::super::CREATE_CASES.len());
-                assert_eq!(associations.lock().unwrap().len(), 3);
+                assert_eq!(associations.lock().unwrap().len(), 5);
                 let Some(proto::thumbnail_specification::Specification::ImageToImage(image)) =
                     &creates[0].specifications[0].specification
                 else {

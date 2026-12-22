@@ -32,9 +32,10 @@ data:
     username_source_claim_header = "{{ .Values.config.server.usernameSourceClaimHeader }}"
 
     [server.tonic]
-    initial_connection_window_size = 65535
-    initial_stream_window_size = 65535
-    max_decoding_message_size = 4194304
+    initial_connection_window_size = {{ int64 .Values.grpc.tonicInitialConnectionWindowSize }}
+    initial_stream_window_size = {{ int64 .Values.grpc.tonicInitialStreamWindowSize }}
+    max_decoding_message_size = {{ int64 .Values.grpc.tonicMaxDecodingMessageSize }}
+    tcp_nodelay = {{ .Values.grpc.tonicTcpNodelay }}
 
     [logging]
     level = "{{ .Values.observability.logging.level }}"
@@ -66,6 +67,15 @@ data:
 
     token_cache_size = {{ .Values.config.tokenCacheSize }}
     invalid_token_cache_size = {{ .Values.config.invalidTokenCacheSize }}
+
+    [auth.cookies]
+    enabled = {{ .Values.openId.cookies.enabled }}
+    {{- if .Values.openId.cookies.enabled }}
+    {{- if not .Values.openId.cookies.names }}
+    {{- fail "openId.cookies.names must list at least one cookie when openId.cookies.enabled is true" }}
+    {{- end }}
+    names = {{ include "envoy-auth-extension.cookieNames" .Values.openId.cookies.names }}
+    {{- end }}
 
     [auth.jwks_ttl]
     secs = {{ .Values.config.jwksTtl}}

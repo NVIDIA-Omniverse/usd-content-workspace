@@ -9,6 +9,7 @@ import pytest
 
 from app.lib.limits import MAX_EVENT_MESSAGE_BYTES
 from app.lib.rabbitmq import publisher
+from tests.conftest import OFF_GRAMMAR_TYPES
 
 
 @pytest.mark.asyncio
@@ -209,6 +210,62 @@ class TestPostBatchPublishEvents:
                 1,
                 "message",
             ]
+
+        async def test_does_not_publish(self, response):
+            publisher.batch_publish.assert_not_called()
+
+    @pytest.mark.parametrize("event_type", OFF_GRAMMAR_TYPES)
+    class TestWhenAnEventTypeIsOffTheGrammar:
+        """One event type outside the grammar refuses the whole batch, as on
+        gRPC; nothing is published."""
+
+        @pytest.fixture
+        def response(self, sample_event, auth_headers, make_request, event_type):
+            off_grammar = {**sample_event, "event_type": event_type}
+            return make_request([sample_event, off_grammar], auth_headers)
+
+        async def test_returns_422(self, response):
+            assert response.status_code == 422
+
+        async def test_points_at_the_offending_event_type(self, response):
+            assert response.json()["detail"][0]["loc"] == [
+                "body",
+                "events",
+                1,
+                "event_type",
+            ]
+
+        async def test_does_not_publish(self, response):
+            publisher.batch_publish.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "missing_value",
+        [{"message": {}}, {"event_type": "omni.storage.created"}],
+        ids=["empty message", "storage event without resource"],
+    )
+    class TestWhenAnEventIsMissingARequiredValue:
+        """One event missing a value the service requires refuses the whole batch
+        with a 400; nothing is published.
+
+        The values are checked as each event is converted for publishing, so this
+        pins that every event is converted before the batch is handed to the
+        publisher.
+        """
+
+        @pytest.fixture
+        def response(
+            self,
+            sample_event,
+            sample_event_without_resource,
+            auth_headers,
+            make_request,
+            missing_value,
+        ):
+            bad = {**sample_event_without_resource, **missing_value}
+            return make_request([sample_event, bad], auth_headers)
+
+        async def test_returns_400(self, response):
+            assert response.status_code == 400
 
         async def test_does_not_publish(self, response):
             publisher.batch_publish.assert_not_called()

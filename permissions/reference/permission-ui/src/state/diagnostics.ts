@@ -1,19 +1,18 @@
-/*
- * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
- * SPDX-License-Identifier: Apache-2.0
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+// SPDX-FileCopyrightText: Copyright 2026 NVIDIA CORPORATION & AFFILIATES
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 import type { QueryClient } from "@tanstack/react-query";
 import type { User } from "oidc-client-ts";
 import z from "zod";
@@ -65,7 +64,8 @@ export async function fetchDiagnosticsBatch({
     ? await buildPrincipalEntity({ principal, config, user, queryClient })
     : undefined;
   const principalEntity = principalResult?.principal;
-  const groupsResolutionFailed = principalResult?.groupsResolutionFailed ?? false;
+  const groupsResolutionFailed =
+    principalResult?.groupsResolutionFailed ?? false;
   const actions = [{ service, name: action }];
 
   const batches =
@@ -206,6 +206,10 @@ const DiagnosticsPolicy = z.object({
     .object({ id: z.string(), type: z.string(), data: z.any().nullable() })
     .nullable()
     .optional(),
+  resource_prefix: z
+    .object({ id: z.string(), type: z.string(), data: z.any().nullable() })
+    .nullable()
+    .optional(),
 });
 
 export type DiagnosticsPolicy = z.infer<typeof DiagnosticsPolicy>;
@@ -213,6 +217,7 @@ export type DiagnosticsPolicy = z.infer<typeof DiagnosticsPolicy>;
 const DiagnosticsActionPolicies = z.object({
   service: z.string(),
   action: z.string(),
+  evaluation_priority: z.enum(["forbid", "permit"]).optional(),
   policies: z.array(DiagnosticsPolicy),
 });
 
@@ -229,7 +234,7 @@ const DiagnosticsBatchResult = z.object({
     })
     .nullable()
     .optional(),
-  evaluation_priority: z.enum(["forbid", "permit"]),
+  evaluation_priority: z.enum(["forbid", "permit"]).optional(),
   actions: z.array(DiagnosticsActionPolicies),
 });
 

@@ -83,7 +83,8 @@ from notification_common.config.common_settings import common_settings
 
 from app.config import settings
 from app.lib.rabbitmq.ack_tracker import AckTracker
-from app.lib.rabbitmq.rabbitmq_base import ConsumerCancelledError, RabbitMQBase
+from app.lib.rabbitmq.consumer_liveness import ConsumerCancelledError
+from app.lib.rabbitmq.rabbitmq_base import RabbitMQBase
 from tests.integration_tests.rabbitmq.conftest import (
     _live_broker_required,
     _REQUIRE_LIVE_BROKER_ENV,
@@ -391,14 +392,20 @@ async def blip_episode(class_mocker):
                 # NOT auto_delete: the queue has to OUTLIVE its consumer, so
                 # that a stream whose consumer the blip took away classifies as
                 # ConsumerCancelledError rather than QueueNotFoundError.
-                # x-expires is the backstop for a run that dies before teardown
-                # -- it is also what production declares non-durable queues
-                # with, so it costs no realism.
+                # The shape is the one production declares a non-durable
+                # stream's queue with -- broker-durable, non-exclusive, an
+                # explicitly classic type and an x-expires -- so it costs no
+                # realism. A transient non-exclusive queue would also be
+                # refused by RabbitMQ 4.3 and later. x-expires is the backstop
+                # for a run that dies before teardown.
                 queue = await channel.declare_queue(
                     queue_name,
-                    durable=False,
+                    durable=True,
                     auto_delete=False,
-                    arguments={"x-expires": QUEUE_EXPIRES_MS},
+                    arguments={
+                        "x-queue-type": "classic",
+                        "x-expires": QUEUE_EXPIRES_MS,
+                    },
                     robust=False,
                 )
                 queue_names.append(queue_name)

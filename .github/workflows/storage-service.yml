@@ -16,6 +16,8 @@ on:
       - '.github/workflows/rust-check.yml'
       - '.github/workflows/rust-test.yml'
       - '.github/workflows/docker-image.yml'
+      - '.github/health/lib.sh'
+      - '.github/health/storage-service.sh'
       - '.dockerignore'
   push:
     # release/v*: the mirrored release branch in the public repository, whose
@@ -30,6 +32,8 @@ on:
       - '.github/workflows/rust-check.yml'
       - '.github/workflows/rust-test.yml'
       - '.github/workflows/docker-image.yml'
+      - '.github/health/lib.sh'
+      - '.github/health/storage-service.sh'
       - '.dockerignore'
   workflow_dispatch:
 
@@ -59,6 +63,11 @@ jobs:
     with:
       component: storage/reference/storage-service
       test-args: '--workspace --lib -- --skip pubsub::azure::identity::tests'
+      doctest-args: ''
+      # These two need the Postgres and Valkey service containers.
+      category-overrides: |
+        ::backend::metadata::postgres::=integration
+        ::backend::metadata::cache::l2::=integration
 
   image:
     # The container image, built with the repository root as the Docker build
@@ -75,3 +84,4 @@ jobs:
       # The Dockerfile defaults to building from its own directory; from the
       # repository root it needs the component's path.
       build-args: COMPONENT_DIR=storage/reference/storage-service
+      health-check: .github/health/storage-service.sh

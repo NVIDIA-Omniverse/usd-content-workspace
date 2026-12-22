@@ -16,27 +16,46 @@
 import json
 import sys
 import urllib.parse
+from argparse import ArgumentParser
 
 import requests
+from utils import (
+    REST_API_ROOT,
+    unexpected_response,
+)
 
 
 # start example
-def stat(example_server_address: str, resource_address: str):
-    api_url = example_server_address + f"/by-address/{urllib.parse.quote_plus(resource_address)}"
+def stat(api_root: str, resource_address: str):
+    api_url = api_root + f"/fileobject/by-address/{urllib.parse.quote_plus(resource_address)}"
     response = requests.head(api_url)
     if response.status_code == 204:
         result = json.loads(response.headers["x-nvidia-omniverse-storage-metadata"])
         print(result)
     else:
-        print(f"Error calling stat, result code is {response.status_code}")
+        raise unexpected_response(response)
 
 
 # end example
 
 
+def main():
+    parser = ArgumentParser()
+    parser.add_argument("resource_address", help="The resource address of the data object to stat")
+    parser.add_argument(
+        "--server-address",
+        default=REST_API_ROOT,
+        help=f"The root URL of the REST API, below which /fileobject and /filefolder are served (default: {REST_API_ROOT})",
+    )
+    args = parser.parse_args()
+
+    print(f"Running stat on {args.resource_address}")
+    try:
+        stat(api_root=args.server_address, resource_address=args.resource_address)
+    except (requests.RequestException, RuntimeError) as exception:
+        print(f"Failed to stat {args.resource_address}: {exception}", file=sys.stderr)
+        sys.exit(1)
+
+
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        print("Usage: python rest_simple.py <resource_address>")
-        exit(1)
-    print(f"Running stat on {sys.argv[1]}")
-    stat(example_server_address="http://127.0.0.1:8011/fileobject", resource_address=sys.argv[1])
+    main()

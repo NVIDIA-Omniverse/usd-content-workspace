@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 from io import (
     SEEK_CUR,
     SEEK_END,
@@ -26,6 +27,19 @@ from typing import (
 )
 
 import requests
+
+# The endpoints of the service the examples talk to.
+REST_SERVICE_ENDPOINT = os.environ.get("TEST_STORAGE_API_REST_ENDPOINT", "http://localhost:8011")
+GRPC_SERVICE_ENDPOINT = os.environ.get("TEST_STORAGE_API_GRPC_ENDPOINT", "localhost:50051")
+# The root of the REST API, below which the services are mounted (<root>/fileobject, <root>/filefolder). Where that is
+# depends on the service: the local filesystem service example mounts each API version under its own path.
+REST_API_ROOT = f"{REST_SERVICE_ENDPOINT}/v1alpha"
+
+
+def unexpected_response(response: requests.Response) -> RuntimeError:
+    """Return the error to raise for an unexpected HTTP response, carrying its status code and body."""
+
+    return RuntimeError(f"{response.request.method} {response.url} returned {response.status_code}: {response.text}")
 
 
 class SupportsRead(Protocol):
@@ -96,7 +110,8 @@ def upload_part(
     """Upload a part returning selected response headers."""
 
     response = requests.request(url=url, method=method, data=content, headers=upload_headers)
-    response.raise_for_status()
+    if not response.ok:
+        raise unexpected_response(response)
 
     # Create lowercase mapping for case-insensitive header matching
     response_headers_lower = {key.lower(): key for key in response.headers}

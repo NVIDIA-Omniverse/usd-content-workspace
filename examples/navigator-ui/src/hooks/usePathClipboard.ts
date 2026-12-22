@@ -19,11 +19,12 @@ import { useAppConfig } from "@/hooks/useAppConfig";
 import { useFileActionNotification } from "@/hooks/useFileActionNotification";
 import { folderContentQueryKey } from "@/hooks/useFolderContentQuery";
 import { useNotification } from "@/hooks/useNotification";
+import { invalidateSearchQueries } from "@/hooks/useSearchQuery";
 import { useServiceApi } from "@/hooks/useServiceApi";
 import { getApiOptions, isHttpError } from "@/services/api";
 import { fileFolderService, fileObjectService } from "@/services/storage";
 import { useAppStore, useConnection } from "@/state/appStore";
-import { createFileListItem, createFolderListItem, FileListItem, Path, PathType } from "@/state/path";
+import { createFileListItem, createFolderListItem, FileListItem, Path, PathType, SearchResultItem } from "@/state/path";
 import { ClipboardOperation } from "@/state/slices/clipboardSlice";
 import { Batch } from "@/util/batch";
 import { Semaphore } from "@/util/semaphore";
@@ -96,6 +97,7 @@ export function usePathClipboard(endpoint: string) {
   }, [clearClipboard, endpoint]);
 
   const paste = useMutation({
+    onMutate: () => endpoint,
     mutationFn: async ({ destination, newName, overwrite }: PasteArguments) => {
       const concurrencyLimit = 15;
       const listSemaphore = new Semaphore(concurrencyLimit);
@@ -112,6 +114,19 @@ export function usePathClipboard(endpoint: string) {
 
       if (newName && clipboard.length > 1) {
         throw new Error("Cannot rename more than one path at once.");
+      }
+
+      // Search selections can contain files from different folders with the same name.
+      // Reject the entire operation before copying or moving anything to avoid losing a source.
+      const destinationNames = new Set<string>();
+      for (const resource of clipboard) {
+        const name = newName ?? resource.name;
+        if (destinationNames.has(name)) {
+          const message = `Multiple selected items would be pasted as "${name}". Rename them or paste them separately.`;
+          notifications.show({ type: "error", title: "Cannot paste items with the same name", message });
+          throw new Error(message);
+        }
+        destinationNames.add(name);
       }
 
       // Check if any folder in the clipboard is being pasted into its own child path
@@ -281,8 +296,14 @@ export function usePathClipboard(endpoint: string) {
             queryKey: folderContentQueryKey(endpoint, getParentPath(resource.resourceAddress)),
           });
         } else {
-          const copyResult = await fileObjectService(fileObjectApi).copy(
-            resource.resourceIdentity,
+          const fileObject = fileObjectService(fileObjectApi);
+          const sourceIdentity =
+            resource.resourceIdentity || (await fileObject.stat(resource.resourceAddress)).resourceIdentity;
+          if (!sourceIdentity) {
+            throw new Error(`Storage did not return a resource identity for "${resource.resourceAddress}".`);
+          }
+          const copyResult = await fileObject.copy(
+            sourceIdentity,
             destination,
             overwrite === undefined ? undefined : !overwrite
           );
@@ -388,6 +409,12 @@ export function usePathClipboard(endpoint: string) {
         queryClient.invalidateQueries({ queryKey: folderContentQueryKey(endpoint, sourcePath) }),
       ]);
     },
+    // Refresh once per batch, including copies or moves completed before a failure or cancellation.
+    onSettled: (_data, _error, _arguments, sourceEndpoint) => {
+      if (sourceEndpoint) {
+        return invalidateSearchQueries(queryClient, sourceEndpoint);
+      }
+    },
   });
 
   return {
@@ -412,7 +439,7 @@ export interface PasteArguments {
 const emptyClipboard: Path[] = [];
 
 interface CopyBatchItem {
-  resource: FileListItem;
+  resource: FileListItem | SearchResultItem;
   destination: string;
   onSettled?: (result: PasteResult) => void;
 }

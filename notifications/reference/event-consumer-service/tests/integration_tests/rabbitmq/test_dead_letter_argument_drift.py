@@ -64,9 +64,9 @@ Scope notes
 - The durable pool is built with the SHIPPED ``DurableChannelPoolConfig()``
   (``min_size=0``, ``client_limit=1``), because the eviction-and-second-channel
   behavior under test is a property of that exact config.
-- Runs in CI's ``integration:`` job against a ``rabbitmq:4.1.3`` service with
-  ``OMNI_EVENTS_REQUIRE_LIVE_BROKER=1`` so a missing broker HARD-fails; skips
-  cleanly in a dev sandbox with no broker.
+- Runs in CI's ``integration:`` job against each broker in the job's matrix,
+  with ``OMNI_EVENTS_REQUIRE_LIVE_BROKER=1`` so a missing broker HARD-fails;
+  skips cleanly in a dev sandbox with no broker.
 """
 
 import asyncio
@@ -154,12 +154,16 @@ async def _publish_to_dead_letter_exchange(
 
     The exchange is obtained with ``ensure=False`` so no passive declare can
     kill this channel and confuse the outcome. ``mandatory=True`` (aio-pika's
-    default, restated here because the test depends on it) means an unrouted
-    message -- i.e. the DLX->DLQ binding was never issued -- surfaces as a
-    ``DeliveryError`` rather than as a silent drop that would look like a
-    slow delivery.
+    default, restated here because the test depends on it) makes the broker
+    return an unrouted message -- i.e. the DLX->DLQ binding was never issued
+    -- rather than drop it silently. The channel is opened with
+    ``on_return_raises=True`` so that return is RAISED, as a ``PublishError``
+    (a ``DeliveryError`` subclass). With aio-pika's default
+    ``on_return_raises=False`` the publish would instead resolve with the
+    returned message and raise nothing, and the missing binding would look
+    like a slow delivery.
     """
-    channel = await connection.channel()
+    channel = await connection.channel(on_return_raises=True)
     try:
         exchange = await channel.get_exchange(exchange_name, ensure=False)
         await exchange.publish(
@@ -186,10 +190,12 @@ async def _await_message(connection, queue_name, correlation_id):
     ``test_dead_letter_capture._drain_dlq_for``. The queue is uuid-suffixed
     and therefore private to this test, so there is nothing to preserve for
     anyone else -- and the two alternatives are both actively harmful on a
-    quorum queue: nack-requeueing spends a hand-back from the queue's
-    ``delivery-limit`` budget on every poll interval until the broker discards
-    the message, and holding unacked hides it from its owner for the life of
-    the channel.
+    quorum queue. Before RabbitMQ 4.3, nack-requeueing spends a hand-back from
+    the queue's ``delivery-limit`` budget on every poll interval until the
+    broker discards the message; on 4.3 and later a nack spends nothing, so
+    the message is never discarded but keeps coming back to the poller
+    instead. Holding unacked hides it from its owner for the life of the
+    channel.
     """
     channel = await connection.channel()
     try:
@@ -265,8 +271,9 @@ async def _provision_and_probe(connection, connector, names, caplog):
       ``None``. Drift must NOT escape -- that escape is the crash-loop b.rca
       reports.
     - ``error_messages``: the connector module's ERROR records.
-    - ``publish_error``: a ``DeliveryError`` here means the DLX->DLQ binding
-      was never issued (mandatory publish, nothing to route to).
+    - ``publish_error``: a ``PublishError`` here means the DLX->DLQ binding
+      was never issued (mandatory publish, nothing to route to, returned and
+      raised on the probe's channel).
     - ``delivered``: the probe message as consumed from the DLQ, or ``None``
       on timeout.
     """
@@ -293,8 +300,9 @@ async def _provision_and_probe(connection, connector, names, caplog):
             await _publish_to_dead_letter_exchange(
                 connection, names.dlx_name, names.routing_key, correlation_id
             )
-        # An unroutable mandatory publish (DeliveryError) IS the observation
-        # here, so it is recorded rather than allowed to error the test.
+        # An unroutable mandatory publish (PublishError, on the probe's
+        # on_return_raises channel) IS the observation here, so it is recorded
+        # rather than allowed to error the test.
         except Exception as exc:  # noqa: BLE001
             publish_error = exc
         else:
@@ -468,20 +476,22 @@ class TestDeadLetterQueueArgumentDrift:
     @pytest.mark.asyncio
     async def test_error_reports_the_brokers_inequivalent_argument(self, drift_episode):
         """
-        The broker's own 406 text is echoed into the ERROR.
+        The argument the broker's 406 names is quoted in the ERROR.
 
         The remedy the message prescribes depends on WHICH argument differs, so
-        the operator needs the broker's own wording rather than just this
-        service's desired values. ``inequivalent arg`` is RabbitMQ's literal
-        406 reply-text for an argument mismatch (the unit suite pins a captured
-        instance of it in ``PRECONDITION_FAILED_MESSAGE``), and it appears
-        NOWHERE in the connector's own prose -- unlike the argument name
+        the operator needs the one the broker names rather than just this
+        service's desired values. The connector reads it out of RabbitMQ's
+        live ``inequivalent arg '<name>'`` reply-text (the unit suite pins a
+        captured instance of it in ``PRECONDITION_FAILED_MESSAGE``) and quotes
+        it as "the broker names '<name>'", the reply's other text left out.
+        The assertion is on that quoted clause, not the bare argument name
         ``x-max-length``, which the message's "Desired:" clause always
-        contains, and asserting on which would therefore pass even if the echo
-        were dropped entirely.
+        contains, so asserting on it alone would pass even if the broker's
+        argument were never read; it also fails if the live reply stopped
+        matching the form the connector reads ("the broker names none").
         """
         assert drift_episode.error_messages
-        assert "inequivalent arg" in drift_episode.error_messages[0]
+        assert "the broker names 'x-max-length'." in drift_episode.error_messages[0]
 
     @pytest.mark.asyncio
     async def test_probe_message_is_routable_after_recovery(self, drift_episode):

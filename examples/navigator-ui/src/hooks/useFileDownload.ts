@@ -28,10 +28,12 @@ import { sleep } from "@/util/sleep";
 import { getPathName, sanitizePathName } from "@/util/url";
 import { useAppConfig } from "./useAppConfig";
 import { useFileActionNotification } from "./useFileActionNotification";
+import { useNotification } from "./useNotification";
 import { useServiceApi } from "./useServiceApi";
 
 export function useFileDownload(connection: Connection | undefined) {
   const createDownloadNotification = useFileActionNotification();
+  const notifications = useNotification();
   const { createServiceApi } = useServiceApi();
   const { batchSize, requestTimeout } = useAppConfig();
 
@@ -39,6 +41,20 @@ export function useFileDownload(connection: Connection | undefined) {
     async (files: Path[], selectedFolderHandle: FileSystemDirectoryHandle) => {
       if (!connection) {
         throw new Error("No connection available");
+      }
+      // Search selections can span folders; sanitizing names can also introduce collisions.
+      const destinationNames = new Set<string>();
+      for (const item of files) {
+        const name = sanitizePathName(getPathName(item.resourceAddress)) || "no name";
+        if (destinationNames.has(name)) {
+          notifications.show({
+            type: "error",
+            title: "Cannot download items with the same name",
+            message: `Multiple selected items would be saved as "${name}". Download them separately into different folders.`,
+          });
+          return;
+        }
+        destinationNames.add(name);
       }
       const options = getApiOptions(connection, { requestTimeout });
       const fileFolderApi = await createServiceApi(connection.info.discovery, "filefolder", options);
@@ -182,8 +198,8 @@ export function useFileDownload(connection: Connection | undefined) {
         }
       );
 
-      // total size is known only when downloading files. If folders are passed, the size is not available.
-      const updateProgress = files.some((item) => item.isFolderLike)
+      // Folder totals are unknown, and search index sizes may be missing or stale.
+      const updateProgress = files.some((item) => item.isFolderLike || "location" in item)
         ? updateProgressWithTransferred
         : updateProgressWithTotal;
 
@@ -192,7 +208,12 @@ export function useFileDownload(connection: Connection | undefined) {
         parentFolderHandle,
         fileSize,
       }: DownloadBatchItem): Promise<number> {
-        const response = await fileObjectService(fileObjectApi!).download(resourceAddress, "address", {
+        const fileObject = fileObjectService(fileObjectApi!);
+        const expectedSize = fileSize ?? (await fileObject.stat(resourceAddress)).metadata.dataObjectSize;
+        if (downloadNotification.signal.aborted) {
+          throw new Error("Download cancelled");
+        }
+        const response = await fileObject.download(resourceAddress, "address", {
           onProgress: (progressEvent: Progress) => updateProgress(resourceAddress, progressEvent),
           signal: downloadNotification.signal,
         });
@@ -210,10 +231,9 @@ export function useFileDownload(connection: Connection | undefined) {
         progressMap.delete(resourceAddress);
         const sizeOnDisk = (await fileHandle.getFile()).size;
 
-        if (fileSize !== sizeOnDisk) {
-          await writeable.abort();
+        if (expectedSize !== sizeOnDisk) {
           await parentFolderHandle.removeEntry(fileName);
-          throw new Error(`File size mismatch: server size: ${fileSize}, local size: ${sizeOnDisk}`);
+          throw new Error(`File size mismatch: server size: ${expectedSize}, local size: ${sizeOnDisk}`);
         }
 
         return sizeOnDisk;
@@ -229,7 +249,7 @@ export function useFileDownload(connection: Connection | undefined) {
                 {
                   resourceAddress: item.resourceAddress,
                   parentFolderHandle: selectedFolderHandle,
-                  fileSize: item.bytes,
+                  fileSize: "location" in item ? undefined : item.bytes,
                 },
               ]);
             })
@@ -256,7 +276,7 @@ export function useFileDownload(connection: Connection | undefined) {
         downloadNotification.completePartially(completedItems, failedItems);
       }
     },
-    [connection, createServiceApi, requestTimeout, createDownloadNotification, batchSize]
+    [connection, createServiceApi, requestTimeout, createDownloadNotification, batchSize, notifications]
   );
 
   return useMemo(

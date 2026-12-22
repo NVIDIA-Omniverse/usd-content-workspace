@@ -1,4 +1,12 @@
 
+## [0.6.0-alpha.2]
+
+
+### Fixed
+
+- **fileobject:** serve v1alpha native metadata writes and support queries as specified
+
+
 ## [0.6.0-alpha.1]
 
 ### Added
@@ -27,7 +35,7 @@
 
 ### Added
 
-- OMPE-84310 implement second layer cache using redis/valkey
+- implement second layer cache using redis/valkey
 
 
 ## [0.5.1]
@@ -43,6 +51,6 @@
 
 ### Added
 
-- OMPE-87307 add structured error details for gRPC and REST
-- OMPE-50888 Logging improvements based on Omniverse Logging SRD
+- add structured error details for gRPC and REST
+- Logging improvements based on Omniverse Logging SRD
 

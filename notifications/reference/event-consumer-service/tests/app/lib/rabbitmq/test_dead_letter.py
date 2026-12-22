@@ -5,16 +5,36 @@
 Unit tests for ``decode_dead_lettered_message``.
 
 Covers the happy-path x-death / header / body decode plus the defensive
-fallbacks. The module's contract is that a header-shape problem on a
-dead-lettered message must never crash the stream: a missing/empty ``x-death``,
-an absent delivery count, a malformed timestamp, a non-list ``routing-keys``, or
-a JSON body missing the optional triage fields must each fall back to a sensible
-default rather than raise.
+fallbacks. The decode never raises for a header-shape problem: a
+missing/empty ``x-death``, an absent delivery count, a malformed timestamp,
+or a non-list ``routing-keys`` each falls back to a sensible default, as does
+a JSON body missing the optional triage fields. Nor does it raise for a body
+the consume loops' shared parser rejects: such a body decodes to a
+placeholder record that names the problem and the body's size, keeps the
+header-derived fields, holds neither the body nor the parse exception, and
+is never logged.
+
+That is the decode's guarantee only. A body that parses into an object but
+has missing or mistyped event fields decodes normally here, and can still
+end the browse later, where the servicer converts it to an ``Event``; that
+case is tracked separately.
 """
 
+import dataclasses
 import datetime
+import json
+import logging
 
+import pytest
+
+from app.lib.models.event_message import EventMessage
+from app.lib.rabbitmq import dead_letter
 from app.lib.rabbitmq.dead_letter import decode_dead_lettered_message
+from nvidia.omniverse.notifications.consumer.v1beta.event_consumer_pb2 import (
+    ManageDeadLetteredEventsResponse,
+)
+
+_PROBLEM = ManageDeadLetteredEventsResponse.DeadLetteredEvent.UndecodableBody.Problem
 
 
 class TestDecodeDeadLetteredMessage:
@@ -262,3 +282,311 @@ class TestDecodeDeadLetteredAtShapes:
         decoded = decode_dead_lettered_message(message)
 
         assert decoded.dead_lettered_at is None
+
+
+#: Deeper than the interpreter's recursion limit, so the JSON parser raises
+#: ``RecursionError`` before it reaches the end of the body.
+_NESTING_PAST_THE_RECURSION_LIMIT = 100_000
+
+#: More digits than the interpreter's default integer string limit (4300).
+_DIGITS_PAST_THE_INT_LIMIT = 5_000
+
+#: Bodies the shared parser cannot decode into an event, with the problem
+#: each one is reported as. The JSON ``\u`` escapes are spelled in raw bytes,
+#: so each is the six characters a publisher would send. The invalid-string
+#: cases and two of the parser-limit cases sit inside a JSON object, the
+#: shapes a top-level "is it an object?" check alone would miss.
+_UNDECODABLE_BODIES = [
+    pytest.param(b"\xff\xfe", _PROBLEM.PROBLEM_NOT_UTF8, id="not_utf8"),
+    pytest.param(
+        '{"a": 1}'.encode("utf-16"), _PROBLEM.PROBLEM_NOT_UTF8, id="utf16_with_bom"
+    ),
+    pytest.param(b"not json", _PROBLEM.PROBLEM_NOT_JSON, id="not_json"),
+    pytest.param(b"", _PROBLEM.PROBLEM_NOT_JSON, id="empty"),
+    pytest.param(
+        b'{"a": ' + b"1" * _DIGITS_PAST_THE_INT_LIMIT + b"}",
+        _PROBLEM.PROBLEM_PARSER_LIMIT,
+        id="integer_past_the_digit_limit",
+    ),
+    pytest.param(
+        b"[" * _NESTING_PAST_THE_RECURSION_LIMIT,
+        _PROBLEM.PROBLEM_PARSER_LIMIT,
+        id="nesting_past_the_recursion_limit",
+    ),
+    pytest.param(
+        b'{"a": '
+        + b"[" * _NESTING_PAST_THE_RECURSION_LIMIT
+        + b"]" * _NESTING_PAST_THE_RECURSION_LIMIT
+        + b"}",
+        _PROBLEM.PROBLEM_PARSER_LIMIT,
+        id="nesting_past_the_recursion_limit_inside_an_object",
+    ),
+    pytest.param(b"[1]", _PROBLEM.PROBLEM_NOT_AN_OBJECT, id="array"),
+    pytest.param(b"null", _PROBLEM.PROBLEM_NOT_AN_OBJECT, id="null"),
+    pytest.param(
+        rb'{"a": "\ud800"}', _PROBLEM.PROBLEM_INVALID_STRING, id="lone_surrogate"
+    ),
+    pytest.param(
+        rb'{"\ud800": 1}',
+        _PROBLEM.PROBLEM_INVALID_STRING,
+        id="lone_surrogate_in_a_key",
+    ),
+]
+
+#: The same bodies without their expected problem, for the tests that hold
+#: for every undecodable shape.
+_UNDECODABLE_BODIES_ONLY = [
+    pytest.param(param.values[0], id=param.id) for param in _UNDECODABLE_BODIES
+]
+
+#: A token each body in ``_MARKED_UNDECODABLE_BODIES`` carries, so a record
+#: that kept any part of the body, as bytes or as text, can be caught.
+_BODY_MARKER = "body-marker-3f9c1e"
+
+#: One body per problem that carries ``_BODY_MARKER`` where the parse error's
+#: message or attributes would quote it.
+_MARKED_UNDECODABLE_BODIES = [
+    pytest.param(b"\xff" + _BODY_MARKER.encode(), id="not_utf8"),
+    pytest.param(_BODY_MARKER.encode(), id="not_json"),
+    pytest.param(b'["' + _BODY_MARKER.encode() + b'"]', id="array"),
+    pytest.param(b'{"' + _BODY_MARKER.encode() + rb'": "\ud800"}', id="lone_surrogate"),
+    pytest.param(
+        b'{"'
+        + _BODY_MARKER.encode()
+        + b'": '
+        + b"1" * _DIGITS_PAST_THE_INT_LIMIT
+        + b"}",
+        id="integer_past_the_digit_limit",
+    ),
+]
+
+
+def _leaves(value):
+    """Every non-container value in ``value``, dict keys included."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            yield from _leaves(key)
+            yield from _leaves(item)
+    elif isinstance(value, (list, tuple, set)):
+        for item in value:
+            yield from _leaves(item)
+    else:
+        yield value
+
+
+def _with_body(make_dead_lettered_message, body):
+    """A default dead-lettered message whose body is ``body``, as raw bytes."""
+    message = make_dead_lettered_message()
+    message.body = body
+    return message
+
+
+class TestDecodeUndecodableBody:
+    """
+    A body the shared parser cannot decode into an event decodes to a
+    placeholder record rather than raising, so the browse can show the dead
+    letter and track it.
+    """
+
+    @pytest.mark.parametrize("body, expected_problem", _UNDECODABLE_BODIES)
+    def test_names_the_proto_problem(
+        self, make_dead_lettered_message, body, expected_problem
+    ):
+        # Compared by the proto enum's own name, so a spelling the servicer's
+        # ``Problem.Value`` lookup would reject fails here too.
+        message = _with_body(make_dead_lettered_message, body)
+
+        decoded = decode_dead_lettered_message(message)
+
+        assert decoded.undecodable_problem == _PROBLEM.Name(expected_problem)
+
+    @pytest.mark.parametrize("body", _UNDECODABLE_BODIES_ONLY)
+    def test_reports_the_body_size_in_bytes(self, make_dead_lettered_message, body):
+        message = _with_body(make_dead_lettered_message, body)
+
+        decoded = decode_dead_lettered_message(message)
+
+        assert decoded.body_size_bytes == len(body)
+
+    @pytest.mark.parametrize("body", _UNDECODABLE_BODIES_ONLY)
+    def test_still_decodes_the_reason(self, make_dead_lettered_message, body):
+        message = _with_body(make_dead_lettered_message, body)
+
+        decoded = decode_dead_lettered_message(message)
+
+        assert decoded.reason == "REASON_DELIVERY_LIMIT"
+
+    @pytest.mark.parametrize("body", _UNDECODABLE_BODIES_ONLY)
+    def test_still_decodes_the_origin_queue(self, make_dead_lettered_message, body):
+        message = _with_body(make_dead_lettered_message, body)
+
+        decoded = decode_dead_lettered_message(message)
+
+        assert decoded.origin_queue == "origin-queue"
+
+    @pytest.mark.parametrize("body", _UNDECODABLE_BODIES_ONLY)
+    def test_still_decodes_the_delivery_count(self, make_dead_lettered_message, body):
+        message = make_dead_lettered_message(delivery_count=7)
+        message.body = body
+
+        decoded = decode_dead_lettered_message(message)
+
+        assert decoded.delivery_count == 7
+
+    @pytest.mark.parametrize("body", _UNDECODABLE_BODIES_ONLY)
+    def test_still_decodes_the_dead_lettered_at_timestamp(
+        self, make_dead_lettered_message, body
+    ):
+        message = _with_body(make_dead_lettered_message, body)
+
+        decoded = decode_dead_lettered_message(message)
+
+        assert decoded.dead_lettered_at == datetime.datetime.fromtimestamp(
+            1700000000, tz=datetime.timezone.utc
+        )
+
+    @pytest.mark.parametrize("body", _UNDECODABLE_BODIES_ONLY)
+    def test_still_decodes_the_original_routing_keys(
+        self, make_dead_lettered_message, body
+    ):
+        message = _with_body(make_dead_lettered_message, body)
+
+        decoded = decode_dead_lettered_message(message)
+
+        assert decoded.original_routing_keys == ["events.foo"]
+
+    @pytest.mark.parametrize("body", _UNDECODABLE_BODIES_ONLY)
+    def test_leaves_the_body_derived_fields_empty(
+        self, make_dead_lettered_message, body
+    ):
+        message = _with_body(make_dead_lettered_message, body)
+
+        decoded = decode_dead_lettered_message(message)
+
+        assert (
+            decoded.event_type,
+            decoded.resource_id,
+            decoded.principal_identity,
+            decoded.message,
+        ) == ("", "", "", {})
+
+    @pytest.mark.parametrize("body", _MARKED_UNDECODABLE_BODIES)
+    def test_the_decode_logs_nothing_quoting_the_body(
+        self, make_dead_lettered_message, body, caplog
+    ):
+        # The browse never logs a body, at any level.
+        message = _with_body(make_dead_lettered_message, body)
+
+        with caplog.at_level(logging.DEBUG, logger=dead_letter.logger.name):
+            decode_dead_lettered_message(message)
+
+        assert _BODY_MARKER not in caplog.text
+
+    @pytest.mark.parametrize("body", _MARKED_UNDECODABLE_BODIES)
+    def test_the_decode_writes_no_log_record(
+        self, make_dead_lettered_message, body, caplog
+    ):
+        # Stricter than the text check: with a full x-death there is no
+        # header fallback to log either, so an undecodable body is decoded
+        # without a single record, at any level.
+        message = _with_body(make_dead_lettered_message, body)
+
+        with caplog.at_level(logging.DEBUG, logger=dead_letter.logger.name):
+            decode_dead_lettered_message(message)
+
+        assert [r for r in caplog.records if r.name == dead_letter.logger.name] == []
+
+    @pytest.mark.parametrize("body", _MARKED_UNDECODABLE_BODIES)
+    def test_no_field_quotes_the_body(self, make_dead_lettered_message, body):
+        # The record reaches the servicer and the stream; a field that kept
+        # the body, or the parse error's text quoting it, would put the body
+        # where the browse promises it never goes.
+        message = _with_body(make_dead_lettered_message, body)
+
+        decoded = decode_dead_lettered_message(message)
+
+        assert _BODY_MARKER not in repr(decoded)
+
+    @pytest.mark.parametrize("body", _MARKED_UNDECODABLE_BODIES)
+    def test_no_field_holds_bytes_or_an_exception(
+        self, make_dead_lettered_message, body
+    ):
+        # A kept exception need not show in a repr, but its ``.doc`` or
+        # ``.object`` holds the whole body. Walked into containers, so one
+        # tucked inside ``message`` is caught too.
+        message = _with_body(make_dead_lettered_message, body)
+
+        decoded = decode_dead_lettered_message(message)
+
+        offending = [
+            value
+            for f in dataclasses.fields(decoded)
+            for value in _leaves(getattr(decoded, f.name))
+            if isinstance(value, (bytes, bytearray, memoryview, BaseException))
+        ]
+        assert offending == []
+
+    def test_an_unnamed_value_error_subclass_is_unspecified(
+        self, make_dead_lettered_message, mocker
+    ):
+        # Only a PLAIN ValueError is the digit-limit case. A ValueError
+        # subclass the map does not name must not be reported as a parser
+        # limit, which a plain issubclass(ValueError) match would do.
+        mocker.patch.object(
+            EventMessage,
+            "from_body",
+            side_effect=UnicodeTranslateError("x", 0, 1, "untranslatable"),
+        )
+
+        decoded = decode_dead_lettered_message(make_dead_lettered_message())
+
+        assert decoded.undecodable_problem == _PROBLEM.Name(
+            _PROBLEM.PROBLEM_UNSPECIFIED
+        )
+
+
+class TestDecodeUndecodableBodyWithoutXDeath:
+    """
+    An undecodable body published straight to the dead-letter exchange
+    carries no ``x-death``: the placeholder takes the header defaults.
+    """
+
+    @pytest.fixture
+    def decoded(self, make_dead_lettered_message):
+        message = _with_body(make_dead_lettered_message, b"\xff\xfe")
+        message.headers = {}
+        return decode_dead_lettered_message(message)
+
+    def test_reason_is_unspecified(self, decoded):
+        assert decoded.reason == "REASON_UNSPECIFIED"
+
+    def test_origin_queue_is_an_empty_string(self, decoded):
+        # A string, never None: the browse caches it for REPLAY, and a None
+        # there reads as an unknown tag, so the refusal would be skipped.
+        assert decoded.origin_queue == ""
+
+    def test_dead_lettered_at_is_none(self, decoded):
+        assert decoded.dead_lettered_at is None
+
+    def test_the_problem_is_still_named(self, decoded):
+        assert decoded.undecodable_problem == _PROBLEM.Name(_PROBLEM.PROBLEM_NOT_UTF8)
+
+
+class TestDecodeDecodableBodyIsNotAPlaceholder:
+    """The control arm: a body that decodes is not marked undecodable."""
+
+    def test_undecodable_problem_is_none(self, dead_lettered_message):
+        decoded = decode_dead_lettered_message(dead_lettered_message)
+
+        assert decoded.undecodable_problem is None
+
+    def test_reports_the_body_size_in_bytes(self, make_dead_lettered_message):
+        body = json.dumps(
+            {"event_type": "asset.updated", "é": "multi-byte"}, ensure_ascii=False
+        )
+        message = _with_body(make_dead_lettered_message, body.encode("utf-8"))
+
+        decoded = decode_dead_lettered_message(message)
+
+        # Bytes, not characters: the body holds a two-byte character.
+        assert decoded.body_size_bytes == len(body.encode("utf-8"))

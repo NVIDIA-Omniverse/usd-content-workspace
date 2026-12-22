@@ -9,9 +9,12 @@ The endpoint-settle delay is applied by the APPLICATION on SIGTERM (the
 `lifecycle` block at all: the container takes SIGTERM immediately on pod
 deletion and spends the settle, the drain and the server teardown itself. What
 the Deployment does carry is the pod-spec `terminationGracePeriodSeconds` and
-three render-time guards, and this module locks that render and those guards.
+three shutdown render-time guards, and this module locks that render and those
+guards. deployment.yaml also evaluates a fourth guard, which refuses a grpc
+probe while service.grpc.healthCheckingEnabled is false; that one is pinned by
+test_grpc_probe_guard_template.py, not here.
 
-The three guards, in the order deployment.yaml evaluates them:
+The three shutdown guards, in the order deployment.yaml evaluates them:
 
 1. The removed `shutdown.preStopDelaySeconds` key `fail`s the render. An
    operator who still sets it would otherwise get the settle default silently
@@ -23,14 +26,17 @@ The three guards, in the order deployment.yaml evaluates them:
    cleanly and then CrashLoopBackOffs at process start. The finiteness check
    sits between the other two because a magnitude outside float64's range is
    numeric text that converts to 0: it would clear the text test, satisfy the
-   bound and the invariant below as 0, and reach pydantic as `inf`, which does
-   NOT crash the pod -- it settles until SIGKILL on every shutdown.
+   bound and the invariant below as 0, and reach pydantic as `inf`, which the
+   service refuses at startup, so the pod would crash-loop.
 3. The coupled-knob invariant: the grace period must cover
    settleDelaySeconds + drainWindowSeconds + the fixed post-drain teardown tail,
-   because the three run in that order inside one grace budget.
+   because the three run in that order inside one grace budget. It
+   deliberately does not budget the wait for an idle REST/SSE stream's next
+   liveness-poll wake, which is documented as a residual instead.
 
 SCOPE: this file owns the DEPLOYMENT-level render (grace period, the absence of
-a lifecycle hook) and all three render-time guards. The settings-ConfigMap
+a lifecycle hook) and all three shutdown render-time guards; the gRPC-probe
+guard belongs to test_grpc_probe_guard_template.py. The settings-ConfigMap
 shutdown rows (`OMNI_EVENTS_SHUTDOWN_SETTLE_DELAY_SECONDS`,
 `..._DRAIN_WINDOW_SECONDS`, `..._DRAIN_POLL_INTERVAL_SECONDS`) are pinned
 per-row by test_drain_settings_template.py; the ConfigMap assertions here are
@@ -52,7 +58,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from tests.helm.conftest import disable_policy_hook, select_tokenless_auth
+from tests.helm.conftest import disable_policy_hook
 
 CHART_PATH = Path(__file__).resolve().parents[2] / "helm" / "event-consumer-service"
 
@@ -82,6 +88,11 @@ VALUES_GRACE = "shutdown.terminationGracePeriodSeconds"
 VALUES_SETTLE = "shutdown.settleDelaySeconds"
 VALUES_DRAIN_WINDOW = "shutdown.drainWindowSeconds"
 VALUES_DRAIN_POLL_INTERVAL = "shutdown.drainPollIntervalSeconds"
+VALUES_LIVENESS_POLL = "rabbitmq.consumer_liveness_poll_seconds"
+
+# A liveness poll long enough that budgeting its idle-SSE teardown term would
+# push the invariant's floor far past the default grace period.
+LONG_LIVENESS_POLL_SECONDS = 60
 
 # Removed by Issue b.wj6, superseded by VALUES_SETTLE. Named here because the
 # guard that rejects it is part of the contract, not because the key still
@@ -127,8 +138,9 @@ NON_NUMERIC_VALUES = ["abc", "15s", ""]
 # but sprig's `float64` swallows the range error these produce and yields 0. So
 # they would pass the text test, then satisfy the grace invariant as 0, and the
 # ConfigMap would carry the text on to pydantic, which reads `1e400` as `inf`
-# and settles until SIGKILL. Numeric text that does not spell zero yet converts
-# to 0 is exactly that overflow (or underflow) signature.
+# and refuses it at startup, crash-looping the pod. Numeric text that does
+# not spell zero yet converts to 0 is exactly that overflow (or underflow)
+# signature.
 NON_FINITE_VALUES = ["1e400", "1e-400"]
 
 # Further spellings of an out-of-range magnitude: an explicit sign, a capital
@@ -185,7 +197,6 @@ def _render_raw(
     # Before the caller's own overrides: helm takes the last --set, so an
     # explicit policyHook setting in extra_set still wins.
     disable_policy_hook(args)
-    select_tokenless_auth(args)
     for kv in extra_set:
         args.extend(["--set", kv])
     for kv in set_json:
@@ -334,7 +345,7 @@ class TestNoPreStopLifecycleHook:
     container exits. A longer settle postpones the app stop and the deletion by
     the same amount and closes nothing there; the remedy for that residual window
     is the catch-all route's httpProxy.unary.retryPolicy, pinned in
-    tests/helm/test_http_proxy_streaming_template.py.
+    tests/helm/http_proxy_streaming_template/test_unary_retry_policy.py.
     """
 
     def test_container_has_no_lifecycle_block(self, default_container):
@@ -463,8 +474,8 @@ class TestShutdownValueBoundsGuardRejectsNonFiniteMagnitudes:
     numeric, and sprig's `float64` then swallows ParseFloat's range error and
     hands back 0. Nothing downstream would catch it: the grace invariant would
     compute against 0 and pass, and the ConfigMap would carry the TEXT to
-    pydantic, which parses `1e400` as `inf` -- a pod that settles until SIGKILL
-    on every shutdown. The underflow twin `1e-400` collapses to 0 the same way.
+    pydantic, which parses `1e400` as `inf` and refuses it at startup -- a
+    crash-looping pod. The underflow twin `1e-400` collapses to 0 the same way.
     """
 
     @pytest.mark.parametrize("value", NON_FINITE_VALUES)
@@ -712,6 +723,25 @@ class TestInvariantGuardPasses:
         )
 
         assert spec["terminationGracePeriodSeconds"] == OVERRIDE_GRACE_SECONDS
+
+
+class TestInvariantGuardDoesNotBudgetTheLivenessPoll:
+    """The invariant deliberately leaves the idle-SSE teardown term out.
+
+    During REST teardown an idle REST/SSE stream ends only at its next
+    liveness-poll wake, up to rabbitmq.consumer_liveness_poll_seconds x 1.15
+    later. That wait is documented as a residual rather than added to the
+    guard, because the fix for how idle streams end at shutdown removes the
+    term. Budgeting it here would raise the shipped grace period for a wait
+    that is meant to go away.
+    """
+
+    def test_a_long_liveness_poll_still_renders_at_the_default_grace(self):
+        # Budgeting about 60 x 1.15 + 5s on top of 15 + 30 would need a grace
+        # period over 110s, so the default 60s render would fail.
+        spec = _pod_spec(f"{VALUES_LIVENESS_POLL}={LONG_LIVENESS_POLL_SECONDS}")
+
+        assert spec["terminationGracePeriodSeconds"] == DEFAULT_GRACE_SECONDS
 
 
 class TestDrainSettingsRenderedIntoConfigMap:

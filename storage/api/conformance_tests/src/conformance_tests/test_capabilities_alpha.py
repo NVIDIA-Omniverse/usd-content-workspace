@@ -18,3 +18,4 @@ from pytest_bdd import (
 )
 
 scenarios("features/capabilities/v1alpha/listtopleveladdresses.feature")
+scenarios("features/capabilities/v1alpha/listroutes.feature")

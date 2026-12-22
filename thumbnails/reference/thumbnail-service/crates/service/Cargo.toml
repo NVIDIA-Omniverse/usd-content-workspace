@@ -36,6 +36,8 @@ tokio.workspace = true
 tokio-stream.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# Inspect extractor error paths without formatting rejected input into access logs.
+serde_path_to_error = "0.1"
 serde_yaml.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
@@ -50,7 +52,7 @@ tonic-reflection.workspace = true
 tonic-health.workspace = true
 prost-types.workspace = true
 utoipa.workspace = true
-utoipa-swagger-ui = { version = "9", features = ["axum"] }
+utoipa-swagger-ui = { version = "10.0.2", features = ["axum"] }
 tower-http = { version = "0.5", features = ["cors", "timeout"] }
 tonic-observability.workspace = true
 axum-observability = { version = "0.14.0", path = "../../vendor/axum-observability" }
@@ -58,14 +60,22 @@ opentelemetry.workspace = true
 tracing-opentelemetry.workspace = true
 
 thumbnail-common = { path = "../common" }
+thumbnail-image-generation = { path = "../thumbnail-image-generation" }
 thumbnail-proto = { path = "../proto/thumbnail" }
 discovery-proto = { path = "../proto/discovery" }
 
+tower = { version = "0.5", features = ["util"] }
+http-body = "1"
+percent-encoding = "2"
+
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+otel-tools.workspace = true
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
+prost.workspace = true
 # Enables the shared test doubles for this crate's own tests only.
 thumbnail-common = { path = "../common", features = ["test-utils"] }
 serial_test.workspace = true
-tower = { version = "0.5", features = ["util"] }
 # The format axum's Query extractor parses, so parity tests can exercise the real
 # HTTP request mapping instead of hand-building the model it would have produced.
 serde_urlencoded = "0.7"
@@ -73,3 +83,8 @@ wiremock.workspace = true
 tokio-stream.workspace = true
 # For mock FileObjectService in create_thumbnails handler tests
 storage-proto = { path = "../proto/storage" }
+
+# Compare inline uploads with the unchanged worker converter on existing image fixtures.
+image = { version = "0.25", default-features = false, features = ["png"] }
+thumbnail-convert = { path = "../thumbnail-convert" }
+thumbnail-image-generation = { path = "../thumbnail-image-generation", features = ["test-utils"] }

@@ -1,0 +1,114 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Tag every release merged into main.
+#
+# A release reaches this repository as a pull request from a
+# release/<component>-<version> branch, opened by the GitLab github:publish
+# job. When such a pull request is merged, this workflow tags the merge commit
+# <component>-<version>, i.e. the branch name without "release/" (for example
+# release/storage-service-1.2.3-rc.1 is tagged storage-service-1.2.3-rc.1).
+# Every component is tagged, libraries and protos included, not only the ones
+# ngc-publish.yml publishes. Image and chart versions are not affected: they
+# stay <version>.
+#
+# A tag that already exists is never moved. If it points at another commit the
+# run fails, so the clash is seen. GitLab manual trunk snapshots
+# (0.0.0-manual.*) are not releases and are not tagged.
+#
+# workflow_dispatch tags an already merged release pull request by number, to
+# backfill releases merged before this workflow existed or a missed run.
+#
+# Tags pushed with GITHUB_TOKEN start no workflows, and mirror-to-public.yml
+# only handles v* tags, so these tags stay in this repository.
+
+name: release-tag
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Number of a merged release/<component>-<version> pull request to tag.
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || inputs.pr }}
+  cancel-in-progress: false
+
+jobs:
+  tag:
+    name: tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: read
+    steps:
+      - name: Tag the merged release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          SHA: ${{ github.sha }}
+          HEAD_MESSAGE: ${{ github.event.head_commit.message }}
+          IN_PR: ${{ inputs.pr }}
+        run: |
+          set -euo pipefail
+
+          skip() {
+            echo "::notice title=release-tag::$1"
+            exit 0
+          }
+
+          if [ "$EVENT" = push ]; then
+            # The pull request this commit merged. Squash and rebase merges
+            # carry no branch name in the commit, so ask the API first and fall
+            # back to the merge commit message (as ngc-publish.yml does).
+            branch=$(gh api "repos/$REPO/commits/$SHA/pulls" \
+              --jq '[.[] | select(.merged_at != null and .base.ref == "main"
+                                  and (.head.ref | startswith("release/")))][0].head.ref // empty' || true)
+            if [ -z "$branch" ]; then
+              branch=$(sed -nE '1s#^Merge pull request \#[0-9]+ from [^/]+/(release/[^ ]+)$#\1#p' <<< "$HEAD_MESSAGE")
+            fi
+            [ -n "$branch" ] || skip "$SHA is not a merged release/<component>-<version> pull request; nothing to tag."
+            sha=$SHA
+          else
+            [[ $IN_PR =~ ^[0-9]+$ ]] || { echo "::error::pr must be a pull request number, not '$IN_PR'."; exit 1; }
+            read -r merged base branch sha < <(gh api "repos/$REPO/pulls/$IN_PR" \
+              --jq '"\(.merged_at != null) \(.base.ref) \(.head.ref) \(.merge_commit_sha)"')
+            [ "$merged" = true ] && [ "$base" = main ] \
+              || { echo "::error::#$IN_PR is not a pull request merged into main."; exit 1; }
+            [[ $branch == release/* ]] \
+              || { echo "::error::#$IN_PR is from $branch, not a release/<component>-<version> branch."; exit 1; }
+          fi
+
+          tag=${branch#release/}
+          # <component>-<SemVer>, where the component is lower-case words
+          # joined by '-'; the same shape github:publish gives the branch.
+          [[ $tag =~ ^[a-z0-9]+(-[a-z0-9]+)*-[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] \
+            || skip "$branch does not name a <component>-<version> release; nothing to tag."
+          [[ $tag != *-0.0.0-manual.* ]] || skip "$tag is a manual snapshot, not a release; nothing to tag."
+
+          # Lightweight tag on the merge commit. An existing tag is left alone.
+          ref=$(gh api "repos/$REPO/git/matching-refs/tags/$tag" \
+            --jq '.[] | select(.ref == "refs/tags/'"$tag"'") | "\(.object.type) \(.object.sha)"')
+          if [ -n "$ref" ]; then
+            read -r type target <<< "$ref"
+            if [ "$type" = tag ]; then
+              target=$(gh api "repos/$REPO/git/tags/$target" --jq .object.sha)
+            fi
+            if [ "$target" = "$sha" ]; then
+              skip "Tag $tag already points at $sha."
+            fi
+            echo "::error::Tag $tag already exists on $target, not on $sha. It is not moved."
+            exit 1
+          fi
+          gh api -X POST "repos/$REPO/git/refs" -f ref="refs/tags/$tag" -f sha="$sha" > /dev/null
+          echo "Tagged $sha as $tag"
+          echo "- Tagged \`$sha\` as \`$tag\`" >> "$GITHUB_STEP_SUMMARY"

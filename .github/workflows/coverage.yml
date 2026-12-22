@@ -1,0 +1,333 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Code coverage of every component's test suite.
+#
+# Measurement only: nothing here gates a pull request, and no threshold fails
+# a job (a failing test still fails its Rust job). It runs on main after each
+# merge, weekly so that a quiet week still leaves a data point, and on demand. Each suite runs once,
+# instrumented, with the same selection as its test workflow:
+#
+# - Rust: cargo-llvm-cov over the nextest suite (rust-test.yml with
+#   coverage: true). Doctests are not measured; that needs a nightly toolchain.
+# - Python: the packages' own test entry points (`test`, `nc-test`), which run
+#   pytest-cov with the packages' 95% floor. A miss is reported, not fatal.
+# - TypeScript: vitest with @vitest/coverage-v8, for the packages that carry
+#   that dev dependency.
+#
+# Every job uploads a `coverage-<suite>` artifact with a Cobertura report and a
+# `totals.json` (lines covered, lines total, percent). The `summary` job
+# collects the totals into one table, on the run page and as the
+# `coverage-summary` artifact.
+#
+# Keep each suite's selection in step with its test workflow: the test-args
+# below are copies of the ones in <component>.yml and public-build.yml.
+
+name: coverage
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'common/**'
+      - 'discovery/reference/discovery-service/operator/**'
+      - 'examples/navigator-cli/**'
+      - 'examples/navigator-ui/**'
+      - 'notifications/reference/**'
+      - 'permissions/reference/**'
+      - 'storage/reference/**'
+      - 'thumbnails/reference/**'
+      - 'user-identity/reference/**'
+      - '.github/workflows/coverage.yml'
+      - '.github/workflows/rust-test.yml'
+  # A change to this workflow is tried out in its own pull request.
+  pull_request:
+    paths:
+      - '.github/workflows/coverage.yml'
+  schedule:
+    # Mondays, 03:17 UTC.
+    - cron: '17 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  rust:
+    name: rust ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: storage-service
+            component: storage/reference/storage-service
+            test-args: '--workspace --lib -- --skip pubsub::azure::identity::tests'
+            # Path dependencies built from outside the component.
+            coverage-ignore: '/storage/reference/(storage-core|externals)/|/common/url-normalizer/'
+            runner: nextest
+          - name: storage-core
+            component: storage/reference/storage-core
+            test-args: '--workspace --exclude storage-core-integration-tests -- --skip azure::service::tests::presigned_urls'
+            coverage-ignore: ''
+            runner: nextest
+          - name: permission-service
+            component: permissions/reference/permission-service
+            test-args: '--workspace'
+            coverage-ignore: ''
+            runner: nextest
+          - name: envoy-auth-extension
+            component: permissions/reference/envoy-auth-extension
+            test-args: '--workspace'
+            coverage-ignore: ''
+            runner: nextest
+          - name: microsoft-graph-userinfo-service
+            component: user-identity/reference/microsoft-graph-userinfo-service
+            test-args: '--workspace'
+            coverage-ignore: ''
+            runner: nextest
+          - name: observability
+            component: common/observability
+            test-args: '--workspace'
+            coverage-ignore: ''
+            runner: nextest
+          - name: thumbnail-service
+            component: thumbnails/reference/thumbnail-service
+            test-args: >-
+              --workspace --exclude thumbnail-smoke-test --exclude thumbnail-conformance-test
+              -- --test-threads=1
+              --skip a_published_message_is_converted_inside_the_publishers_trace
+              --skip a_message_without_trace_context_starts_a_new_trace
+              --skip a_malformed_traceparent_costs_neither_the_conversion_nor_a_bogus_trace
+            coverage-ignore: ''
+            runner: cargo-test
+          - name: url-normalizer
+            component: common/url-normalizer
+            test-args: '--workspace'
+            coverage-ignore: ''
+            runner: nextest
+          - name: auto-discovery-service
+            component: discovery/reference/discovery-service/operator
+            test-args: '--lib --bins --test rest_api'
+            coverage-ignore: ''
+            runner: nextest
+    uses: ./.github/workflows/rust-test.yml
+    with:
+      component: ${{ matrix.component }}
+      test-args: ${{ matrix.test-args }}
+      results-name: ${{ matrix.name }}
+      runner: ${{ matrix.runner }}
+      coverage: true
+      coverage-ignore: ${{ matrix.coverage-ignore }}
+
+  python:
+    name: python ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # The packages' own floor (95%) can fail the command; the number is still
+    # recorded, and the run stays green.
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        # Interpreter and install exactly as in public-build.yml's python job;
+        # see the reasons there.
+        include:
+          - name: notification-common
+            dir: notifications/reference/common
+            python-from: notifications/reference/event-consumer-service/Dockerfile
+            sync: >-
+              uv export --quiet --locked --project ../event-consumer-service
+              --all-groups --no-hashes --no-emit-project
+              --no-emit-package notification-common
+              --no-emit-package grpcio-tools
+              --format requirements.txt > "$RUNNER_TEMP/constraints.txt"
+              && uv venv
+              && uv pip install -c "$RUNNER_TEMP/constraints.txt" -e . --group dev
+            test: uv run --no-sync nc-test
+          - name: event-consumer-service
+            dir: notifications/reference/event-consumer-service
+            python-from: notifications/reference/event-consumer-service/Dockerfile
+            sync: uv sync --locked
+            test: uv run test
+          - name: event-aggregation-service
+            dir: notifications/reference/event-aggregation-service
+            python-from: notifications/reference/event-aggregation-service/Dockerfile
+            sync: uv sync --locked
+            test: uv run test
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+
+      - name: Pick the interpreter
+        env:
+          PYTHON_FROM: ${{ matrix.python-from }}
+        run: echo "UV_PYTHON=$(.github/scripts/pick_python.sh "" "$PYTHON_FROM")" >> "$GITHUB_ENV"
+
+      - name: Install dependencies
+        working-directory: ${{ matrix.dir }}
+        run: ${{ matrix.sync }}
+
+      # The entry point runs pytest with --cov and its floor; PYTEST_ADDOPTS
+      # adds the machine-readable reports. Same 8 MiB stack as public-build.yml.
+      - name: Test with coverage
+        id: coverage
+        working-directory: ${{ matrix.dir }}
+        env:
+          PYTEST_ADDOPTS: >-
+            --cov-report=xml:${{ runner.temp }}/coverage/cobertura.xml
+            --cov-report=json:${{ runner.temp }}/coverage/coverage.json
+        run: |
+          ulimit -s 8192
+          ${{ matrix.test }}
+
+      - name: Coverage totals
+        if: always() && steps.coverage.outcome != 'skipped'
+        env:
+          NAME: ${{ matrix.name }}
+        run: |
+          json="$RUNNER_TEMP/coverage/coverage.json"
+          if [ ! -f "$json" ]; then
+            echo "::warning title=coverage::$NAME wrote no coverage report."
+            exit 0
+          fi
+          jq --arg name "$NAME" '.totals
+            | {name: $name, language: "python", tool: "pytest-cov",
+               lines_covered: .covered_lines, lines_total: .num_statements,
+               percent: .percent_covered}' "$json" > "$RUNNER_TEMP/coverage/totals.json"
+          jq -r '"### Coverage: \(.name)\n\n\(.lines_covered) of \(.lines_total) lines, \(.percent * 100 | round / 100)%"' \
+            "$RUNNER_TEMP/coverage/totals.json" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload coverage
+        if: always() && steps.coverage.outcome != 'skipped'
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-${{ matrix.name }}
+          path: ${{ runner.temp }}/coverage/
+          if-no-files-found: warn
+          retention-days: 90
+
+  node:
+    name: npm ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        # Same packages, Node version and preparation as public-build.yml's
+        # node job. `vitest` is the package script that runs vitest once.
+        include:
+          - name: storage-navigator-cli
+            dir: examples/navigator-cli
+            pre: ''
+            vitest: test
+          - name: storage-navigator
+            dir: examples/navigator-ui
+            pre: cd ../../permissions/reference/storage-permission-ui && npm ci && npm run build:lib
+            vitest: vitest
+          - name: permission-ui
+            dir: permissions/reference/permission-ui
+            pre: ''
+            vitest: vitest
+          - name: storage-permission-ui
+            dir: permissions/reference/storage-permission-ui
+            pre: ''
+            vitest: vitest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Prepare
+        if: matrix.pre != ''
+        working-directory: ${{ matrix.dir }}
+        run: ${{ matrix.pre }}
+
+      - name: npm ci
+        working-directory: ${{ matrix.dir }}
+        run: npm ci
+
+      # Packages without the coverage provider are reported and skipped; they
+      # are measured from the release that adds it.
+      - name: Test with coverage
+        id: coverage
+        working-directory: ${{ matrix.dir }}
+        env:
+          NAME: ${{ matrix.name }}
+          SCRIPT: ${{ matrix.vitest }}
+        run: |
+          if [ ! -d node_modules/@vitest/coverage-v8 ]; then
+            echo "::notice title=coverage::$NAME has no @vitest/coverage-v8 dev dependency yet; not measured."
+            exit 0
+          fi
+          npm run "$SCRIPT" -- --coverage.enabled=true \
+            --coverage.provider=v8 \
+            --coverage.reporter=text-summary \
+            --coverage.reporter=json-summary \
+            --coverage.reporter=cobertura \
+            --coverage.reportsDirectory="$RUNNER_TEMP/coverage" \
+            --coverage.reportOnFailure=true
+
+      - name: Coverage totals
+        if: always() && steps.coverage.outcome != 'skipped'
+        env:
+          NAME: ${{ matrix.name }}
+        run: |
+          json="$RUNNER_TEMP/coverage/coverage-summary.json"
+          [ -f "$json" ] || exit 0
+          jq --arg name "$NAME" '.total.lines
+            | {name: $name, language: "typescript", tool: "vitest-v8",
+               lines_covered: .covered, lines_total: .total, percent: .pct}' \
+            "$json" > "$RUNNER_TEMP/coverage/totals.json"
+          jq -r '"### Coverage: \(.name)\n\n\(.lines_covered) of \(.lines_total) lines, \(.percent)%"' \
+            "$RUNNER_TEMP/coverage/totals.json" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload coverage
+        if: always() && steps.coverage.outcome != 'skipped'
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-${{ matrix.name }}
+          path: ${{ runner.temp }}/coverage/
+          if-no-files-found: ignore
+          retention-days: 90
+
+  summary:
+    name: coverage summary
+    if: always()
+    needs: [rust, python, node]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: coverage-*
+          path: coverage
+
+      - name: Coverage table
+        run: |
+          mkdir -p out
+          {
+            echo "# Line coverage, ${GITHUB_SHA::8}"
+            echo
+            echo "| Suite | Language | Tool | Lines covered | Lines | % |"
+            echo "|---|---|---|---:|---:|---:|"
+            find coverage -name totals.json -print0 | xargs -0 -r jq -s -r '
+              sort_by(.language, .name)[]
+              | "| \(.name) | \(.language) | \(.tool) | \(.lines_covered) | \(.lines_total) | \(.percent * 100 | round / 100) |"'
+          } | tee out/coverage-summary.md >> "$GITHUB_STEP_SUMMARY"
+          find coverage -name totals.json -print0 | xargs -0 -r jq -s 'sort_by(.language, .name)' > out/coverage-summary.json
+
+      - name: Upload summary
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-summary
+          path: out/
+          retention-days: 90

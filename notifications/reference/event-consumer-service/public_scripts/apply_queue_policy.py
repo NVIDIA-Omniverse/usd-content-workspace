@@ -1,7 +1,20 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Apply the event-queue bounds policy through the RabbitMQ management API.
+"""Apply the queue bounds policies through the RabbitMQ management API.
+
+Two policies, each matched to its queues by name:
+
+- The **event-queue policy** bounds the durable event queues
+  (``QUEUE_POLICY_NAME`` and the variables after it).
+- The **dead-letter-queue policy** gives the dead-letter queue a delivery limit
+  of its own (``QUEUE_POLICY_DLQ_NAME`` and the variables after it). It is
+  applied only when ``QUEUE_POLICY_DLQ_NAME`` is present. Without a limit,
+  RabbitMQ 4.x applies its default of 20 to a quorum queue, and the
+  dead-letter queue has no dead-letter exchange of its own, so a dead letter
+  whose returns reach that limit is deleted without notice. Before RabbitMQ 4.3
+  every return counts, including an operator's LEAVE and the end of a browse
+  session.
 
 Run by the chart's ``post-install,post-upgrade`` hook Job
 (``templates/queue-policy-hook-job.yaml``), which supplies every parameter as an
@@ -13,17 +26,29 @@ rules out a shell-*script* ConfigMap in particular; a ConfigMap-mounted Python
 file would run fine without a shell.)
 
 Queue arguments are immutable once a queue exists, so the bounds are carried by
-a broker *policy* -- the only form that can be retuned on a running cluster.
-The management HTTP API is the only reach that also works against a managed
-broker (no node or Erlang access), which is why it is used instead of
+broker *policies* -- the only form that can be retuned on a running cluster, and
+the only one that reaches a queue that already exists, along with the messages
+in it. The management HTTP API is the only reach that also works against a
+managed broker (no node or Erlang access), which is why it is used instead of
 ``rabbitmqctl``.
 
 Failure is loud by design: a non-zero exit fails the Job, which fails the Helm
 release, rather than leaving a cluster silently running without the bounds.
+
+The input checks and policy definitions live in ``queue_policy_inputs``, the
+vhost target and its cross-check in ``queue_policy_target``, the check for
+other policies that match the dead-letter queue in ``queue_policy_competitors``,
+and ``PolicyApplyError``, the error the hook raises, in ``queue_policy_errors``,
+all beside this module. This module re-exports their public names, so
+``public_scripts.apply_queue_policy.<name>`` and the
+``python -m public_scripts.apply_queue_policy`` command stay as they are. Those
+modules never import this one: it runs as ``__main__``, and an import would load
+a second copy of it.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -32,6 +57,7 @@ import urllib.parse
 
 import certifi
 import urllib3
+from notification_common.config.logging_config import configure_logging
 from tenacity import (
     before_sleep_log,
     retry,
@@ -40,193 +66,141 @@ from tenacity import (
     wait_random_exponential,
 )
 
+from public_scripts.queue_policy_competitors import (
+    literal_queue_name,
+    warn_about_competing_dead_letter_policies,
+)
+from public_scripts.queue_policy_errors import PolicyApplyError
+from public_scripts.queue_policy_inputs import (
+    ENV_APPLY_TO,
+    ENV_CONSUMER_TIMEOUT_MS,
+    ENV_DELIVERY_LIMIT,
+    ENV_DLQ_DELIVERY_LIMIT,
+    ENV_DLQ_MAX_LENGTH,
+    ENV_DLQ_MESSAGE_TTL_MS,
+    ENV_DLQ_NAME,
+    ENV_DLQ_PATTERN,
+    ENV_DLQ_PRIORITY,
+    ENV_EXPIRES_MS,
+    ENV_MANAGEMENT_PASSWORD,
+    ENV_MANAGEMENT_URL,
+    ENV_MANAGEMENT_USERNAME,
+    ENV_MAX_LENGTH,
+    ENV_MESSAGE_TTL_MS,
+    ENV_NAME,
+    ENV_OVERFLOW,
+    ENV_PATTERN,
+    ENV_PRIORITY,
+    ENV_RABBITMQ_URI,
+    ENV_VHOST,
+    build_dead_letter_definition,
+    build_definition,
+    require_env,
+    require_int_env,
+)
+from public_scripts.queue_policy_target import (
+    cross_check_target,
+    parse_amqp_uri,
+    resolve_vhost,
+)
+
+__all__ = [
+    "DEAD_LETTER_POLICY",
+    "ENV_APPLY_TO",
+    "ENV_CONSUMER_TIMEOUT_MS",
+    "ENV_DELIVERY_LIMIT",
+    "ENV_DLQ_DELIVERY_LIMIT",
+    "ENV_DLQ_MAX_LENGTH",
+    "ENV_DLQ_MESSAGE_TTL_MS",
+    "ENV_DLQ_NAME",
+    "ENV_DLQ_PATTERN",
+    "ENV_DLQ_PRIORITY",
+    "ENV_EXPIRES_MS",
+    "ENV_MANAGEMENT_PASSWORD",
+    "ENV_MANAGEMENT_URL",
+    "ENV_MANAGEMENT_USERNAME",
+    "ENV_MAX_LENGTH",
+    "ENV_MESSAGE_TTL_MS",
+    "ENV_NAME",
+    "ENV_OVERFLOW",
+    "ENV_PATTERN",
+    "ENV_PRIORITY",
+    "ENV_RABBITMQ_URI",
+    "ENV_VHOST",
+    "EVENT_QUEUE_POLICY",
+    "PolicyApplyError",
+    "TransientPolicyError",
+    "apply_policy",
+    "build_dead_letter_definition",
+    "build_definition",
+    "cross_check_target",
+    "literal_queue_name",
+    "main",
+    "parse_amqp_uri",
+    "policy_is_current",
+    "read_policies",
+    "resolve_vhost",
+    "warn_about_competing_dead_letter_policies",
+]
+
 logger = logging.getLogger("apply_queue_policy")
 
-ENV_MANAGEMENT_URL = "QUEUE_POLICY_MANAGEMENT_URL"
-ENV_MANAGEMENT_USERNAME = "QUEUE_POLICY_MANAGEMENT_USERNAME"
-ENV_MANAGEMENT_PASSWORD = "QUEUE_POLICY_MANAGEMENT_PASSWORD"
-ENV_VHOST = "QUEUE_POLICY_VHOST"
-ENV_NAME = "QUEUE_POLICY_NAME"
-ENV_PATTERN = "QUEUE_POLICY_PATTERN"
-ENV_PRIORITY = "QUEUE_POLICY_PRIORITY"
-ENV_APPLY_TO = "QUEUE_POLICY_APPLY_TO"
-ENV_DELIVERY_LIMIT = "QUEUE_POLICY_DELIVERY_LIMIT"
-ENV_MESSAGE_TTL_MS = "QUEUE_POLICY_MESSAGE_TTL_MS"
-ENV_MAX_LENGTH = "QUEUE_POLICY_MAX_LENGTH"
-ENV_OVERFLOW = "QUEUE_POLICY_OVERFLOW"
-# Absence is meaningful: the chart omits this variable entirely when
-# `policyHook.policy.definition.expiresMs` is null, which means "ship no
-# `expires` key". A zero would be rejected by the broker, so it is never sent.
-ENV_EXPIRES_MS = "QUEUE_POLICY_EXPIRES_MS"
-# Absence is meaningful here too, and it is the DEFAULT: the chart omits this
-# variable unless an operator sets
-# `policyHook.policy.definition.consumerTimeoutMs`, which means "ship no
-# `consumer-timeout` key" and leaves the broker's own default in force. The
-# policy is the only lever for this bound that can be retuned on a running
-# cluster -- the queue argument of the same name is immutable once a queue
-# exists, and a basic.consume argument is silently ignored.
-ENV_CONSUMER_TIMEOUT_MS = "QUEUE_POLICY_CONSUMER_TIMEOUT_MS"
-# The AMQP URI the SERVICE uses. Read only to cross-check that the policy is
-# aimed at the vhost the service actually consumes from.
-ENV_RABBITMQ_URI = "OMNI_EVENTS_RABBITMQ_URI"
-
-# Retry budget. Sized so the WHOLE script -- both calls, every attempt, every
+# Retry budget. Sized so the WHOLE script -- every call, every attempt, every
 # backoff wait -- finishes well inside the Job's `activeDeadlineSeconds`
-# (default 180 in values.yaml). If it did not, a stalling broker would get the
+# (default 270 in values.yaml). If it did not, a stalling broker would get the
 # pod killed as DeadlineExceeded before the script could log why, which is the
 # one diagnostic an operator actually needs:
 #
-#   per attempt      4 s connect + 8 s read                       = 12 s
-#   per call         3 attempts + backoff waits of 1 s and 2 s    = 39 s
-#   whole script     GET (fails open) then PUT                    = 78 s
+#   per attempt      4 s connect + 8 s read                       =  12 s
+#   per call         3 attempts + backoff waits of 1 s and 2 s    =  39 s
+#   whole script     list GET (fails open), then one PUT per
+#                    policy that differs (_MAX_CALLS calls)       = 117 s
 #
 # The bound is deliberately per-call rather than global: the GET can burn its
-# full budget and still fall through to the PUT (see `policy_is_current`), so
-# the two budgets add.
+# full budget and still fall through to the PUTs (see `read_policies`), so the
+# budgets add.
 _MAX_ATTEMPTS = 3
 _MAX_BACKOFF_SECONDS = 2
 _TIMEOUT = urllib3.Timeout(connect=4.0, read=8.0)
+# The most management-API calls one run makes: the list GET, then a PUT for each
+# of the two policies. The chart's deadline is sized against this number.
+_MAX_CALLS = 3
 
 # Module-level tuple so the `except` below stays a name, not an inline
 # `except (A, B):` that Black 25 strips parens from on py3.14 (see b.8qg).
 _JSON_PARSE_EXC = (ValueError, TypeError)
 
+# How many characters of each of the management API's refusal fields
+# (``error`` and ``reason``) an error line quotes.
+_REFUSAL_FIELD_LIMIT = 500
 
-class PolicyApplyError(Exception):
-    """The policy could not be applied. Fatal -- fails the Job and the release."""
+
+# How each policy is named in log and error lines.
+EVENT_QUEUE_POLICY = "event-queue policy"
+DEAD_LETTER_POLICY = "dead-letter-queue policy"
 
 
 class TransientPolicyError(PolicyApplyError):
     """A management-API call failed in a way that is worth retrying."""
 
 
-def _require_env(name: str) -> str:
-    value = os.environ.get(name, "").strip()
-    if not value:
-        raise PolicyApplyError(f"{name} must be set and non-empty")
-    return value
+def _describe(kind: str, name: str | None = None) -> str:
+    """``the <kind>``, with the policy's name when it is known."""
+    return f"the {kind} {name!r}" if name else f"the {kind}"
 
 
-def _require_int_env(name: str) -> int:
-    raw = _require_env(name)
+@contextlib.contextmanager
+def _concerning(policy: str):
+    """Attribute a ``PolicyApplyError`` raised inside the block to ``policy``.
+
+    An error that already names its policy keeps it.
+    """
     try:
-        return int(raw)
-    except ValueError as exc:
-        raise PolicyApplyError(f"{name} must be an integer, got {raw!r}") from exc
-
-
-def _require_delivery_limit() -> int:
-    """Return the delivery limit, refusing a negative one before any HTTP call.
-
-    The chart's render-time guard is the primary defense, but this module is a
-    plain entrypoint that anything can run with its own environment, and the
-    value it guards against is a landmine rather than a preference: on RabbitMQ
-    4.0.5-4.1.4 a matching ``delivery-limit: -1`` makes the policy-repair tick
-    rewrite the queue config every 5 s, which resets the ``expires`` idle clock,
-    so no queue ever auto-reaps and the whole point of the policy is silently
-    lost (rabbitmq-server#14202).
-    """
-    delivery_limit = _require_int_env(ENV_DELIVERY_LIMIT)
-    if delivery_limit < 0:
-        raise PolicyApplyError(
-            f"{ENV_DELIVERY_LIMIT} is {delivery_limit}, but it must be >= 0. A "
-            "negative delivery-limit triggers the RabbitMQ 4.0.5-4.1.4 "
-            "policy-repair loop, which resets the expires idle clock every 5 "
-            "seconds so abandoned queues never auto-reap. Refusing to apply "
-            "the policy."
-        )
-    return delivery_limit
-
-
-def _require_consumer_timeout() -> int:
-    """Return the consumer timeout, refusing one below the upstream floor.
-
-    The chart's render-time guard is the primary defense, but this module is a
-    plain entrypoint that anything can run with its own environment, and the
-    value it guards against is a landmine rather than a preference: RabbitMQ
-    documents values under 60000 ms (60 s) as unsupported but does not reject
-    them, so a plain typo of ``0`` applies cleanly and then cancels every
-    consumer on every durable queue the instant it takes a delivery -- a
-    permanent kill/reconnect loop across all clients, with this fail-closed
-    script still reporting success.
-
-    Only the upstream hard floor is enforced. The softer ">= 300000 (5
-    minutes)" recommendation stays guidance, because the safe value depends on
-    client per-message processing time this script cannot see.
-    """
-    consumer_timeout = _require_int_env(ENV_CONSUMER_TIMEOUT_MS)
-    if consumer_timeout < 60000:
-        raise PolicyApplyError(
-            f"{ENV_CONSUMER_TIMEOUT_MS} is {consumer_timeout}, but it must be "
-            ">= 60000 (60 seconds). RabbitMQ does not support a "
-            "consumer-timeout below that, and a low value cancels healthy "
-            "consumers mid-delivery -- at 0 it cancels every consumer on every "
-            "durable queue immediately. Size it above "
-            "durable_consumer_prefetch_count x your worst-case per-message "
-            "processing time. Refusing to apply the policy."
-        )
-    return consumer_timeout
-
-
-def build_definition() -> dict[str, int | str]:
-    """Assemble the policy definition body from the chart-supplied environment."""
-    definition: dict[str, int | str] = {
-        "delivery-limit": _require_delivery_limit(),
-        "message-ttl": _require_int_env(ENV_MESSAGE_TTL_MS),
-        "max-length": _require_int_env(ENV_MAX_LENGTH),
-        "overflow": _require_env(ENV_OVERFLOW),
-    }
-    if os.environ.get(ENV_EXPIRES_MS, "").strip():
-        definition["expires"] = _require_int_env(ENV_EXPIRES_MS)
-    if os.environ.get(ENV_CONSUMER_TIMEOUT_MS, "").strip():
-        definition["consumer-timeout"] = _require_consumer_timeout()
-    return definition
-
-
-def parse_amqp_uri(uri: str) -> tuple[str | None, str]:
-    """Return the (host, vhost) an AMQP URI addresses.
-
-    The vhost is the single percent-decoded path segment; an empty path means
-    the default vhost ``/``.
-    """
-    parsed = urllib.parse.urlsplit(uri)
-    path = parsed.path.lstrip("/")
-    vhost = urllib.parse.unquote(path) if path else "/"
-    return parsed.hostname, vhost
-
-
-def cross_check_target(vhost: str, management_url: str) -> None:
-    """Fail if the policy targets a vhost the service does not consume from.
-
-    "Applied successfully to the wrong vhost" is otherwise completely silent:
-    the PUT succeeds, the Job goes green, and no queue is ever bounded. Host
-    mismatch is only a warning -- a managed broker legitimately serves its
-    management API from a different hostname than its AMQP endpoint.
-    """
-    uri = os.environ.get(ENV_RABBITMQ_URI, "").strip()
-    if not uri:
-        logger.warning(
-            "%s is not set; skipping the vhost cross-check.", ENV_RABBITMQ_URI
-        )
-        return
-
-    amqp_host, amqp_vhost = parse_amqp_uri(uri)
-    if amqp_vhost != vhost:
-        raise PolicyApplyError(
-            f"vhost mismatch: the policy targets {vhost!r} but the service's "
-            f"AMQP URI consumes from {amqp_vhost!r}. Applying it would bound a "
-            "vhost the service never uses. Fix "
-            "policyHook.managementApi.vhost."
-        )
-
-    management_host = urllib.parse.urlsplit(management_url).hostname
-    if amqp_host and management_host and amqp_host != management_host:
-        logger.warning(
-            "Management API host %s differs from the AMQP host %s. This is "
-            "normal for a managed broker, but check it is the same cluster.",
-            management_host,
-            amqp_host,
-        )
+        yield
+    except PolicyApplyError as exc:
+        if exc.policy is None:
+            exc.policy = policy
+        raise
 
 
 def _pool_manager() -> urllib3.PoolManager:
@@ -256,24 +230,76 @@ def _request(
             method, url, headers=headers, body=body, timeout=_TIMEOUT
         )
     except urllib3.exceptions.HTTPError as exc:
-        raise TransientPolicyError(f"{method} {url} failed: {exc}") from exc
+        # The class name only: a transport error's text is urllib3's, not
+        # this script's, and can quote the URL it was given.
+        raise TransientPolicyError(
+            f"{method} {_loggable_url(url)} failed ({type(exc).__name__})"
+        ) from exc
     if response.status == 429 or response.status >= 500:
-        raise TransientPolicyError(f"{method} {url} returned HTTP {response.status}")
+        raise TransientPolicyError(
+            f"{method} {_loggable_url(url)} returned HTTP {response.status}"
+        )
     return response
 
 
-def policy_is_current(
-    pool: urllib3.PoolManager,
-    url: str,
-    headers: dict[str, str],
-    desired: dict[str, object],
-) -> bool:
-    """Return True when the broker already carries exactly the desired policy.
+def _loggable_url(url: str) -> str:
+    """The URL without its userinfo, query or fragment, for error and log text.
+
+    ``QUEUE_POLICY_MANAGEMENT_URL`` is the operator's, and a credential written
+    into it must not reach the Job's log. Never raises: a URL that cannot be
+    parsed is named as such.
+    """
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        return "<unparseable URL>"
+    host = parsed.netloc.rpartition("@")[2]
+    return urllib.parse.urlunsplit((parsed.scheme, host, parsed.path, "", ""))
+
+
+def read_policies(
+    pool: urllib3.PoolManager, url: str, headers: dict[str, str]
+) -> dict[str, dict[str, object]]:
+    """Return the vhost's regular policies, keyed by name, in one list GET.
+
+    Any read failure returns an empty mapping, so every policy is PUT --
+    fail-closed on the apply. A 404 (no such vhost) and any other non-200
+    status land here too; the PUT then reports the real failure.
+    """
+    try:
+        response = _request(pool, "GET", url, headers)
+    except TransientPolicyError as exc:
+        logger.warning(
+            "Could not read the existing policies (%s); applying every policy.",
+            exc,
+        )
+        return {}
+    if response.status != 200:
+        return {}
+    try:
+        listed = json.loads(response.data)
+    except _JSON_PARSE_EXC:
+        return {}
+    if not isinstance(listed, list):
+        return {}
+    return {
+        entry["name"]: entry
+        for entry in listed
+        if isinstance(entry, dict) and isinstance(entry.get("name"), str)
+    }
+
+
+def policy_is_current(existing: object, desired: dict[str, object]) -> bool:
+    """Return True when ``existing`` is exactly the desired policy.
 
     Applying a policy resets every matched queue's ``expires`` idle clock, so an
     unconditional PUT on a deploy cadence shorter than ``expires`` would keep
-    abandoned queues alive forever and auto-reap would never fire. Any read
-    failure returns False so the PUT still runs -- fail-closed on the apply.
+    abandoned queues alive forever and auto-reap would never fire. A policy
+    that already matches is therefore never PUT again.
+
+    :param existing: The broker's entry of the same name from
+        ``read_policies``, or None when it has none (or the read failed), which
+        is never current.
 
     The comparison is *semantic equality*, in both directions, over the four
     fields this chart owns: ``pattern``, ``apply-to``, ``priority``, and the
@@ -285,19 +311,6 @@ def policy_is_current(
     adds) are ignored; treating those as differences would re-PUT on every
     deploy and defeat the idle-clock guard above.
     """
-    try:
-        response = _request(pool, "GET", url, headers)
-    except TransientPolicyError as exc:
-        logger.warning("Could not read the existing policy (%s); applying it.", exc)
-        return False
-    if response.status != 200:
-        # 404 means the policy does not exist yet. Any other status falls
-        # through to the PUT, which reports the real failure.
-        return False
-    try:
-        existing = json.loads(response.data)
-    except _JSON_PARSE_EXC:
-        return False
     if not isinstance(existing, dict):
         return False
     if existing.get("definition") != desired["definition"]:
@@ -312,57 +325,174 @@ def policy_is_current(
     )
 
 
+def _put_policy(
+    pool: urllib3.PoolManager,
+    url: str,
+    headers: dict[str, str],
+    desired: dict[str, object],
+) -> None:
+    response = _request(pool, "PUT", url, headers, json.dumps(desired).encode())
+    if response.status not in (200, 201, 204):
+        raise PolicyApplyError(
+            f"PUT {_loggable_url(url)} returned HTTP {response.status}: "
+            f"{_describe_refusal(response.data)}"
+        )
+
+
+def _describe_refusal(body: bytes | None) -> str:
+    """The management API's reason for refusing a request, for error text.
+
+    The API answers a refusal with a JSON object whose ``error`` and ``reason``
+    fields say why, for a policy PUT usually what was wrong with the policy
+    the operator configured. Only those two fields are used, each cut to
+    ``_REFUSAL_FIELD_LIMIT`` characters and quoted, never the raw body. A body
+    that is not a JSON object with at least one of them as a string is
+    described by its size alone. Never raises.
+    """
+    body = body or b""
+    try:
+        refusal = json.loads(body)
+    except Exception:
+        # Any exception, not only a parse error: deeply nested JSON raises
+        # RecursionError, and this runs while reporting another failure.
+        refusal = None
+    fields = []
+    if isinstance(refusal, dict):
+        for name in ("error", "reason"):
+            value = refusal.get(name)
+            if isinstance(value, str):
+                fields.append(f"{name} {value[:_REFUSAL_FIELD_LIMIT]!r}")
+    if not fields:
+        return f"unparseable response ({len(body)} bytes)"
+    return ", ".join(fields)
+
+
 def apply_policy() -> None:
-    base_url = _require_env(ENV_MANAGEMENT_URL).rstrip("/")
-    vhost = _require_env(ENV_VHOST)
-    name = _require_env(ENV_NAME)
-    desired: dict[str, object] = {
-        "pattern": _require_env(ENV_PATTERN),
-        "apply-to": _require_env(ENV_APPLY_TO),
-        "priority": _require_int_env(ENV_PRIORITY),
-        "definition": build_definition(),
-    }
+    """Apply the event-queue policy and, when configured, the DLQ policy.
+
+    Every input is read and checked before the first HTTP call, so a refused
+    value never leaves one policy applied and the other not. The policies are
+    then read in one list GET and each one that differs is PUT, the
+    event-queue policy first. A failed PUT stops the run, so a failed
+    dead-letter-queue PUT can follow a successful event-queue PUT; the release
+    fails either way, and the next deploy applies whichever is still missing.
+
+    Between the read and the PUTs, when the dead-letter-queue policy is
+    configured, every other policy the read returned that also matches the
+    dead-letter queue is reported at WARNING
+    (``warn_about_competing_dead_letter_policies``). That changes nothing
+    applied and makes no further call.
+    """
+    base_url = require_env(ENV_MANAGEMENT_URL).rstrip("/")
+    vhost = resolve_vhost()
+    apply_to = require_env(ENV_APPLY_TO)
+
+    with _concerning(_describe(EVENT_QUEUE_POLICY)):
+        event_queue_name = require_env(ENV_NAME)
+    event_queue = _describe(EVENT_QUEUE_POLICY, event_queue_name)
+    with _concerning(event_queue):
+        definition = build_definition()
+        policies: list[tuple[str, str, dict[str, object]]] = [
+            (
+                event_queue,
+                event_queue_name,
+                {
+                    "pattern": require_env(ENV_PATTERN),
+                    "apply-to": apply_to,
+                    "priority": require_int_env(ENV_PRIORITY),
+                    "definition": definition,
+                },
+            )
+        ]
+
+    # The DLQ policy's description and body, when it is configured, for the
+    # check of other policies that match the dead-letter queue.
+    dead_letter_policy: tuple[str, dict[str, object]] | None = None
+    if ENV_DLQ_NAME in os.environ:
+        with _concerning(_describe(DEAD_LETTER_POLICY)):
+            dead_letter_name = require_env(ENV_DLQ_NAME)
+            if dead_letter_name == event_queue_name:
+                # Policies are keyed by name, so the dead-letter PUT would
+                # overwrite the event-queue policy and strip the event queues
+                # of their bounds while the run reports success.
+                raise PolicyApplyError(
+                    f"{ENV_DLQ_NAME} and {ENV_NAME} are both "
+                    f"{dead_letter_name!r}, but they must differ: the "
+                    "dead-letter-queue policy would overwrite the event-queue "
+                    "policy, and every event queue would lose its bounds. Set "
+                    "policyHook.deadLetterPolicy.name to a name of its own. "
+                    "Refusing to apply the policies."
+                )
+        dead_letter = _describe(DEAD_LETTER_POLICY, dead_letter_name)
+        with _concerning(dead_letter):
+            policies.append(
+                (
+                    dead_letter,
+                    dead_letter_name,
+                    {
+                        "pattern": require_env(ENV_DLQ_PATTERN),
+                        "apply-to": apply_to,
+                        "priority": require_int_env(ENV_DLQ_PRIORITY),
+                        "definition": build_dead_letter_definition(
+                            definition["delivery-limit"]
+                        ),
+                    },
+                )
+            )
+        dead_letter_policy = (dead_letter, policies[-1][2])
+    else:
+        logger.info(
+            "%s is not set; applying %s only.",
+            ENV_DLQ_NAME,
+            event_queue,
+        )
 
     cross_check_target(vhost, base_url)
 
     quoted_vhost = urllib.parse.quote(vhost, safe="")
-    quoted_name = urllib.parse.quote(name, safe="")
-    url = f"{base_url}/api/policies/{quoted_vhost}/{quoted_name}"
-
-    username = _require_env(ENV_MANAGEMENT_USERNAME)
-    password = _require_env(ENV_MANAGEMENT_PASSWORD)
+    username = require_env(ENV_MANAGEMENT_USERNAME)
+    password = require_env(ENV_MANAGEMENT_PASSWORD)
     headers = urllib3.util.make_headers(basic_auth=f"{username}:{password}")
     headers["content-type"] = "application/json"
 
     pool = _pool_manager()
-    if policy_is_current(pool, url, headers, desired):
-        logger.info(
-            "Policy %r on vhost %r already matches; skipping the PUT so matched "
-            "queues keep their expires idle clocks.",
-            name,
+    existing = read_policies(pool, f"{base_url}/api/policies/{quoted_vhost}", headers)
+    if dead_letter_policy is not None:
+        warn_about_competing_dead_letter_policies(
+            existing,
+            frozenset(name for _, name, _ in policies),
+            *dead_letter_policy,
             vhost,
         )
-        return
 
-    response = _request(pool, "PUT", url, headers, json.dumps(desired).encode())
-    if response.status not in (200, 201, 204):
-        raise PolicyApplyError(
-            f"PUT {url} returned HTTP {response.status}: "
-            f"{response.data.decode(errors='replace')[:500]}"
-        )
-    logger.info("Applied policy %r on vhost %r: %s", name, vhost, desired)
+    for described, name, desired in policies:
+        if policy_is_current(existing.get(name), desired):
+            logger.info(
+                "%s on vhost %r already matches; skipping the PUT, because "
+                "re-applying a policy reconfigures every queue it matches and "
+                "resets their expires idle clocks.",
+                described[0].upper() + described[1:],
+                vhost,
+            )
+            continue
+        quoted_name = urllib.parse.quote(name, safe="")
+        url = f"{base_url}/api/policies/{quoted_vhost}/{quoted_name}"
+        with _concerning(described):
+            _put_policy(pool, url, headers, desired)
+        logger.info("Applied %s on vhost %r: %s", described, vhost, desired)
 
 
 def main() -> int:
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s %(message)s",
-        stream=sys.stdout,
-    )
+    # The service's shared logging setup, so the Job's lines follow the
+    # operator's choice of text or JSON (OMNI_EVENTS_STRUCTURED_LOGGING) and
+    # name the service the chart names (OMNI_EVENTS_SERVICE_NAME), as the
+    # service's and the autoscaler's lines do. The Job never traces, so its
+    # lines carry no trace fields.
+    configure_logging(level="INFO", trace_context=False)
     try:
         apply_policy()
     except PolicyApplyError as exc:
-        logger.error("Failed to apply the event-queue policy: %s", exc)
+        logger.error("Failed to apply %s: %s", exc.policy or "the policies", exc)
         return 1
     return 0
 

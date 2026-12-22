@@ -16,7 +16,9 @@ Three silent hazards this file exists for:
    operator knob and no error.
 2. Wrong name. pydantic-settings also silently ignores an UNKNOWN OMNI_EVENTS_
    var, so a misspelled key renders happily and does nothing. The rename guards
-   below (and the whole-ConfigMap invariant) turn that into a CI failure.
+   below (and the whole-ConfigMap invariant, which also covers the
+   observability renders and the autoscaler's and hook Job's env) turn that
+   into a CI failure.
 3. `max_non_durable_streams_per_pod` is `int | None` with unset meaning "compute
    from the budget". An unconditionally rendered empty-string value would fail
    the pydantic int parse and crash-loop the pod. The chart must OMIT the key
@@ -33,7 +35,14 @@ import yaml
 
 from app.config.settings import Settings
 from notification_common.config.auth_settings import AuthSettings
-from tests.helm.conftest import disable_policy_hook, select_tokenless_auth
+from notification_common.config.common_settings import CommonSettings
+from notification_common.scaler.scaler_settings import ScalerSettings
+from tests.helm.conftest import (
+    ALL_SIGNALS_ON,
+    LEGACY_TELEMETRY_ON,
+    POLICY_HOOK_ENABLE_ARGS,
+    disable_policy_hook,
+)
 
 CHART_PATH = Path(__file__).resolve().parents[2] / "helm" / "event-consumer-service"
 
@@ -51,7 +60,7 @@ VALUES_CAP_OVERRIDE = "rabbitmq.max_non_durable_streams_per_pod"
 VALUES_PREFETCH = "rabbitmq.channel_prefetch_count"
 VALUES_TTL = "rabbitmq.non_durable_queue_ttl_seconds"
 
-# Chart defaults as landed (values.yaml:529/543 and the inherited prefetch 15).
+# Chart defaults as landed (values.yaml, and the inherited prefetch 15).
 DEFAULT_BUDGET = "1024"
 DEFAULT_PREFETCH = "15"
 DEFAULT_TTL = "20"
@@ -71,6 +80,32 @@ OVERRIDE_TTL = "45"
 # not a catch-all.
 DIRECT_OS_ENVIRON_KEYS = frozenset({"permissions_yaml_file_path"})
 
+# The autoscaler container's one OMNI_EVENTS_ name that is no settings field:
+# app/main.py reads OMNI_EVENTS_MODE through os.environ to choose between the
+# service and the autoscaler, before any settings class loads.
+AUTOSCALER_DIRECT_OS_ENVIRON_KEYS = frozenset({"mode"})
+
+AUTOSCALER_TEMPLATE = "templates/autoscaler-deployment.yaml"
+HOOK_JOB_TEMPLATE = "templates/queue-policy-hook-job.yaml"
+
+# The renders that change which observability rows the ConfigMap carries: the
+# default render takes the legacy branch with telemetry off, the all-on render
+# takes the observability branch with every conditional signal row, the
+# legacy-on render takes the legacy branch with telemetry on, the
+# access-logs render adds the access-record header map row, and the two
+# operation-list renders add the operation-filter rows.
+CONFIGMAP_RENDERS = {
+    "all-signals-on": ALL_SIGNALS_ON,
+    "legacy-on": LEGACY_TELEMETRY_ON,
+    "access-logs-on": ("observability.logging.access.enabled=true",),
+    "access-log-include": (
+        "observability.logging.access.operations.include={create_durable_queue}",
+    ),
+    "access-log-exclude": (
+        "observability.logging.access.operations.exclude={create_durable_queue}",
+    ),
+}
+
 pytestmark = pytest.mark.skipif(
     shutil.which("helm") is None,
     reason="helm CLI not available",
@@ -84,7 +119,6 @@ def _render(*extra_set: str, show_only: str | None = None) -> str:
     # Before the caller's own overrides: helm takes the last --set, so an
     # explicit policyHook setting in extra_set still wins.
     disable_policy_hook(args)
-    select_tokenless_auth(args)
     for kv in extra_set:
         args.extend(["--set", kv])
     result = subprocess.run(args, capture_output=True, text=True)
@@ -106,6 +140,24 @@ def _settings_configmap_data(*extra_set: str) -> dict:
     assert len(docs) == 1, f"expected exactly one document, got {len(docs)}:\n{out}"
     assert docs[0]["kind"] == "ConfigMap", f"unexpected kind:\n{out}"
     return docs[0]["data"]
+
+
+def _container_env_names(template: str, *extra_set: str) -> set[str]:
+    """The env names of the one container of ``template``'s one workload."""
+    docs = [d for d in yaml.safe_load_all(_render(*extra_set, show_only=template)) if d]
+    assert len(docs) == 1, f"expected exactly one document from {template}"
+    [container] = docs[0]["spec"]["template"]["spec"]["containers"]
+    return {entry["name"] for entry in container["env"]}
+
+
+def _unresolved_keys(keys, declared: frozenset) -> list[str]:
+    """The OMNI_EVENTS_ keys among ``keys`` that strip to no declared name."""
+    return sorted(
+        key
+        for key in keys
+        if key.startswith("OMNI_EVENTS_")
+        and key.removeprefix("OMNI_EVENTS_").lower() not in declared
+    )
 
 
 @pytest.fixture(scope="module")
@@ -312,3 +364,60 @@ class TestEveryConfigMapKeyResolvesToADeclaredSetting:
 
         assert ENV_CAP_OVERRIDE in data
         assert ENV_CAP_OVERRIDE.removeprefix("OMNI_EVENTS_").lower() in declared
+
+    @pytest.mark.parametrize("render", list(CONFIGMAP_RENDERS))
+    def test_every_observability_render_key_resolves(self, render):
+        # The default render takes only the legacy branch with telemetry off,
+        # so the rows the observability branch and an enabled legacy block
+        # render are checked in their own renders.
+        data = _settings_configmap_data(*CONFIGMAP_RENDERS[render])
+
+        assert _unresolved_keys(data, self._declared_names()) == []
+
+
+class TestEveryPodEnvKeyResolvesToADeclaredSetting:
+    """
+    The same rename invariant for the pods that are not configured through
+    the settings ConfigMap: every OMNI_EVENTS_ name in the autoscaler's and
+    the queue-policy hook Job's container env must strip to a field of a
+    settings class that pod builds.
+
+    The autoscaler builds ScalerSettings, and CommonSettings through the
+    shared logging setup; the hook Job's script builds CommonSettings when it
+    imports that setup.
+    """
+
+    AUTOSCALER_DECLARED = (
+        frozenset(ScalerSettings.model_fields)
+        | frozenset(CommonSettings.model_fields)
+        | AUTOSCALER_DIRECT_OS_ENVIRON_KEYS
+    )
+    HOOK_DECLARED = frozenset(CommonSettings.model_fields)
+
+    @pytest.mark.parametrize(
+        "extra_set",
+        [pytest.param((), id="default"), pytest.param(ALL_SIGNALS_ON, id="all-on")],
+    )
+    def test_every_autoscaler_env_key_resolves(self, extra_set):
+        names = _container_env_names(AUTOSCALER_TEMPLATE, *extra_set)
+
+        assert _unresolved_keys(names, self.AUTOSCALER_DECLARED) == []
+
+    def test_every_hook_job_env_key_resolves(self):
+        names = _container_env_names(HOOK_JOB_TEMPLATE, *POLICY_HOOK_ENABLE_ARGS)
+
+        assert _unresolved_keys(names, self.HOOK_DECLARED) == []
+
+
+class TestUnresolvedKeys:
+    """The check above fails when it should; against the chart it finds nothing."""
+
+    def test_an_undeclared_key_is_reported(self):
+        keys = ["OMNI_EVENTS_KNOWN", "OMNI_EVENTS_OTLP_LOGS_ENDPOINT"]
+
+        assert _unresolved_keys(keys, frozenset({"known"})) == [
+            "OMNI_EVENTS_OTLP_LOGS_ENDPOINT"
+        ]
+
+    def test_a_name_outside_the_prefix_is_not_a_setting(self):
+        assert _unresolved_keys(["PYTHONUNBUFFERED"], frozenset()) == []

@@ -17,17 +17,19 @@ artifacts live in `thumbnail-service`.
 
 ## When to update which doc
 
-- **Architecture (`docs/sdd.md`)** — update when components, their responsibilities, external
-  dependencies, or the data flow between the three repos change. Keep the component list and the flow
-  diagram in sync with reality.
-- **Requirements (`docs/prd.md`)** — update the relevant scope/acceptance section when user-visible
-  capability changes; add a `### Feature:` subsection for new features (the workflow does this via
-  `/quo-plan`). Never overwrite existing scope — the PRD is cumulative.
+- **Architecture and operations (`docs/service/docs/`)** — update when components, their
+  responsibilities, external dependencies, or data flows change. Keep the overview and generation
+  pipeline documentation consistent with the implementation.
+- **Requirements (`openspec/`)** — add a scoped change and spec delta for all behavior changes.
+  Keep each behavior change and its spec delta on the same branch and in the same MR; follow the
+  OpenSpec workflow in `CLAUDE.md`. Behavior-preserving work, such as refactors, dependency bumps,
+  and documentation-only edits, may omit a spec delta.
 - **Customer-facing READMEs** — update the README of the **repo the change lives in** when
   user-visible behavior, endpoints, config, or deployment steps change. Put repo-specific content in
   that repo's README; keep shared API behavior described consistently across all three.
-- **ADRs (`docs/adr/`)** — add a new numbered ADR for a significant, hard-to-reverse design decision;
-  don't edit a decided ADR's rationale after the fact.
+- **Design decisions** — record rationale and alternatives in the relevant OpenSpec change's
+  design document. Keep maintained service documentation current with the implemented behavior;
+  preserve historical decision records as written.
 
 ## Style
 
@@ -45,7 +47,7 @@ artifacts live in `thumbnail-service`.
 
 - Markdown with clear `##` section headings; wrap prose at a sensible width for reviewable diffs.
 - Prefer tables for enumerated options (endpoints, config vars, specs) over long bullet chains.
-- Keep diagrams as ASCII in the SDD so they diff cleanly.
+- Keep diagrams in the maintained documentation, with editable sources alongside rendered assets.
 
 ## What not to document
 

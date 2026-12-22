@@ -85,8 +85,9 @@ fn build_storage_endpoint() -> Result<tonic::transport::Endpoint, String> {
 
     tonic::transport::Endpoint::from_shared(endpoint.clone())
         .map_err(|e| format!("Invalid storage endpoint {}: {}", endpoint, e))
-        .map(|endpoint| {
-            endpoint
+        .and_then(|endpoint| {
+            crate::forward::budget::validate_origin(endpoint.uri())?;
+            Ok(endpoint
                 .connect_timeout(channel.storage_grpc_connect_timeout)
                 .timeout(channel.storage_grpc_request_timeout)
                 // HTTP/2 keepalive: detect dead connections and force reconnect
@@ -94,7 +95,7 @@ fn build_storage_endpoint() -> Result<tonic::transport::Endpoint, String> {
                 .keep_alive_timeout(channel.storage_grpc_keepalive_timeout)
                 .keep_alive_while_idle(true)
                 // TCP keepalive for OS-level dead connection detection
-                .tcp_keepalive(Some(channel.storage_grpc_tcp_keepalive))
+                .tcp_keepalive(Some(channel.storage_grpc_tcp_keepalive)))
         })
 }
 
@@ -131,7 +132,7 @@ pub(super) async fn create_storage_channel() -> Result<tonic::transport::Channel
 /// module, so there is no interceptor in the stack.
 pub(super) async fn create_traced_storage_channel() -> Result<crate::outbound::TracedChannel, String>
 {
-    Ok(crate::outbound::trace_layer(
+    Ok(crate::outbound::trace_storage(
         create_storage_channel().await?,
     ))
 }
@@ -158,5 +159,6 @@ pub fn add_auth_headers<T>(
             .parse()
             .map_err(|e| format!("Failed to create cache-control header: {}", e))?,
     );
+    crate::forward::apply(request);
     Ok(())
 }

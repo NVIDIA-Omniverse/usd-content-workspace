@@ -43,6 +43,7 @@ pub(crate) async fn run_tests(
     test_list_users_pagination(runner, client, bearer).await;
     test_list_users_invalid_page_token(runner, client, bearer).await;
     test_list_user_groups(runner, client, bearer, data).await;
+    test_list_non_existent_user_groups(runner, client, bearer, data).await;
     test_get_user_group(runner, client, bearer, data).await;
     test_get_user_non_existent_group(runner, client, bearer, data).await;
 }
@@ -501,6 +502,64 @@ async fn test_list_user_groups(
         );
     }
     runner.record_pass(name, start.elapsed().as_millis());
+}
+
+async fn test_list_non_existent_user_groups(
+    runner: &mut TestRunner,
+    client: &mut UserInfoServiceClient<Channel>,
+    bearer: Option<&str>,
+    data: &SampledFixtures,
+) {
+    let name = "UserInfoService.ListUserGroups returns NOT_FOUND for unknown user";
+    let start = Instant::now();
+    let request_str =
+        format_grpc_request("ListUserGroups", &[("user_id", &data.nonexistent_user_id)]);
+    let req = match bearer_request(
+        proto::ListUserGroupsRequest {
+            user_id: data.nonexistent_user_id.clone(),
+            display_name: None,
+            page_size: 20,
+            page_token: String::new(),
+        },
+        bearer,
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            return runner.record_fail(
+                name,
+                start.elapsed().as_millis(),
+                &e.with_request(request_str),
+            );
+        }
+    };
+    match client.list_user_groups(req).await {
+        Ok(r) => runner.record_fail(
+            name,
+            start.elapsed().as_millis(),
+            &TestError::new(
+                "Expected NOT_FOUND but got OK",
+                format!("{HINT}   * Expected to receive NOT_FOUND when the user does not exist"),
+            )
+            .with_request(request_str)
+            .with_response(format!("{:?}", r.into_inner())),
+        ),
+        Err(s) if s.code() == Code::NotFound => {
+            runner.record_pass(name, start.elapsed().as_millis())
+        }
+        Err(s) => runner.record_fail(
+            name,
+            start.elapsed().as_millis(),
+            &TestError::new(
+                format!("Expected NOT_FOUND but got {:?}", s.code()),
+                format!(
+                    "{HINT}   * Expected to receive NOT_FOUND for unknown users\n\
+                     {HINT}   * Server message: {}",
+                    s.message()
+                ),
+            )
+            .with_request(request_str),
+        ),
+    }
 }
 
 async fn test_get_user_group(

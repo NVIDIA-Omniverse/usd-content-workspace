@@ -1,0 +1,97 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Publish a test job's JUnit XML as an omni-github test-result artifact.
+#
+# omni-github collects test results from workflow artifacts whose name starts
+# with a known prefix and ends in the run's identity:
+#
+#   omni-test-results-<name>--v1-<repository id>-<run id>-<run attempt>-<check run id>
+#
+# Each artifact holds a manifest and one result file (see convert.py). Call
+# this with `if: always()` after the test step, so a red suite is published
+# too; that is the run the results matter most for.
+#
+# A job without a JUnit report (the build failed before any test ran) uploads
+# nothing and only warns: the test step has already failed the job.
+
+name: JUnit to omni-github test results
+description: Convert JUnit XML into an omni-github test-result artifact and upload it.
+
+inputs:
+  junit:
+    description: >-
+      JUnit XML files or glob patterns, one per line, relative to the
+      workspace. Empty for a suite that writes none: nothing is published.
+    required: true
+  name:
+    description: >-
+      What the artifact holds, unique within the run, e.g. the component and
+      suite (storage-service-lib). It becomes part of the artifact name.
+    required: true
+  test-tool-id:
+    description: The test runner and its version, e.g. cargo-nextest-0.9.100.
+    required: true
+  test-category:
+    description: Category of every test, unless an override matches. One of unit, integration, e2e, smoke.
+    required: false
+    default: unit
+  category-overrides:
+    description: Lines of `<regex>=<category>`, matched against `<classname>::<name>`. The first match wins.
+    required: false
+    default: ''
+  flaky:
+    description: Lines of regexes matched against `<classname>::<name>`; matching tests are reported as flaky.
+    required: false
+    default: ''
+  platform:
+    description: Platform the tests ran on.
+    required: false
+    default: linux-x86_64
+  config:
+    description: Build configuration the tests ran against.
+    required: false
+    default: release
+  summary-title:
+    description: Heading for a short pass/fail table in the job summary. Empty for none.
+    required: false
+    default: ''
+  retention-days:
+    description: Days to keep the artifact.
+    required: false
+    default: '30'
+
+runs:
+  using: composite
+  steps:
+    - name: Convert JUnit to omni-github results
+      shell: bash
+      env:
+        JUNIT: ${{ inputs.junit }}
+        OUTPUT_ROOT: ${{ runner.temp }}/omni-test-results/${{ inputs.name }}
+        TEST_TOOL_ID: ${{ inputs.test-tool-id }}
+        TEST_CATEGORY: ${{ inputs.test-category }}
+        CATEGORY_OVERRIDES: ${{ inputs.category-overrides }}
+        FLAKY: ${{ inputs.flaky }}
+        PLATFORM: ${{ inputs.platform }}
+        CONFIG: ${{ inputs.config }}
+        SUMMARY_TITLE: ${{ inputs.summary-title }}
+      run: |
+        python3 "$GITHUB_ACTION_PATH/convert.py" \
+          --junit "$JUNIT" \
+          --output-root "$OUTPUT_ROOT" \
+          --test-tool-id "$TEST_TOOL_ID" \
+          --test-category "$TEST_CATEGORY" \
+          --category-overrides "$CATEGORY_OVERRIDES" \
+          --flaky "$FLAKY" \
+          --platform "$PLATFORM" \
+          --config "$CONFIG" \
+          --summary-title "$SUMMARY_TITLE"
+
+    - name: Upload omni-github test results
+      uses: actions/upload-artifact@v4
+      with:
+        name: omni-test-results-${{ inputs.name }}--v1-${{ github.repository_id }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ job.check_run_id }}
+        path: ${{ runner.temp }}/omni-test-results/${{ inputs.name }}/
+        if-no-files-found: warn
+        retention-days: ${{ inputs.retention-days }}

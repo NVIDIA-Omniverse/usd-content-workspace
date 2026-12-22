@@ -29,20 +29,28 @@ suite by providing a valid bearer token on the happy-path requests. Our own CI
 sidesteps this by running the service with auth disabled; reimplementors are
 free to do the same.
 
+Against a deployment that enforces per-queue durable-queue authorization, the
+token's principal needs `create-durable-queues`, `consume-durable-queues` and
+`delete-durable-queues` grants that leave `resource` unconstrained, so they
+cover every queue. The suite creates queues with server-assigned ids, which no
+per-queue grant can name in advance, and it expects `NOT_FOUND` for ids that
+have no queue, which a principal refused on that id gets as
+`PERMISSION_DENIED` instead.
+
 ## What is tested
 
 | Scope | Endpoint | Cases |
 |-------|----------|-------|
 | gRPC | `CreateDurableQueue` | success (various filter types), unique IDs |
 | gRPC | `DeleteDurableQueue` | success, NOT\_FOUND, double-delete |
-| gRPC | `UpdateDurableQueue` | success, NOT\_FOUND, INVALID\_ARGUMENT (EQ + empty resource\_id) |
+| gRPC | `UpdateDurableQueue` | success with an accurate current\_filter\_groups, NOT\_FOUND, empty queue\_id → INVALID\_ARGUMENT or NOT\_FOUND, INVALID\_ARGUMENT (EQ + empty resource\_id); per mode (see `CONFORMANCE_MANAGEMENT_API_ENABLED`): with the management API, success and NOT\_FOUND without current\_filter\_groups and INVALID\_ARGUMENT for an empty new\_filter\_groups; without it, an empty new\_filter\_groups accepted |
 | gRPC | `ConsumeDurableEvents` | stream opens, NOT\_FOUND queue, empty queue\_id |
 | gRPC | `ConsumeDurableEventsWithAcks` | unknown ack\_delivery\_tags tolerated, unknown nack\_delivery\_tags tolerated, same tag in both settle fields tolerated, NOT\_FOUND queue (settlement protocol only — see note below) |
 | gRPC | `ConsumeNonDurableEvents` | stream opens with reconnect\_token, empty event\_type → INVALID\_ARGUMENT |
 | REST | `GET /api/v1beta/health` | 200 + `{"status":"healthy"}` |
 | REST | `POST /api/v1beta/queues/durable` | 200 + queue\_id, empty filters, unique IDs, 422 cases |
 | REST | `DELETE /api/v1beta/queues/durable` | 200, 404, 422 (missing param), double-delete |
-| REST | `PATCH /api/v1beta/queues/durable` | 200, 404, all 422 cases |
+| REST | `PATCH /api/v1beta/queues/durable` | 200, 404, all 422 cases for the mode under test (without the management API, a body without current\_filter\_groups is 422; with it, an empty new\_filter\_groups is 422) |
 | REST | `GET /api/v1beta/events/stream` | 200 + SSE, `connected` event, reconnect token, 404, 400/422 (no filters or token), 422 |
 | REST | `GET /api/v1beta/events/stream-durable` | 200 + SSE, `connected` event, 404, 422 |
 
@@ -59,10 +67,16 @@ broker by the service's own integration tests.
 
 Auth-error cases (401) are gated behind `CONFORMANCE_AUTH_REQUIRED=true`.
 
+`UpdateDurableQueue` answers some requests differently depending on whether
+the service uses the RabbitMQ management API, which the reference service
+turns on with `OMNI_EVENTS_RABBITMQ_MANAGEMENT_ENABLED` (off by default). Set
+`CONFORMANCE_MANAGEMENT_API_ENABLED` to the same value as the service under
+test, so the suite runs the cases for that mode.
+
 ## Prerequisites
 
 - A running **Event Consumer Service** (gRPC on port 50052, REST on port 8000 by default)
-- A connected **RabbitMQ** instance (required by the service for queue operations)
+- A connected **RabbitMQ** instance (required by the service for queue operations). With the service's management API switch on, its management HTTP API must be reachable by the service, which then reads a durable queue's current filters through it when updating them; the docker-compose setup below runs the `rabbitmq:4.1.3-management` image for this
 
 ## Quick start — run locally
 
@@ -79,22 +93,32 @@ export CONFORMANCE_REST_ENDPOINT=http://localhost:8000
 
 # 3. Run
 uv run run-conformance-tests
-# or equivalently:
-./run_tests.sh
 ```
+
+Arguments are passed through to pytest (for example `-k health`). Add
+`--wait-for-service` to first wait, for up to three minutes, until the service's
+health endpoint (`CONFORMANCE_HEALTH_ENDPOINT`) answers.
 
 ### Option B: docker-compose (spins up everything)
 
 ```bash
-# Build the conformance tests image
-docker build -t event-consumer-conformance-tests:local .
+# From the directory that contains conformance_tests/, build the conformance tests
+# image. That directory is the build context, so the image includes LICENSE and
+# ATTRIBUTIONS.md.
+docker build -f conformance_tests/Dockerfile -t event-consumer-conformance-tests:local .
+
+# Create the reports directory the container writes to, writable by UID 1000
+# (the container's user)
+cd conformance_tests
+mkdir -p reports && chmod 777 reports
 
 # Run against the official image (replace with your version)
 SERVICE_IMAGE=nvcr.io/nvidia/omniverse/event-consumer-service:1.9.9 \
   docker compose run --rm conformance-tests
 ```
 
-Test reports land in `./reports/`.
+Test reports land in `conformance_tests/reports/`. If Docker creates that directory
+itself, it is owned by root and the container cannot write its report there.
 
 ## Configuration
 
@@ -107,6 +131,7 @@ All configuration is via environment variables.
 | `CONFORMANCE_HEALTH_ENDPOINT` | `<REST_ENDPOINT>/api/v1beta/health` | Readiness probe URL |
 | `CONFORMANCE_AUTH_TOKEN` | *(empty)* | Bearer token (omit for services with auth disabled) |
 | `CONFORMANCE_AUTH_REQUIRED` | `false` | Set to `true` to run auth-error test cases |
+| `CONFORMANCE_MANAGEMENT_API_ENABLED` | `false` | Set to `true` when the service under test uses the RabbitMQ management API, to run that mode's `UpdateDurableQueue` cases. With docker-compose it also turns the service's switch on; with the Helm chart, set `service.managementApiEnabled` |
 | `CONFORMANCE_STREAM_TIMEOUT` | `10.0` | Seconds to wait for first SSE event |
 | `CONFORMANCE_REQUEST_TIMEOUT` | `30.0` | HTTP request timeout (seconds) |
 
@@ -162,7 +187,10 @@ conformance, add a CI step that:
 The step is the same in any CI system that can run a container: run the conformance
 image on a network from which your service is reachable, pointed at its endpoints. The
 image's default command waits for the service to become ready, then runs the tests, and
-the container exits non-zero if any test fails.
+the container exits non-zero if any test fails. Arguments given after the image name
+replace that default command and are passed to pytest; include `--wait-for-service` in
+them to keep the readiness wait. The container runs as a non-root user (UID 1000) and
+writes its JUnit report to `/app/reports/conformance-results.xml`.
 
 ```bash
 docker run --rm \

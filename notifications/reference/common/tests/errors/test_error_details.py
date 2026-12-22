@@ -117,3 +117,53 @@ class TestStatusCode:
     )
     def test_returns_correct_code_based_on_exception(self, error, code):
         assert ErrorDetails._status_code(error) == code
+
+
+#: An exception's text, which the client receives and telemetry must not.
+SENTINEL = "LEAKED-REQUEST-TEXT"
+
+
+class TestTelemetryMessage:
+    @pytest.mark.parametrize(
+        "error, telemetry_message",
+        [
+            (ValueError(SENTINEL), "ValueError"),
+            (PermissionError(SENTINEL), "PermissionError"),
+            (validation_error(), "ValidationError (service: missing; name: missing)"),
+            (ServerError("internal-message"), "Internal Server Error"),
+            (AuthorizationError("test-message", "internal-message"), "test-message"),
+            (RuntimeError(SENTINEL), "Internal Server Error"),
+        ],
+        ids=[
+            "value-error",
+            "permission-error",
+            "validation-error",
+            "server-error",
+            "domain-error",
+            "runtime-error",
+        ],
+    )
+    def test_returns_the_message_telemetry_carries(self, error, telemetry_message):
+        assert ErrorDetails(error).telemetry_message == telemetry_message
+
+    @pytest.mark.parametrize(
+        "error",
+        [ValueError(SENTINEL), PermissionError(SENTINEL)],
+        ids=["value-error", "permission-error"],
+    )
+    def test_leaves_the_client_message_unchanged(self, error):
+        assert ErrorDetails(error).message == SENTINEL
+
+    @pytest.mark.parametrize(
+        "error",
+        [ValueError(SENTINEL), validation_error(), RuntimeError(SENTINEL)],
+        ids=["value-error", "validation-error", "runtime-error"],
+    )
+    def test_is_not_part_of_the_model(self, error):
+        details = ErrorDetails(error)
+
+        assert details.to_model() == ErrorDetailsModel(
+            message=details.message,
+            status_code=details.status_code,
+            grpc_code=details.grpc_code,
+        )

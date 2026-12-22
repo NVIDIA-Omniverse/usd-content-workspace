@@ -26,7 +26,8 @@ if _version_not_supported:
 
 
 class MetadataServiceStub:
-    """The MetadataService provides methods to set and retrieve metadata for data objects.
+    """Deprecated: superseded by the standalone metadata API (metadata-protos); will not be carried into v1beta2/v1.
+    The MetadataService provides methods to set and retrieve metadata for data objects.
     """
 
     def __init__(self, channel):
@@ -73,7 +74,8 @@ class MetadataServiceStub:
 
 
 class MetadataServiceServicer:
-    """The MetadataService provides methods to set and retrieve metadata for data objects.
+    """Deprecated: superseded by the standalone metadata API (metadata-protos); will not be carried into v1beta2/v1.
+    The MetadataService provides methods to set and retrieve metadata for data objects.
     """
 
     def GetMetadata(self, request, context):
@@ -193,7 +195,8 @@ def add_MetadataServiceServicer_to_server(servicer, server):
 
  # This class is part of an EXPERIMENTAL API.
 class MetadataService:
-    """The MetadataService provides methods to set and retrieve metadata for data objects.
+    """Deprecated: superseded by the standalone metadata API (metadata-protos); will not be carried into v1beta2/v1.
+    The MetadataService provides methods to set and retrieve metadata for data objects.
     """
 
     @staticmethod

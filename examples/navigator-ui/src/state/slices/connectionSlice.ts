@@ -40,14 +40,22 @@ export interface Connection {
   info: ConnectionInfo;
 }
 
+/** Identifies the folder or search whose results own the current selection. */
+export interface SelectionContext {
+  endpoint: string;
+  key: string;
+}
+
 export interface ConnectionSlice {
   endpoints: Set<string>;
   connections: Record<string, Connection>;
   activeConnection: string;
+  selectionContext: SelectionContext | null;
   addConnection: (endpoint: string, info: ConnectionInfo) => Connection;
   removeConnection: (endpoint: string) => void;
   setActiveConnection: (endpoint: string) => void;
   setCurrentFolder: (endpoint: string, folderPath: string) => void;
+  setSelectionContext: (context: SelectionContext | null) => void;
   setSelectedPaths: (endpoint: string, paths: Path[]) => void;
   toggleSelectedPath: (endpoint: string, path: Path) => void;
   setConnectionAuth: (endpoint: string, auth: Authentication | null) => void;
@@ -68,6 +76,8 @@ export const createConnectionSlice: Slice<ConnectionSlice> = (set) => ({
   endpoints: new Set(),
   connections: {} as Record<string, Connection>,
   activeConnection: "",
+  // Transient navigation state; excluded from appStore's persistence allowlist.
+  selectionContext: null,
   addConnection: (endpoint: string, info: ConnectionInfo) => {
     const connection: Connection = {
       endpoint,
@@ -86,6 +96,9 @@ export const createConnectionSlice: Slice<ConnectionSlice> = (set) => ({
     set((state) => {
       delete state.connections[endpoint];
       state.endpoints.delete(endpoint);
+      if (state.selectionContext?.endpoint === endpoint) {
+        state.selectionContext = null;
+      }
       return state;
     }),
   setActiveConnection: (endpoint: string) =>
@@ -99,6 +112,25 @@ export const createConnectionSlice: Slice<ConnectionSlice> = (set) => ({
         return state;
       }
       state.connections[endpoint].currentFolder = folder;
+      return state;
+    }),
+  setSelectionContext: (context: SelectionContext | null) =>
+    set((state) => {
+      if (!context) {
+        state.selectionContext = null;
+        return state;
+      }
+      const connection = state.connections[context.endpoint];
+      if (
+        !connection ||
+        (state.selectionContext?.endpoint === context.endpoint && state.selectionContext.key === context.key)
+      ) {
+        return state;
+      }
+
+      // A new browsing context invalidates selection; remounts and refreshes of the same context do not.
+      state.selectionContext = context;
+      connection.selectedPaths = new Set();
       return state;
     }),
   setSelectedPaths: (endpoint: string, paths: Path[]) =>
@@ -144,6 +176,9 @@ export const createConnectionSlice: Slice<ConnectionSlice> = (set) => ({
         if (!nextEndpoints.has(existing)) {
           state.endpoints.delete(existing);
         }
+      }
+      if (state.selectionContext && !nextEndpoints.has(state.selectionContext.endpoint)) {
+        state.selectionContext = null;
       }
 
       for (const endpoint of endpoints) {

@@ -1208,6 +1208,7 @@ mod tests {
     }
 
     #[test_log::test(tokio::test)]
+    #[allow(deprecated)] // Converts the v1alpha and v1beta identity surface.
     async fn url_from() {
         // resource identities
         let resource_identity = ResourceIdentity {

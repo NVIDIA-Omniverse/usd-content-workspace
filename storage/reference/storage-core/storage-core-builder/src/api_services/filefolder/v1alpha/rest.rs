@@ -10,12 +10,13 @@ use axum::{
     routing::*,
 };
 use futures::StreamExt;
-use http::{HeaderMap, StatusCode};
+use http::StatusCode;
 use serde::{Deserialize, Serialize};
-use storage_core_util::{error_limited, log_if_slow};
+use storage_core_util::{axum::RequestParts, error_limited, log_if_slow};
 use tracing::instrument;
 
 use crate::api_services::error::{log_http_error, ProblemDetails};
+use crate::traits::MetadataMap;
 use utoipa::{OpenApi, ToSchema};
 
 use crate::api_services::rest_utils::json_response;
@@ -29,7 +30,7 @@ use crate::{
             ListStatResponseWithContinueToken,
         },
         fileobject::v1alpha::{Metadata, ResourceIdentity},
-        Extensions, MetadataMap, Pagination, StreamingOptions,
+        Pagination, StreamingOptions,
     },
 };
 
@@ -78,9 +79,9 @@ where
 )]
 #[instrument(name = "rest::create_folder", skip_all, fields(request_id = REQUEST_ID.fetch_add(1, Ordering::Relaxed)))]
 async fn create_folder<S: FileFolderTrait>(
-    headers: HeaderMap,
     State(state): State<FileFolder<S>>,
     Path(folder_address): Path<String>,
+    RequestParts(headers, extensions, _): RequestParts,
 ) -> Result<AxumResponse, ProblemDetails> {
     let _slow = log_if_slow!(guard: "rest::create_folder").with_context(folder_address.as_str());
     let request = CreateFolderRequest {
@@ -90,9 +91,7 @@ async fn create_folder<S: FileFolderTrait>(
     };
     state
         .file_folder
-        .create_folder(
-            tonic::Request::from_parts(MetadataMap::from_headers(headers), Extensions::new(), request).into(),
-        )
+        .create_folder(tonic::Request::from_parts(MetadataMap::from_headers(headers), extensions, request).into())
         .await
         .map_err(|e| {
             // The underlying code generates a PRECONDITION_FAILED error if the folder exists as a file,
@@ -127,9 +126,9 @@ async fn create_folder<S: FileFolderTrait>(
 )]
 #[instrument(name = "rest::get_folder_mode", skip_all, fields(request_id = REQUEST_ID.fetch_add(1, Ordering::Relaxed)))]
 async fn get_folder_mode<S: FileFolderTrait>(
-    headers: HeaderMap,
     State(state): State<FileFolder<S>>,
     Path(folder_address): Path<String>,
+    RequestParts(headers, extensions, _): RequestParts,
 ) -> Result<AxumResponse, ProblemDetails> {
     let _slow = log_if_slow!(guard: "rest::get_folder_mode").with_context(folder_address.as_str());
     let request = GetFolderModeRequest {
@@ -139,9 +138,7 @@ async fn get_folder_mode<S: FileFolderTrait>(
     };
     let result = state
         .file_folder
-        .get_folder_mode(
-            tonic::Request::from_parts(MetadataMap::from_headers(headers), Extensions::new(), request).into(),
-        )
+        .get_folder_mode(tonic::Request::from_parts(MetadataMap::from_headers(headers), extensions, request).into())
         .await
         .map_err(|e| log_http_error(e.as_ref(), &folder_address))?;
 
@@ -162,10 +159,10 @@ async fn get_folder_mode<S: FileFolderTrait>(
 )]
 #[instrument(name = "rest::list", skip_all, fields(request_id = REQUEST_ID.fetch_add(1, Ordering::Relaxed)))]
 async fn list<S: FileFolderTrait>(
-    headers: HeaderMap,
     State(state): State<FileFolder<S>>,
     Path(folder_address): Path<String>,
     Query(query): Query<ListQueryParams>,
+    RequestParts(headers, extensions, _): RequestParts,
 ) -> Result<AxumResponse, ProblemDetails> {
     let _slow = log_if_slow!(guard: "rest::list").with_context(folder_address.as_str());
     let request = ListRequest {
@@ -177,7 +174,7 @@ async fn list<S: FileFolderTrait>(
     let mut stream = state
         .file_folder
         .list(
-            tonic::Request::from_parts(MetadataMap::from_headers(headers), Extensions::new(), request).into(),
+            tonic::Request::from_parts(MetadataMap::from_headers(headers), extensions, request).into(),
             traits::StreamingOptions::Paginated(Pagination {
                 continuation_handle: query.continuation_handle,
                 max_page_size: query.max_page_size,
@@ -210,10 +207,10 @@ async fn list<S: FileFolderTrait>(
 )]
 #[instrument(name = "rest::list_stat", skip_all, fields(request_id = REQUEST_ID.fetch_add(1, Ordering::Relaxed)))]
 async fn list_stat<S: FileFolderTrait>(
-    headers: HeaderMap,
     State(state): State<FileFolder<S>>,
     Path(folder_address): Path<String>,
     Query(query): Query<ListStatQueryParams>,
+    RequestParts(headers, extensions, _): RequestParts,
 ) -> Result<AxumResponse, ProblemDetails> {
     let _slow = log_if_slow!(guard: "rest::list_stat").with_context(folder_address.as_str());
     let request = ListStatRequest {
@@ -226,7 +223,7 @@ async fn list_stat<S: FileFolderTrait>(
     let mut stream = state
         .file_folder
         .list_stat(
-            tonic::Request::from_parts(MetadataMap::from_headers(headers), Extensions::new(), request).into(),
+            tonic::Request::from_parts(MetadataMap::from_headers(headers), extensions, request).into(),
             StreamingOptions::Paginated(Pagination {
                 continuation_handle: query.continuation_handle,
                 max_page_size: query.max_page_size,
@@ -256,9 +253,9 @@ async fn list_stat<S: FileFolderTrait>(
 )]
 #[instrument(name = "rest::delete_folder", skip_all, fields(request_id = REQUEST_ID.fetch_add(1, Ordering::Relaxed)))]
 async fn delete_folder<S: FileFolderTrait>(
-    headers: HeaderMap,
     State(state): State<FileFolder<S>>,
     Path(folder_address): Path<String>,
+    RequestParts(headers, extensions, _): RequestParts,
 ) -> Result<AxumResponse, ProblemDetails> {
     let _slow = log_if_slow!(guard: "rest::delete_folder").with_context(folder_address.as_str());
     let request = DeleteFolderRequest {
@@ -268,9 +265,7 @@ async fn delete_folder<S: FileFolderTrait>(
     };
     state
         .file_folder
-        .delete_folder(
-            tonic::Request::from_parts(MetadataMap::from_headers(headers), Extensions::new(), request).into(),
-        )
+        .delete_folder(tonic::Request::from_parts(MetadataMap::from_headers(headers), extensions, request).into())
         .await
         .map_err(|e| log_http_error(e.as_ref(), &folder_address))?;
 

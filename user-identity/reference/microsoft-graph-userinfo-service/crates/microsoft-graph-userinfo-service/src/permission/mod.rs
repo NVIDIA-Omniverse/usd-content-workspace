@@ -237,7 +237,7 @@ pub struct ActionDescriptor {
     pub action: Action,
     resource_type: Option<&'static str>,
     /// 0-based index into `/`-split segments of the URI path where the
-    /// resource ID appears (e.g. 4 for `/api/v1alpha/users/{userId}`).
+    /// resource ID appears (e.g. 4 for `/api/v1beta/users/{userId}`).
     resource_id_segment: Option<usize>,
 }
 
@@ -259,44 +259,48 @@ impl ActionDescriptor {
 
 /// Maps a REST route pattern (from `MatchedPath`) to its permission descriptor.
 pub fn action_for_route(path: &str) -> Option<ActionDescriptor> {
-    match path {
-        "/api/v1alpha/users/me" => None,
-        "/api/v1alpha/users" => Some(ActionDescriptor {
+    let (version, route) = path.strip_prefix("/api/")?.split_once('/')?;
+    if !crate::api::REST_API_VERSIONS.contains(&version) {
+        return None;
+    }
+    match route {
+        "users/me" => None,
+        "users" => Some(ActionDescriptor {
             action: Action::ListUsers,
             resource_type: None,
             resource_id_segment: None,
         }),
-        "/api/v1alpha/users/{userId}" => Some(ActionDescriptor {
+        "users/{userId}" => Some(ActionDescriptor {
             action: Action::GetUser,
             resource_type: Some("User"),
             resource_id_segment: Some(4),
         }),
-        "/api/v1alpha/users/{userId}/groups" => Some(ActionDescriptor {
+        "users/{userId}/groups" => Some(ActionDescriptor {
             action: Action::ListUserGroups,
             resource_type: Some("User"),
             resource_id_segment: Some(4),
         }),
-        "/api/v1alpha/users/{userId}/groups/{groupId}" => Some(ActionDescriptor {
+        "users/{userId}/groups/{groupId}" => Some(ActionDescriptor {
             action: Action::GetUserGroup,
             resource_type: Some("User"),
             resource_id_segment: Some(4),
         }),
-        "/api/v1alpha/groups" => Some(ActionDescriptor {
+        "groups" => Some(ActionDescriptor {
             action: Action::ListGroups,
             resource_type: None,
             resource_id_segment: None,
         }),
-        "/api/v1alpha/groups/{groupId}" => Some(ActionDescriptor {
+        "groups/{groupId}" => Some(ActionDescriptor {
             action: Action::GetGroup,
             resource_type: Some("Group"),
             resource_id_segment: Some(4),
         }),
-        "/api/v1alpha/groups/{groupId}/users" => Some(ActionDescriptor {
+        "groups/{groupId}/users" => Some(ActionDescriptor {
             action: Action::ListGroupMembers,
             resource_type: Some("Group"),
             resource_id_segment: Some(4),
         }),
-        "/api/v1alpha/groups/{groupId}/users/{userId}" => Some(ActionDescriptor {
+        "groups/{groupId}/users/{userId}" => Some(ActionDescriptor {
             action: Action::GetGroupMember,
             resource_type: Some("Group"),
             resource_id_segment: Some(4),
@@ -350,5 +354,57 @@ mod tests {
         assert_ne!(base, cache_key("tok-a", Action::GetUser, Some(&res_two)));
         assert_ne!(base, cache_key("tok-a", Action::GetUser, Some(&res_group)));
         assert_ne!(base, cache_key("tok-a", Action::GetUser, None));
+    }
+
+    #[test]
+    fn action_for_route_maps_every_served_version_identically() {
+        for version in crate::api::REST_API_VERSIONS {
+            for (route, expected) in VERSIONED_ROUTE_ACTIONS {
+                let template = format!("/api/{version}{route}");
+                assert_eq!(
+                    action_for_route(&template).map(|d| d.action),
+                    expected,
+                    "{template}"
+                );
+            }
+        }
+    }
+
+    const VERSIONED_ROUTE_ACTIONS: [(&str, Option<Action>); 9] = [
+        ("/users/me", None),
+        ("/users", Some(Action::ListUsers)),
+        ("/users/{userId}", Some(Action::GetUser)),
+        ("/users/{userId}/groups", Some(Action::ListUserGroups)),
+        (
+            "/users/{userId}/groups/{groupId}",
+            Some(Action::GetUserGroup),
+        ),
+        ("/groups", Some(Action::ListGroups)),
+        ("/groups/{groupId}", Some(Action::GetGroup)),
+        ("/groups/{groupId}/users", Some(Action::ListGroupMembers)),
+        (
+            "/groups/{groupId}/users/{userId}",
+            Some(Action::GetGroupMember),
+        ),
+    ];
+
+    #[test]
+    fn action_for_route_extracts_resource_for_every_served_version() {
+        for version in crate::api::REST_API_VERSIONS {
+            let descriptor = action_for_route(&format!("/api/{version}/groups/{{groupId}}/users"))
+                .expect("group members route is authorized");
+            let resource = descriptor
+                .extract_resource(&format!("/api/{version}/groups/g-1/users"))
+                .expect("group id is extracted");
+            assert_eq!(resource.id, "g-1");
+            assert_eq!(resource.resource_type, "Group");
+        }
+    }
+
+    #[test]
+    fn action_for_route_ignores_unserved_versions() {
+        assert!(action_for_route("/api/v1/users").is_none());
+        assert!(action_for_route("/api/v2alpha/users").is_none());
+        assert!(action_for_route("/users").is_none());
     }
 }

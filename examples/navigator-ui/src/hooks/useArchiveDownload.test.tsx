@@ -14,14 +14,17 @@
 // limitations under the License.
 
 import { ReactNode } from "react";
-import { act, renderHook, screen, waitFor } from "@testing-library/react";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { act, cleanup, renderHook, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MantineProvider } from "@mantine/core";
 import { notifications, Notifications } from "@mantine/notifications";
+import { AppConfigProvider } from "@/providers/AppConfigProvider";
 import { Connection } from "@/state/appStore";
 import { createMockFile } from "@/test-utils/mockPath";
 import { testConnection } from "@/test-utils/msw";
+import { createTestQueryClient } from "@/test-utils/utils";
 import { useArchiveDownload } from "./useArchiveDownload";
 
 const mockGetApi = vi.fn();
@@ -31,10 +34,6 @@ const mockIsUsable = vi.fn<(url: string) => boolean>();
 
 vi.mock("./useServiceApi", () => ({
   useServiceApi: () => ({ getApi: mockGetApi, createServiceApi: vi.fn() }),
-}));
-
-vi.mock("./useAppConfig", () => ({
-  useAppConfig: () => ({ requestTimeout: 30000, batchSize: 25 }),
 }));
 
 const mockCreate = vi.fn((_url: string, _options: unknown) => ({}));
@@ -53,17 +52,24 @@ vi.mock("@/services/archiveService", () => ({
 }));
 
 const fakeApi = { url: "https://archive.test/v1alpha/", baseUrl: "https://archive.test", versionPath: "/v1alpha/" };
+let queryClient = createTestQueryClient();
 
 const wrapper = ({ children }: { children: ReactNode }) => (
-  <MantineProvider>
-    {children}
-    <Notifications />
-  </MantineProvider>
+  <QueryClientProvider client={queryClient}>
+    <MantineProvider>
+      <AppConfigProvider>{children}</AppConfigProvider>
+      <Notifications />
+    </MantineProvider>
+  </QueryClientProvider>
 );
 
 describe("useArchiveDownload", () => {
+  // Unmount before the shared Zustand reset can restart discovery in mounted hooks.
+  afterEach(cleanup);
+
   beforeEach(() => {
     vi.clearAllMocks();
+    queryClient = createTestQueryClient();
     notifications.clean();
     mockGetApi.mockResolvedValue(fakeApi);
     mockIsUsable.mockReturnValue(true);
@@ -73,6 +79,82 @@ describe("useArchiveDownload", () => {
   it("is available when discovery advertises a same-site archive service", async () => {
     const { result } = renderHook(() => useArchiveDownload(testConnection), { wrapper });
     await waitFor(() => expect(result.current.available).toBe(true));
+  });
+
+  it("skips discovery and preparation when disabled in deployment configuration", () => {
+    queryClient = createTestQueryClient({ features: { archiveService: false, usdSearch: true } });
+    const { result } = renderHook(() => useArchiveDownload(testConnection), { wrapper });
+
+    act(() => result.current.download([createMockFile("a/file.txt")]));
+
+    expect(result.current.available).toBe(false);
+    expect(mockGetApi).not.toHaveBeenCalled();
+    expect(mockPrepare).not.toHaveBeenCalled();
+    expect(mockTriggerFormDownload).not.toHaveBeenCalled();
+  });
+
+  it("blocks new downloads when overridden and restores availability on reset", async () => {
+    const { result } = renderHook(() => useArchiveDownload(testConnection), { wrapper });
+    await waitFor(() => expect(result.current.available).toBe(true));
+
+    act(() => window.navigatorFeatures!.set("archiveService", false));
+    act(() => result.current.download([createMockFile("a/file.txt")]));
+
+    expect(result.current.available).toBe(false);
+    expect(mockPrepare).not.toHaveBeenCalled();
+
+    act(() => window.navigatorFeatures!.reset("archiveService"));
+    await waitFor(() => expect(result.current.available).toBe(true));
+    expect(mockGetApi).toHaveBeenCalledOnce();
+    act(() => result.current.download([createMockFile("a/file.txt")]));
+    await waitFor(() => expect(mockTriggerFormDownload).toHaveBeenCalledOnce());
+  });
+
+  it("ignores a discovery result that arrives after disabling the service", async () => {
+    const discovery = Promise.withResolvers<typeof fakeApi>();
+    mockGetApi.mockReturnValue(discovery.promise);
+    const { result } = renderHook(() => useArchiveDownload(testConnection), { wrapper });
+
+    act(() => window.navigatorFeatures!.set("archiveService", false));
+    await act(async () => {
+      discovery.resolve(fakeApi);
+      await discovery.promise;
+    });
+
+    expect(result.current.available).toBe(false);
+    act(() => result.current.download([createMockFile("a/file.txt")]));
+    expect(mockPrepare).not.toHaveBeenCalled();
+  });
+
+  it("cancels pending preparations and ignores late results when disabled", async () => {
+    const preparation = Promise.withResolvers<{ downloadAction: string }>();
+    mockPrepare.mockReturnValue(preparation.promise);
+    const { result } = renderHook(() => useArchiveDownload(testConnection), { wrapper });
+    await waitFor(() => expect(result.current.available).toBe(true));
+
+    act(() => result.current.download([createMockFile("a/file.txt")]));
+    const signal = mockPrepare.mock.calls[0][2] as AbortSignal;
+    act(() => window.navigatorFeatures!.set("archiveService", false));
+
+    expect(signal.aborted).toBe(true);
+    expect(await screen.findByText("Cancelled because Archive service downloads were turned off.")).toBeVisible();
+    await act(async () => {
+      preparation.resolve({ downloadAction: "/v1alpha/archive/download" });
+      await preparation.promise;
+    });
+    expect(mockTriggerFormDownload).not.toHaveBeenCalled();
+  });
+
+  it("preserves a completed download's manual retry link when the service is disabled", async () => {
+    const { result } = renderHook(() => useArchiveDownload(testConnection), { wrapper });
+    await waitFor(() => expect(result.current.available).toBe(true));
+    act(() => result.current.download([createMockFile("a/file.txt")]));
+    const link = await screen.findByText("click here");
+    expect(mockTriggerFormDownload).toHaveBeenCalledOnce();
+
+    act(() => window.navigatorFeatures!.set("archiveService", false));
+    await userEvent.click(link);
+    expect(mockTriggerFormDownload).toHaveBeenCalledTimes(2);
   });
 
   it("is unavailable without a connection", async () => {
@@ -94,6 +176,7 @@ describe("useArchiveDownload", () => {
 
     expect(mockGetApi).toHaveBeenCalledWith("http://other-discovery", "archive", { endpoint: "http://other-endpoint" });
     expect(mockCreate).toHaveBeenCalledWith(fakeApi.url, { endpoint: "http://other-endpoint" });
+    expect(await screen.findByText(/Download started/)).toBeVisible();
   });
 
   it("re-resolves the archive service when the connection changes", async () => {
@@ -110,6 +193,8 @@ describe("useArchiveDownload", () => {
 
     rerender({ connection: otherConnection });
 
+    expect(result.current.available).toBe(false);
+
     await waitFor(() =>
       expect(mockGetApi).toHaveBeenLastCalledWith("http://other-discovery", "archive", {
         endpoint: "http://other-endpoint",
@@ -121,6 +206,14 @@ describe("useArchiveDownload", () => {
     mockGetApi.mockResolvedValue(null);
     const { result } = renderHook(() => useArchiveDownload(testConnection), { wrapper });
     await waitFor(() => expect(mockGetApi).toHaveBeenCalled());
+    expect(result.current.available).toBe(false);
+  });
+
+  it("is unavailable when discovery fails", async () => {
+    mockGetApi.mockRejectedValue(new Error("Discovery failed"));
+    const { result } = renderHook(() => useArchiveDownload(testConnection), { wrapper });
+
+    await waitFor(() => expect(queryClient.isFetching()).toBe(0));
     expect(result.current.available).toBe(false);
   });
 

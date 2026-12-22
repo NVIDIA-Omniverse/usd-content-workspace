@@ -70,25 +70,33 @@ mod tests {
     }
 
     #[test]
-    fn v1alpha_and_v1beta_keys_do_not_collide() {
+    fn api_version_keys_do_not_collide() {
         // A v1beta stat (whose proto cannot carry native_metadata) must not share a cache key with a
         // v1alpha stat of the same address, or it would poison the v1alpha read with an empty map.
         let addr = "https://account.blob.core.windows.net/container/blob";
+        // v1beta2 gets its own partition too: a v1alpha or v1beta fill cannot carry its etag and addresses.
         let a = versioned_cache_key(addr, ApiVersion::V1Alpha).unwrap();
         let b = versioned_cache_key(addr, ApiVersion::V1Beta).unwrap();
+        let c = versioned_cache_key(addr, ApiVersion::V1Beta2).unwrap();
         assert_ne!(a, b);
+        assert_ne!(a, c);
+        assert_ne!(b, c);
         let all = all_version_keys(addr).unwrap();
         assert!(
-            all.contains(&a) && all.contains(&b),
-            "invalidation must cover both partitions"
+            all.contains(&a) && all.contains(&b) && all.contains(&c),
+            "invalidation must cover every partition"
         );
-        assert_eq!(all.len(), 2);
+        assert_eq!(all.len(), ApiVersion::ALL.len());
+        assert_eq!(c, format!("v1beta2\u{1f}{addr}"));
     }
 
     #[test]
     fn cached_size_grows_with_native_metadata() {
         use storage_core_util::cache::CachedSize;
         let base = CachedStatResponse {
+            resource_address: String::new(),
+            versioned_resource_address: None,
+            etag: String::new(),
             encoded_identity: "https://account.blob.core.windows.net/container/blob".to_string(),
             data_object_size: None,
             last_modified_timestamp: None,
@@ -108,6 +116,9 @@ mod tests {
     #[test]
     fn invalid_backend_identity_is_preserved() {
         let value = canonical_cache_value(CachedStatResponse {
+            resource_address: String::new(),
+            versioned_resource_address: None,
+            etag: String::new(),
             encoded_identity: "not a URL".to_string(),
             data_object_size: None,
             last_modified_timestamp: None,

@@ -44,6 +44,7 @@ use storage_proto::nvidia::omniverse::storage::fileobject::v1alpha::{
 use tonic::Code;
 use tracing::debug;
 
+use crate::access_log_config::redact_address_for_log;
 use crate::work_events::is_retryable_tonic_code;
 use crate::OutboundClients;
 
@@ -164,11 +165,7 @@ pub async fn read_object(
         }
     }
 
-    debug!(
-        resource_identity,
-        bytes = body.len(),
-        "Read source object from storage"
-    );
+    debug!(bytes = body.len(), "Read source object from storage");
     Ok(body)
 }
 
@@ -245,7 +242,7 @@ pub async fn write_object(
 
     let identity = identity.ok_or(StorageIoError::MissingWriteIdentity)?;
     debug!(
-        destination_resource_address,
+        destination_resource_address = %redact_address_for_log(destination_resource_address),
         bytes = bytes.len(),
         "Wrote thumbnail object to storage"
     );

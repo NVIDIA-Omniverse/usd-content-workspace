@@ -1,6 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+{{- /*
+Whether the service uses the RabbitMQ management API, read through the
+managementApiEnabled helper, the value's only reader. It gates the credential
+rows and the credential Secret's checksum annotation below.
+*/}}
+{{- $managementApiOn := eq (include "event-consumer-service.pydanticBool" (include "event-consumer-service.managementApiEnabled" .)) "true" }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -22,6 +28,14 @@ spec:
         checksum/config: {{ include (print $.Template.BasePath "/settings-configmap.yaml") . | sha256sum }}
         checksum/granular-permissions: {{ include (print $.Template.BasePath "/granular-permissions-configmap.yaml") . | sha256sum }}
         checksum/secret: {{ (lookup "v1" "Secret" .Release.Namespace .Values.envSecretName) | toJson | sha256sum }}
+        {{- /*
+        Only while the management API switch is on, when the Secret name is
+        required. Ungated, an empty name would make the lookup return every
+        Secret in the namespace, rolling the pods on any Secret change.
+        */}}
+        {{- if $managementApiOn }}
+        checksum/management-api-secret: {{ (lookup "v1" "Secret" .Release.Namespace .Values.rabbitmq.managementApi.existingSecret.name) | toJson | sha256sum }}
+        {{- end }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -62,8 +76,8 @@ spec:
       range ("1e400", "1e-400") through the text test while sprig's float64
       swallows ParseFloat's range error and yields 0 -- so the grace-period
       invariant below would compute against 0 and pass, and the ConfigMap
-      would carry the text to pydantic, which reads it as inf and settles
-      until SIGKILL. Text that is numeric and does not spell zero yet
+      would carry the text to pydantic, which reads it as inf and refuses it
+      at startup, so the pod crash-loops. Text that is numeric and does not spell zero yet
       converts to 0 is exactly that overflow/underflow signature, so it is
       rejected here as non-finite.
       */ -}}
@@ -102,27 +116,62 @@ spec:
       admits, including one set exactly at the floor. What the term
       deliberately does NOT cover is that close blocking on an unresponsive
       broker, nor uvicorn's unbounded wait for open connections; only margin
-      above the floor pays for those. See the
-      shutdown.terminationGracePeriodSeconds prose in values.yaml.
+      above the floor pays for those. The derivation is in the SDD, under
+      "Graceful drain on scale-down and shutdown".
 
       Re-deriving the constant is not a one-file change: the number is a
       literal here and is restated in prose this template cannot
       interpolate, so update these in the same pass -- the shutdown.*
-      "## @param" blocks in values.yaml, the README section "Graceful drain
-      on scale-down and rollout", the source repository's internal design
-      and requirements docs (not published), the shutdown entries
-      in CHANGELOG.md, and the TEARDOWN_TAIL_SECONDS constant in
+      "## @param" blocks in values.yaml, the operator guide's Operations
+      page, the source repository's internal design and requirements docs
+      (not published), the shutdown entries
+      in CHANGELOG.md, the operator guide's Configuration page, and the
+      TEARDOWN_TAIL_SECONDS constant in
       tests/helm/test_drain_lifecycle_template.py, which is asserted against
       the fail message text above and is the one surface that fails loudly.
       */ -}}
       {{- $grace := .Values.shutdown.terminationGracePeriodSeconds | float64 }}
       {{- $required := addf (.Values.shutdown.settleDelaySeconds | float64) (.Values.shutdown.drainWindowSeconds | float64) $teardownTailSeconds }}
       {{- if lt $grace $required }}{{ fail (printf "shutdown.terminationGracePeriodSeconds (%v) must be >= shutdown.settleDelaySeconds (%v) + shutdown.drainWindowSeconds (%v) + %vs post-drain teardown" .Values.shutdown.terminationGracePeriodSeconds .Values.shutdown.settleDelaySeconds .Values.shutdown.drainWindowSeconds $teardownTailSeconds) }}{{ end }}
-      # Total shutdown budget, from pod deletion to SIGKILL. It must cover all
-      # three phases, which run in order: the settleDelaySeconds settle, the
-      # up-to-drainWindowSeconds drain, then a fixed {{ $teardownTailSeconds }}s post-drain server
-      # teardown. The chart enforces that at render time; the full derivation is
-      # in the shutdown.terminationGracePeriodSeconds prose in values.yaml.
+      {{- /*
+      Refuse a gRPC probe while gRPC health checking is off. With
+      service.grpc.healthCheckingEnabled false the service does not serve the
+      gRPC health service, so every grpc probe fails: a grpc readinessProbe
+      keeps the pod from ever becoming Ready, and a grpc livenessProbe has the
+      kubelet restart it over and over. The switch is read the way pydantic
+      reads the rendered string (pydanticBool), so a quoted "false" counts as
+      off. A spelling pydantic cannot read does not count as off here; the
+      service refuses it at startup.
+
+      Helm merges a values override into the chart's probe maps rather than
+      replacing them, so an override that only adds an httpGet probe still
+      carries the default grpc key and fails here (Kubernetes would refuse a
+      probe with two handlers anyway). Replacing the probe therefore takes
+      `grpc: null` alongside the new handler, which removes the default key.
+
+      Every offending probe is collected first and named in one failure, so an
+      operator who fixes what the message names does not then meet a second
+      failure for the other probe.
+      */ -}}
+      {{- $healthCheckingOff := eq (include "event-consumer-service.pydanticBool" .Values.service.grpc.healthCheckingEnabled) "false" }}
+      {{- $grpcProbeKeys := list }}
+      {{- $grpcProbeEffects := list }}
+      {{- range $probe := list "livenessProbe" "readinessProbe" }}
+      {{- if and $healthCheckingOff (get (index $.Values $probe | default dict) "grpc") }}
+      {{- $grpcProbeKeys = append $grpcProbeKeys (printf "%s.grpc" $probe) }}
+      {{- $grpcProbeEffects = append $grpcProbeEffects (printf "%s (%s)" (ternary "is restarted over and over" "never becomes Ready" (eq $probe "livenessProbe")) $probe) }}
+      {{- end }}
+      {{- end }}
+      {{- if $grpcProbeKeys }}
+      {{- $several := gt (len $grpcProbeKeys) 1 }}
+      {{- fail (printf "%s %s set while service.grpc.healthCheckingEnabled is false. With health checking off the service does not serve the gRPC health service, so every grpc probe fails and the pod %s. Either keep service.grpc.healthCheckingEnabled true, or replace %s: set %s to null and supply another handler%s, for example an httpGet probe on the REST health path /api/v1/health on the REST port (which needs service.rest.enabled)." (join " and " $grpcProbeKeys) (ternary "are" "is" $several) (join " and " $grpcProbeEffects) (ternary "the probes" "the probe" $several) (join " and " $grpcProbeKeys) (ternary " for each" "" $several)) }}
+      {{- end }}
+      {{- /* Total shutdown budget, from pod deletion to SIGKILL. It must cover
+      all three phases, which run in order: the settleDelaySeconds settle, the
+      up-to-drainWindowSeconds drain, then the fixed post-drain server teardown
+      ($teardownTailSeconds). The chart enforces that at render time; the full
+      derivation is in the SDD, under "Graceful drain on scale-down and
+      shutdown". */}}
       terminationGracePeriodSeconds: {{ .Values.shutdown.terminationGracePeriodSeconds }}
       {{- include "event-consumer-service.imagePullSecrets" ( dict "images" (list .Values.image) "global" .Values) | nindent 6 }}
       serviceAccountName: {{ include "event-consumer-service.serviceAccountName" . }}
@@ -159,6 +208,22 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.envSecretName }}
                   key: redis_uri
+            {{- end }}
+            {{- if $managementApiOn }}
+            # The read-only management credential the service reads queue
+            # bindings with while rabbitmq.managementApi.enabled is on; never
+            # the policy hook's policymaker Secret (settings-configmap.yaml
+            # validates both).
+            - name: OMNI_EVENTS_RABBITMQ_MANAGEMENT_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.rabbitmq.managementApi.existingSecret.name }}
+                  key: {{ .Values.rabbitmq.managementApi.existingSecret.usernameKey }}
+            - name: OMNI_EVENTS_RABBITMQ_MANAGEMENT_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.rabbitmq.managementApi.existingSecret.name }}
+                  key: {{ .Values.rabbitmq.managementApi.existingSecret.passwordKey }}
             {{- end }}
 
           livenessProbe:

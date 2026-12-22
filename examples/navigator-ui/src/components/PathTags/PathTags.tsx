@@ -31,18 +31,24 @@ export function PathTags({ path, connection }: PathTagsProps) {
   const metadataQuery = usePathMetadata(path.resourceAddress, connection);
 
   if (metadataQuery.isLoading) {
-    return <Loader />;
-  }
-
-  if (metadataQuery.isError) {
     return (
-      <Alert color="red" title="Failed to load tags">
-        {metadataQuery.error instanceof Error ? metadataQuery.error.message : "Failed to load tags"}
-      </Alert>
+      <Box p="xs">
+        <Loader />
+      </Box>
     );
   }
 
-  if (!metadataQuery.isSuccess) {
+  if (metadataQuery.isLoadingError) {
+    return (
+      <Box p="xs">
+        <Alert color="red" title="Failed to load tags">
+          {metadataQuery.error.message}
+        </Alert>
+      </Box>
+    );
+  }
+
+  if (!metadataQuery.data) {
     return null;
   }
 
@@ -54,6 +60,11 @@ export function PathTags({ path, connection }: PathTagsProps) {
 
   return (
     <Box p="xs">
+      {metadataQuery.isRefetchError && (
+        <Alert color="yellow" title="Failed to refresh tags" mb="xs">
+          Showing the last loaded tags. {metadataQuery.error.message}
+        </Alert>
+      )}
       <TagFormTable
         key={path.resourceAddress}
         connection={connection}

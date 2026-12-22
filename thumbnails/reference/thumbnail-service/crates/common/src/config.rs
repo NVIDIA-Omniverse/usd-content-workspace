@@ -25,7 +25,13 @@ use thiserror::Error;
 #[derive(Args, Clone, Debug)]
 pub struct RuntimeConfigArgs {
     #[command(flatten)]
+    pub access_log: crate::access_log_config::AccessLogArgs,
+    #[command(flatten)]
+    pub forwarding: crate::forward::ForwardArgs,
+    #[command(flatten)]
     pub service: ServiceRuntimeArgs,
+    #[command(flatten)]
+    pub processing: crate::ProcessingLimitsArgs,
     #[command(flatten)]
     pub endpoints: EndpointArgs,
     #[command(flatten)]
@@ -45,10 +51,16 @@ pub struct RuntimeConfigArgs {
 /// Listener/runtime flags consumed during HTTP/gRPC service startup.
 #[derive(Args, Clone, Debug)]
 pub struct ServiceRuntimeArgs {
+    /// Run image generation inline without a worker or Notifications.
+    #[arg(long, env = "SYNCHRONOUS_MODE", default_value_t = false, action = ArgAction::Set)]
+    pub synchronous_mode: bool,
+
     #[arg(id = "port", long = "port", env = "PORT", default_value_t = 3000)]
     pub port: u16,
 
     /// Deadline applied to the service's own unary outbound gRPC calls.
+    /// In synchronous mode this also bounds each complete output attempt,
+    /// including waiting for generation capacity and association.
     ///
     /// Deliberately per-call rather than set on the channel: `build_channel` also
     /// builds the durable consume channel, and an `Endpoint::timeout` there would
@@ -129,23 +141,19 @@ pub struct EndpointArgs {
     )]
     pub storage_grpc_endpoint: String,
 
-    /// Optional: only required when this binary is assigned the event
-    /// consumer role (`EVENT_CONSUMER_SERVER`) and consumption isn't
-    /// disabled — see `runtime::event_consumer_env_or_skip`.
+    /// Ignored in synchronous mode. Required for an assigned, enabled async consumer.
     #[arg(
         id = "notifications-event-consumer-endpoint",
         long = "notifications-event-consumer-endpoint",
-        env = "NOTIFICATIONS_EVENT_CONSUMER_ENDPOINT",
-        value_parser = parse_plaintext_endpoint,
+        env = "NOTIFICATIONS_EVENT_CONSUMER_ENDPOINT"
     )]
     pub notifications_event_consumer_endpoint: Option<String>,
 
-    /// Optional: `None` skips the event-aggregation (publishing) channel.
+    /// Ignored in synchronous mode. Omit to skip the async publishing channel.
     #[arg(
         id = "notifications-event-aggregation-endpoint",
         long = "notifications-event-aggregation-endpoint",
-        env = "NOTIFICATIONS_EVENT_AGGREGATION_ENDPOINT",
-        value_parser = parse_plaintext_endpoint,
+        env = "NOTIFICATIONS_EVENT_AGGREGATION_ENDPOINT"
     )]
     pub notifications_event_aggregation_endpoint: Option<String>,
 
@@ -324,7 +332,7 @@ pub struct EventConsumerArgs {
     /// events, and no existing identity is guaranteed to match that. The check
     /// is inert until storage propagates a writer principal at all, which is why
     /// template-output shape matching is the guard actually doing the work — see
-    /// `matches_rendered_output` below and ADR 0001.
+    /// `matches_rendered_output` below and the destination path guide.
     #[arg(
         id = "generated-thumbnail-principal-identity",
         long = "generated-thumbnail-principal-identity",
@@ -672,13 +680,40 @@ pub struct ThumbnailPathArgs {
 
 static RUNTIME_CONFIG: OnceLock<RuntimeConfigArgs> = OnceLock::new();
 
+impl RuntimeConfigArgs {
+    /// Parse the async endpoints once the execution mode is known.
+    pub(crate) fn resolve_notification_endpoints(&mut self) -> Result<(), String> {
+        if self.service.synchronous_mode {
+            return Ok(());
+        }
+        for (name, endpoint) in [
+            (
+                "NOTIFICATIONS_EVENT_CONSUMER_ENDPOINT",
+                &mut self.endpoints.notifications_event_consumer_endpoint,
+            ),
+            (
+                "NOTIFICATIONS_EVENT_AGGREGATION_ENDPOINT",
+                &mut self.endpoints.notifications_event_aggregation_endpoint,
+            ),
+        ] {
+            if let Some(value) = endpoint {
+                *value = parse_plaintext_endpoint(value).map_err(|e| format!("{name}: {e}"))?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Install the process-wide parsed runtime config.
 ///
 /// Fails if called more than once in the same process: each binary's `main`
 /// installs config exactly once during startup, and test helpers guard
 /// against repeat calls themselves (see `test_fixtures::init_test_runtime_config`,
 /// which wraps this in a `std::sync::Once`).
-pub fn install_runtime_config(config: RuntimeConfigArgs) -> Result<(), String> {
+pub fn install_runtime_config(mut config: RuntimeConfigArgs) -> Result<(), String> {
+    config.access_log.headers()?;
+    config.forwarding.validate()?;
+    config.resolve_notification_endpoints()?;
     RUNTIME_CONFIG
         .set(config)
         .map_err(|_| "runtime configuration already initialized".to_string())
@@ -789,7 +824,7 @@ fn parse_positive_usize(value: &str) -> Result<usize, String> {
     Ok(parsed)
 }
 
-fn parse_boolish(value: &str) -> Result<bool, String> {
+pub(crate) fn parse_boolish(value: &str) -> Result<bool, String> {
     match value.trim().to_ascii_lowercase().as_str() {
         "true" | "1" => Ok(true),
         "false" | "0" => Ok(false),
@@ -994,5 +1029,71 @@ mod queue_id_derivation_tests {
             Ok(prefixes(&["https://a/", "https://b/"])),
             "and a usable list comes back canonicalized"
         );
+    }
+}
+
+#[cfg(test)]
+mod inline_configuration_tests {
+    use super::ServiceRuntimeArgs;
+    use clap::{CommandFactory, FromArgMatches, Parser};
+
+    #[derive(Parser)]
+    struct Settings {
+        #[command(flatten)]
+        service: ServiceRuntimeArgs,
+        #[command(flatten)]
+        processing: crate::ProcessingLimitsArgs,
+    }
+
+    fn parse(args: &[&str]) -> Result<Settings, clap::Error> {
+        // Ignore the host environment without mutating other parallel tests.
+        let command = Settings::command().mut_args(|arg| arg.env(None::<&str>));
+        let matches = command.try_get_matches_from(args)?;
+        Settings::from_arg_matches(&matches)
+    }
+
+    #[test]
+    fn inline_defaults_and_overrides_reuse_worker_limits() {
+        let defaults = parse(&["test"]).unwrap();
+        assert!(!defaults.service.synchronous_mode);
+        assert_eq!(defaults.processing.max_concurrent_conversions, 2);
+        assert_eq!(defaults.processing.max_source_bytes, 64 * 1024 * 1024);
+        assert_eq!(defaults.processing.max_decoded_pixels, 64_000_000);
+        assert_eq!(
+            defaults.processing.max_transform_peak_bytes,
+            1024 * 1024 * 1024
+        );
+        assert_eq!(defaults.service.outbound_request_timeout.as_secs(), 30);
+        let configured = parse(&[
+            "test",
+            "--synchronous-mode",
+            "true",
+            "--max-concurrent-conversions",
+            "3",
+            "--max-source-bytes",
+            "4096",
+            "--max-decoded-pixels",
+            "1000",
+            "--max-transform-peak-bytes",
+            "8192",
+            "--outbound-request-timeout",
+            "7s",
+        ])
+        .unwrap();
+        assert!(configured.service.synchronous_mode);
+        assert_eq!(configured.processing.max_concurrent_conversions, 3);
+        assert_eq!(configured.processing.max_source_bytes, 4096);
+        assert_eq!(configured.processing.max_decoded_pixels, 1000);
+        assert_eq!(configured.processing.max_transform_peak_bytes, 8192);
+        assert_eq!(configured.service.outbound_request_timeout.as_secs(), 7);
+        for key in [
+            "--max-concurrent-conversions",
+            "--max-source-bytes",
+            "--max-decoded-pixels",
+            "--max-transform-peak-bytes",
+        ] {
+            assert!(parse(&["test", key, "0"]).is_err(), "{key}");
+        }
+        assert!(parse(&["test", "--synchronous-mode", "invalid"]).is_err());
     }
 }

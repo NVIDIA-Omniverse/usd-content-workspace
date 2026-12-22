@@ -8,8 +8,8 @@ Both processes — the orchestrator and `task-worker` — are instrumented with 
 
 Metrics and traces are exported over the **OTLP protocol (gRPC)** to a collector you supply, for example the [OpenTelemetry Collector](https://opentelemetry.io/docs/collector/). Export is driven entirely by the standard OpenTelemetry environment variables, which the chart injects from independent `observability.tracing.*` and `observability.metrics.*` values — each signal can point at its own collector:
 
-- When `observability.tracing.enabled` is true and `observability.tracing.endpoint.grpc` is set, both pods receive `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `OTEL_TRACES_EXPORTER`, `OTEL_TRACES_SAMPLER`, and `OTEL_TRACES_SAMPLER_ARG`. Otherwise `OTEL_TRACES_EXPORTER=none` is injected, so nothing attempts to reach a collector at `localhost:4317`.
-- When `observability.metrics.enabled` is true and `observability.metrics.endpoint.grpc` is set, both pods receive `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` and `OTEL_METRICS_EXPORTER`. Otherwise `OTEL_METRICS_EXPORTER=none` is injected.
+- When `observability.tracing.enabled` is true and `observability.tracing.endpoint.grpc` is set, the chart sets `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `OTEL_TRACES_EXPORTER`, `OTEL_TRACES_SAMPLER`, and `OTEL_TRACES_SAMPLER_ARG`. Otherwise `OTEL_TRACES_EXPORTER=none` is injected, so nothing attempts to reach a collector at `localhost:4317`.
+- When `observability.metrics.enabled` is true and `observability.metrics.endpoint.grpc` is set, the chart sets `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` and `OTEL_METRICS_EXPORTER`. Otherwise `OTEL_METRICS_EXPORTER=none` is injected.
 - Logs are unaffected by either signal and always continue to stdout.
 - `OTEL_SDK_DISABLED=true` is a full kill switch: it also suppresses stdout logging, not just traces and metrics. To disable OTLP export while keeping logs, use the per-signal `enabled` flags instead — both default to `true` but take effect only once their endpoint is set.
 
@@ -18,7 +18,21 @@ All exported telemetry carries a common OpenTelemetry `Resource`: `service.name`
 (thumbnail-service-observability-metrics)=
 ## Metrics
 
-The two processes have different metric profiles. The worker exposes **service-specific** counters, gauges, and histograms describing conversion outcomes and the health of its consume stream. The service exposes **generic transport** metrics for its REST and gRPC surfaces; it has no service-specific instruments of its own, and its operational state is read from structured log lines (see {ref}`Log levels <thumbnail-service-observability-log-levels>`).
+The two processes have different metric profiles. The worker exposes **service-specific** counters, gauges, and histograms describing conversion outcomes and the health of its consume stream. The service exposes transport metrics for its REST and gRPC surfaces and counters for association duplicate pruning. Its operational state is also reported in structured log lines (see {ref}`Log levels <thumbnail-service-observability-log-levels>`).
+
+(thumbnail-service-observability-association-metrics)=
+### Association metrics
+
+The orchestrator exports these counters through its existing OTel metrics pipeline.
+
+| Name | Type | Description |
+|---|---|---|
+| `thumbnail_association_duplicates_pruned_total` | Counter | Equivalent legacy target-side entries removed after successful association. An already absent key counts as removed. |
+| `thumbnail_association_prune_failures_total` | Counter | Failed enumerations and individual removals during best-effort pruning. |
+
+The pruned count should rise and flatten as duplicates drain. The failure rate should
+stay near zero; a rise points to storage availability or caller permissions. Prune
+failures leave the new association successful and are retried by later associates.
 
 (thumbnail-service-observability-worker-metrics)=
 ### Worker metrics
@@ -82,6 +96,8 @@ The worker's outbound calls (storage `Read`/`Write`, `AssociateThumbnail`) and t
 
 Tracing uses the same logging layer described above, bridged to OpenTelemetry. The service creates one server span per inbound REST request (named after the method and matched route) and one per gRPC RPC (named after the full method path, with the final status code); the worker creates one `thumbnail.generate` span per consumed message with child spans `thumbnail.download`, `thumbnail.convert`, `thumbnail.upload`, and `thumbnail.associate`. The storage-event consumer creates one `storage.event` span per delivery covering eligibility, fan-out, and the acknowledgement decision — ineligible deliveries are spanned too, so a skipped file is visible in the trace backend.
 
+In both generation modes, the `source` field on `thumbnail.download` omits URL userinfo, query, and fragment. The span also omits the source's Storage resource identity, which can contain a signed URL. On a failed gRPC call, transport spans can include the peer's status message and any address it echoes.
+
 (thumbnail-service-observability-distributed-tracing)=
 ### Distributed tracing
 
@@ -104,7 +120,9 @@ A message with absent or malformed trace context is processed normally and roots
 (thumbnail-service-observability-logging)=
 ## Logging
 
-Logs are written to **stdout as structured JSON**. Each record carries `trace_id` and `span_id` when a span is active, so a log pipeline that also ingests traces (for example Loki alongside Tempo) can pivot between the two. There is no pretty/text mode, and no logs-only toggle: the only way to suppress stdout logging is `OTEL_SDK_DISABLED=true` (see {ref}`OpenTelemetry Overview <thumbnail-service-observability-opentelemetry-overview>`), which also disables traces and metrics. The chart sets `OTEL_LOGS_EXPORTER=console` on both containers, which selects stdout rather than OTLP log export.
+Optional API access records are described in {ref}`Access logs <thumbnail-service-access-logs-access-logs>`. They are disabled by default and use the same structured output pipeline.
+
+Logs are written to **stdout as structured JSON**. Each record carries `trace_id` and `span_id` when a span is active, so a log pipeline that also ingests traces (for example Loki alongside Tempo) can pivot between the two. There is no pretty/text mode, and no logs-only toggle: the only way to suppress stdout logging is `OTEL_SDK_DISABLED=true` (see {ref}`OpenTelemetry Overview <thumbnail-service-observability-opentelemetry-overview>`), which also disables traces and metrics. The chart selects stdout with `OTEL_LOGS_EXPORTER=console`.
 
 Log filtering uses `RUST_LOG` (Helm `observability.logging.level`): a level (`info`, `debug`), or comma-separated `<component>=<level>` pairs to set the level per component. When `RUST_LOG` is unset or unparseable the effective level is `info`; a typo never prevents startup.
 
@@ -124,7 +142,7 @@ Both binaries use the standard log levels with these conventions:
 (thumbnail-service-observability-configuring-observability-with-the-helm-chart)=
 ## Configuring Observability with the Helm Chart
 
-All observability settings live under the root `observability` key and apply to **both** Deployments. The chart translates them into `RUST_LOG` and the `OTEL_*` variables listed in the overview.
+The root `observability` key controls logging, metrics, and tracing. The chart applies these settings to the orchestrator in both modes and to the worker when `thumbnailWorker.enabled` is true in asynchronous mode. It sets `RUST_LOG` and the `OTEL_*` variables listed in the overview. Only the orchestrator emits REST and gRPC access logs.
 
 (thumbnail-service-observability-helm-values-reference)=
 ### Helm values reference
@@ -132,6 +150,10 @@ All observability settings live under the root `observability` key and apply to 
 | Value | Default | Description |
 |---|---|---|
 | `observability.logging.level` | `"info"` | `RUST_LOG` filter for both binaries: a level (`info`, `debug`), or comma-separated `<component>=<level>` pairs to set the level per component. |
+| `observability.logging.access.enabled` | `false` | Business REST/gRPC access records, orchestrator only. See {ref}`Access logs <thumbnail-service-access-logs-access-logs>`. |
+| `observability.logging.access.headers` | `{}` | Access field-to-request-header map, rendered as JSON only when enabled. |
+| `observability.headers.forward` | `[]` | Incoming request-header names copied to Storage and Notifications calls. Renders `FORWARD_HEADERS` on the orchestrator only; service-owned headers take precedence. |
+| `observability.headers.forwardToWorker` | `[]` | Subset of `forward` persisted in generate events. Renders `FORWARD_HEADERS_TO_WORKER` on the orchestrator only; the worker receives headers from each event. |
 | `observability.tracing.enabled` | `true` | Takes effect only when `observability.tracing.endpoint.grpc` is also set; otherwise the trace exporter is set to `none`. |
 | `observability.tracing.endpoint.grpc` | `""` | OTLP/gRPC collector endpoint for trace spans, for example `http://otel-collector:4317`. |
 | `observability.tracing.samplingRatio` | `"0.1"` | Sampling ratio for `parentbased_traceidratio` sampling, `0.0`–`1.0`. `0.1` samples 10 % of root traces. |
@@ -177,6 +199,92 @@ thumbnailWorker:
   extraVars:
     OTEL_EXPORTER_OTLP_HEADERS: "authorization=Bearer <token>"
 ```
+
+(thumbnail-service-observability-request-header-forwarding)=
+## Request header forwarding
+
+The orchestrator can copy selected incoming REST and gRPC headers to storage and
+notifications calls. Both lists default to empty:
+
+```yaml
+observability:
+  headers:
+    forward: [x-request-id]
+    forwardToWorker: [x-request-id]
+```
+
+`forward` sets `FORWARD_HEADERS`, a comma-separated list matched case-insensitively.
+It covers storage reads, Stat, association writes and deletes, generate publishes,
+and the association notifications published after the response. Values retained by
+the outbound budget, including multiple values for one name, are copied unchanged
+except that the outgoing
+`user-agent` combines a forwarded value with the gRPC client's identification.
+An absent header is omitted.
+Headers the service sets itself keep their values: forwarding cannot override the
+outbound credential, storage cache policy, or active trace context.
+
+Every outbound Storage call, Notifications publish and worker callback has an
+8192-byte total metadata budget. The service accounts for its credentials, tracing
+and other owned fields, plus transport overhead, before deciding which forwarded
+values fit. Each field counts its name and encoded value bytes plus 32 bytes;
+repeated values count separately. This budget is fixed and has no Helm setting.
+The limit also applies with both forwarding lists empty: caller bearer tokens used
+for Storage calls and service-identity credentials still count. The capacity available
+for a credential depends on the RPC route, tracing fields, other required metadata
+and transport overhead, so there is no fixed token-size allowance.
+
+Selection uses lowercase header names in lexical order and each name's values in
+their original order. A value that does not fit is omitted whole; retained values
+are not shortened or combined except for the user-agent behavior above. Capacity is recalculated for each attempt,
+including a reissue with a refreshed credential. An omission on one call does not
+change the original captured headers or the subset stored in generate events.
+If owned metadata and transport overhead alone exceed the budget, the call fails
+locally without removing authentication or trace context. A receiving service with
+a smaller limit can still reject a bounded call.
+
+An affected outbound attempt emits one warning with the total omitted-value count
+and at most eight examples containing names, reasons and byte counts. Names longer
+than 64 characters are truncated; values are never logged. Outbound-budget warnings
+are separate from the queue warnings described below. Use compact correlation
+identifiers so they leave capacity for the service's own headers.
+
+`forwardToWorker` sets `FORWARD_HEADERS_TO_WORKER` and must be a subset of `forward`.
+Only this subset is persisted in the generate event and forwarded on the worker's
+storage download, upload, and `AssociateThumbnail` calls. The receiving orchestrator
+then applies its own `forward` list to those headers. The worker does not read either
+configuration variable. Storage-created work has no inbound headers to persist.
+
+Startup rejects `authorization`, `proxy-authorization`, `cookie`, and `set-cookie` in
+`forwardToWorker`, regardless of case. The publisher omits these names from event bodies,
+and the worker discards them if it reads an older event. Immediate outbound calls still
+use their configured credentials. Keep custom headers containing secrets out of this list.
+Use a correlation header such as `x-request-id`. A client-attribution header such as
+`x-forwarded-for` would attribute the worker's calls to the original caller.
+
+Startup rejects invalid names and names owned by HTTP/gRPC: `connection`, `keep-alive`,
+`proxy-connection`, `te`, `transfer-encoding`, `upgrade`, `host`, `content-length`,
+`content-type`, and every `grpc-` name. These describe the outbound transport or
+protocol framing, which the client must construct itself. A worker-listed name absent
+from `forward` also fails startup.
+
+Queue forwarding accepts at most 16 values, each UTF-8 and at most 1024 bytes, within
+an 8 KiB total header-list budget. Each entry counts its name and value in bytes plus
+32 bytes of overhead. This bounds the event's forwarded subset independently of
+each later outbound call's total budget. Invalid
+or oversized entries are skipped. The publisher reports omissions once per originating
+request, even when that request creates multiple generate events; the worker reports
+omissions once per parsed event. Warnings report the total omission count and at most
+eight examples with names, reasons, and available byte counts; names longer than
+64 characters are truncated, and header values are never logged. The examples may
+not describe every omitted entry. Malformed forwarding data does not reject otherwise valid work.
+Immediate request forwarding uses the total RPC budget without the queue's
+additional UTF-8, per-value and value-count limits. Headers retained in an event
+can still be omitted from an outbound call when that call has less available space.
+
+Header forwarding is separate from distributed tracing. Do not list `traceparent` or
+`tracestate` in either forwarding list: tracing propagates them together through
+requests and generate events independently. Listing `tracestate` independently can pair
+an incoming state with a newly generated trace parent.
 
 (thumbnail-service-observability-references)=
 ## References

@@ -24,7 +24,7 @@ _sym_db = _symbol_database.Default()
 
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n?nvidia/omniverse/storage/capabilities/v1beta/capabilities.proto\x12,nvidia.omniverse.storage.capabilities.v1beta\"\x15\n\x13ListServicesRequest\"d\n\x14ListServicesResponse\x12L\n\x08services\x18\x01 \x03(\x0b\x32:.nvidia.omniverse.storage.capabilities.v1beta.ServiceEntry\">\n\x0cServiceEntry\x12\x14\n\x0cservice_name\x18\x01 \x01(\t\x12\x18\n\x10service_versions\x18\x02 \x03(\t\"\x1e\n\x1cListTopLevelAddressesRequest\"r\n\x1dListTopLevelAddressesResponse\x12Q\n\x05items\x18\x01 \x03(\x0b\x32\x42.nvidia.omniverse.storage.capabilities.v1beta.TopLevelAddressEntry\"1\n\x14TopLevelAddressEntry\x12\x19\n\x11top_level_address\x18\x01 \x01(\t2\xe0\x02\n\x13\x43\x61pabilitiesService\x12\x95\x01\n\x0cListServices\x12\x41.nvidia.omniverse.storage.capabilities.v1beta.ListServicesRequest\x1a\x42.nvidia.omniverse.storage.capabilities.v1beta.ListServicesResponse\x12\xb0\x01\n\x15ListTopLevelAddresses\x12J.nvidia.omniverse.storage.capabilities.v1beta.ListTopLevelAddressesRequest\x1aK.nvidia.omniverse.storage.capabilities.v1beta.ListTopLevelAddressesResponseB\x88\x01\n0com.nvidia.omniverse.storage.capabilities.v1betaB\x11\x43\x61pabilitiesProtoP\x01Z?pb.api.nvidia.com/omniverse/storage/capabilities/v1beta;storageb\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n?nvidia/omniverse/storage/capabilities/v1beta/capabilities.proto\x12,nvidia.omniverse.storage.capabilities.v1beta\"\x15\n\x13ListServicesRequest\"d\n\x14ListServicesResponse\x12L\n\x08services\x18\x01 \x03(\x0b\x32:.nvidia.omniverse.storage.capabilities.v1beta.ServiceEntry\">\n\x0cServiceEntry\x12\x14\n\x0cservice_name\x18\x01 \x01(\t\x12\x18\n\x10service_versions\x18\x02 \x03(\t\"\x1e\n\x1cListTopLevelAddressesRequest\"r\n\x1dListTopLevelAddressesResponse\x12Q\n\x05items\x18\x01 \x03(\x0b\x32\x42.nvidia.omniverse.storage.capabilities.v1beta.TopLevelAddressEntry\"\x13\n\x11ListRoutesRequest\"X\n\x12ListRoutesResponse\x12\x42\n\x05items\x18\x01 \x03(\x0b\x32\x33.nvidia.omniverse.storage.capabilities.v1beta.Route\"1\n\x14TopLevelAddressEntry\x12\x19\n\x11top_level_address\x18\x01 \x01(\t\"1\n\x05Route\x12\x1a\n\x10wildcard_pattern\x18\x01 \x01(\tH\x00\x42\x0c\n\nroute_type2\xf2\x03\n\x13\x43\x61pabilitiesService\x12\x95\x01\n\x0cListServices\x12\x41.nvidia.omniverse.storage.capabilities.v1beta.ListServicesRequest\x1a\x42.nvidia.omniverse.storage.capabilities.v1beta.ListServicesResponse\x12\xb0\x01\n\x15ListTopLevelAddresses\x12J.nvidia.omniverse.storage.capabilities.v1beta.ListTopLevelAddressesRequest\x1aK.nvidia.omniverse.storage.capabilities.v1beta.ListTopLevelAddressesResponse\x12\x8f\x01\n\nListRoutes\x12?.nvidia.omniverse.storage.capabilities.v1beta.ListRoutesRequest\x1a@.nvidia.omniverse.storage.capabilities.v1beta.ListRoutesResponseB\x88\x01\n0com.nvidia.omniverse.storage.capabilities.v1betaB\x11\x43\x61pabilitiesProtoP\x01Z?pb.api.nvidia.com/omniverse/storage/capabilities/v1beta;storageb\x06proto3')
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)
@@ -42,8 +42,14 @@ if not _descriptor._USE_C_DESCRIPTORS:
   _globals['_LISTTOPLEVELADDRESSESREQUEST']._serialized_end=332
   _globals['_LISTTOPLEVELADDRESSESRESPONSE']._serialized_start=334
   _globals['_LISTTOPLEVELADDRESSESRESPONSE']._serialized_end=448
-  _globals['_TOPLEVELADDRESSENTRY']._serialized_start=450
-  _globals['_TOPLEVELADDRESSENTRY']._serialized_end=499
-  _globals['_CAPABILITIESSERVICE']._serialized_start=502
-  _globals['_CAPABILITIESSERVICE']._serialized_end=854
+  _globals['_LISTROUTESREQUEST']._serialized_start=450
+  _globals['_LISTROUTESREQUEST']._serialized_end=469
+  _globals['_LISTROUTESRESPONSE']._serialized_start=471
+  _globals['_LISTROUTESRESPONSE']._serialized_end=559
+  _globals['_TOPLEVELADDRESSENTRY']._serialized_start=561
+  _globals['_TOPLEVELADDRESSENTRY']._serialized_end=610
+  _globals['_ROUTE']._serialized_start=612
+  _globals['_ROUTE']._serialized_end=661
+  _globals['_CAPABILITIESSERVICE']._serialized_start=664
+  _globals['_CAPABILITIESSERVICE']._serialized_end=1162
 # @@protoc_insertion_point(module_scope)

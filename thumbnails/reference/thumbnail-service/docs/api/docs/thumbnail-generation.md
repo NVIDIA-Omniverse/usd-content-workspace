@@ -15,13 +15,13 @@ This page refers to the operations by role rather than by transport. The **gener
 (thumbnail-api-thumbnail-generation-lifecycle-of-a-generation-request)=
 ## How generation is triggered
 
-A thumbnail service can generate thumbnails in two ways; an implementation MAY support either or both:
+A client can request generation through the API; implementations MAY also support event-driven generation:
 
-- **Asynchronous flow.** Generation is triggered by events that reach the service from other systems and
+- **Event-driven generation.** Generation is triggered by events that reach the service from other systems and
   services — for example storage notifications, or events delivered through an event broker. No client request
   is involved: the implementation decides which events are eligible and which specifications to produce
   (typically a configured default set), and the party that caused the event is not notified directly.
-- **Synchronous flow.** Generation is triggered on demand by a client request to the generation API
+- **On-demand generation.** Generation is triggered by a client request to the generation API
   (`POST /v1alpha/thumbnails` or `CreateThumbnails`) naming the source `resource_address` and, optionally, the
   specifications wanted. When the client supplies no specifications, the implementation applies its configured
   defaults, so both flows produce the same thumbnails for the same source.
@@ -36,48 +36,35 @@ implementation publishes.
 (thumbnail-api-thumbnail-generation-acceptance-is-not-completion)=
 ## What the generation API returns
 
-What a caller receives depends on which flow triggered the generation:
+An implementation can complete generation synchronously or accept work for later
+processing. Completion timing is a deployment property, not a request option.
+Both modes return HTTP `202 Accepted` / gRPC `OK` when at least one specification succeeds:
 
-- **Asynchronous flow.** Nothing is returned to a client, because no client made a request. Whoever caused the
-  triggering event learns of the result — if at all — through the association read API, or through a change
-  notification where the implementation publishes one.
-- **Synchronous flow.** The generation API answers the client. An implementation completes the request in one
-  of two ways and signals which by the status; which one it uses is a property of the deployment, not of the
-  request, and callers MUST treat either as success:
-  - **Asynchronous completion** — `202 Accepted` over REST, `OK` over gRPC — as soon as at least one
-    generation request has been accepted for processing. No thumbnail need exist yet, and the conversion can
-    still fail afterwards, for example because the source is not a decodable image or exceeds the
-    implementation's size bounds.
-  - **Synchronous completion** — `200 OK` over REST, `OK` over gRPC — once the thumbnails have been generated,
-    written, and associated. Every specification absent from `failed` exists and is readable through the
-    association read API at that moment.
+- **Asynchronous completion:** success means the specification was accepted for
+  later processing. A thumbnail need not exist yet, and conversion can still fail later.
+- **Synchronous completion:** generation, writing the thumbnail, and association
+  complete before the response. Every specification absent from `failed` completed those steps.
 
-  Over gRPC both modes return `OK`; a caller tells them apart by whether the `succeeded` entries carry a
-  `resource_identity`, which is present only once a thumbnail exists.
+The response contains only `failed`, with each entry's fully resolved
+`specification` and `error_message`. An empty list means full success. There is
+no `succeeded` field, thumbnail address, or mode marker. Read the source's
+associations to obtain the thumbnail resources that have been produced.
+Do not compare `failed.length` with the number of specifications sent: omitted
+or empty specifications expand to the configured defaults.
 
-The response has the same shape in both modes. `failed` (the JSON body over REST, `CreateThumbnailsResponse.failed`
-over gRPC) names every specification that was **not** handled, together with the reason — under asynchronous
-completion, why it could not be accepted; under synchronous completion, why the thumbnail could not be produced.
-An empty list means every specification was handled. Callers MUST NOT compare the length of `failed` with the
-number of specifications they sent: when the request carries no specifications, the implementation fans out
-over its configured defaults, so `failed` can describe specifications the caller never wrote and can be longer
-than the caller's list.
-
-`succeeded` names each handled specification with the thumbnail's address — and, once the thumbnail exists, its
-identity — so a caller of a synchronous implementation does not need a second read to find its thumbnails.
-
-A valid request in which **no** specification could be handled is not a partial result; it fails with the
-status of its cause. Under asynchronous completion that is `502 Bad Gateway` / `INTERNAL`: the source could not
-be looked up, or nothing could be handed to the system that performs generation. Under synchronous completion it
-is `422 Unprocessable Content` / `FAILED_PRECONDITION` when the source cannot be processed, or
-`503 Service Unavailable` / `UNAVAILABLE` for a transient dependency failure or load shedding. A request that is
-itself invalid — an invalid specification, a source that does not exist, a missing or rejected token — is
-reported with its own `4xx` / gRPC status and accepts nothing. The {ref}`REST API <thumbnail-api-rest-api-rest-api>` and
+If every specification fails, both modes return HTTP `502 Bad Gateway` / gRPC `INTERNAL`.
+Request validation, authentication, and initial source lookup retain their
+`400`/`401`/`403`/`404` and equivalent gRPC errors. During synchronous completion,
+a download, conversion, write, or association failure uses the failure list and
+total-failure rule above. The {ref}`REST API <thumbnail-api-rest-api-rest-api>` and
 {ref}`gRPC specification <thumbnail-api-grpc-grpc-specification>` pages list every status.
 
-To learn that a thumbnail exists, read the associations of the source through the association read API, or
-consume a change notification where the implementation publishes one. The API defines no task identifier and no
-status endpoint.
+A timeout or lost response does not establish that no work or storage write occurred.
+The association read API cannot find a thumbnail whose write succeeded but whose
+association failed. Disassociation removes metadata only; it does not delete the
+thumbnail resource. The API defines no task identifier or status endpoint and does
+not guarantee completion after the caller disconnects. Event-driven generation has
+no corresponding client request or generation response.
 
 (thumbnail-api-thumbnail-generation-specifications-and-defaults)=
 ## Specifications and defaults
@@ -136,8 +123,8 @@ One invalid specification rejects the whole request: nothing is accepted until e
 the caller can correct its input without leaving partial work behind. Source images are additionally bounded by
 the implementation — typically by encoded size, decoded pixel count, and peak conversion memory. A source that
 exceeds those bounds produces no thumbnail; under synchronous completion the failure is reported in `failed` or
-as `422 Unprocessable Content` / `FAILED_PRECONDITION`, under asynchronous completion it is not visible through
-the generation API and is discovered through the association read API.
+as the existing `502 Bad Gateway` / `INTERNAL` total-failure response. Under asynchronous completion a later
+processing failure is not returned through the generation API; clients query associations for completed results.
 
 (thumbnail-api-thumbnail-generation-see-next)=
 ## See next

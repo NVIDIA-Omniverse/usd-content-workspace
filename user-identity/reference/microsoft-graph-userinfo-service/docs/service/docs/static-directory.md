@@ -32,12 +32,12 @@ Identifiers are chosen by the operator and must be unique within each kind. They
 callers use to look an entity up, and what memberships reference. If the same identifier appears
 twice in the same list, the last occurrence wins.
 
-(userinfo-service-static-directory-when-read)=
+(userinfo-service-static-directory-when-the-overlay-is-read)=
 ## When the Overlay Is Read
 
 The overlay is read once, when a reader starts, and then held for the life of that instance.
 Changing the overlay therefore requires the readers to be restarted before the change takes
-effect; the {ref}`Helm configuration <userinfo-service-static-directory-helm>` below does this
+effect; the {ref}`Helm configuration <userinfo-service-static-directory-configuring-the-overlay-in-the-helm-chart>` below does this
 automatically on upgrade.
 
 Only readers — the instances that serve the REST and gRPC APIs — use the overlay. The writer,
@@ -50,9 +50,9 @@ readers.
 The overlay is also independent of caching. Its entries are returned on every read whether or
 not the service caches the directory locally, and regardless of which kinds of data are cached.
 This means the overlay works in both the synchronized-directory deployment and the live
-pass-through mode described in {ref}`User Info Service Configuration <userinfo-service-deployment-configuration>`.
+pass-through mode described in {ref}`User Info Service Configuration <userinfo-service-deployment-user-info-service-configuration>`.
 
-(userinfo-service-static-directory-how-combined)=
+(userinfo-service-static-directory-how-overlay-entries-combine-with-synchronized-data)=
 ## How Overlay Entries Combine With Synchronized Data
 
 Overlay entries are merged with the synchronized directory on every read. The rules below
@@ -94,7 +94,7 @@ A membership that references an entity which exists in neither the overlay nor t
 directory is ignored for that entity and recorded in the service logs at startup. It does not
 prevent the service from starting, and the rest of the membership still applies.
 
-(userinfo-service-static-directory-listing-and-filtering)=
+(userinfo-service-static-directory-listing-filtering-and-pagination)=
 ### Listing, Filtering, and Pagination
 
 Overlay entries obey the same filtering and pagination rules as synchronized data:
@@ -109,7 +109,7 @@ Overlay entries obey the same filtering and pagination rules as synchronized dat
 - The requested page size is treated as an upper bound. A page may contain fewer entries than
   requested when a synchronized entry is dropped because an overlay entry overrides it.
 
-(userinfo-service-static-directory-current-user)=
+(userinfo-service-static-directory-the-current-user-request)=
 ## The Current-User Request
 
 The current-user request (`GET /users/me` and the equivalent gRPC call) identifies the caller
@@ -134,7 +134,7 @@ separate environment variable for operators to set by hand.
 | Groups | `groups` | `[]` | Additional groups to serve. Each requires `id` and `display_name`; `description` is optional. |
 | Memberships | `memberships` | `[]` | Direct group memberships. Each entry has a `group_id` and a list of `user_ids`; either may reference overlay or synchronized identifiers. |
 
-(userinfo-service-static-directory-helm)=
+(userinfo-service-static-directory-configuring-the-overlay-in-the-helm-chart)=
 ### Configuring the Overlay in the Helm Chart
 
 Add the `staticDirectory` section to `userinfo-values.yaml`, set `enabled` to `true`, and list
@@ -164,7 +164,7 @@ staticDirectory:
 ```
 
 Install or upgrade the release with the same commands used for your deployment in
-{ref}`User Info Service Configuration <userinfo-service-deployment-configuration>`. Because the readers read the overlay only at
+{ref}`User Info Service Configuration <userinfo-service-deployment-user-info-service-configuration>`. Because the readers read the overlay only at
 startup, the chart is wired so that changing any `staticDirectory` value on an upgrade rolls the
 reader pods automatically, ensuring the new overlay takes effect. Leaving `staticDirectory.enabled`
 as `false`, or leaving all three lists empty, serves the synchronized directory unchanged.

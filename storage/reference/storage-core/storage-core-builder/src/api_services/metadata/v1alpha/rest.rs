@@ -8,24 +8,25 @@ use axum::{
     http::{header::ETAG, HeaderMap, StatusCode},
     response::Response,
     routing::{post, put},
-    Json, Router,
+    Router,
 };
 use serde::{Deserialize, Serialize};
-use storage_core_util::error_limited;
+use storage_core_util::{
+    axum::{JsonRequestParts, RequestParts},
+    error_limited,
+};
 use utoipa::{OpenApi, ToSchema};
 
 use super::Metadata;
+use crate::traits::MetadataMap;
 use crate::{
     api_services::error::{log_http_error, ProblemDetails},
     api_services::rest_utils::{empty_response, json_response},
     ingress::rest::{OpenAPI, ToRestService},
-    traits::{
-        metadata::v1alpha::{
-            update_metadata_batch_entry_error, update_metadata_batch_entry_result, DeleteMetadataRequest,
-            GetMetadataRequest, Metadata as MetadataTrait, UpdateMetadataBatchEntryError,
-            UpdateMetadataBatchEntryResult, UpdateMetadataBatchRequest, UpdateMetadataRequest,
-        },
-        Extensions, MetadataMap,
+    traits::metadata::v1alpha::{
+        update_metadata_batch_entry_error, update_metadata_batch_entry_result, DeleteMetadataRequest,
+        GetMetadataRequest, Metadata as MetadataTrait, UpdateMetadataBatchEntryError, UpdateMetadataBatchEntryResult,
+        UpdateMetadataBatchRequest, UpdateMetadataRequest,
     },
 };
 
@@ -54,7 +55,7 @@ impl<T: MetadataTrait> ToRestService for Metadata<T> {
 #[utoipa::path(
     post,
     path = "/v1alpha/metadata",
-    request_body = UpdateMetadataBatchRequestBody,
+    request_body(content = UpdateMetadataBatchRequestBody, content_type = "application/json"),
     responses(
         (status = 200, description = "Successful response.", body = UpdateMetadataBatchResponseBody),
         (status = 400, description = "Request exceeds the maximum batch size."),
@@ -62,9 +63,8 @@ impl<T: MetadataTrait> ToRestService for Metadata<T> {
     tag = "v1alpha",
 )]
 async fn update_metadata_batch<T: MetadataTrait>(
-    headers: HeaderMap,
     State(state): State<Metadata<T>>,
-    Json(payload): Json<UpdateMetadataBatchRequestBody>,
+    JsonRequestParts(headers, extensions, payload): JsonRequestParts<UpdateMetadataBatchRequestBody>,
 ) -> Result<Response, ProblemDetails> {
     // Batch-size validation lives on the trait (`validate_metadata_batch_size`)
     // so downstream layers and backends see a consistent oversized-batch error
@@ -107,7 +107,7 @@ async fn update_metadata_batch<T: MetadataTrait>(
     let response = state
         .metadata
         .update_metadata_batch(
-            tonic::Request::from_parts(MetadataMap::from_headers(headers), Extensions::new(), request).into(),
+            tonic::Request::from_parts(MetadataMap::from_headers(headers), extensions, request).into(),
         )
         .await
         .map_err(|e| log_http_error(e.as_ref(), "update_metadata_batch"))?;
@@ -129,7 +129,7 @@ async fn update_metadata_batch<T: MetadataTrait>(
 #[utoipa::path(
     post,
     path = "/v1alpha/metadata/{uri}",
-    request_body = GetMetadataRequestBody,
+    request_body(content = GetMetadataRequestBody, content_type = "application/json"),
     params(
         ("uri" = String, Path, description = "A resource URI."),
     ),
@@ -139,10 +139,9 @@ async fn update_metadata_batch<T: MetadataTrait>(
     tag = "v1alpha",
 )]
 async fn get_metadata<T: MetadataTrait>(
-    headers: HeaderMap,
     State(state): State<Metadata<T>>,
     Path(uri): Path<String>,
-    Json(user_metadata_keys): Json<GetMetadataRequestBody>,
+    JsonRequestParts(headers, extensions, user_metadata_keys): JsonRequestParts<GetMetadataRequestBody>,
 ) -> Result<Response, ProblemDetails> {
     let request = GetMetadataRequest {
         uri,
@@ -150,7 +149,7 @@ async fn get_metadata<T: MetadataTrait>(
     };
     let result = state
         .metadata
-        .get_metadata(tonic::Request::from_parts(MetadataMap::from_headers(headers), Extensions::new(), request).into())
+        .get_metadata(tonic::Request::from_parts(MetadataMap::from_headers(headers), extensions, request).into())
         .await
         .map_err(|e| log_http_error(e.as_ref(), "get_metadata"))?;
     json_response(StatusCode::OK, &result)
@@ -159,6 +158,7 @@ async fn get_metadata<T: MetadataTrait>(
 #[utoipa::path(
     put,
     path = "/v1alpha/metadata/{uri}/{user_metadata_key}",
+    request_body(content = serde_json::Value, content_type = "application/json"),
     params(
         ("uri" = String, Path, description = "A resource URI."),
         ("user_metadata_key" = String, Path, description = "A metadata entry key."),
@@ -169,10 +169,9 @@ async fn get_metadata<T: MetadataTrait>(
     tag = "v1alpha",
 )]
 async fn update_metadata<T: MetadataTrait>(
-    headers: HeaderMap,
     State(state): State<Metadata<T>>,
     Path((uri, user_metadata_key)): Path<(String, String)>,
-    Json(value): Json<UpdateMetadataRequestBody>,
+    JsonRequestParts(headers, extensions, value): JsonRequestParts<UpdateMetadataRequestBody>,
 ) -> Result<Response, ProblemDetails> {
     let expected_etag = get_if_match_header_value(&headers)?;
 
@@ -184,9 +183,7 @@ async fn update_metadata<T: MetadataTrait>(
     };
     state
         .metadata
-        .update_metadata(
-            tonic::Request::from_parts(MetadataMap::from_headers(headers), Extensions::new(), request).into(),
-        )
+        .update_metadata(tonic::Request::from_parts(MetadataMap::from_headers(headers), extensions, request).into())
         .await
         .map_err(|e| log_http_error(e.as_ref(), "update_metadata"))
         .map(|response| {
@@ -214,9 +211,9 @@ async fn update_metadata<T: MetadataTrait>(
     tag = "v1alpha",
 )]
 async fn delete_metadata<T: MetadataTrait>(
-    headers: HeaderMap,
     State(state): State<Metadata<T>>,
     Path((uri, user_metadata_key)): Path<(String, String)>,
+    RequestParts(headers, extensions, _): RequestParts,
 ) -> Result<Response, ProblemDetails> {
     let expected_etag = get_if_match_header_value(&headers)?;
 
@@ -227,9 +224,7 @@ async fn delete_metadata<T: MetadataTrait>(
     };
     state
         .metadata
-        .delete_metadata(
-            tonic::Request::from_parts(MetadataMap::from_headers(headers), Extensions::new(), request).into(),
-        )
+        .delete_metadata(tonic::Request::from_parts(MetadataMap::from_headers(headers), extensions, request).into())
         .await
         .map_err(|e| log_http_error(e.as_ref(), "delete_metadata"))?;
     empty_response(StatusCode::NO_CONTENT)
@@ -436,16 +431,19 @@ mod tests {
         let state = Metadata::new(backend);
 
         let response = update_metadata_batch(
-            HeaderMap::new(),
             State(state),
-            Json(UpdateMetadataBatchRequestBody {
-                requests: vec![UpdateMetadataBatchEntry {
-                    uri: "s3://bucket/object".into(),
-                    key: "key".into(),
-                    value: serde_json::json!("value"),
-                    expected_etag: None,
-                }],
-            }),
+            JsonRequestParts(
+                HeaderMap::new(),
+                http::Extensions::new(),
+                UpdateMetadataBatchRequestBody {
+                    requests: vec![UpdateMetadataBatchEntry {
+                        uri: "s3://bucket/object".into(),
+                        key: "key".into(),
+                        value: serde_json::json!("value"),
+                        expected_etag: None,
+                    }],
+                },
+            ),
         )
         .await
         .unwrap();

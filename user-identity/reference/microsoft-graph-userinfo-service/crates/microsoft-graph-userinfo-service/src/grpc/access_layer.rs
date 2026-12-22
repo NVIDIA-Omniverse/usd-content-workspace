@@ -21,7 +21,7 @@ use std::task::{Context, Poll};
 use tonic::{Code, Status};
 use tower::{Layer, Service};
 
-use crate::access::AccessLog;
+use crate::access::{AccessLog, grpc_operation};
 
 /// Tower layer that records call-level access records for gRPC requests
 /// rejected before a handler runs — an unknown method (`UNIMPLEMENTED`) or a
@@ -29,7 +29,7 @@ use crate::access::AccessLog;
 /// outcomes (success and every error the service itself returns) are recorded
 /// by the per-method emit in [`crate::grpc::service`]; this layer only covers
 /// what never reaches a method. Infrastructure and discovery services are
-/// excluded.
+/// excluded, and so are calls whose operation the operation filter drops.
 #[derive(Clone)]
 pub struct AccessLogGrpcLayer {
     access: Arc<AccessLog>,
@@ -73,11 +73,12 @@ where
     }
 
     fn call(&mut self, request: http::Request<ReqBody>) -> Self::Future {
-        if !self.access.is_enabled() {
+        let operation = grpc_operation(request.uri().path());
+        if !self.access.logs(operation) {
             return Box::pin(self.inner.call(request));
         }
 
-        let operation = request.uri().path().to_owned();
+        let endpoint = request.uri().path().to_owned();
         let header_fields = self.access.header_fields_http(request.headers());
         let access = self.access.clone();
 
@@ -90,8 +91,14 @@ where
             let response = inner.call(request).await?;
             if let Some(status) = response.extensions().get::<Status>() {
                 let code = status.code();
-                if is_pre_handler_rejection(code) && !is_infra_method(&operation) {
-                    access.emit_grpc_call_level(header_fields, operation, code, status.message());
+                if is_pre_handler_rejection(code) && !is_infra_method(&endpoint) {
+                    access.emit_grpc_call_level(
+                        header_fields,
+                        operation,
+                        endpoint,
+                        code,
+                        status.message(),
+                    );
                 }
             }
             Ok(response)
@@ -142,7 +149,7 @@ mod tests {
             "/nvidia.omniverse.discovery.capabilities.v2alpha.CapabilitiesService/ListServices"
         ));
         assert!(!is_infra_method(
-            "/nvidia.omniverse.userinfo.v1alpha.UserInfoService/GetUser"
+            "/nvidia.omniverse.userinfo.v1beta.UserInfoService/GetUser"
         ));
         assert!(!is_infra_method("/unknown.Service/Method"));
     }

@@ -74,6 +74,7 @@ pub struct TracingSubscriberBuilder<'a, M = Stdout> {
     resource: Option<&'a Resource>,
     default_dirs: &'a str,
     with_target: bool,
+    json_fields: Vec<&'static str>,
     writer: M,
 }
 
@@ -86,6 +87,7 @@ impl<'a> TracingSubscriberBuilder<'a, Stdout> {
             resource: None,
             default_dirs: "info",
             with_target: false,
+            json_fields: Vec::new(),
             writer: Stdout,
         }
     }
@@ -150,6 +152,19 @@ impl<'a> TracingSubscriberBuilder<'a, Stdout> {
         self
     }
 
+    /// Embed named console log fields recorded with `%` or `?` as JSON when
+    /// their formatted values parse successfully, falling back to strings.
+    /// Plain string fields and OTLP exports keep their existing format.
+    /// See [`LoggingLayerBuilder::with_json_fields`](crate::layers::logging::LoggingLayerBuilder::with_json_fields).
+    #[must_use]
+    pub fn with_json_fields<I>(mut self, fields: I) -> Self
+    where
+        I: IntoIterator<Item = &'static str>,
+    {
+        self.json_fields = fields.into_iter().collect();
+        self
+    }
+
     /// Redirect logging output from stdout to the provided writer.
     ///
     /// This breaks the usual convention, and is only recommended for testing.
@@ -166,6 +181,7 @@ impl<'a> TracingSubscriberBuilder<'a, Stdout> {
             resource: self.resource,
             default_dirs: self.default_dirs,
             with_target: self.with_target,
+            json_fields: self.json_fields,
             writer: make_writer,
         }
     }
@@ -189,7 +205,9 @@ where
         use tracing_subscriber::layer::{Layer as _, SubscriberExt as _};
 
         let console_layer = self.tracing_config.console_enabled().then(|| {
-            let mut builder = LoggingLayer::builder().with_make_writer(self.writer);
+            let mut builder = LoggingLayer::builder()
+                .with_make_writer(self.writer)
+                .with_json_fields(self.json_fields);
 
             if let Some(resource) = self.resource {
                 builder = builder.with_resource(resource);

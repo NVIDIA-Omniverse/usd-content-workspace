@@ -32,6 +32,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::auth::{TokenGate, TOKEN_READY_TIMEOUT};
+use crate::forward::budget::{validate_origin, BudgetService};
 use crate::RuntimeConfigArgs;
 use clap::Args;
 use thumbnail_auth::{
@@ -68,7 +69,8 @@ impl OutboundAuthArgs {
 ///
 /// For call sites that authenticate per request — storage does, via
 /// `add_auth_headers` — so no interceptor sits in the stack.
-pub type TracedChannel = tonic_observability::client::trace::TonicTraceService<Channel>;
+pub type TracedChannel =
+    tonic_observability::client::trace::TonicTraceService<BudgetService<Channel>>;
 
 /// A traced channel with the auth interceptor beneath it.
 ///
@@ -79,7 +81,7 @@ pub type TracedChannel = tonic_observability::client::trace::TonicTraceService<C
 /// the request is traced before auth decorates it, and both headers reach the
 /// wire.
 pub type TracedAuthedChannel = tonic_observability::client::trace::TonicTraceService<
-    tonic::service::interceptor::InterceptedService<Channel, AuthInterceptor>,
+    tonic::service::interceptor::InterceptedService<BudgetService<Channel>, AuthInterceptor>,
 >;
 
 /// Apply client-side trace propagation to a service.
@@ -111,15 +113,20 @@ pub(crate) fn trace_layer<S>(
 /// [`OutboundClients`] — the worker's `AssociateThumbnail` client is the one.
 pub fn trace_authed(channel: Channel, interceptor: AuthInterceptor) -> TracedAuthedChannel {
     trace_layer(tonic::service::interceptor::InterceptedService::new(
-        channel,
+        BudgetService::new(channel),
         interceptor,
     ))
+}
+
+pub(crate) fn trace_storage(channel: Channel) -> TracedChannel {
+    trace_layer(BudgetService::new(channel))
 }
 
 /// Shared pre-connected gRPC channels and the auth interceptor that
 /// every outbound call site clones onto its per-call client.
 #[derive(Clone)]
 pub struct OutboundClients {
+    pub association_metrics: Option<crate::storage::association::AssociationMetrics>,
     /// Channel to the storage gRPC service (used for FileObject + Metadata).
     pub storage_channel: Channel,
 
@@ -263,6 +270,7 @@ impl OutboundClients {
         };
 
         Ok(OutboundClients {
+            association_metrics: None,
             storage_channel,
             event_publishing_channel,
             event_consumer_channel,
@@ -310,6 +318,7 @@ async fn build_channel(
         .keep_alive_timeout(KEEPALIVE_TIMEOUT)
         .keep_alive_while_idle(true)
         .tcp_keepalive(Some(TCP_KEEPALIVE));
+    validate_origin(endpoint.uri())?;
     match endpoint.connect().await {
         Ok(ch) => Ok(ch),
         Err(e) => {
@@ -327,14 +336,22 @@ pub async fn build_outbound_clients(
     OutboundClients::build(OutboundClientsConfig {
         auth,
         storage_endpoint: runtime.endpoints.storage_grpc_endpoint.clone(),
-        event_publishing_endpoint: runtime
-            .endpoints
-            .notifications_event_aggregation_endpoint
-            .clone(),
-        event_consumer_endpoint: runtime
-            .endpoints
-            .notifications_event_consumer_endpoint
-            .clone(),
+        event_publishing_endpoint: if runtime.service.synchronous_mode {
+            None
+        } else {
+            runtime
+                .endpoints
+                .notifications_event_aggregation_endpoint
+                .clone()
+        },
+        event_consumer_endpoint: if runtime.service.synchronous_mode {
+            None
+        } else {
+            runtime
+                .endpoints
+                .notifications_event_consumer_endpoint
+                .clone()
+        },
     })
     .await
     .map(Arc::new)
@@ -392,7 +409,7 @@ impl OutboundClients {
     /// Storage authenticates per request through `add_auth_headers`, so there is
     /// no interceptor in this stack.
     pub fn traced_storage(&self) -> TracedChannel {
-        trace_layer(self.storage_channel.clone())
+        trace_storage(self.storage_channel.clone())
     }
 
     /// The event-publishing channel with trace propagation and auth, for
@@ -448,6 +465,12 @@ impl OutboundClients {
     /// `OutboundClients` for unit/integration tests.
     #[doc(hidden)]
     pub fn for_tests() -> Self {
+        Self::for_tests_with_token("test-token")
+    }
+
+    /// As [`Self::for_tests`], with a supplied token for wire-size regressions.
+    #[doc(hidden)]
+    pub fn for_tests_with_token(token: &str) -> Self {
         use std::sync::{Arc, Mutex};
         use thumbnail_auth::{ClientCredentialsInterceptor, Token, TokenManager};
 
@@ -468,7 +491,7 @@ impl OutboundClients {
         ));
         {
             let handle: Arc<Mutex<_>> = token_manager.get_token_handle();
-            *handle.lock().expect("token mutex") = Some(Token::new("test-token".to_string(), 3600));
+            *handle.lock().expect("token mutex") = Some(Token::new(token.to_string(), 3600));
         }
         let token_gate = crate::auth::TokenGate::client_credentials(token_manager.clone());
         let interceptor = AuthInterceptor::ClientCredentials(ClientCredentialsInterceptor::new(
@@ -476,6 +499,7 @@ impl OutboundClients {
         ));
 
         OutboundClients {
+            association_metrics: None,
             storage_channel: lazy("http://127.0.0.1:1"),
             event_publishing_channel: Some(lazy("http://127.0.0.1:2")),
             event_consumer_channel: Some(lazy("http://127.0.0.1:3")),
@@ -596,7 +620,7 @@ impl TokenRefresher for RefreshToNewToken {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::Parser;
+    use clap::{CommandFactory, FromArgMatches, Parser};
     use serial_test::serial;
 
     /// Minimal wrapper that flattens [`OutboundAuthArgs`] so we can exercise
@@ -607,6 +631,171 @@ mod tests {
     struct TestCli {
         #[command(flatten)]
         outbound: OutboundAuthArgs,
+    }
+
+    fn outbound_startup_config(
+        token_path: &std::path::Path,
+        endpoint_and_mode_args: &[&str],
+    ) -> Result<(OutboundAuthArgs, RuntimeConfigArgs), String> {
+        #[derive(Parser)]
+        struct StartupCli {
+            #[command(flatten)]
+            auth: OutboundAuthArgs,
+            #[command(flatten)]
+            runtime: RuntimeConfigArgs,
+        }
+
+        // Ignore the developer or CI environment without changing it for parallel tests.
+        let args = [
+            "outbound-startup-test",
+            "--enable-access-token-file",
+            "--access-token-file-path",
+            token_path.to_str().unwrap(),
+            "--thumbnail-sizes=2x2",
+            "--thumbnail-encoding-format=PNG",
+            "--thumbnail-transform-type=FIT",
+            "--thumbnail-crop-strategy=CENTER",
+            "--thumbnail-quality=85",
+            "--thumbnail-preserve-aspect-ratio=true",
+            "--thumbnail-path-template={resource_path}/.thumbs/{resource_filename}.{output_encoding}",
+        ];
+        let matches = StartupCli::command()
+            .mut_args(|arg| arg.env(None::<&str>))
+            .try_get_matches_from(
+                args.into_iter()
+                    .chain(endpoint_and_mode_args.iter().copied()),
+            )
+            .map_err(|e| e.to_string())?;
+        let mut cli = StartupCli::from_arg_matches(&matches).map_err(|e| e.to_string())?;
+        cli.runtime.resolve_notification_endpoints()?;
+        Ok((cli.auth, cli.runtime))
+    }
+
+    fn startup_token_file() -> tempfile::NamedTempFile {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let expires_on = (chrono::Utc::now() + chrono::Duration::hours(1))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        std::fs::write(
+            file.path(),
+            serde_json::json!({
+                "access_token": "synthetic-outbound-startup-token",
+                "expires_on": expires_on,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        file
+    }
+
+    #[tokio::test]
+    async fn build_outbound_clients_sync_skips_both_notification_endpoints() {
+        let storage =
+            crate::test_fixtures::mock_storage_server::MockStorageServer::start_with_header_limit(
+                16_384,
+            )
+            .await;
+        let token = startup_token_file();
+        let (auth, runtime) = outbound_startup_config(
+            token.path(),
+            &[
+                "--synchronous-mode=true",
+                &format!("--storage-grpc-endpoint=http://{}", storage.addr()),
+                "--notifications-event-aggregation-endpoint=https://[",
+                "--notifications-event-consumer-endpoint= ",
+            ],
+        )
+        .expect("sync startup must ignore invalid Notification settings at the CLI boundary");
+
+        let clients = tokio::time::timeout(
+            Duration::from_secs(5),
+            build_outbound_clients(auth, &runtime),
+        )
+        .await
+        .expect("outbound startup must be bounded")
+        .expect("sync startup must need only Storage and credentials");
+        assert!(clients.event_publishing_channel.is_none());
+        assert!(clients.event_consumer_channel.is_none());
+        assert_eq!(
+            clients.get_auth_token().unwrap(),
+            "synthetic-outbound-startup-token"
+        );
+    }
+
+    #[tokio::test]
+    async fn build_outbound_clients_default_async_connects_both_notification_endpoints() {
+        use crate::test_fixtures::{
+            mock_consumer_server::MockConsumerServer, mock_publisher_server::MockPublisherServer,
+            mock_storage_server::MockStorageServer,
+        };
+
+        let storage = MockStorageServer::start_with_header_limit(16_384).await;
+        let publisher = MockPublisherServer::start().await;
+        let consumer = MockConsumerServer::start(vec![]).await;
+        let token = startup_token_file();
+        let (auth, runtime) = outbound_startup_config(
+            token.path(),
+            &[
+                &format!("--storage-grpc-endpoint=http://{}", storage.addr()),
+                &format!(
+                    "--notifications-event-aggregation-endpoint= http://{} ",
+                    publisher.addr
+                ),
+                &format!(
+                    "--notifications-event-consumer-endpoint= http://{} ",
+                    consumer.addr
+                ),
+            ],
+        )
+        .unwrap();
+        assert!(
+            !runtime.service.synchronous_mode,
+            "async must remain the CLI default"
+        );
+        let clients = tokio::time::timeout(
+            Duration::from_secs(5),
+            build_outbound_clients(auth, &runtime),
+        )
+        .await
+        .expect("outbound startup must be bounded")
+        .expect("default async startup must connect the configured peers");
+        assert!(clients.event_publishing_channel.is_some());
+        assert!(clients.event_consumer_channel.is_some());
+        assert_eq!(
+            clients.get_auth_token().unwrap(),
+            "synthetic-outbound-startup-token"
+        );
+    }
+
+    #[test]
+    fn outbound_startup_rejects_invalid_endpoints_used_in_each_mode() {
+        let token_path = std::path::Path::new("unused-token-file");
+        for (arg, name, reason) in [
+            (
+                "--notifications-event-aggregation-endpoint=https://publisher:443",
+                "NOTIFICATIONS_EVENT_AGGREGATION_ENDPOINT",
+                "TLS endpoints are not supported",
+            ),
+            (
+                "--notifications-event-consumer-endpoint= ",
+                "NOTIFICATIONS_EVENT_CONSUMER_ENDPOINT",
+                "value must not be empty",
+            ),
+        ] {
+            let error = outbound_startup_config(token_path, &[arg]).unwrap_err();
+            assert!(error.contains(name) && error.contains(reason), "{error}");
+        }
+        for mode in ["--synchronous-mode=true", "--synchronous-mode=false"] {
+            let error = outbound_startup_config(
+                token_path,
+                &[mode, "--storage-grpc-endpoint=https://storage:443"],
+            )
+            .unwrap_err();
+            assert!(
+                error.contains("--storage-grpc-endpoint")
+                    && error.contains("TLS endpoints are not supported"),
+                "{error}"
+            );
+        }
     }
 
     /// Every env var the [`OutboundAuthArgs`] surface reads via

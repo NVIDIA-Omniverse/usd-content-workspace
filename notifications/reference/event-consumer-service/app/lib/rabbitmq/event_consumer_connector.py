@@ -2,8 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import logging
+import re
 
 import aio_pika
+from notification_common.observability import safe_exceptions
 from notification_common.rabbitmq.channel_pool import ChannelPool
 from notification_common.rabbitmq.rabbitmq_connector import RabbitMQConnector
 
@@ -21,7 +23,32 @@ class _DeadLetterQueueArgsMismatch(Exception):
     ``_declare_dead_letter_topology`` reacts to a mismatch on the DLQ
     declare ONLY. A precondition failure anywhere else in the topology (the
     DLX, say) stays a plain ``ChannelPreconditionFailed`` and propagates.
+
+    ``argument`` is the queue argument the broker's reply names as the one
+    that differs, or None when the reply names none in the form RabbitMQ
+    writes (``inequivalent arg '<name>'``). The reply's text itself is not
+    kept: the log line that reports the mismatch carries only what this
+    service composed from it.
     """
+
+    def __init__(self, argument: str | None) -> None:
+        super().__init__(argument or "")
+        self.argument = argument
+
+
+# The argument name in RabbitMQ's 406 reply to a re-declare with different
+# arguments, such as "inequivalent arg 'x-max-length' for queue ...". The
+# name is bounded to the characters a queue argument is written with.
+_INEQUIVALENT_ARG = re.compile(r"inequivalent arg '([A-Za-z0-9._-]{1,64})'")
+
+
+def _inequivalent_argument(error: BaseException) -> str | None:
+    """The argument a 406 reply names as differing, or None; never raises."""
+    try:
+        match = _INEQUIVALENT_ARG.search(str(error))
+    except Exception:
+        return None
+    return match.group(1) if match else None
 
 
 class EventConsumerConnector(RabbitMQConnector):
@@ -66,7 +93,11 @@ class EventConsumerConnector(RabbitMQConnector):
         which argument mismatched, so a live queue differing in any other
         argument (``x-queue-type``, when it is classic or was provisioned by
         another tool) takes the same path; the logged remedies cover both
-        cases. Rather than letting the 406 escape through ``connect()`` and
+        cases. A classic live queue is the case that loses data: events are
+        published non-persistent and only a quorum queue persists them
+        regardless, so a classic DLQ drops its dead letters on a broker
+        restart, and the logged message says the queue must be recreated as
+        quorum. Rather than letting the 406 escape through ``connect()`` and
         crash-loop the pod, the mismatch is logged at ERROR with the remedies
         and the topology is re-provisioned passively so startup completes on
         the existing queue.
@@ -116,29 +147,40 @@ class EventConsumerConnector(RabbitMQConnector):
                 "x-message-ttl=%s, x-max-length=%s, x-overflow=%s. RabbitMQ "
                 "queue arguments are immutable after declaration, so the live "
                 "queue keeps the ones it was created with. Remedy depends on "
-                "WHICH argument differs -- see the broker error at the end of "
-                "this message for the offending one. For the numeric bounds "
-                "(x-message-ttl, x-max-length): to LOWER a bound on the live "
-                "queue, apply a broker policy to '%s' (argument-vs-policy "
-                "resolution is min-wins on numeric keys; such a policy must "
-                "omit 'overflow', which is policy-wins on quorum queues); to "
-                "RAISE a bound, drain and delete the queue in a maintenance "
-                "window so it is recreated from these settings. For ANY OTHER "
+                "WHICH argument differs; the broker names %s. For the numeric "
+                "bounds (x-message-ttl, x-max-length): to LOWER a bound on the live "
+                "queue, set it in the Helm chart's dead-letter-queue policy "
+                "values (policyHook.deadLetterPolicy.definition.messageTtlMs "
+                "and maxLength), which the chart's policy hook applies to the "
+                "live queue; without the chart's hook, set it in the one "
+                "broker policy that applies to '%s' (argument-vs-policy "
+                "resolution is min-wins on numeric keys). That policy must "
+                "also carry 'delivery-limit' (the chart uses 1000000000): "
+                "without one, RabbitMQ 4.x applies its default limit of 20 "
+                "and deletes a dead letter without notice once its returns "
+                "to this queue reach it. It must omit 'overflow', which is "
+                "policy-wins on quorum queues. To RAISE a bound, drain and "
+                "delete the queue in a maintenance window so it is recreated "
+                "from these settings. For ANY OTHER "
                 "argument (x-queue-type, say, when the live queue is classic "
                 "or was provisioned by another tool), no policy can help -- a "
                 "queue's type is fixed at declaration and no policy can "
-                "change it -- so the only remedy is to drain and delete the "
-                "queue in a maintenance window and let it be recreated with "
-                "the arguments above. Startup continues against the "
+                "change it. A classic queue here must be replaced, not kept: "
+                "events are published non-persistent and only a quorum queue "
+                "persists them, so dead letters in a classic queue do not "
+                "survive a broker restart. The queue must be quorum, and the "
+                "only remedy is to drain and delete the queue in a "
+                "maintenance window and let it be recreated with the "
+                "arguments above. Startup continues against the "
                 "existing queue; this message repeats on every (re)connect "
-                "while the drift persists. Broker error: %s",
+                "while the drift persists.",
                 dlq_name,
                 arguments["x-queue-type"],
                 arguments["x-message-ttl"],
                 arguments["x-max-length"],
                 arguments["x-overflow"],
+                f"'{exc.argument}'" if exc.argument else "none in its reply",
                 dlq_name,
-                exc,
             )
 
         # The 406 closed the channel before the DLX->DLQ bind could run, so
@@ -196,7 +238,9 @@ class EventConsumerConnector(RabbitMQConnector):
                     )
                 except aio_pika.exceptions.ChannelPreconditionFailed as exc:
                     await self._close_channel_killed_by_406(channel)
-                    raise _DeadLetterQueueArgsMismatch(str(exc)) from exc
+                    raise _DeadLetterQueueArgsMismatch(
+                        _inequivalent_argument(exc)
+                    ) from exc
             await queue.bind(exchange, settings.settings.dead_letter_routing_key)
         finally:
             await durable_channel_pool.return_channel(channel)
@@ -242,11 +286,14 @@ class EventConsumerConnector(RabbitMQConnector):
         try:
             await channel.close()
         except Exception as exc:
-            logger.warning(
+            safe_exceptions.log_exception(
+                logger,
+                logging.WARNING,
                 "Failed to close the channel the broker killed with the "
                 "dead-letter queue 406; the pool may retain or orphan it. "
                 "Error: %s",
-                exc,
+                safe_exceptions.describe_exception(exc),
+                exc=exc,
             )
 
     @staticmethod
@@ -257,6 +304,12 @@ class EventConsumerConnector(RabbitMQConnector):
         These make the DLQ self-bounding on a broker nobody has configured
         (SDD SR-1.4), and they are also what the drift ERROR reports as the
         desired-but-unapplied values, so both read from this one place.
+
+        Deliberately no ``x-delivery-limit``. The DLQ's delivery limit is
+        carried by a broker policy (the chart's dead-letter-queue policy),
+        because a policy reaches a DLQ that already exists and the dead
+        letters in it, while adding the argument would make the declare
+        drift, with the 406 above, on every existing deployment.
         """
         return {
             "x-queue-type": "quorum",

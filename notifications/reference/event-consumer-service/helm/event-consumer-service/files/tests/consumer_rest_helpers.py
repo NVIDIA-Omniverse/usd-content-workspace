@@ -64,8 +64,8 @@ def build_filter_groups_rest(resource_base_url, filter_type="starts_with_lazy"):
 def create_durable_queue_rest(consumer_endpoint, resource_base_url, http_headers):
     """Create a durable queue and return the queue_id.
 
-    Retries on 503 and on connection failure, which a rolling upgrade can
-    produce transiently. The call supplies its own queue_id so a retry is
+    Retries on 503, on connection failure and on timeout, which a rolling
+    upgrade can produce transiently. The call supplies its own queue_id so a retry is
     ensure-exists rather than a second queue: the server returns the
     existing queue with created=false, which is why 200 is accepted
     alongside the 201 a genuinely new queue gets.
@@ -86,9 +86,17 @@ def create_durable_queue_rest(consumer_endpoint, resource_base_url, http_headers
 def update_durable_queue_rest(
     consumer_endpoint, queue_id, resource_base_url, http_headers
 ):
-    """Update a durable queue (change filter type from lazy to greedy).
+    """Change a durable queue's filters (lazy -> greedy).
 
-    Retries on 503 and on connection failure, as create does.
+    Sends the queue's current filters, the lazy filter create bound, as
+    ``current_filter_groups``, and the greedy filter as the new set, so the
+    call passes in either mode of the service's RabbitMQ management API
+    switch: with the switch off the service requires ``current_filter_groups``
+    and diffs the two; with it on it reads the queue's current bindings from
+    the broker's management API, which this call then exercises end to end,
+    and ignores ``current_filter_groups``.
+
+    Retries on 503, on connection failure and on timeout, as create does.
     """
     url = get_update_durable_queue_url(consumer_endpoint)
     payload = {
@@ -149,7 +157,7 @@ def delete_durable_queue_rest(consumer_endpoint, queue_id, http_headers):
 
 
 def _connect_to_sse_stream(url, http_headers, timeout=15):
-    """Establish connection to SSE stream with retry for 503 errors."""
+    """Establish an SSE stream, retrying on 503, connection failure and timeout."""
 
     def _connect():
         response = requests.get(
@@ -171,9 +179,11 @@ def _connect_to_sse_stream(url, http_headers, timeout=15):
 def get_reconnect_token(url, http_headers):
     """Get reconnect_token from Last-Event-ID by connecting briefly."""
     max_duration = 5
-    start_time = time.time()
     try:
         response = _connect_to_sse_stream(url, http_headers, timeout=max_duration)
+        # Timed from the connect, not before it: the connect may have spent
+        # its own retry budget, and that must not count against the read.
+        start_time = time.time()
         for line in response.iter_lines(decode_unicode=True):
             if time.time() - start_time > max_duration:
                 return None

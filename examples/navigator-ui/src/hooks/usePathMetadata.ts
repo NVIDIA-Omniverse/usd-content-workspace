@@ -26,10 +26,29 @@ export function usePathMetadata(resourceAddress: string, connection: Connection,
   return useQuery({
     queryKey: contentMetadataQueryKey(connection.endpoint, resourceAddress),
     queryFn: async () => {
-      return await getPathMetadata(resourceAddress, connection, { requestTimeout }, createServiceApi);
+      return await fetchPathMetadata(resourceAddress, connection, { requestTimeout }, createServiceApi);
     },
     enabled: enabled && !!resourceAddress,
   });
+}
+
+export function contentMetadataQueryKey(endpoint: string, resourceAddress?: string) {
+  return [endpoint, resourceAddress, "metadata"] as const;
+}
+
+export async function fetchPathMetadata(
+  resourceAddress: string,
+  connection: Connection,
+  config: ApiOptionsConfig,
+  createServiceApi: CreateServiceApi
+): Promise<PathMetadata> {
+  const options = getApiOptions(connection, config);
+  const api = await createServiceApi(connection.info.discovery, "metadata", options);
+  if (!api) {
+    throw new Error("Storage metadata API is not available.");
+  }
+  const service = metadataService(api);
+  return await service.get(resourceAddress);
 }
 
 export async function getPathMetadata(
@@ -39,31 +58,25 @@ export async function getPathMetadata(
   createServiceApi: CreateServiceApi
 ): Promise<PathMetadata> {
   try {
-    const options = getApiOptions(connection, config);
-    const api = await createServiceApi(connection.info.discovery, "metadata", options);
-    if (!api) {
-      throw new Error("Storage metadata API is not available.");
-    }
-    const service = metadataService(api);
-    return await service.get(resourceAddress);
+    return await fetchPathMetadata(resourceAddress, connection, config, createServiceApi);
   } catch (error) {
     // If metadata can't be received, return default metadata.
-    return {
-      acl: {
-        // Assume that the current user has full permissions for the specified path.
-        // If permissions are actually missing, the API will handle this and return an HTTP403 error.
-        value: ["read", "write"],
-        etag: "",
-      },
-      tags: {
-        value: {},
-        etag: "",
-      },
-      thumbnails: [],
-    };
+    return defaultPathMetadata();
   }
 }
 
-export function contentMetadataQueryKey(endpoint: string, resourceAddress?: string) {
-  return [endpoint, resourceAddress, "metadata"] as const;
+function defaultPathMetadata(): PathMetadata {
+  return {
+    acl: {
+      // Assume that the current user has full permissions for the specified path.
+      // If permissions are actually missing, the API will handle this and return an HTTP403 error.
+      value: ["read", "write"],
+      etag: "",
+    },
+    tags: {
+      value: {},
+      etag: "",
+    },
+    thumbnails: [],
+  };
 }

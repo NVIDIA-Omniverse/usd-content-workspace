@@ -6,8 +6,17 @@ both REST and gRPC APIs.
 ## Discovery
 
 The Storage API endpoint is not auto-discovered. To connect, you need the Storage API endpoint address.
-An example REST endpoint on localhost could be http://127.0.0.1:8011/fileobject, and a valid gRPC connection string could be 
+Where a service mounts the REST API is up to the service. The REST examples take the root of the API, below which the
+`/fileobject` and `/filefolder` services are served: the local filesystem service example serves each API version under
+its own path, so its v1alpha API root on localhost is `http://127.0.0.1:8011/v1alpha`, while the minimal service from
+the service example serves the API at the root `http://127.0.0.1:8011`. A valid gRPC connection string could be
 `127.0.0.1:50051`.
+
+The complete examples are in `examples/python_client`. They read the endpoints from the
+`TEST_STORAGE_API_REST_ENDPOINT` (default `http://localhost:8011`) and `TEST_STORAGE_API_GRPC_ENDPOINT` (default
+`localhost:50051`) environment variables, and the REST examples take a different API root with `--server-address`.
+They exit with a non-zero code when a call fails. Their `README.md` explains how to run them, and `run_examples.sh` runs
+all of them end to end against a running service.
 
 ## REST
 
@@ -153,13 +162,14 @@ The `grpcio-tools` package includes the protobuf compiler needed to generate the
 
 ### Python language bindings generation
 
-Assuming the storage proto files are in a `proto` subdirectory, create the language bindings in the current directory 
-with the following command:
+Assuming the storage proto files are in a `proto` subdirectory, create the language bindings the examples import (the
+v1alpha FileObject and FileFolder APIs) in the current directory with the following command:
 
-    python -m grpc_tools.protoc --python_out=. --pyi_out=. --grpc_python_out=. --proto_path=proto proto\nvidia\omniverse\storage\fileobject\v1beta\fileobject.proto proto\nvidia\omniverse\storage\fileobject\v1beta\fileobject_service.proto proto\nvidia\omniverse\storage\capabilities\v1beta\capabilities.proto proto\nvidia\omniverse\storage\filefolder\v1beta\filefolder_service.proto
+    python -m grpc_tools.protoc --python_out=. --pyi_out=. --grpc_python_out=. --proto_path=proto proto/nvidia/omniverse/storage/fileobject/v1alpha/fileobject.proto proto/nvidia/omniverse/storage/fileobject/v1alpha/fileobject_service.proto proto/nvidia/omniverse/storage/filefolder/v1alpha/filefolder_service.proto
 
-This command creates the required Python files in the `nvidia` subdirectory, from which they can be imported. Make sure to adjust
-the paths and number of files matching the version of the storage API definitions, new files might be added and paths might change.
+This command creates the required Python files in the `nvidia` subdirectory, from which they can be imported. For
+another version of the API, or for further APIs such as capabilities, adjust the version directories and add their proto
+files.
 
 
 ### Simple stat
@@ -173,7 +183,8 @@ With the generated files, calling stat is even simpler than the REST version:
 ```
 
 A connection to the gRPC server is established once via a channel context manager. The created service stub connecting
-via that channel can be reused for multiple calls.
+via that channel can be reused for multiple calls. A failing call raises `grpc.RpcError`, whose `code()` is the status,
+such as `NOT_FOUND` for a resource address that does not exist.
 
 ### Data download
 
@@ -260,7 +271,7 @@ Depending on the storage backend's capabilities, ListStat might be significantly
 performance difference at all. 
 
 ### Deleting file
-To delete a file object, call the `Delete` operation provided by the `FileFolderService` API. This operation is idempotent, meaning it returns an `OK` response even if the specified file object does not exist. Additionally, it does not return any content in the response.
+To delete a file object, call the `Delete` operation provided by the `FileObjectService` API. This operation is idempotent, meaning it returns an `OK` response even if the specified file object does not exist. Additionally, it does not return any content in the response.
 
 ```{literalinclude} ../examples/python_client/grpc_delete.py
 :language: python

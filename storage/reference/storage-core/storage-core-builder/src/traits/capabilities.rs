@@ -11,6 +11,11 @@ pub mod v1beta {
                 &self,
                 request: Request<ListTopLevelAddressesRequest>,
             ) -> Result<ListTopLevelAddressesResponse>;
+
+            async fn list_routes(
+                &self,
+                request: Request<ListRoutesRequest>,
+            ) -> Result<ListRoutesResponse>;
         }
     }
 }

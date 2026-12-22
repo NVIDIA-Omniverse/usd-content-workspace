@@ -14,6 +14,7 @@ from subprocess import check_call
 
 import yaml
 
+from notification_common.scripts.file_length import check_file_lengths
 from notification_common.scripts.header_lint import (
     check_headers,
     repo_root,
@@ -32,9 +33,17 @@ GENERATED_STUBS_COPYRIGHT_YEAR = 2026
 
 
 def lint() -> None:
-    """Run the linter"""
+    """Run the linter from the project root: black, flake8, then the length check.
+
+    The file-length check (:mod:`notification_common.scripts.file_length`) fails
+    when a Python file is over 600 lines, or over 1,000 in a ``tests/`` or
+    ``conformance_tests/`` directory, unless the project's baseline records its
+    exact current length. A black or flake8 failure stops lint before the
+    length check runs.
+    """
     check_call(["black", "."])
     check_call(["flake8", "."])
+    check_file_lengths()
 
 
 def nc_lint() -> None:
@@ -132,10 +141,6 @@ def generate_openapi_spec_internal(
         # requiring actual runtime configuration
         logger.info("Setting placeholder environment variables...")
         placeholder_vars = {
-            # The default principal source (jwtUnverified) is refused at
-            # import without an explicit opt-in, so select the verifying jwt
-            # source, whose prerequisites the two placeholders below supply.
-            "OMNI_EVENTS_PRINCIPAL_SOURCE": "jwt",
             "OMNI_EVENTS_OPENID_ENABLED": "true",
             "OMNI_EVENTS_OPENID_CONFIGURATION_URI": (
                 "https://example.com/.well-known/openid-configuration"

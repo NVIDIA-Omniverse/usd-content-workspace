@@ -2,6 +2,29 @@
 # SPDX-License-Identifier: Apache-2.0
 
 {{- if .Values.channelPoolAutoscaling.enabled }}
+{{- /*
+Refuse an autoscaler timing value that is not a finite number above 0,
+following the shutdown.* guards in deployment.yaml: the test is on the
+rendered text, so a values-file number and a --set string are judged alike,
+and numeric text that spells a non-zero value yet converts to 0 is the float64
+overflow/underflow signature ("1e400", "1e-400"), rejected as non-finite. The
+autoscaler refuses the same values at startup, naming the setting; refusing
+them here turns a typo into a template error instead of a crash-looping
+autoscaler pod.
+*/}}
+{{- range $key := list "metricsTimeoutSeconds" "pollIntervalHotSeconds" "pollIntervalColdSeconds" }}
+{{- $value := index $.Values.channelPoolAutoscaling $key }}
+{{- $text := printf "%v" $value }}
+{{- $numeric := regexMatch "^\\+?([0-9]+(\\.[0-9]*)?|\\.[0-9]+)([eE][-+]?[0-9]+)?$" $text }}
+{{- $zero := regexMatch "^\\+?(0+(\\.0*)?|\\.0+)([eE][-+]?[0-9]+)?$" $text }}
+{{- $reason := ternary "It is the autoscaler's timeout for one service pod's metrics scrape, and the autoscaler refuses a value that is not a finite number above 0 at startup." "It is the autoscaler's polling interval, and the autoscaler refuses a value that is not a finite number above 0 at startup." (eq $key "metricsTimeoutSeconds") }}
+{{- if and $numeric (not $zero) (eq ($value | float64) 0.0) }}
+{{- fail (printf "channelPoolAutoscaling.%s must be a finite number > 0 (got %v). %s" $key $value $reason) }}
+{{- end }}
+{{- if or (not $numeric) $zero }}
+{{- fail (printf "channelPoolAutoscaling.%s must be a number > 0 (got %v). %s" $key $value $reason) }}
+{{- end }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -46,28 +69,54 @@ spec:
                   fieldPath: metadata.namespace
             - name: OMNI_EVENTS_SCALER_TARGET_LABEL_SELECTOR
               value: "app.kubernetes.io/name={{ include "event-consumer-service.name" . }},app.kubernetes.io/component!=autoscaler"
+            # OMNI_EVENTS_SCALER_METRICS_PATH is deliberately not rendered, so
+            # the autoscaler uses its built-in default. That path must equal the
+            # channel-pool metrics route this image serves, and one the service
+            # exempts from authentication; any other value would 404 or 401
+            # every scrape and leave the autoscaler blind.
             - name: OMNI_EVENTS_SCALER_METRICS_PORT
-              value: "{{ .Values.service.rest.port }}"
+              value: "{{ include "event-consumer-service.integer" .Values.service.rest.port }}"
+            # How long one metrics scrape may take. Scrapes run concurrently,
+            # so a poll waits up to this long for its slowest pod, and a pod
+            # that does not answer in time is left out of that poll. Refused
+            # at render unless it is a finite number above 0 (see the top of
+            # this template).
+            - name: OMNI_EVENTS_SCALER_METRICS_TIMEOUT_SECONDS
+              value: "{{ .Values.channelPoolAutoscaling.metricsTimeoutSeconds }}"
             - name: OMNI_EVENTS_SCALER_MIN_AVAILABLE_CAPACITY
-              value: "{{ .Values.channelPoolAutoscaling.minAvailableCapacity }}"
+              value: "{{ include "event-consumer-service.integer" .Values.channelPoolAutoscaling.minAvailableCapacity }}"
             - name: OMNI_EVENTS_SCALER_MIN_REPLICAS
-              value: "{{ .Values.channelPoolAutoscaling.minReplicas }}"
+              value: "{{ include "event-consumer-service.integer" .Values.channelPoolAutoscaling.minReplicas }}"
             - name: OMNI_EVENTS_SCALER_MAX_REPLICAS
-              value: "{{ .Values.channelPoolAutoscaling.maxReplicas }}"
+              value: "{{ include "event-consumer-service.integer" .Values.channelPoolAutoscaling.maxReplicas }}"
             - name: OMNI_EVENTS_SCALER_POLL_INTERVAL_HOT_SECONDS
               value: "{{ .Values.channelPoolAutoscaling.pollIntervalHotSeconds }}"
             - name: OMNI_EVENTS_SCALER_POLL_INTERVAL_COLD_SECONDS
               value: "{{ .Values.channelPoolAutoscaling.pollIntervalColdSeconds }}"
             - name: OMNI_EVENTS_SCALER_SCALE_UP_COOLDOWN_SECONDS
-              value: "{{ .Values.channelPoolAutoscaling.scaleUpCooldownSeconds }}"
+              value: "{{ include "event-consumer-service.integer" .Values.channelPoolAutoscaling.scaleUpCooldownSeconds }}"
             - name: OMNI_EVENTS_SCALER_SCALE_DOWN_COOLDOWN_SECONDS
-              value: "{{ .Values.channelPoolAutoscaling.scaleDownCooldownSeconds }}"
+              value: "{{ include "event-consumer-service.integer" .Values.channelPoolAutoscaling.scaleDownCooldownSeconds }}"
             - name: OMNI_EVENTS_SCALER_SCALE_DOWN_WINDOW_SECONDS
-              value: "{{ .Values.channelPoolAutoscaling.scaleDownWindowSeconds }}"
+              value: "{{ include "event-consumer-service.integer" .Values.channelPoolAutoscaling.scaleDownWindowSeconds }}"
             - name: OMNI_EVENTS_SCALER_POST_SCALE_UP_STABILIZATION_SECONDS
-              value: "{{ .Values.channelPoolAutoscaling.postScaleUpStabilizationSeconds }}"
+              value: "{{ include "event-consumer-service.integer" .Values.channelPoolAutoscaling.postScaleUpStabilizationSeconds }}"
             - name: OMNI_EVENTS_SCALER_LOG_LEVEL
-              value: "{{ .Values.logging.level }}"
+              value: {{ include "event-consumer-service.logLevel" . | quote }}
+            # The autoscaler logs through the service's shared configure_logging,
+            # which takes the line format (OMNI_EVENTS_STRUCTURED_LOGGING) and the
+            # JSON lines' service.name (OMNI_EVENTS_SERVICE_NAME) from
+            # notification-common's common_settings, not from the scaler's own
+            # settings; only the level comes from OMNI_EVENTS_SCALER_LOG_LEVEL
+            # above. The two rows are explicit entries rather than an envFrom of
+            # the settings ConfigMap, which would hand this pod every unrelated
+            # service setting, and they render the same helpers as the
+            # ConfigMap's rows, so this pod writes the service's format under
+            # the service's name. A change to either rolls this pod.
+            - name: OMNI_EVENTS_STRUCTURED_LOGGING
+              value: {{ include "event-consumer-service.structuredLogging" . | quote }}
+            - name: OMNI_EVENTS_SERVICE_NAME
+              value: {{ include "event-consumer-service.telemetryServiceName" . | quote }}
           resources:
             {{- toYaml .Values.channelPoolAutoscaling.resources | nindent 12 }}
       {{- with .Values.nodeSelector }}

@@ -29,7 +29,13 @@ vi.mock("@/hooks/useAppConfig", async (importOriginal) => {
 });
 
 function setReferences(references: AppConfig["references"]) {
-  useAppConfig.mockReturnValue({ defaultDiscovery: "", references, requestTimeout: 30000, batchSize: 25 });
+  useAppConfig.mockReturnValue({
+    defaultDiscovery: "",
+    references,
+    requestTimeout: 30000,
+    batchSize: 25,
+    features: { archiveService: true, usdSearch: true },
+  });
 }
 
 describe("ReferencesMenu", () => {

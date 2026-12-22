@@ -18,10 +18,12 @@ use tokio::runtime::Runtime;
 use tracing::{error, warn};
 
 use storage_core::ingress::IdentityLayer;
+use storage_core_test::clients::rest::filefolder as rest_filefolder;
 use storage_core_test::clients::traits::capabilities::Capabilities;
 use storage_core_test::clients::traits::filefolder::FileFolder;
 use storage_core_test::clients::traits::fileobject::FileObject;
 use storage_core_test::clients::traits::metadata::Metadata;
+use storage_core_test::clients::traits::v1beta2::{FileFolderV1Beta2, FileObjectV1Beta2, VersioningV1Beta2};
 use storage_core_test::clients::traits::versioning::Versioning;
 use storage_core_test::headers::HeadersConfig;
 use storage_core_test::metrics::InMemoryMetrics;
@@ -164,6 +166,11 @@ pub struct StorageFixture {
     // ignores `include_native_metadata`, so the caller-flag path this covers is S3-specific.
     s3_native_metadata_soc_only: OnceLock<StorageServiceRunner>,
     native_metadata_soc_only_config: PathBuf,
+    // Manifest runners with the `list_cache` layer above the manifest layer, so a listing of a
+    // manifest overlay is served through ListCache. Lazily constructed like the runner above.
+    s3_manifest_list_cache: OnceLock<StorageServiceRunner>,
+    azure_manifest_list_cache: OnceLock<StorageServiceRunner>,
+    manifest_list_cache_config: PathBuf,
     // Router runners are lazily constructed: each runner spawns its own thread + tokio
     // runtime, so eagerly creating them inflates the per-process thread count for every
     // test that touches the fixture (including tests that never use the router).
@@ -246,6 +253,9 @@ impl StorageFixture {
             ),
             s3_native_metadata_soc_only: OnceLock::new(),
             native_metadata_soc_only_config: config_files.native_metadata_soc_only_config.clone(),
+            s3_manifest_list_cache: OnceLock::new(),
+            azure_manifest_list_cache: OnceLock::new(),
+            manifest_list_cache_config: config_files.manifest_list_cache_config.clone(),
             s3_router: OnceLock::new(),
             s3_router_mock: MockMetadata::new(),
             azure_router: OnceLock::new(),
@@ -309,6 +319,9 @@ impl StorageFixture {
             ),
             s3_native_metadata_soc_only: OnceLock::new(),
             native_metadata_soc_only_config: config_files.native_metadata_soc_only_config.clone(),
+            s3_manifest_list_cache: OnceLock::new(),
+            azure_manifest_list_cache: OnceLock::new(),
+            manifest_list_cache_config: config_files.manifest_list_cache_config.clone(),
             s3_router: OnceLock::new(),
             s3_router_mock: MockMetadata::new(),
             azure_router: OnceLock::new(),
@@ -335,6 +348,41 @@ impl StorageFixture {
                 self.redis_client.clone(),
             )
         })
+    }
+
+    /// Manifest runner with the `list_cache` layer above the manifest layer (see the field).
+    fn manifest_list_cache_runner(&self, backend: Backend) -> &StorageServiceRunner {
+        match backend {
+            Backend::Azure => self.azure_manifest_list_cache.get_or_init(|| {
+                // L2 is disabled in this config; keep the listings local to the runner.
+                create_azure_manifest_runner(&self.manifest_list_cache_config, &self.router_headers_config, None)
+            }),
+            Backend::S3 | Backend::Minio | Backend::GCPS3Compat => self.s3_manifest_list_cache.get_or_init(|| {
+                create_s3_manifest_runner(&self.manifest_list_cache_config, &self.router_headers_config, None)
+            }),
+        }
+    }
+
+    /// v1beta2 FileObject client of the manifest runner that has `list_cache` above the manifest layer.
+    pub async fn manifest_list_cache_file_object_v1beta2_client(
+        &self,
+        backend: Backend,
+        interface: Interface,
+    ) -> Box<dyn FileObjectV1Beta2> {
+        self.manifest_list_cache_runner(backend)
+            .file_object_v1beta2_client(interface)
+            .await
+    }
+
+    /// v1beta2 FileFolder client of the manifest runner that has `list_cache` above the manifest layer.
+    pub async fn manifest_list_cache_file_folder_v1beta2_client(
+        &self,
+        backend: Backend,
+        interface: Interface,
+    ) -> Box<dyn FileFolderV1Beta2> {
+        self.manifest_list_cache_runner(backend)
+            .file_folder_v1beta2_client(interface)
+            .await
     }
 
     fn s3_native_metadata_soc_only(&self) -> &StorageServiceRunner {
@@ -581,6 +629,80 @@ impl StorageFixture {
                 self.s3_manifest_small_page
                     .file_object_client(interface, api_version)
                     .await
+            },
+        }
+    }
+
+    /// v1beta2 FileObject client for the given backend and cache configuration.
+    pub async fn file_object_v1beta2_client(
+        &self,
+        backend: Backend,
+        cache: Cache,
+        interface: Interface,
+    ) -> Box<dyn FileObjectV1Beta2> {
+        self.runner(backend, cache).file_object_v1beta2_client(interface).await
+    }
+
+    /// v1beta2 FileFolder client for the given backend and cache configuration.
+    pub async fn file_folder_v1beta2_client(
+        &self,
+        backend: Backend,
+        cache: Cache,
+        interface: Interface,
+    ) -> Box<dyn FileFolderV1Beta2> {
+        self.runner(backend, cache).file_folder_v1beta2_client(interface).await
+    }
+
+    /// v1alpha REST FileFolder client for the given backend and cache configuration.
+    pub fn rest_file_folder_v1alpha_client(
+        &self,
+        backend: Backend,
+        cache: Cache,
+    ) -> rest_filefolder::v1alpha::FileFolderClient {
+        self.runner(backend, cache).rest_file_folder_v1alpha_client()
+    }
+
+    /// v1beta REST FileFolder client for the given backend and cache configuration.
+    pub fn rest_file_folder_v1beta_client(
+        &self,
+        backend: Backend,
+        cache: Cache,
+    ) -> rest_filefolder::v1beta::FileFolderClient {
+        self.runner(backend, cache).rest_file_folder_v1beta_client()
+    }
+
+    /// v1beta2 REST FileFolder client for the given backend and cache configuration.
+    pub fn rest_file_folder_v1beta2_client(
+        &self,
+        backend: Backend,
+        cache: Cache,
+    ) -> rest_filefolder::v1beta2::FileFolderClient {
+        self.runner(backend, cache).rest_file_folder_v1beta2_client()
+    }
+
+    /// v1beta2 Versioning client for the given backend and cache configuration.
+    pub async fn versioning_v1beta2_client(
+        &self,
+        backend: Backend,
+        cache: Cache,
+        interface: Interface,
+    ) -> Box<dyn VersioningV1Beta2> {
+        self.runner(backend, cache).versioning_v1beta2_client(interface).await
+    }
+
+    fn runner(&self, backend: Backend, cache: Cache) -> &StorageServiceRunner {
+        match backend {
+            Backend::Azure => match cache {
+                Cache::List => &self.azure_list_cache,
+                Cache::Stat => &self.azure_stat_cache,
+                Cache::Disabled => &self.azure_no_cache,
+                Cache::Manifest => &self.azure_manifest,
+            },
+            Backend::S3 | Backend::Minio | Backend::GCPS3Compat => match cache {
+                Cache::List => &self.s3_list_cache,
+                Cache::Stat => &self.s3_stat_cache,
+                Cache::Disabled => &self.s3_no_cache,
+                Cache::Manifest => &self.s3_manifest,
             },
         }
     }
@@ -1104,6 +1226,9 @@ struct ConfigFiles {
     /// with `list_cache` in between, that layer always asks for native metadata and would mask an SOC
     /// that forwarded the caller's `include_native_metadata` untouched.
     native_metadata_soc_only_config: PathBuf,
+    /// Manifest config with the `list_cache` layer enabled and the other caches off, so a ListStat
+    /// of a manifest overlay is answered through ListCache.
+    manifest_list_cache_config: PathBuf,
 }
 
 impl ConfigFiles {
@@ -1142,6 +1267,7 @@ impl ConfigFiles {
             Self::create_native_metadata_cache_config(tmp_dir, &secrets_file, redis_block.as_deref());
         let native_metadata_soc_only_config =
             Self::create_native_metadata_soc_only_config(tmp_dir, &secrets_file, redis_block.as_deref());
+        let manifest_list_cache_config = Self::create_manifest_list_cache_config(tmp_dir, &secrets_file);
 
         Self {
             secrets_file,
@@ -1152,6 +1278,7 @@ impl ConfigFiles {
             native_metadata_config,
             native_metadata_cache_config,
             native_metadata_soc_only_config,
+            manifest_list_cache_config,
         }
     }
 
@@ -1279,12 +1406,14 @@ small_object_size = "128KiB"
                 "AZURE_TENANT_ID": env.azure_tenant_id,
                 "AZURE_CLIENT_ID": env.azure_client_id,
                 "AZURE_CLIENT_SECRET": env.azure_client_secret,
+                "ROUTES_GRANULARITY": "container",
             }),
         );
         azure.insert(
             TestNames::azure_host(&names.azure_versioned_account),
             serde_json::json!({
                 "AZURE_STORAGE_KEY": env.azure_storage_key_versioned,
+                "ROUTES_GRANULARITY": "container",
             }),
         );
         let mut s3 = serde_json::Map::new();
@@ -1522,6 +1651,32 @@ enabled = false
     /// blocks of `create_stat_cache_config` (the manifest runner only consumes `[secrets]`,
     /// `[additional_headers]`, and `[manifest]`). L2 is left disabled here so paging behaviour is
     /// deterministic regardless of whether Redis is configured.
+    fn create_manifest_list_cache_config(tmp_dir: &Path, secrets_file: &Path) -> PathBuf {
+        let path = tmp_dir.join("manifest_list_cache_config.toml");
+        let config = format!(
+            r#"
+[secrets]
+secrets_file = "{}"
+[additional_headers]
+cache_control = "no-cache"
+[list_cache]
+invalidate_on_update = true
+[stat_cache]
+enabled = false
+[metadata_cache]
+enabled = false
+[small_object_cache]
+enabled = false
+[manifest]
+[metadata_key_remapper.mappings]
+"nv-omniverse-nucleus-hash" = "nv_omniverse_nucleus_hash"
+"#,
+            secrets_file.to_str().unwrap(),
+        );
+        fs::write(&path, config).unwrap();
+        path
+    }
+
     fn create_manifest_small_page_config(tmp_dir: &Path, secrets_file: &Path, redis_block: Option<&str>) -> PathBuf {
         let path = tmp_dir.join("manifest_small_page_config.toml");
         let config = format!(

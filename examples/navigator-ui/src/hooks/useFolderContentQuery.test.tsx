@@ -19,6 +19,7 @@ import { ListStatResult } from "@/services/storage/fileFolderService";
 import { Connection, rootFolderPath } from "@/state/appStore";
 import { PathType } from "@/state/path";
 import { renderHook, waitFor } from "@/test-utils";
+import { createTestHttpError } from "@/test-utils/msw";
 import { createTestAuth, createTestQueryClient } from "@/test-utils/utils";
 import { formatDate } from "@/util/date";
 import { FolderContent, useFolderContentQuery } from "./useFolderContentQuery";
@@ -74,7 +75,8 @@ vi.mock("@/services/storage/capabilitiesService", () => ({
   capabilitiesService: () => mocks.mockStorageService.capabilities,
 }));
 
-vi.mock("@/services/storage/fileFolderService", () => ({
+vi.mock("@/services/storage/fileFolderService", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/services/storage/fileFolderService")>()),
   fileFolderService: () => mocks.mockStorageService.fileFolder,
 }));
 
@@ -307,6 +309,7 @@ describe("useFolderContentQuery", () => {
     expect(result.current.data?.pages[0].folders.size).toBe(0);
     expect(result.current.data?.pages[0].files.size).toBe(0);
     expect(result.current.hasNextPage).toBe(false);
+    expect(result.current.errorDetails).toBeNull();
   });
 
   it("should handle API errors", async () => {
@@ -317,6 +320,26 @@ describe("useFolderContentQuery", () => {
 
     await waitFor(() => expect(result.current.isError).toBe(true));
     expect(result.current.error).toBe(error);
+    expect(result.current.errorDetails).toEqual({
+      reason: "failed",
+      title: "Failed to load test-folder content",
+      message: "Error: API Error",
+    });
+  });
+
+  it("exposes missing-folder details while retaining the original error", async () => {
+    const error = createTestHttpError({ status: 404 });
+    mocks.mockStorageService.fileFolder.listStat.mockRejectedValueOnce(error);
+    const { result } = renderHook(() => useFolderContentQuery(endpoint, testFolder), { wrapper });
+
+    await waitFor(() => expect(result.current.isError).toBe(true));
+
+    expect(result.current.error).toBe(error);
+    expect(result.current.errorDetails).toEqual({
+      reason: "not-found",
+      title: "Folder not found",
+      message: "test-folder no longer exists or has been removed.",
+    });
   });
 
   it("should update query when folder path changes", async () => {

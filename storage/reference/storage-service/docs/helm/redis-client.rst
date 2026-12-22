@@ -108,4 +108,4 @@ A minimal configuration looks like this:
 Version compatibility
 ---------------------
 
-The client requires Redis 8.4 or later, or Valkey 8.1 or later.
+The client requires Valkey 9.0 or later, or Redis 8.4 or later: the metadata cache expires the fields of a hash one by one (``HPEXPIRE``), which Valkey added in 9.0 and Redis in 7.4. When the metadata L2 cache is enabled, the service checks at startup that the server knows ``HPEXPIRE`` and refuses to start otherwise.

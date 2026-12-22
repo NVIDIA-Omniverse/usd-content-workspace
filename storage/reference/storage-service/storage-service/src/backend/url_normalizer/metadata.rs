@@ -47,7 +47,7 @@ impl<S: Metadata> Metadata for UrlNormalizerService<S> {
     ) -> BoxFuture<'b, Result<BoxStream<QueryMetadataResponsePage>>> {
         self.invoke_with_resource_location(
             request,
-            |message| message.resource_location.as_mut(),
+            |message| &mut message.resource_location,
             |request| self.inner.query_metadata(request, options),
         )
     }
@@ -143,7 +143,7 @@ impl<S> UrlNormalizerService<S> {
     fn invoke_with_resource_location<'a, T, R>(
         &self,
         mut request: Request<T>,
-        parameter: impl FnOnce(&mut T) -> Option<&mut ResourceLocation>,
+        parameter: impl FnOnce(&mut T) -> &mut ResourceLocation,
         invoke: impl FnOnce(Request<T>) -> BoxFuture<'a, Result<R>>,
     ) -> BoxFuture<'a, Result<R>> {
         if let Err(error) = self.normalize_resource_location_in_place(parameter(request.get_mut())) {
@@ -156,22 +156,15 @@ impl<S> UrlNormalizerService<S> {
     #[track_caller]
     fn normalize_resource_location_in_place(
         &self,
-        resource_location: Option<&mut ResourceLocation>,
+        resource_location: &mut ResourceLocation,
     ) -> std::result::Result<(), Error> {
-        use crate::backend::metadata::resource_location::Resource;
-
-        // TODO: Technically, this must be an error.
-        let Some(resource) = resource_location
-            .map(|location| location.resource.as_mut())
-            .unwrap_or_default()
-        else {
-            return Ok(());
-        };
-
-        match resource {
-            Resource::ResourceAddress(value) => self.normalize_resource_address(value),
-            Resource::FolderAddress(value) => self.normalize_folder_address(Some(&mut value.uri)),
-            Resource::ResourceIdentity(..) => Ok(()),
+        match resource_location {
+            ResourceLocation::ResourceAddress(address, _) => self.normalize_resource_address(address),
+            ResourceLocation::FolderAddress(address, _) => self.normalize_folder_address(Some(address)),
+            ResourceLocation::ResourceIdentity(_) => Ok(()),
+            ResourceLocation::ContentAtResourceAddress(content, _) => {
+                self.normalize_resource_address(&mut content.resource_address)
+            },
         }
     }
 }

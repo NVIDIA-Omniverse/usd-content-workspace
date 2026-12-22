@@ -2,25 +2,25 @@
 
 A Kubernetes-native service that automatically discovers gRPC/REST microservices running in a cluster and exposes a unified REST API for querying them.
 
-It watches Kubernetes `Service` objects annotated for discovery, queries each service's capabilities via the `CapabilitiesService` gRPC protocol, and optionally resolves external URLs through Contour `HTTPProxy` resources.
+It watches Kubernetes `Service` objects annotated for discovery, queries each service's capabilities via the gRPC `CapabilitiesService` (or, for services without a gRPC port, the REST Capabilities API `GET /v1beta/services`), and optionally resolves external URLs through Contour `HTTPProxy` resources.
 
 ## Architecture
 
-The discovery service is normally deployed inside a Kubernetes cluster alongside the microservices it monitors. It connects to the Kubernetes API server using either in-cluster credentials or an explicit kubeconfig context. For local development and other non-Kubernetes uses, it can instead query a configured set of static gRPC endpoints.
+The discovery service is normally deployed inside a Kubernetes cluster alongside the microservices it monitors. It connects to the Kubernetes API server using either in-cluster credentials or an explicit kubeconfig context. For local development and other non-Kubernetes uses, it can instead query a configured set of static gRPC or REST endpoints.
 
 At its core the service maintains the following components:
 
 1. **Kubernetes Watchers** — two long-lived watch streams (one for `Service` objects, one for Contour `HTTPProxy` objects) that receive real-time change notifications from the Kubernetes API. Whenever a Service or HTTPProxy is created, updated, or deleted, the watcher pushes an event into an internal notification channel. The HTTPProxy watcher is best-effort: if the Contour CRD is not installed in the cluster the watcher logs a debug message and the service continues without external URL resolution.
 
-2. **Reconciliation Loop** — the central state-building engine. It is triggered either by a watcher event or by a periodic timer (default every 30 seconds). On each run it lists all Services across the cluster (or within the configured namespaces), filters down to those annotated with `discovery.omniverse.nvidia.com/enabled=true`, and for each qualifying service opens a gRPC connection to call `CapabilitiesService.ListServices()`. The response contains the APIs and versions that the target service implements. The loop also reads all HTTPProxy resources to map service names to externally reachable URLs. A 500 ms debounce window coalesces bursts of events into a single reconciliation pass.
+2. **Reconciliation Loop** — the central state-building engine. It is triggered either by a watcher event or by a periodic timer (default every 30 seconds). On each run it lists all Services across the cluster (or within the configured namespaces), filters down to those annotated with `discovery.omniverse.nvidia.com/enabled=true`, and for each qualifying service calls `CapabilitiesService.ListServices()` over gRPC, or `GET /v1beta/services` over REST when the service has no gRPC port. The response contains the APIs and versions that the target service implements. The loop also reads all HTTPProxy resources to map service names to externally reachable URLs. A 500 ms debounce window coalesces bursts of events into a single reconciliation pass.
 
 3. **Shared State** — two thread-safe in-memory registries hold the latest internal and external snapshots. The reconciliation loop builds complete new snapshots on every pass and atomically swaps each one only when it changed.
 
 4. **REST API** — two HTTP servers expose the same endpoint, `GET /api/v2beta/services` (also served at the compatibility alias `GET /api/v2/services`): the internal server defaults to port `8080` and serves the internal registry; the external server defaults to port `8081` and serves the external registry.
 
-5. **Static discovery** — when one or more `--static-endpoint` values are supplied, Kubernetes discovery is skipped. The service periodically queries those gRPC endpoints and publishes the resulting capabilities to both registries.
+5. **Static discovery** — when one or more `--static-endpoint` values are supplied, Kubernetes discovery is skipped. The service periodically queries those endpoints (gRPC when a gRPC URL is given, otherwise REST) and publishes the resulting capabilities to both registries.
 
-In Kubernetes discovery mode, Services that do not carry the discovery annotation are completely ignored — no gRPC connection is attempted and they never appear in the API response.
+In Kubernetes discovery mode, Services that do not carry the discovery annotation are completely ignored — no capabilities query is attempted and they never appear in the API response.
 
 ## Discovery Loop
 
@@ -46,17 +46,21 @@ Only Services whose annotations include the discovery-enabled key set to `"true"
 
 ### Query Capabilities
 
-For each qualifying Service, the loop determines the gRPC port from the annotation or a Service port named `grpc`. If neither is present, the service is skipped. It then opens a gRPC channel to `CapabilitiesService.ListServices()` and follows `next_page_token` until every page is collected. If any page fails, or the server repeats a token or returns more than 100 pages, the query fails and the previous state for that service is retained.
+For each qualifying Service, the loop determines the gRPC port and the REST port (see the resolution orders below) and picks one Capabilities API:
+
+- **gRPC** — when a gRPC port is found, the loop opens a gRPC channel to `CapabilitiesService.ListServices()` and follows `next_page_token` until every page is collected. If any page fails, or the server repeats a token or returns more than 100 pages, the query fails and the previous state for that service is retained. The catalog entry has `capability_source: "grpc"`.
+- **REST** — when there is no gRPC port but a REST port is found, the loop calls the Capabilities REST API v1beta, `GET /v1beta/services`, on the REST port. A non-200 status, a body that is not a JSON object matching `ListServicesResponse`, a body over 4 MiB, or more than 10,000 services fails the query. Only plain `http` is supported. The catalog entry has `capability_source: "openapi"`.
+- If neither port is found, or the gRPC-port annotation is invalid and no port is named `grpc`, the service is skipped with a warning. An invalid gRPC-port annotation never falls back to REST.
 
 Two connectivity modes are supported:
 - **Direct mode** (default) — the loop connects directly via the cluster-internal DNS name (`{service}.{namespace}.svc.cluster.local:{port}`). This is the most efficient path and works when the discovery service pod has network connectivity to target pods.
-- **Port-forward mode** — enabled via `--use-kube-portforward`. The loop selects a running pod behind the Service, establishes a Kubernetes port-forward tunnel through the API server, and runs the gRPC call over that tunnel. This is useful for local development or environments where direct pod-to-pod connectivity is restricted.
+- **Port-forward mode** — enabled via `--use-kube-portforward`. The loop selects a running pod behind the Service, establishes a Kubernetes port-forward tunnel through the API server, and runs the gRPC or REST call over that tunnel. The tunnel connects to the Pod's `targetPort` (a number, or a container port looked up by name), not the Service port. This is useful for local development or environments where direct pod-to-pod connectivity is restricted.
 
-If the gRPC call fails for a given service, the loop retains the previously known state for that service (if any) so that a transient failure does not remove a service from the registry.
+If the capabilities query fails for a given service, the loop retains the previously known state for that service (if any) so that a transient failure does not remove a service from the registry.
 
 ### Resolve URLs
 
-For each discovered service the loop builds an internal entry when its visibility allows it, using cluster DNS URLs. It independently builds an external entry only when the service has an explicit external endpoint annotation or a matching HTTPProxy route. Routes with protocol `h2` are treated as gRPC endpoints; all others are REST endpoints.
+For each discovered service the loop builds an internal entry when its visibility allows it, using cluster DNS URLs. It independently builds an external entry only when the service has an explicit external endpoint annotation or a matching HTTPProxy route. How routes map to gRPC and REST URLs is described in [Endpoint Resolution](docs/service/docs/endpoint-resolution.md).
 
 ### Update Shared State
 
@@ -68,7 +72,7 @@ Independently of the reconciliation loop, each HTTP server handles incoming `GET
 
 ## URL Resolution
 
-The internal API uses `http://{service}.{namespace}.svc.cluster.local:{port}`. REST requires a Service port named `http` or `rest`; gRPC requires the resolved gRPC port. No default REST or gRPC port is assumed.
+The internal API uses `http://{service}.{namespace}.svc.cluster.local:{port}`. REST requires the resolved REST port; gRPC requires the resolved gRPC port. No default REST or gRPC port is assumed.
 
 For the external API, a target Service can provide `external-rest-endpoint` and/or `external-grpc-endpoint` annotations. Otherwise, the loop scans HTTPProxy routes matching the Service name and port. The virtual-host FQDN becomes an `https` URL when the proxy has TLS, or an `http` URL otherwise. The HTTPProxy `base-path` annotation is appended to REST URLs only.
 
@@ -88,6 +92,7 @@ Returns all discovered services with their API capabilities and endpoint URLs. `
   "services": [
     {
       "name": "storage-service-revised",
+      "version": "1.2.5",
       "capability_source": "grpc",
       "rest": {
         "url": "https://storage.example.com",
@@ -145,13 +150,15 @@ All parameters can be set via CLI flags or environment variables.
 | `--kube-context` | `KUBE_CONTEXT` | *(default context)* | Kubeconfig context to use |
 | `--reconcile-interval-secs` | `RECONCILE_INTERVAL` | `30` | Seconds between reconciliation cycles |
 | `--use-kube-portforward` | `USE_KUBE_PORTFORWARD` | `false` | Query a selected backing pod through the Kubernetes API rather than cluster DNS |
-| `--static-endpoint` | `STATIC_ENDPOINTS` | *(unset)* | Skip Kubernetes discovery and query `NAME=GRPC_URL` or `NAME=GRPC_URL#REST_URL`; repeat the flag or provide a comma-separated environment value |
+| `--static-endpoint` | `STATIC_ENDPOINTS` | *(unset)* | Skip Kubernetes discovery and query `NAME=GRPC_URL`, `NAME=GRPC_URL#REST_URL`, or `NAME=#REST_URL`. A REST-only `REST_URL` must be plain `http://`; any path in it is kept as the prefix for `/v1beta/services`, and it is also published as the REST base URL. Repeat the flag or provide a comma-separated environment value |
 | `--discovery-enabled` | `ANNOTATION_DISCOVERY` | `discovery.omniverse.nvidia.com/enabled` | Annotation key that marks a Service as discoverable |
 | `--grpc-port` | `ANNOTATION_GRPC_PORT` | `discovery.omniverse.nvidia.com/grpc-port` | Annotation key that specifies the gRPC port on a discovered Service |
+| `--rest-port` | `ANNOTATION_REST_PORT` | `discovery.omniverse.nvidia.com/rest-port` | Annotation key that specifies the REST port on a discovered Service |
 | `--base-path` | `ANNOTATION_BASE_PATH` | `discovery.omniverse.nvidia.com/base-path` | Annotation key for the HTTPProxy REST base-path prefix |
 | `--visibility` | `ANNOTATION_VISIBILITY` | `discovery.omniverse.nvidia.com/visibility` | Annotation key for service visibility (`internal`, `external`, or `both`) |
 | `--external-rest-endpoint` | `ANNOTATION_EXTERNAL_REST_ENDPOINT` | `discovery.omniverse.nvidia.com/external-rest-endpoint` | Annotation key overriding the external REST URL |
 | `--external-grpc-endpoint` | `ANNOTATION_EXTERNAL_GRPC_ENDPOINT` | `discovery.omniverse.nvidia.com/external-grpc-endpoint` | Annotation key overriding the external gRPC URL |
+| `--service-version` | `LABEL_SERVICE_VERSION` | `app.kubernetes.io/version` | Label on a discovered Service holding the version reported as `version` in the v2 catalog |
 | — | `RUST_LOG` | `info` | Log level filter (supports `tracing` directives, such as `discovery_service=debug,hyper=warn`) |
 
 ### Service Annotations
@@ -161,7 +168,8 @@ Target services opt in to discovery by setting annotations on their Kubernetes `
 | Annotation                                              | Required | Description                                                                                                        |
 |---------------------------------------------------------|----------|--------------------------------------------------------------------------------------------------------------------|
 | `discovery.omniverse.nvidia.com/enabled`                | Yes      | Set to `"true"` to make the service discoverable                                                                   |
-| `discovery.omniverse.nvidia.com/grpc-port`              | No       | Override the gRPC port; a port named `grpc` is required when this annotation is absent                              |
+| `discovery.omniverse.nvidia.com/grpc-port`              | No       | Override the gRPC port; otherwise a port named `grpc` is used                                                      |
+| `discovery.omniverse.nvidia.com/rest-port`              | No       | Override the REST port; otherwise a port named `http` or `rest` is used                                            |
 | `discovery.omniverse.nvidia.com/visibility`             | No       | Controls which API exposes the service: `internal`, `external`, or `both` (default `both`)                          |
 | `discovery.omniverse.nvidia.com/external-rest-endpoint` | No       | Override the external REST endpoint URL (takes precedence over HTTPProxy-derived URL)                              |
 | `discovery.omniverse.nvidia.com/external-grpc-endpoint` | No       | Override the external gRPC endpoint URL (takes precedence over HTTPProxy-derived URL)                              |
@@ -172,16 +180,23 @@ Contour `HTTPProxy` resources also support:
 |-----------------------------------------------|----------|--------------------------------------------------------------------------------------|
 | `discovery.omniverse.nvidia.com/base-path`    | No       | Base path prefix appended to the virtualhost URL when building endpoint URLs         |
 
+### Service Version
+
+The v2 catalog reports each service's version in `version` (e.g. `"1.2.5"`), read from the Service's `app.kubernetes.io/version` label. Helm charts set this label from the chart's `appVersion`. A Service without the label has no `version`.
+
 ### gRPC Port Resolution Order
 
 1. Value from the `grpc-port` annotation
 2. Port named `grpc` in the Service spec
-3. Otherwise, the service is skipped
+3. Otherwise, no gRPC URL is published, and capabilities are queried over REST, unless the `grpc-port` annotation is set but invalid, in which case the Service is skipped
 
 ### REST Port Resolution Order
 
-1. Port named `http` or `rest` in the Service spec
-2. Otherwise, no REST URL is published
+1. Value from the `rest-port` annotation
+2. Port named `http` or `rest` in the Service spec
+3. Otherwise, no REST URL is published
+
+A Service is skipped when it has neither a gRPC nor a REST port, or when its `grpc-port` annotation is invalid and no port is named `grpc`.
 
 ## Building
 
@@ -245,7 +260,7 @@ The image exposes ports `8080` and `8081` and runs as a non-root user. To use a 
 
 ## Deploying with Helm
 
-A Helm chart is provided in `helm/auto-discovery-service/`. It creates a Service with internal and external ports. By default, discovery watches only the namespace where the Pod runs; set `config.kubeNamespace` to explicitly select other namespaces, as a comma-separated string or a YAML list (the first-listed namespace wins a Service-name collision). The chart currently creates a ClusterRole granting permission to list, get, and watch `Service` and Contour `HTTPProxy` resources.
+A Helm chart is provided in `helm/auto-discovery-service/`. It creates a Service with internal and external ports. By default, discovery watches only the namespace where the Pod runs; set `config.kubeNamespace` to explicitly select other namespaces, as a comma-separated string or a YAML list (the first-listed namespace wins a Service-name collision). The chart creates a Role and RoleBinding in each watched namespace granting permission to list, get, and watch `Service` and Contour `HTTPProxy` resources; set `rbac.clusterWide=true` to create one ClusterRole and ClusterRoleBinding instead. RBAC objects are named `<fullname>.<release namespace>`, so the same release name can be installed in several namespaces.
 
 ```bash
 helm install auto-discovery-service ./helm/auto-discovery-service \
@@ -288,15 +303,18 @@ which matches the legacy discovery service's existing nginx locations.
 A repeatable Docker Desktop setup with a mock legacy deployment, pinned Contour,
 and end-to-end assertions is available in [`deploy/local/`](deploy/local/README.md).
 
-The chart's default ClusterRole does not grant the Pod or `pods/portforward` permissions required by `--use-kube-portforward`; grant those permissions separately before enabling that mode in a Helm deployment.
+The chart's RBAC does not grant the Pod or `pods/portforward` permissions required by `--use-kube-portforward`; grant those permissions separately before enabling that mode in a Helm deployment.
 
 ## License generation
 
-To generate `ATTRIBUTIONS.md`, run the following commands:
+The third-party license artifacts are produced by the `osrb` skill and committed with the service:
 
-1. `cargo install dd-rust-license-tool`
-2. `dd-rust-license-tool write`
-3. `python tools/generate_attributions.py` (Python 3.10+ is required)
+- `osrb-cargo.csv`: the Cargo dependency list with licenses.
+- `ATTRIBUTIONS.md`: license texts and notices, copied into the container image.
+
+The review records behind them (the third-party source review, the OSRB and export-compliance history) are kept under `docs/internal/` in the development repository and are not part of the published source.
+
+To refresh them after a dependency change, run the `osrb` skill from the repository root; it regenerates the files in that order.
 
 ## Customer Conformance Checks
 

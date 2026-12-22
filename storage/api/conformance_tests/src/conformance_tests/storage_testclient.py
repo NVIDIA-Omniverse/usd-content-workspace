@@ -17,6 +17,7 @@ from typing import (
     Dict,
     List,
     Optional,
+    Tuple,
 )
 
 import grpc
@@ -46,6 +47,12 @@ from nvidia.omniverse.storage.filefolder.v1beta import (
 from nvidia.omniverse.storage.filefolder.v1beta import (
     filefolder_service_pb2_grpc as filefolder_service_pb2_grpc_v1beta,
 )
+from nvidia.omniverse.storage.filefolder.v1beta2 import (
+    filefolder_service_pb2 as filefolder_service_pb2_v1beta2,
+)
+from nvidia.omniverse.storage.filefolder.v1beta2 import (
+    filefolder_service_pb2_grpc as filefolder_service_pb2_grpc_v1beta2,
+)
 from nvidia.omniverse.storage.fileobject.v1alpha import (
     fileobject_pb2 as fileobject_pb2_v1alpha,
 )
@@ -64,6 +71,15 @@ from nvidia.omniverse.storage.fileobject.v1beta import (
 from nvidia.omniverse.storage.fileobject.v1beta import (
     fileobject_service_pb2_grpc as fileobject_service_pb2_grpc_v1beta,
 )
+from nvidia.omniverse.storage.fileobject.v1beta2 import (
+    fileobject_pb2 as fileobject_pb2_v1beta2,
+)
+from nvidia.omniverse.storage.fileobject.v1beta2 import (
+    fileobject_service_pb2 as fileobject_service_pb2_v1beta2,
+)
+from nvidia.omniverse.storage.fileobject.v1beta2 import (
+    fileobject_service_pb2_grpc as fileobject_service_pb2_grpc_v1beta2,
+)
 from nvidia.omniverse.storage.metadata.v1alpha import (
     metadata_pb2 as metadata_pb2_v1alpha,
 )
@@ -81,6 +97,12 @@ from nvidia.omniverse.storage.versioning.v1beta import (
 )
 from nvidia.omniverse.storage.versioning.v1beta import (
     versioning_pb2_grpc as versioning_pb2_grpc_v1beta,
+)
+from nvidia.omniverse.storage.versioning.v1beta2 import (
+    versioning_pb2 as versioning_pb2_v1beta2,
+)
+from nvidia.omniverse.storage.versioning.v1beta2 import (
+    versioning_pb2_grpc as versioning_pb2_grpc_v1beta2,
 )
 
 
@@ -101,30 +123,37 @@ class ConformanceTestClient:
         self._fileobject_service = {
             "v1alpha": fileobject_service_pb2_grpc_v1alpha.FileObjectServiceStub(self._grpc_channel),
             "v1beta": fileobject_service_pb2_grpc_v1beta.FileObjectServiceStub(self._grpc_channel),
+            "v1beta2": fileobject_service_pb2_grpc_v1beta2.FileObjectServiceStub(self._grpc_channel),
         }
         self._fileobject_service_pb2 = {
             "v1alpha": fileobject_service_pb2_v1alpha,
             "v1beta": fileobject_service_pb2_v1beta,
+            "v1beta2": fileobject_service_pb2_v1beta2,
         }
         self._fileobject_pb2 = {
             "v1alpha": fileobject_pb2_v1alpha,
             "v1beta": fileobject_pb2_v1beta,
+            "v1beta2": fileobject_pb2_v1beta2,
         }
         self._filefolder_service = {
             "v1alpha": filefolder_service_pb2_grpc_v1alpha.FileFolderServiceStub(self._grpc_channel),
             "v1beta": filefolder_service_pb2_grpc_v1beta.FileFolderServiceStub(self._grpc_channel),
+            "v1beta2": filefolder_service_pb2_grpc_v1beta2.FileFolderServiceStub(self._grpc_channel),
         }
         self._filefolder_service_pb2 = {
             "v1alpha": filefolder_service_pb2_v1alpha,
             "v1beta": filefolder_service_pb2_v1beta,
+            "v1beta2": filefolder_service_pb2_v1beta2,
         }
         self._versioning_service = {
             "v1alpha": versioning_pb2_grpc_v1alpha.VersioningServiceStub(self._grpc_channel),
             "v1beta": versioning_pb2_grpc_v1beta.VersioningServiceStub(self._grpc_channel),
+            "v1beta2": versioning_pb2_grpc_v1beta2.VersioningServiceStub(self._grpc_channel),
         }
         self._versioning_pb2 = {
             "v1alpha": versioning_pb2_v1alpha,
             "v1beta": versioning_pb2_v1beta,
+            "v1beta2": versioning_pb2_v1beta2,
         }
         self._metadata_service = {"v1alpha": metadata_pb2_grpc_v1alpha.MetadataServiceStub(self._grpc_channel)}
         self._metadata_pb2 = {
@@ -193,7 +222,19 @@ class ConformanceTestClient:
             f"{self._rest_endpoint}/v1beta/filefolder/openapi.json",
             f"{self._rest_endpoint}/v1alpha/versioning/openapi.json",
             f"{self._rest_endpoint}/v1beta/versioning/openapi.json",
+        ] + [
+            # Versions newer than v1beta are only expected from a service that advertises them.
+            f"{self._rest_endpoint}/{version}/{service_name}/openapi.json"
+            for service_name, version in self._advertised_rest_services()
+            if version == "v1beta2" and service_name in ("fileobject", "filefolder", "versioning")
         ]
+
+    def _advertised_rest_services(self) -> List[Tuple[str, str]]:
+        """The (service_name, version) pairs the service advertises over REST."""
+        response = self.rest_client().list_services()
+        if response.status_code != 200:
+            return []
+        return [(service["service_name"], version) for service in response.json()["services"] for version in service["service_versions"]]
 
     def create_namespace(self, name, generator: Optional[AbstractTestDataGenerator] = None):
         if generator is None:

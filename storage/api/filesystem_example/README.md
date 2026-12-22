@@ -17,7 +17,7 @@ of the USD Storage API specification.
 
 ### Prerequisites
 
-- **Python** 3.10, 3.11, or 3.12
+- **Python** 3.11 or 3.12
 - **Poetry** package manager
 
 ```bash
@@ -63,7 +63,7 @@ To find where poetry created the environment, you run the following command, and
 ```bash
 $ .poetry_venv/bin/poetry env info
 Virtualenv
-Python:         3.10.12
+Python:         3.12.3
 Implementation: CPython
 Path:           /home/username/storage-api/filesystem_example/.venv
 Executable:     /home/username/storage-api/filesystem_example/.venv/bin/python
@@ -72,9 +72,9 @@ Valid:          True
 Base
 Platform:   linux
 OS:         posix
-Python:     3.10.12
+Python:     3.12.3
 Path:       /usr
-Executable: /usr/bin/python3.10
+Executable: /usr/bin/python3.12
 ```
 
 In this example, the environment can be activated via

@@ -1,0 +1,130 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Software bill of materials (SBOM) for a release of this repository.
+#
+# On a pushed `v*` tag, or when started by hand for any ref, syft catalogs
+# the whole source tree. That covers every component's lockfiles and
+# manifests: Cargo.lock, package-lock.json, uv.lock and poetry.lock. It writes
+# one SBOM in CycloneDX JSON and one in SPDX JSON, named
+# usd-content-workspace-<ref>.{cdx,spdx}.json, and uploads both as the
+# workflow artifact `sbom-<ref>`. .github/syft.yaml lists the excluded paths
+# (build output, installed dependencies, test fixtures).
+#
+# grype then scans the CycloneDX SBOM and writes a summary. The scan is
+# informational: it never fails the run, because a release tag cannot be
+# changed after it is pushed. Accepted findings are in .github/grype.yaml.
+#
+# Container images get their own SBOMs and scans when they are published:
+# see the scan job in ngc-publish.yml.
+
+name: SBOM
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Tag, branch or commit to catalog. Empty means the ref this workflow runs on.
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sbom-${{ inputs.ref || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  source:
+    name: source SBOM
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          persist-credentials: false
+
+      - name: Name
+        id: name
+        env:
+          REF: ${{ inputs.ref || github.ref_name }}
+        run: |
+          set -euo pipefail
+          # A ref may contain slashes (release/x); keep file names flat.
+          safe=$(printf '%s' "$REF" | tr -c 'A-Za-z0-9._-' '-')
+          # sbom-action writes output-file without creating its directory.
+          mkdir -p sbom
+          {
+            echo "base=usd-content-workspace-$safe"
+            echo "artifact=sbom-$safe"
+            echo "commit=$(git rev-parse HEAD)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: CycloneDX SBOM
+        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0.24.0
+        with:
+          path: .
+          config: .github/syft.yaml
+          format: cyclonedx-json
+          output-file: sbom/${{ steps.name.outputs.base }}.cdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      - name: SPDX SBOM
+        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0.24.0
+        with:
+          path: .
+          config: .github/syft.yaml
+          format: spdx-json
+          output-file: sbom/${{ steps.name.outputs.base }}.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      - name: Scan the SBOM
+        id: scan
+        uses: anchore/scan-action@e1165082ffb1fe366ebaf02d8526e7c4989ea9d2 # v7.4.0
+        with:
+          sbom: sbom/${{ steps.name.outputs.base }}.cdx.json
+          config: .github/grype.yaml
+          output-format: json
+          output-file: sbom/${{ steps.name.outputs.base }}.grype.json
+          fail-build: false
+
+      - name: Summary
+        env:
+          BASE: ${{ steps.name.outputs.base }}
+          COMMIT: ${{ steps.name.outputs.commit }}
+          REF: ${{ inputs.ref || github.ref_name }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### SBOM: \`$REF\`"
+            echo
+            echo "- Commit: \`$COMMIT\`"
+            echo "- Packages: $(jq '.components | length' "sbom/$BASE.cdx.json")"
+            echo
+            echo "| Package type | Count |"
+            echo "| --- | --- |"
+            jq -r '[.components[] | (.purl // "pkg:unknown/") | capture("^pkg:(?<t>[^/]+)/").t]
+                   | group_by(.) | map("| \(.[0]) | \(length) |") | .[]' "sbom/$BASE.cdx.json"
+            echo
+            echo "#### Vulnerabilities (grype, informational)"
+            echo
+            echo "| Severity | Count |"
+            echo "| --- | --- |"
+            jq -r '[.matches[].vulnerability.severity] | group_by(.) | map("| \(.[0]) | \(length) |") | .[]' \
+              "sbom/$BASE.grype.json"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.name.outputs.artifact }}
+          path: sbom/
+          if-no-files-found: error
+          retention-days: 90

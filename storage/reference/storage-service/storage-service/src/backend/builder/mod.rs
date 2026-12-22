@@ -20,6 +20,7 @@ pub mod versioning;
 
 pub mod v1alpha;
 pub mod v1beta;
+pub mod v1beta2;
 
 pub struct Skip;
 

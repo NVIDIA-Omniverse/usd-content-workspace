@@ -9,6 +9,7 @@ import pytest
 
 from app.lib.limits import MAX_EVENT_MESSAGE_BYTES
 from app.lib.rabbitmq import publisher
+from tests.conftest import OFF_GRAMMAR_TYPES
 
 # Chunk sizes for the bodies posted from a generator below. What the chunking
 # buys these rows is the request *shape*, not the ASGI message count: httpx
@@ -188,6 +189,60 @@ class TestPostPublishEvent:
 
         async def test_points_at_the_message(self, response):
             assert response.json()["detail"][0]["loc"] == ["body", "event", "message"]
+
+        async def test_does_not_publish(self, response):
+            publisher.publish.assert_not_called()
+
+    @pytest.mark.parametrize("event_type", OFF_GRAMMAR_TYPES)
+    class TestWhenTheEventTypeIsOffTheGrammar:
+        """An event type outside the grammar is refused by validation, as on
+        gRPC."""
+
+        @pytest.fixture
+        def response(self, sample_event, auth_headers, make_request, event_type):
+            return make_request(
+                {**sample_event, "event_type": event_type}, auth_headers
+            )
+
+        async def test_returns_422(self, response):
+            assert response.status_code == 422
+
+        async def test_points_at_the_event_type(self, response):
+            assert response.json()["detail"][0]["loc"] == [
+                "body",
+                "event",
+                "event_type",
+            ]
+
+        async def test_does_not_publish(self, response):
+            publisher.publish.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "missing_value",
+        [{"message": {}}, {"event_type": "omni.storage.created"}],
+        ids=["empty message", "storage event without resource"],
+    )
+    class TestWhenTheEventIsMissingARequiredValue:
+        """An event missing a value the service requires is refused with a 400;
+        nothing is published.
+
+        The values are checked as the event is converted for publishing, so this
+        pins that the event is converted before it is handed to the publisher.
+        """
+
+        @pytest.fixture
+        def response(
+            self,
+            sample_event_without_resource,
+            auth_headers,
+            make_request,
+            missing_value,
+        ):
+            bad = {**sample_event_without_resource, **missing_value}
+            return make_request(bad, auth_headers)
+
+        async def test_returns_400(self, response):
+            assert response.status_code == 400
 
         async def test_does_not_publish(self, response):
             publisher.publish.assert_not_called()

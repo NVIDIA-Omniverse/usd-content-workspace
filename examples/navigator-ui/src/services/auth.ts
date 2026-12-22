@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import { minutesToMilliseconds } from "date-fns";
 import { jwtDecode } from "jwt-decode";
 import ky, { HTTPError } from "ky";
 import { z } from "zod";
@@ -92,6 +93,19 @@ export interface AuthenticationState {
   };
 }
 
+const AuthTransactionSchema = z.object({
+  id: z.string(),
+  codeVerifier: z.string(),
+  state: z.object({
+    urls: z.object({
+      discovery: z.string(),
+    }),
+  }),
+  createdAt: z.number(),
+});
+
+export type AuthTransaction = z.infer<typeof AuthTransactionSchema>;
+
 /**
  * Claims that the application reads from the id token to display user information.
  */
@@ -151,9 +165,11 @@ export async function authorize(state: AuthenticationState, config: DiscoveryAut
   const [codeVerifier, codeChallenge] = await generateCodeChallenge();
   params.set("code_challenge", codeChallenge);
   params.set("code_challenge_method", "S256");
-  sessionStorage.setItem("codeVerifier", codeVerifier);
 
-  params.set("state", encodeState(state));
+  const transaction: AuthTransaction = { id: generateTransactionId(), codeVerifier, state, createdAt: Date.now() };
+  sessionStorage.setItem(AUTH_TRANSACTION_KEY, JSON.stringify(transaction));
+
+  params.set("state", transaction.id);
   window.location.href = `${idp.authorization_endpoint}?${params}`;
 }
 
@@ -240,12 +256,6 @@ function getPostLogoutRedirectUri(): string {
  * Code challenge is sent to the IdP for generating code as the auth result.
  */
 async function generateCodeChallenge(): Promise<readonly [string, string]> {
-  // Utility to base64 encode a sequence of octets (URL-safe alphabet, no padding)
-  function b64url(array: Uint8Array) {
-    const b64 = btoa(String.fromCharCode.apply(null, [...array]));
-    return b64.replace(/\+/g, "-").replace(/\//g, "_").replace(/=/g, "");
-  }
-
   // Generate a 32-octet random sequence
   const rand = crypto.getRandomValues(new Uint8Array(32));
 
@@ -262,39 +272,55 @@ async function generateCodeChallenge(): Promise<readonly [string, string]> {
   return [codeVerifier, codeChallenge];
 }
 
-/**
- * Serializes the state that should be passed to the IdP and restored when the user will be redirected
- * back to the application.
- * @param state
- */
-export function encodeState(state: AuthenticationState): string {
-  return btoa(JSON.stringify(state));
+// Utility to base64 encode a sequence of octets (URL-safe alphabet, no padding)
+function b64url(array: Uint8Array) {
+  const b64 = btoa(String.fromCharCode.apply(null, [...array]));
+  return b64.replace(/\+/g, "-").replace(/\//g, "_").replace(/=/g, "");
 }
 
-/**
- * Deserialized the state that was saved before user was redirected to the IdP.
- * @param state
- */
-export function decodeState(state: string): AuthenticationState {
-  return JSON.parse(atob(state)) as AuthenticationState;
+function generateTransactionId(): string {
+  return b64url(crypto.getRandomValues(new Uint8Array(32)));
 }
+
+const AUTH_TRANSACTION_KEY = "authTransaction";
+
+export function takeAuthTransaction(state: string): AuthTransaction {
+  const serialized = sessionStorage.getItem(AUTH_TRANSACTION_KEY);
+  sessionStorage.removeItem(AUTH_TRANSACTION_KEY);
+
+  const transaction = parseAuthTransaction(serialized);
+  if (!transaction || transaction.id !== state || Date.now() - transaction.createdAt > AUTH_TRANSACTION_TTL_MS) {
+    throw new Error("Login results are expired or invalid. Please try to authenticate again.");
+  }
+  return transaction;
+}
+
+function parseAuthTransaction(serialized: string | null): AuthTransaction | undefined {
+  if (!serialized) {
+    return undefined;
+  }
+  try {
+    return AuthTransactionSchema.parse(JSON.parse(serialized));
+  } catch {
+    return undefined;
+  }
+}
+
+const AUTH_TRANSACTION_TTL_MS = minutesToMilliseconds(10);
 
 /**
  * Uses authorization flow with PKCE to exchange code and state received from the IdP after the redirect
  * and get authentication tokens that can be used in the application.
  *
  * @param code Code received from the query parameter.
+ * @param codeVerifier PKCE code verifier of the validated authentication transaction.
  * @param config Configuration received from the Discovery API.
  */
-export async function exchangeCode(code: string, config: DiscoveryAuthConfig): Promise<Authentication> {
-  const codeVerifier = sessionStorage.getItem("codeVerifier");
-  if (!codeVerifier) {
-    throw new Error("Login results are expired. Please try to authenticate again.");
-  }
-
-  // Remove the cached verifier since it must be used only once.
-  sessionStorage.removeItem("codeVerifier");
-
+export async function exchangeCode(
+  code: string,
+  codeVerifier: string,
+  config: DiscoveryAuthConfig
+): Promise<Authentication> {
   // Exchange received code to auth tokens
   const idp = await getOpenIdConfiguration(config.openidConfiguration);
   const form = new URLSearchParams();

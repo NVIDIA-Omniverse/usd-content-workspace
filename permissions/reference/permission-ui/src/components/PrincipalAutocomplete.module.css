@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright 2026 NVIDIA CORPORATION & AFFILIATES
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -14,31 +14,32 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+
 .selector {
-    display: flex;
-    align-items: center;
-    width: 100%;
-    height: 100%;
-    padding-left: calc(var(--input-padding) - 4px);
-    padding-right: var(--mantine-spacing-sm);
-    color: var(--mantine-color-text);
+  display: flex;
+  align-items: center;
+  width: 100%;
+  height: 100%;
+  padding-left: calc(var(--input-padding) - 4px);
+  padding-right: var(--mantine-spacing-sm);
+  color: var(--mantine-color-text);
 }
 
 .label {
-    margin-inline-start: 0.5rem !important;
-    white-space: nowrap;
-    font-size: 10pt;
+  margin-inline-start: 0.5rem !important;
+  white-space: nowrap;
+  font-size: 10pt;
 }
 
 .right {
-    margin-inline-start: auto;
-    display: flex;
-    align-items: center;
-    align-self: stretch;
-    gap: 6px;
+  margin-inline-start: auto;
+  display: flex;
+  align-items: center;
+  align-self: stretch;
+  gap: 6px;
 }
 
 .divider {
-    align-self: stretch;
-    border-right: 1px solid var(--mantine-color-default-border);
+  align-self: stretch;
+  border-right: 1px solid var(--mantine-color-default-border);
 }

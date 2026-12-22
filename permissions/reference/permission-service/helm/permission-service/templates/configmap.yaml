@@ -14,7 +14,7 @@
 # limitations under the License.
 
 {{- $renderRemapper := and .Values.config.urlRemapper.enabled (not .Values.config.urlRemapper.rewriteRulesRef.name) -}}
-{{- if or .Values.database.init.policies .Values.database.init.services $renderRemapper }}
+{{- if or .Values.database.init.policies .Values.database.init.services $renderRemapper (ne .Values.database.type "config-file") }}
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -27,6 +27,9 @@ data:
   policies.yaml: |
     policies:
     {{- .Values.database.init.policies | toYaml | nindent 4 }}
+  {{- else if (ne .Values.database.type "config-file") }}
+  policies.yaml: |
+    policies: []
   {{- end }}
   {{- if .Values.database.init.services }}
   metadata.yaml: |

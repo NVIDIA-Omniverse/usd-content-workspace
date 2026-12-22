@@ -38,9 +38,16 @@ serviceAccount:
   name: ""
 
 rbac:
-  # Specifies whether RBAC resources (ClusterRole / ClusterRoleBinding) should be created.
-  # The discovery service needs permissions to list and watch Service objects in Kubernetes.
+  # Specifies whether RBAC resources should be created. The discovery service
+  # needs get/list/watch on Services and Contour HTTPProxies in every watched
+  # namespace. By default the chart creates a Role and RoleBinding in each
+  # namespace in config.kubeNamespace (the release namespace when it is empty);
+  # each listed namespace must already exist.
   create: true
+  # Create one ClusterRole and ClusterRoleBinding instead, granting that access
+  # in every namespace. The objects are named <fullname>.<release namespace>, so
+  # releases with the same name in different namespaces do not collide.
+  clusterWide: false
 
 podAnnotations: {}
 podLabels: {}
@@ -72,8 +79,8 @@ config:
   ## a comma-separated string ("storage-api-dev,usdsearch") or a YAML list.
   ## Defaults to the namespace where the Pod runs. Set this to explicitly
   ## override the watched namespaces. The release's service account needs
-  ## list/watch on Services (and HTTPProxies) in every namespace listed; the
-  ## default ClusterRole (rbac.create) covers that.
+  ## list/watch on Services (and HTTPProxies) in every namespace listed; with
+  ## rbac.create the chart creates a Role and RoleBinding in each of them.
   ## If an annotated Service has the same name in more than one listed
   ## namespace, only the first-listed namespace's Service is published and a
   ## warning is logged.
@@ -88,6 +95,13 @@ config:
   ## Interval in seconds between discovery reconciliation loops.
   reconcileInterval: 30
 
+  ## Label keys the service reads from discovered services.
+  labels:
+    ## @param config.labels.serviceVersion
+    ## The label on a discovered Service holding its version, reported as `version` in the v2 catalog.
+    ## Helm charts set `app.kubernetes.io/version` from the chart's appVersion. Without the label, `version` is omitted.
+    serviceVersion: "app.kubernetes.io/version"
+
   ## Annotation keys the service uses to identify and configure discovered services.
   annotations:
     ## @param config.annotations.discoveryEnabled
@@ -97,6 +111,11 @@ config:
     ## @param config.annotations.grpcPort
     ## The annotation key that specifies the gRPC port of a discovered service.
     grpcPort: "discovery.omniverse.nvidia.com/grpc-port"
+
+    ## @param config.annotations.restPort
+    ## The annotation key that specifies the REST port of a discovered service.
+    ## Services without a gRPC port are queried through the REST Capabilities API on this port.
+    restPort: "discovery.omniverse.nvidia.com/rest-port"
 
     ## @param config.annotations.basePath
     ## The annotation key that specifies the REST API base path of a discovered service.
@@ -281,11 +300,16 @@ httpProxy:
   enabled: false
 
   ## HTTPProxy endpoints to create. Each endpoint gets its own HTTPProxy resource
-  ## and routes to the specified port on the discovery service.
+  ## (named "<release>-<name>") and routes to the specified port on the discovery
+  ## service. Use this to expose several FQDNs (e.g. internal 8080 / external 8081)
+  ## or to add extra routes in front of the discovery catch-all via additionalRoutes
+  ## (e.g. routing legacy /api/v1 paths to another in-cluster Service).
   ## When empty, httpProxy.fqdn is used and routes to service.ports.external.
   ## @param httpProxy.endpoints[].name Suffix used to make the HTTPProxy resource name unique
   ## @param httpProxy.endpoints[].fqdn Fully qualified hostname for the endpoint
   ## @param httpProxy.endpoints[].port Discovery service port exposed by the endpoint
+  ## @param httpProxy.endpoints[].additionalRoutes[] Optional extra routes rendered before the catch-all.
+  ## Each sets exactly one of exact, prefix or regex, plus service.name and service.port.
   endpoints: []
   #  - name: internal
   #    fqdn: discovery-internal.dev.example.com
@@ -325,6 +349,48 @@ httpProxy:
 
       ## @param httpProxy.rootRedirect.target.statusCode HTTP redirect status code
       statusCode: 302
+
+    ## @param httpProxy.rootRedirect.preservePath Redirect every path outside
+    ## <path>/api too, appending the request path and query to the target, so
+    ## deep links reach the target host. Contour then sends those paths to this
+    ## service with auth disabled; <path>/api keeps httpProxy.authExtension.
+    ## target.path must then be a plain path without ? or #.
+    preservePath: false
+
+  ## Serve another service (e.g. storage-navigator) on the root path through this
+  ## HTTPProxy. Mutually exclusive with rootRedirect. When enabled, routes are
+  ## rendered in this order (first match wins, so ordering matters):
+  ##   1. regex <path>/api/v(1|1alpha|2|2beta)/auth-config$ -> discovery, auth disabled
+  ##   2. endpoints[].additionalRoutes -> as configured
+  ##   3. exact <path>/api and prefix <path>/api/ -> discovery, auth per httpProxy.authExtension
+  ##   4. prefix <path> -> rootService target, auth per rootService.auth
+  ##
+  ## Notes:
+  ##   - Auth on /api follows httpProxy.authExtension. If the extension is not
+  ##     enabled, /api (and everything else on the virtual host) is unauthenticated.
+  ##   - additionalRoutes are rendered BEFORE the /api routes. Exact routes such as
+  ##     /api/v1/services work as expected, but an additionalRoutes prefix route
+  ##     that overlaps /api will shadow it.
+  ##   - httpProxy.path prefixes every route, so with path "/foo" the /api routes
+  ##     are "/foo/api" and "/foo/api/" and the rootService route is "/foo".
+  ##   - Verified by helm template assertions (deploy/local/test-helm.sh) and by
+  ##     hand-editing an HTTPProxy; not yet exercised end-to-end against Contour.
+  rootService:
+    ## @param httpProxy.rootService.enabled Proxy the root path to the target service
+    enabled: false
+
+    target:
+      service:
+        ## @param httpProxy.rootService.target.service.name Name of the Service receiving root traffic
+        name: storage-navigator
+
+        ## @param httpProxy.rootService.target.service.port Port of the Service receiving root traffic
+        port: 8080
+
+    auth:
+      ## @param httpProxy.rootService.auth.enabled Enforce httpProxy.authExtension on the root route.
+      ## Disabled by default because the target serves only static HTML, CSS and JS.
+      enabled: false
 
   ## TLS configuration for the ingress
   tls:

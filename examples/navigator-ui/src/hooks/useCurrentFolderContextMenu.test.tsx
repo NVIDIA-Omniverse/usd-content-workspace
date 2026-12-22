@@ -15,18 +15,20 @@
 
 import React from "react";
 import { QueryClientProvider } from "@tanstack/react-query";
-import { render, screen } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { ContextMenuProvider } from "mantine-contextmenu";
 import { http, HttpResponse } from "msw";
 import { setupServer } from "msw/node";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { MantineProvider } from "@mantine/core";
+import { folderContentQueryKey } from "@/hooks/useFolderContentQuery";
+import { contentMetadataQueryKey, usePathMetadata } from "@/hooks/usePathMetadata";
 import { ModalsProvider } from "@/providers/ModalsProvider/ModalsProvider";
 import { createFileListItem } from "@/state/path";
 import { ClipboardOperation } from "@/state/slices/clipboardSlice";
 import { Connection } from "@/state/slices/connectionSlice";
-import { testConnection } from "@/test-utils/msw";
+import { createTestHttpError, testConnection } from "@/test-utils/msw";
 import { createTestQueryClient } from "@/test-utils/utils";
 import { useCurrentFolderContextMenu } from "./useCurrentFolderContextMenu";
 
@@ -125,13 +127,19 @@ const TestComponent = ({ connection }: { connection: Connection }) => {
   );
 };
 
-const component = (connection: Connection) => {
+const MetadataObserver = ({ connection }: { connection: Connection }) => {
+  usePathMetadata(connection.currentFolder, connection);
+  return null;
+};
+
+const component = (connection: Connection, queryClient = createTestQueryClient(), children?: React.ReactNode) => {
   return (
-    <QueryClientProvider client={createTestQueryClient()}>
+    <QueryClientProvider client={queryClient}>
       <MantineProvider>
         <ContextMenuProvider>
           <ModalsProvider>
             <TestComponent connection={connection} />
+            {children}
           </ModalsProvider>
         </ContextMenuProvider>
       </MantineProvider>
@@ -211,6 +219,54 @@ describe("useCurrentFolderContextMenu", () => {
     expect(uploadFolderButton.closest("button")).toBeDisabled();
   });
 
+  it.each([404, 500])(
+    "disables folder actions on listing error %s and updates the open menu on recovery",
+    async (status) => {
+      const queryClient = createTestQueryClient();
+      const queryKey = folderContentQueryKey(mockConnection.endpoint, mockConnection.currentFolder);
+      const queryFn = vi.fn().mockRejectedValue(createTestHttpError({ status }));
+      await expect(queryClient.fetchQuery({ queryKey, queryFn })).rejects.toThrow();
+      const metadataRequested = vi.fn();
+      server.use(
+        http.post("http://*/v1alpha/metadata/*", () => {
+          metadataRequested();
+          return undefined;
+        })
+      );
+
+      render(component(mockConnection, queryClient));
+      await userEvent.pointer({ keys: "[MouseRight]", target: screen.getByText("Test Area") });
+
+      const actions = ["Paste", "New folder", "Upload folder", "Upload files"];
+      for (const name of actions) {
+        expect(await screen.findByRole("button", { name })).toBeDisabled();
+        await userEvent.click(screen.getByRole("button", { name }));
+      }
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      expect(mockShowDirectoryPicker).not.toHaveBeenCalled();
+      expect(mockShowOpenFilePicker).not.toHaveBeenCalled();
+      expect(metadataRequested).not.toHaveBeenCalled();
+
+      act(() => {
+        queryClient.setQueryData(queryKey, {
+          pages: [{ files: new Map(), folders: new Map(), nextContinuationHandle: null }],
+          pageParams: [null],
+        });
+      });
+      for (const name of actions) {
+        await waitFor(() => expect(screen.getByRole("button", { name })).toBeEnabled());
+      }
+      expect(metadataRequested).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        await expect(queryClient.fetchQuery({ queryKey, queryFn })).rejects.toThrow();
+      });
+      for (const name of actions) {
+        await waitFor(() => expect(screen.getByRole("button", { name })).toBeDisabled());
+      }
+    }
+  );
+
   it("should open copy modal when paste option is clicked", async () => {
     render(component(mockConnection));
 
@@ -282,10 +338,14 @@ describe("useCurrentFolderContextMenu", () => {
       })
     );
 
-    render(component(mockConnection));
+    const queryClient = createTestQueryClient();
+    render(component(mockConnection, queryClient));
 
     const testArea = screen.getByText("Test Area");
     await userEvent.pointer({ keys: "[MouseRight]", target: testArea });
+
+    const pasteButton = await screen.findByText("Paste");
+    expect(pasteButton.closest("button")).not.toBeDisabled();
 
     const newFolderButton = await screen.findByText("New folder");
     expect(newFolderButton).toBeVisible();
@@ -298,6 +358,79 @@ describe("useCurrentFolderContextMenu", () => {
     const uploadFolderButton = await screen.findByText("Upload folder");
     expect(uploadFolderButton).toBeVisible();
     expect(uploadFolderButton.closest("button")).not.toBeDisabled();
+
+    expect(
+      queryClient.getQueryData(contentMetadataQueryKey(mockConnection.endpoint, mockConnection.currentFolder))
+    ).toBeUndefined();
+  });
+
+  it("should not wait for retries of a failing metadata query observed elsewhere", async () => {
+    let metadataRequests = 0;
+    server.use(
+      http.post("http://*/v1alpha/metadata/*", () => {
+        metadataRequests += 1;
+        return HttpResponse.error();
+      })
+    );
+
+    const queryClient = createTestQueryClient();
+    queryClient.setDefaultOptions({ queries: { retry: (failureCount) => failureCount < 3 } });
+    render(component(mockConnection, queryClient, <MetadataObserver connection={mockConnection} />));
+    await waitFor(() => expect(metadataRequests).toBe(1));
+
+    await userEvent.pointer({ keys: "[MouseRight]", target: screen.getByText("Test Area") });
+
+    expect(await screen.findByText("New folder")).toBeVisible();
+    expect(metadataRequests).toBe(2);
+
+    await queryClient.cancelQueries();
+  });
+
+  it("should use fresh cached metadata without requesting it again", async () => {
+    let metadataRequests = 0;
+    server.use(
+      http.post("http://*/v1alpha/metadata/*", () => {
+        metadataRequests += 1;
+        return HttpResponse.json({ acl: { etag: "", value: ["read", "write"] }, tags: { etag: "", value: {} } });
+      })
+    );
+
+    const queryClient = createTestQueryClient();
+    queryClient.setDefaultOptions({ queries: { staleTime: 60_000 } });
+    queryClient.setQueryData(contentMetadataQueryKey(mockConnection.endpoint, mockConnection.currentFolder), {
+      acl: { etag: "", value: ["read"] },
+      tags: { etag: "", value: {} },
+      thumbnails: [],
+    });
+    render(component(mockConnection, queryClient));
+
+    await userEvent.pointer({ keys: "[MouseRight]", target: screen.getByText("Test Area") });
+
+    expect((await screen.findByText("New folder")).closest("button")).toBeDisabled();
+    expect(metadataRequests).toBe(0);
+  });
+
+  it("should request metadata again when the cached metadata is stale", async () => {
+    let metadataRequests = 0;
+    server.use(
+      http.post("http://*/v1alpha/metadata/*", () => {
+        metadataRequests += 1;
+        return HttpResponse.json({ acl: { etag: "", value: ["read", "write"] }, tags: { etag: "", value: {} } });
+      })
+    );
+
+    const queryClient = createTestQueryClient();
+    queryClient.setQueryData(contentMetadataQueryKey(mockConnection.endpoint, mockConnection.currentFolder), {
+      acl: { etag: "", value: ["read"] },
+      tags: { etag: "", value: {} },
+      thumbnails: [],
+    });
+    render(component(mockConnection, queryClient));
+
+    await userEvent.pointer({ keys: "[MouseRight]", target: screen.getByText("Test Area") });
+
+    expect((await screen.findByText("New folder")).closest("button")).not.toBeDisabled();
+    expect(metadataRequests).toBe(1);
   });
 
   it("should handle paste confirmation in copy modal", async () => {

@@ -17,10 +17,10 @@
 //!
 //! Encapsulates the `CreateThumbnails` operation shared by the HTTP and gRPC
 //! transports: identity resolution via storage Stat, specification validation,
-//! and generate-event fan-out.
+//! and per-specification dispatch, either to Notifications or inline generation.
 //!
 //! This is the second producer of thumbnail work alongside the storage-CREATE
-//! consumer. It publishes the same `omni.thumbnail.generate` contract through the
+//! consumer. In async mode it publishes the same `omni.thumbnail.generate` contract through the
 //! same builder, so the worker cannot tell a caller-supplied specification from a
 //! configuration-derived one. What it keeps that the CREATE path does not is
 //! per-specification reporting: an API caller can act on knowing which
@@ -32,14 +32,18 @@ use std::sync::Arc;
 use thiserror::Error;
 use tracing::info;
 
+use crate::access_log_config::redact_address_for_log;
 use crate::storage::StatError;
 use crate::types::ImageProcessingSpec;
-use crate::work_events::{dispatch_generate_per_specification, GenerateSource};
+use crate::work_events::{
+    dispatch_generate_per_specification_with_executor, GenerateSource, GenerationExecutor,
+};
 use crate::{OutboundClients, RuntimeConfigArgs};
 
 /// One generate dispatch that failed during a `CreateThumbnails` call.
 #[derive(Debug, Clone)]
 pub struct FailedSubmission {
+    pub index: usize,
     /// The fully-resolved specification that was attempted but failed.
     /// For the defaults path this is populated from config (not a label).
     pub specification: ImageProcessingSpec,
@@ -49,8 +53,8 @@ pub struct FailedSubmission {
 
 /// Outcome of a successful (or partially-successful) `CreateThumbnails` call.
 ///
-/// A call that returns `Ok(outcome)` was accepted: at least one generate event
-/// was published. `failed` is empty on full success, non-empty on partial failure.
+/// At least one specification was dispatched (async) or generated and associated
+/// (sync). `failed` is empty on full success, non-empty on partial failure.
 #[derive(Debug, Default)]
 pub struct CreateThumbnailsOutcome {
     /// Per-spec failures. Empty on full success.
@@ -76,7 +80,7 @@ pub enum CreateThumbnailsError {
     #[error("{0}")]
     PermissionDenied(String),
 
-    /// Every generate publish failed — nothing was enqueued.
+    /// Source lookup or every output attempt failed. Issued calls may have effects.
     #[error("{0}")]
     AllTasksFailed(String),
 }
@@ -118,6 +122,36 @@ pub async fn create_thumbnails(
     outbound: Arc<OutboundClients>,
     runtime: &RuntimeConfigArgs,
 ) -> Result<CreateThumbnailsOutcome, CreateThumbnailsError> {
+    create_thumbnails_with_executor(
+        resource_address,
+        specifications,
+        auth_token,
+        outbound,
+        runtime,
+        None,
+    )
+    .await
+}
+
+/// Use the existing request workflow with an optional inline dispatch hook.
+pub async fn create_thumbnails_with_executor(
+    resource_address: &str,
+    specifications: &[ImageProcessingSpec],
+    auth_token: &str,
+    outbound: Arc<OutboundClients>,
+    runtime: &RuntimeConfigArgs,
+    executor: Option<&dyn GenerationExecutor>,
+) -> Result<CreateThumbnailsOutcome, CreateThumbnailsError> {
+    if runtime.service.synchronous_mode && executor.is_none() {
+        return Err(CreateThumbnailsError::AllTasksFailed(
+            "inline generation is not configured".to_string(),
+        ));
+    }
+    let executor = if runtime.service.synchronous_mode {
+        executor
+    } else {
+        None
+    };
     let resource_address = resource_address.trim();
     if resource_address.is_empty() {
         return Err(CreateThumbnailsError::InvalidArgument(
@@ -126,7 +160,7 @@ pub async fn create_thumbnails(
     }
 
     info!(
-        resource_address,
+        resource_address = %redact_address_for_log(resource_address),
         spec_count = specifications.len(),
         "create_thumbnails: resolving resource identity via Stat"
     );
@@ -154,26 +188,31 @@ pub async fn create_thumbnails(
     };
 
     fan_out(
-        resource_address,
-        &resource_identity,
+        GenerateSource {
+            resource_address,
+            resource_identity: &resource_identity,
+        },
         specifications,
         runtime,
         &outbound,
+        executor,
+        auth_token,
     )
     .await
 }
 
 async fn fan_out(
-    resource_address: &str,
-    resource_identity: &str,
+    source: GenerateSource<'_>,
     specifications: &[ImageProcessingSpec],
     runtime: &RuntimeConfigArgs,
     outbound: &OutboundClients,
+    executor: Option<&dyn GenerationExecutor>,
+    auth_token: &str,
 ) -> Result<CreateThumbnailsOutcome, CreateThumbnailsError> {
     info!(
-        resource_address,
+        resource_address = %redact_address_for_log(source.resource_address),
         spec_count = specifications.len(),
-        "create_thumbnails: publishing generate work"
+        "create_thumbnails: dispatching generate work"
     );
 
     let resolved: Vec<ImageProcessingSpec> = specifications
@@ -181,21 +220,20 @@ async fn fan_out(
         .map(|spec| resolve_with_runtime_defaults(spec, runtime))
         .collect();
 
-    let outcome = dispatch_generate_per_specification(
-        GenerateSource {
-            resource_identity,
-            resource_address,
-        },
-        &resolved,
-        runtime,
-        outbound,
+    let outcome = dispatch_generate_per_specification_with_executor(
+        source, &resolved, runtime, outbound, executor, auth_token,
     )
     .await;
 
     if outcome.destinations.is_empty() && !outcome.failed.is_empty() {
         return Err(CreateThumbnailsError::AllTasksFailed(format!(
-            "all {} thumbnail generate publishes failed",
-            outcome.failed.len()
+            "all {} thumbnail generate {} failed",
+            outcome.failed.len(),
+            if executor.is_some() {
+                "attempts"
+            } else {
+                "publishes"
+            },
         )));
     }
 
@@ -204,6 +242,7 @@ async fn fan_out(
             .failed
             .into_iter()
             .map(|failure| FailedSubmission {
+                index: failure.index,
                 error_message: failure.error.to_string(),
                 specification: failure.specification,
             })

@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import asyncio
 from concurrent import futures
 
 import grpc
@@ -8,6 +9,7 @@ import pytest
 from grpc_health.v1 import health_pb2
 from notification_common.config.common_settings import common_settings
 from notification_common.config.observability_config import CAPABILITIES_SERVICE_NAME
+from notification_common.grpc.notification_server import NotificationServer
 from notification_common.rabbitmq.rabbitmq_connector import RabbitMQConnector
 from notification_common.test_tools.any_instance_of import AnyInstanceOf
 
@@ -16,6 +18,7 @@ from app.grpc.channel_pool_health_servicer import (
     ChannelPoolHealthServicer,
 )
 from app.grpc.grpc_server import GrpcServer
+from app.lib.permissions import permissions
 from app.lib.rabbitmq import rabbitmq_connector
 from nvidia.omniverse.notifications.consumer.v1beta import (
     event_consumer_pb2_grpc,
@@ -58,6 +61,60 @@ class TestGrpcPort:
     @pytest.mark.asyncio
     async def test_returns_port_from_settings(self, server):
         assert GrpcServer.grpc_port() == _settings_module.settings.grpc_port
+
+
+@pytest.mark.asyncio
+class TestStartServer:
+    """
+    The override logs the configured-permission warnings, then starts the
+    server as the base class does. The base class's ``start_server`` is
+    replaced, so no server is started.
+    """
+
+    @pytest.fixture
+    def order(self):
+        """The calls the override made, in order."""
+        return []
+
+    @pytest.fixture
+    def warn(self, mocker, order):
+        return mocker.patch.object(
+            permissions,
+            "warn_shadowed_event_permissions",
+            side_effect=lambda: order.append("warn"),
+        )
+
+    @pytest.fixture
+    def base_start_server(self, mocker, order):
+        async def _start_server(_shutdown_event):
+            order.append("start_server")
+
+        return mocker.patch.object(
+            NotificationServer,
+            "start_server",
+            new=mocker.AsyncMock(side_effect=_start_server),
+        )
+
+    async def test_warns_before_starting_the_server(
+        self, warn, base_start_server, order
+    ):
+        await GrpcServer.start_server(asyncio.Event())
+
+        assert order == ["warn", "start_server"]
+
+    async def test_warns_once(self, warn, base_start_server):
+        await GrpcServer.start_server(asyncio.Event())
+
+        warn.assert_called_once_with()
+
+    async def test_starts_the_server_with_the_shutdown_event(
+        self, warn, base_start_server
+    ):
+        shutdown_event = asyncio.Event()
+
+        await GrpcServer.start_server(shutdown_event)
+
+        base_start_server.assert_awaited_once_with(shutdown_event)
 
 
 # A readiness reserve deliberately unlike the production default (80), so a

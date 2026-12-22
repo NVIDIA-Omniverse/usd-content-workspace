@@ -1,0 +1,8 @@
+# Overrides for dd-rust-license-tool, used by the sapi-osrb dependency inventory.
+# Each entry is a human assertion, not tool output; record its source.
+
+[overrides]
+# The published crate declares no repository. Its source and Cargo.toml (same
+# name and version, repository set) live in the openssl crate's repository:
+# https://github.com/rust-openssl/rust-openssl/blob/master/openssl-macros/Cargo.toml
+"openssl-macros" = { origin = "https://github.com/rust-openssl/rust-openssl" }

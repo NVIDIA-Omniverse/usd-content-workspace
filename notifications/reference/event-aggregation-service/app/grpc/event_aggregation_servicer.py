@@ -16,10 +16,14 @@ from app.grpc.grpc_publishing_results import (
 from app.lib.auth.authenticate import authenticate
 from app.lib.limits import (
     MAX_BATCH_EVENTS,
-    MAX_EVENT_TYPE_LENGTH,
     MAX_RESOURCE_ID_LENGTH,
+    event_type_violation,
     length_violation,
     message_size_violation,
+)
+from app.lib.observability.access_log_outcomes import (
+    report_publishing_outcome,
+    report_publishing_outcomes,
 )
 from app.lib.rabbitmq import publisher
 
@@ -42,15 +46,21 @@ class EventAggregationServicer(event_publisher_pb2_grpc.EventPublishingServiceSe
     ):
         principal = await authenticate()
 
-        # Log a summary, not the request: formatting a request that the limits
-        # below are about to refuse would cost as much as the request is large.
+        omni_event = await self._omni_event(request.event, principal, "event")
+
+        # Log a summary, not the request: the event's message and resource can
+        # carry user identifiers and paths, which must not reach the logs, and
+        # formatting a large request would cost as much as the request is large.
+        # This is the same line REST's handler writes, and like it, it is
+        # written only once the event has been validated (by ``_omni_event``
+        # here), so a refused call logs nothing and a logged type is always
+        # within the grammar.
         logger.debug(
-            "Received publish request for event_type %r", request.event.event_type[:64]
+            "Received publish request for event_type %r", omni_event.event_type[:64]
         )
 
-        publishing_result = await publisher.publish(
-            await self._omni_event(request.event, principal, "event")
-        )
+        publishing_result = await publisher.publish(omni_event)
+        report_publishing_outcome(publishing_result)
 
         return PublishEventResponse(
             result=grpc_publishing_result(publishing_result, request.event)
@@ -84,6 +94,7 @@ class EventAggregationServicer(event_publisher_pb2_grpc.EventPublishingServiceSe
         ]
 
         results = await publisher.batch_publish(omni_events)
+        report_publishing_outcomes(results)
 
         return BatchPublishEventsResponse(
             results=grpc_publishing_results(results, request.events),
@@ -95,14 +106,22 @@ class EventAggregationServicer(event_publisher_pb2_grpc.EventPublishingServiceSe
 
         ``location`` names the event in the request (``event`` or
         ``events[<index>]``), so a limit violation says which field of which
-        event is over, as a REST validation error's ``loc`` does. The REST
+        event is at fault, as a REST validation error's ``loc`` does. The REST
         models' ``occurred_at`` length bound has no gRPC counterpart because a
         protobuf ``Timestamp`` is fixed-size.
+
+        The event type gets the same rule as on REST, from
+        ``event_type_violation``: it must be specified, at most
+        ``MAX_EVENT_TYPE_LENGTH`` characters, and a full match of
+        ``EVENT_TYPE_PATTERN``. The refusal names the field and the rule but
+        never quotes the type. Both RPCs build every event before publishing,
+        so one invalid event refuses the whole request before the permission
+        check and before anything is published.
         """
         if not event.occurred_at.seconds:
             raise BadRequestError(f"{location}.occurred_at must be specified")
 
-        violation = length_violation(event.event_type, MAX_EVENT_TYPE_LENGTH)
+        violation = event_type_violation(event.event_type)
         if violation:
             raise BadRequestError(f"{location}.event_type {violation}")
 

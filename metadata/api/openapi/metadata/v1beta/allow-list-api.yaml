@@ -1,0 +1,460 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+openapi: 3.0.0
+info:
+  description: |
+    NVIDIA Omniverse Storage API Metadata allow-list service (KeyValueAllowListService). Optional:
+    implementations advertise it as the `metadata-allow-list` Discovery entry, separately from the
+    generic `metadata` API; the deployment that serves it publishes that entry. The allow-list restricts which user metadata keys, and which values per
+    key, the Metadata API's update_metadata_batch accepts in a namespace.
+  title: nvidia.omniverse.metadata.v1beta.KeyValueAllowListService
+  version: 1.0.0-beta.4
+security:
+  - bearerAuth: []
+paths:
+  /allowed-keys:
+    parameters:
+      - $ref: '#/components/parameters/namespace'
+    get:
+      summary: Get the list of allowed user metadata keys for a namespace.
+      description: |
+        Retrieve the set of user metadata keys that the service currently
+        accepts in the namespace identified by the ``namespace`` query
+        parameter (the well-known "default" namespace when it is omitted or
+        empty).
+        An empty ``user_metadata_keys`` array in the response means "no
+        restriction": the service currently accepts any user metadata key in
+        that namespace. A non-empty array means only the listed keys are accepted by
+        update_metadata_batch when those calls target the
+        same namespace. Rejected batch entries carry failed_precondition and
+        leave metadata unchanged. Allowed values
+        match protobuf scalars (bool distinct from number); list entries expand
+        to scalar alternatives rather than accepting list-valued metadata.
+
+        Allow-list management is an optional capability exposed under
+        ``/allowed-keys`` and ``/allowed-values`` as a sibling resource of
+        ``/metadata``. Implementations advertise it separately from the generic
+        ``metadata`` API under the identifier ``metadata-allow-list`` in discovery,
+        so clients can detect its availability.
+      operationId: get_allowed_keys
+      responses:
+        '200':
+          description: Successful Response
+          headers:
+            ETag:
+              description: The ETag of the returned allowed-keys set.
+              required: true
+              schema:
+                type: string
+                format: etag
+                maxLength: 256
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AllowedKeys'
+    put:
+      summary: Replace the list of allowed user metadata keys for a namespace.
+      description: |
+        Overwrite the set of user metadata keys that the service accepts in
+        the namespace identified by the ``namespace`` query parameter (the
+        well-known "default" namespace when it is omitted or empty). The
+        previous set is replaced in its entirety. The replacement set must
+        be non-empty -- to lift all restrictions, ``DELETE /allowed-keys``
+        instead, which spells out the intent.
+
+        On success the call returns ``204 No Content``: the new ETag travels
+        in the ``ETag`` response header and there is no response body, the
+        same shape as ``DELETE /allowed-keys``.
+
+        The call is unconditional unless a precondition header is supplied.
+        ``If-None-Match: *`` makes it create-only: it succeeds only if the
+        namespace has no allow-list of keys yet, and fails with ``412`` if one
+        is already configured. ``If-Match: <etag>`` makes it a conditional
+        update: it succeeds only if the current ETag matches, and fails with
+        ``412`` if it does not. The two are mutually exclusive (they are a
+        oneof in the proto); sending both, or an ``If-None-Match`` value other
+        than ``*``, is rejected with ``400``. Use ``If-None-Match: *`` rather
+        than ``GET``-ing the sentinel ETag and echoing it back as ``If-Match``
+        -- the extra round trip leaves a window for a lost update.
+      operationId: replace_allowed_keys
+      parameters:
+        - $ref: '#/components/parameters/expected_etag'
+        - $ref: '#/components/parameters/if_none_match'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AllowedKeys'
+        required: true
+      responses:
+        '204':
+          description: |
+            Successful Response. The new ETag of the allow-list is returned in
+            the ``ETag`` response header; there is no response body.
+          headers:
+            ETag:
+              description: The ETag of the updated allowed-keys set.
+              required: true
+              schema:
+                type: string
+                format: etag
+                maxLength: 256
+        '400':
+          description: |
+            Bad Request. Returned when the request body is missing, is not a
+            JSON object, or whose ``user_metadata_keys`` is absent or is not
+            a non-empty array of strings. Use ``DELETE /allowed-keys``
+            to clear restrictions instead of sending an empty array. Also
+            returned when ``If-Match`` and ``If-None-Match`` are both present
+            (they are mutually exclusive), or when ``If-None-Match`` carries a
+            value other than ``*``.
+        '412':
+          description: |
+            Precondition Failed. Returned when ``If-Match`` was supplied and
+            does not match the current ETag of the allowed-keys set, or when
+            ``If-None-Match: *`` was supplied and the namespace already has an
+            allow-list of keys configured. The stored allow-list is unchanged.
+    delete:
+      summary: Remove the allow-list of user metadata keys for a namespace.
+      description: |
+        Remove any previously configured allow-list of user metadata keys for
+        the namespace identified by the ``namespace`` query parameter (the
+        well-known "default" namespace when it is omitted or empty). After this
+        call the service accepts any user metadata key in the namespace
+        until ``PUT /allowed-keys`` configures a new restriction. The call is
+        idempotent: when no allow-list is configured it succeeds with ``204``
+        and changes nothing.
+
+        ``If-Match`` makes the removal conditional; an unconfigured allow-list
+        matches only the sentinel ETag that ``GET`` returns for it. ``If-None-Match`` is not
+        accepted here: "create only if absent" is meaningless for a delete, so
+        a request carrying it is rejected with ``400``.
+      operationId: delete_allowed_keys
+      parameters:
+        - $ref: '#/components/parameters/expected_etag'
+      responses:
+        '204':
+          description: Successful Response
+        '400':
+          description: |
+            Bad Request. Returned when ``If-None-Match`` is present.
+        '412':
+          description: |
+            Precondition Failed. Returned when ``If-Match`` was supplied and
+            does not match the current ETag of the allowed-keys set. The
+            stored allow-list is unchanged.
+  /allowed-values/{key}:
+    parameters:
+      - $ref: '#/components/parameters/key'
+      - $ref: '#/components/parameters/namespace'
+    get:
+      summary: Get the list of allowed values for a user metadata key in a namespace.
+      description: |
+        Retrieve the set of values that the service currently accepts for the
+        given user metadata key in the namespace identified by the
+        ``namespace`` query parameter (the well-known "default" namespace
+        when it is omitted or empty). The key is percent-encoded as a single
+        path segment (a space is ``%20`` and ``/`` is ``%2F``).
+        An empty ``values`` array in the response means "no restriction": the
+        service currently accepts any value for that key in that namespace. A
+        non-empty array means only the values listed (taking flat-OR
+        shorthand into account, see ``PUT /allowed-values/{key}``) are
+        accepted for that key in that namespace.
+      operationId: get_allowed_values
+      responses:
+        '200':
+          description: Successful Response
+          headers:
+            ETag:
+              description: The ETag of the returned allowed-values set for this key.
+              required: true
+              schema:
+                type: string
+                format: etag
+                maxLength: 256
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AllowedValues'
+    put:
+      summary: Replace the list of allowed values for a user metadata key in a namespace.
+      description: |
+        Overwrite the set of values that the service accepts for the given
+        user metadata key in the namespace identified by the ``namespace``
+        query parameter (the well-known "default" namespace when it is
+        omitted or empty). The previous set is replaced in its entirety. The key is
+        percent-encoded as a single path segment (a space is ``%20`` and ``/``
+        is ``%2F``). The replacement set must be non-empty -- to
+        lift the restriction for a key, ``DELETE /allowed-values/{key}``
+        instead.
+
+        On success the call returns ``204 No Content``: the new ETag travels
+        in the ``ETag`` response header and there is no response body, the
+        same shape as ``DELETE /allowed-values/{key}``.
+
+        Each entry in ``values`` must be either a scalar JSON value (null,
+        bool, number, string) or a JSON array whose items are all scalars.
+        A JSON array entry is interpreted as flat-OR shorthand: "any of
+        these scalars is accepted". The array as a whole is also an OR set,
+        so a metadata value is accepted iff it equals at least one scalar
+        mentioned anywhere in the array (whether listed directly or inside
+        a JSON-array entry).
+
+        The following entry shapes are rejected with ``400 Bad Request``:
+        object (map) values at any depth; arrays of arrays (nested arrays);
+        any other recursive composition of the above.
+
+        The call is unconditional unless a precondition header is supplied.
+        ``If-None-Match: *`` makes it create-only: it succeeds only if the key
+        has no allow-list of values in this namespace yet, and fails with
+        ``412`` if one is already configured. ``If-Match: <etag>`` makes it a
+        conditional update: it succeeds only if the current ETag matches, and
+        fails with ``412`` if it does not. The two are mutually exclusive (they
+        are a oneof in the proto); sending both, or an ``If-None-Match`` value
+        other than ``*``, is rejected with ``400``.
+      operationId: replace_allowed_values
+      parameters:
+        - $ref: '#/components/parameters/expected_etag'
+        - $ref: '#/components/parameters/if_none_match'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AllowedValues'
+        required: true
+      responses:
+        '204':
+          description: |
+            Successful Response. The new ETag of the allow-list is returned in
+            the ``ETag`` response header; there is no response body.
+          headers:
+            ETag:
+              description: The ETag of the updated allowed-values set for this key.
+              required: true
+              schema:
+                type: string
+                format: etag
+                maxLength: 256
+        '400':
+          description: |
+            Bad Request. Returned when the body is missing or is not a JSON
+            object, when ``values`` is absent or empty, when an entry is an
+            object, when an entry is a nested array, or when any other
+            non-scalar / non-scalar-list shape is present. Also returned for
+            ``NaN`` / ``Infinity`` tokens, which are not valid JSON. Use
+            ``DELETE /allowed-values/{key}`` to clear restrictions instead
+            of sending an empty array. Also returned when ``If-Match`` and
+            ``If-None-Match`` are both present (they are mutually exclusive),
+            or when ``If-None-Match`` carries a value other than ``*``.
+        '412':
+          description: |
+            Precondition Failed. Returned when ``If-Match`` was supplied and
+            does not match the current ETag of the allowed-values set for this
+            key, or when ``If-None-Match: *`` was supplied and the key already
+            has an allow-list of values configured in this namespace. The
+            stored allow-list is unchanged.
+    delete:
+      summary: Remove the allow-list of values for a user metadata key in a namespace.
+      description: |
+        Remove any previously configured allow-list of values for the given
+        user metadata key in the namespace identified by the ``namespace``
+        query parameter (the well-known "default" namespace when it is
+        omitted or empty). After this call the service accepts any value
+        for that key in the namespace until ``PUT /allowed-values/{key}``
+        configures a new restriction. The call is idempotent: when no
+        allow-list of values is configured for the key it succeeds with
+        ``204`` and changes nothing.
+
+        ``If-Match`` makes the removal conditional; an unconfigured allow-list
+        matches only the sentinel ETag that ``GET`` returns for it. ``If-None-Match`` is not
+        accepted here: "create only if absent" is meaningless for a delete, so
+        a request carrying it is rejected with ``400``.
+      operationId: delete_allowed_values
+      parameters:
+        - $ref: '#/components/parameters/expected_etag'
+      responses:
+        '204':
+          description: Successful Response
+        '400':
+          description: |
+            Bad Request. Returned when ``If-None-Match`` is present.
+        '412':
+          description: |
+            Precondition Failed. Returned when ``If-Match`` was supplied and
+            does not match the current ETag of the allowed-values set for this
+            key. The stored allow-list is unchanged.
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+  parameters:
+    key:
+      required: true
+      description: The identifier of a piece of metadata.
+      schema:
+        type: string
+        maxLength: 1024
+        format: key
+      name: key
+      in: path
+    expected_etag:
+      required: false
+      description: The etag of of a metadata key to check before modifying operation.
+      schema:
+        type: string
+        maxLength: 256
+        format: etag
+      name: If-Match
+      in: header
+    if_none_match:
+      required: false
+      description: |
+        Create-only precondition on an allow-list. The only accepted value is
+        ``*``: the request succeeds only if no allow-list is currently
+        configured for the addressed namespace (``/allowed-keys``) or
+        namespace+key (``/allowed-values/{key}``). If one already is, the
+        request fails with ``412 Precondition Failed`` and nothing is changed.
+
+        This is the REST spelling of the ``fail_if_exists`` arm of the proto
+        ``precondition`` oneof, and it is how a caller establishes a first
+        restriction: it needs no prior ``GET`` to learn the sentinel ETag and
+        leaves no window for a lost update.
+
+        ``If-None-Match`` and ``If-Match`` are mutually exclusive --
+        the proto models them as a oneof, so a flat REST body cannot carry
+        both. Sending both headers on one request is rejected with
+        ``400 Bad Request``, as is any ``If-None-Match`` value other than
+        ``*``.
+      schema:
+        type: string
+        enum:
+          - '*'
+      name: If-None-Match
+      in: header
+    namespace:
+      required: false
+      description: |
+        Optional metadata namespace. The allow-list is scoped to a
+        namespace: the accepted keys (and the accepted values for a key) in
+        one namespace are independent of every other namespace, and each
+        namespace has its own ETag. When the parameter is omitted or empty,
+        the well-known "default" namespace is used.
+
+        The namespace is part of the resource being addressed rather than a
+        modifier on how the operation is applied, so it is a query parameter
+        rather than a header: ``/allowed-keys?namespace=<ns>`` and
+        ``/allowed-values/{key}?namespace=<ns>`` each name exactly one
+        allow-list, which is also what makes the URL cacheable and
+        bookmarkable. It is a query parameter rather than a path segment
+        because it is optional: the default namespace is addressed by
+        ``/allowed-keys`` with no parameter at all.
+
+        Namespaces are addressed explicitly: there is no "all namespaces"
+        mode -- callers must issue one request per namespace they want to
+        read or mutate. This matches the proto semantics, where each
+        request message carries a single `namespace` field.
+      schema:
+        type: string
+        maxLength: 256
+      name: namespace
+      in: query
+  schemas:
+    AllowedKeys:
+      description: |
+        The allow-list of user metadata keys for a namespace. This is an
+        object rather than a bare array so that the representation can grow
+        additional fields without breaking clients; it mirrors
+        ``GetAllowedKeysResponse`` / ``ReplaceAllowedKeysRequest`` in the
+        proto, which carry the same ``user_metadata_keys`` field.
+
+        As the get_allowed_keys response body an empty
+        ``user_metadata_keys`` array means "no restriction: any key is
+        accepted". As the replace_allowed_keys request body the array must
+        be non-empty -- use ``DELETE /allowed-keys`` to clear the
+        restriction.
+
+        The ETag of the set is carried by the ``ETag`` response header alone
+        and is never duplicated in the body. The proto counterpart
+        ``GetAllowedKeysResponse`` does carry an ``etag`` field, because gRPC
+        has no response-header equivalent in this contract.
+      type: object
+      properties:
+        user_metadata_keys:
+          type: array
+          maxItems: 4096
+          items:
+            type: string
+            maxLength: 1024
+      required:
+        - user_metadata_keys
+    AllowedValues:
+      description: |
+        The allow-list of values that the service accepts for a given user
+        metadata key in a namespace. This is an object rather than a bare
+        array so that the representation can grow additional fields without
+        breaking clients; it mirrors ``GetAllowedValuesResponse`` /
+        ``ReplaceAllowedValuesRequest`` in the proto, which carry the same
+        ``values`` field.
+
+        An empty ``values`` array means "no restriction": every value is
+        accepted for the key in that namespace. ``replace_allowed_values``
+        itself requires a non-empty array -- to clear the restriction use
+        ``DELETE /allowed-values/{key}``.
+
+        The ETag of the set is carried by the ``ETag`` response header alone
+        and is never duplicated in the body. The proto counterpart
+        ``GetAllowedValuesResponse`` does carry an ``etag`` field, because
+        gRPC has no response-header equivalent in this contract.
+
+        Each entry is either a scalar JSON value (null, bool, number, string)
+        -- which accepts metadata values equal to that scalar -- or a JSON
+        array whose items are all scalars -- which accepts metadata values
+        equal to any of the listed scalars (flat-OR shorthand). The
+        repeated field itself is also an OR set. Object entries, arrays of
+        arrays, and any other recursive composition are rejected with
+        ``400 Bad Request`` and are never returned by ``get_allowed_values``.
+      type: object
+      required:
+        - values
+      properties:
+        values:
+          type: array
+          maxItems: 4096
+          example:
+            - low
+            - medium
+            - 42
+            - true
+            - - red
+              - green
+              - blue
+          items:
+            oneOf:
+              - type: boolean
+                nullable: true
+              - type: number
+              - type: string
+                maxLength: 1024
+              - type: array
+                maxItems: 1024
+                items:
+                  oneOf:
+                    - type: boolean
+                      nullable: true
+                    - type: number
+                    - type: string
+                      maxLength: 1024

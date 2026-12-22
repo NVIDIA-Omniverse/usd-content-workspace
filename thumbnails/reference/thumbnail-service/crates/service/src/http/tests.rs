@@ -29,9 +29,6 @@ use thumbnail_common::{
 };
 use tower::ServiceExt;
 
-#[derive(Clone, Default)]
-struct TestLogWriter(Arc<Mutex<Vec<u8>>>);
-
 /// Log capture for the whole test binary, installed once.
 ///
 /// Global rather than thread-local. `tracing::subscriber::set_default` installs
@@ -60,7 +57,7 @@ pub(crate) fn start_capturing_logs() -> Arc<Mutex<Vec<u8>>> {
                 .without_time()
                 .with_ansi(false)
                 .with_max_level(tracing::Level::INFO)
-                .with_writer(TestLogWriter(buffer.clone()))
+                .with_writer(test_log_writer(buffer.clone()))
                 .finish();
             // A failure here means something else already installed a global
             // default. Capture would then be impossible rather than flaky, so the
@@ -90,12 +87,10 @@ impl std::io::Write for TestLogGuard {
     }
 }
 
-impl<'writer> tracing_subscriber::fmt::MakeWriter<'writer> for TestLogWriter {
-    type Writer = TestLogGuard;
-
-    fn make_writer(&'writer self) -> Self::Writer {
-        TestLogGuard(self.0.clone())
-    }
+pub(crate) fn test_log_writer(
+    buffer: Arc<Mutex<Vec<u8>>>,
+) -> impl for<'a> tracing_subscriber::fmt::MakeWriter<'a> {
+    move || TestLogGuard(buffer.clone())
 }
 
 /// A fully-populated valid spec for use in tests that check resource validation
@@ -130,12 +125,91 @@ fn association_folder_resource(address: &str) -> AssociationResource {
 
 pub(crate) fn test_app_state() -> AppState {
     AppState {
+        generation: None,
         outbound: Arc::new(thumbnail_common::OutboundClients::for_tests()),
         runtime: thumbnail_common::test_fixtures::init_test_runtime_config(
             "thumbnail-service-http-tests",
         ),
         grpc_healthy: Arc::new(std::sync::atomic::AtomicBool::new(true)),
     }
+}
+
+#[tokio::test]
+async fn swagger_ui_redirects_to_its_html_page() {
+    let router = app(test_app_state());
+    let redirect = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/swagger-ui")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(redirect.status(), StatusCode::SEE_OTHER);
+    assert_eq!(redirect.headers()["location"], "/swagger-ui/");
+
+    let page = router
+        .oneshot(
+            Request::builder()
+                .uri("/swagger-ui/")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.status(), StatusCode::OK);
+    assert!(page.headers()["content-type"]
+        .to_str()
+        .unwrap()
+        .starts_with("text/html"));
+}
+
+#[tokio::test]
+async fn swagger_ui_serves_its_configuration_and_bundle() {
+    let router = app(test_app_state());
+    for asset in ["swagger-initializer.js", "swagger-ui-bundle.js"] {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/swagger-ui/{asset}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{asset}");
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert!(!body.is_empty(), "{asset}");
+        if asset == "swagger-initializer.js" {
+            assert!(std::str::from_utf8(&body)
+                .unwrap()
+                .contains("/api-docs/openapi.json"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn swagger_ui_description_matches_the_api_contract() {
+    let response = app(test_app_state())
+        .oneshot(
+            Request::builder()
+                .uri("/api-docs/openapi.json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let description: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(description["openapi"], "3.1.0");
+    assert_eq!(
+        description,
+        serde_json::to_value(ApiDoc::openapi()).unwrap()
+    );
 }
 
 /// Extracts `error_message` and `source` from an `ErrorResponse` JSON body.
@@ -649,7 +723,13 @@ async fn get_thumbnails_route_recovers_from_a_transient_storage_failure() {
             "target_type": "FILE"
         }),
     );
-    mock_storage().fail_times(MetadataOp::Get, &target, None, tonic::Code::Unavailable, 1);
+    mock_storage().fail_times(
+        MetadataOp::Query,
+        &target,
+        None,
+        tonic::Code::Unavailable,
+        1,
+    );
     let query =
         serde_urlencoded::to_string([("association_target_resource_address", target.as_str())])
             .expect("query");
@@ -942,7 +1022,7 @@ async fn get_thumbnails_route_maps_storage_authorization_and_outage_failures() {
 
     for (code, expected_status, expected_message) in cases {
         let target = unique_test_address(&format!("get-storage-error-{code:?}"));
-        mock_storage().fail(MetadataOp::Get, &target, None, code);
+        mock_storage().fail(MetadataOp::Query, &target, None, code);
         let query =
             serde_urlencoded::to_string([("association_target_resource_address", target.as_str())])
                 .expect("query");
@@ -967,7 +1047,7 @@ async fn get_thumbnails_route_logs_only_mapped_status_for_storage_failures() {
 
     let _ = test_app_state();
     let target = unique_test_address("get-storage-log-error");
-    mock_storage().fail(MetadataOp::Get, &target, None, tonic::Code::Unavailable);
+    mock_storage().fail(MetadataOp::Query, &target, None, tonic::Code::Unavailable);
     let query =
         serde_urlencoded::to_string([("association_target_resource_address", target.as_str())])
             .expect("query");
@@ -1710,7 +1790,7 @@ async fn disassociate_endpoint_returns_bad_gateway_with_empty_arrays_when_enumer
 
     let (target_address, thumbnail_addresses) = seed_associated_thumbnails("http-unenumerable", 1);
     mock_storage().fail(
-        MetadataOp::Get,
+        MetadataOp::Query,
         &target_address,
         None,
         tonic::Code::Unavailable,
@@ -1947,7 +2027,7 @@ fn disassociate_http_status_bad_gateway_on_enumeration_failure() {
 // create_thumbnails_handler
 // ─────────────────────────────────────────────────────────────────────────────
 
-mod create_thumbnails_tests {
+pub(crate) mod create_thumbnails_tests {
     use super::*;
     use axum::{body::to_bytes, Router};
     use std::net::SocketAddr;
@@ -1981,7 +2061,7 @@ mod create_thumbnails_tests {
     #[derive(Clone)]
     enum StatResp {
         Ok(String),
-        Err(tonic::Code),
+        Err(Status),
         /// Accept the call and never answer it.
         ///
         /// This is the case connect timeout and keepalive both miss: the
@@ -2025,7 +2105,7 @@ mod create_thumbnails_tests {
                         metadata: None,
                     }),
                 })),
-                StatResp::Err(c) => Err(Status::new(c, "mock")),
+                StatResp::Err(status) => Err(status),
                 StatResp::Stall => {
                     // Far longer than any deadline under test; the request must
                     // not be waiting on this when the assertion runs.
@@ -2129,6 +2209,10 @@ mod create_thumbnails_tests {
         start_counting_fos(resp).await.0
     }
 
+    pub(crate) async fn state_with_stat_error(status: Status) -> AppState {
+        state_with_storage(start_fos(StatResp::Err(status)).await)
+    }
+
     /// `start_fos` plus the counter its double increments on every `Stat`.
     async fn start_counting_fos(
         resp: StatResp,
@@ -2159,6 +2243,7 @@ mod create_thumbnails_tests {
             ..thumbnail_common::OutboundClients::for_tests()
         });
         AppState {
+            generation: None,
             outbound,
             runtime: thumbnail_common::test_fixtures::init_test_runtime_config(
                 "thumbnail-service-http-tests",
@@ -2187,6 +2272,7 @@ mod create_thumbnails_tests {
             ..thumbnail_common::OutboundClients::for_tests_publishing_to(publisher.addr)
         });
         AppState {
+            generation: None,
             outbound,
             runtime: thumbnail_common::test_fixtures::init_test_runtime_config(
                 "thumbnail-service-http-tests",
@@ -2232,7 +2318,7 @@ mod create_thumbnails_tests {
 
         assert_eq!(
             response["description"],
-            "Thumbnail generation accepted. `failed` is empty on full acceptance and lists specifications whose dispatch failed after request validation, including publisher failures. At least one specification was accepted; a call where none was returns 502. Do not compare `failed.length` to the request's `specifications.length`: absent or empty specifications fan out over the configured THUMBNAIL_SIZES. Acceptance does not prove generation completes."
+            "At least one specification succeeded. In asynchronous mode, success means dispatch was accepted for later processing; in synchronous mode, upload and association completed before the response. `failed` is empty on full success and lists failed specifications on partial success. There is no succeeded list; read successful resources with GetThumbnails. Do not compare `failed.length` to the request's `specifications.length`: absent or empty specifications use configured defaults. Asynchronous acceptance does not prove generation completes."
         );
         assert_eq!(
             response["content"]["application/json"]["schema"]["$ref"],
@@ -2717,7 +2803,7 @@ mod create_thumbnails_tests {
         use thumbnail_proto::nvidia::omniverse::thumbnail::v1alpha as proto;
         let publisher = MockPublisherServer::start().await;
         let (storage_addr, stats) =
-            start_counting_fos(StatResp::Err(tonic::Code::Unavailable)).await;
+            start_counting_fos(StatResp::Err(Status::unavailable("mock"))).await;
         let response = post_create(
             state_with_storage_and_publisher(storage_addr, &publisher),
             create_body_with_spec_count(1),
@@ -2976,7 +3062,7 @@ mod create_thumbnails_tests {
     #[tokio::test]
     async fn storage_404_returns_404() {
         thumbnail_common::test_fixtures::init_test_runtime_config("thumbnail-service-http-tests");
-        let storage_addr = start_fos(StatResp::Err(tonic::Code::NotFound)).await;
+        let storage_addr = start_fos(StatResp::Err(Status::not_found("mock"))).await;
         let body = serde_json::json!({ "resource_address": "https://storage.test/missing.png" });
         let resp = post_create(state_with_storage(storage_addr), body, Some("test-token")).await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
@@ -2987,7 +3073,7 @@ mod create_thumbnails_tests {
     #[tokio::test]
     async fn storage_unauthenticated_returns_401() {
         thumbnail_common::test_fixtures::init_test_runtime_config("thumbnail-service-http-tests");
-        let storage_addr = start_fos(StatResp::Err(tonic::Code::Unauthenticated)).await;
+        let storage_addr = start_fos(StatResp::Err(Status::unauthenticated("mock"))).await;
         let body = serde_json::json!({ "resource_address": "https://storage.test/image.png" });
         let resp = post_create(state_with_storage(storage_addr), body, Some("bad-token")).await;
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
@@ -3035,7 +3121,7 @@ mod create_thumbnails_tests {
     #[tokio::test]
     async fn storage_permission_denied_returns_403() {
         thumbnail_common::test_fixtures::init_test_runtime_config("thumbnail-service-http-tests");
-        let storage_addr = start_fos(StatResp::Err(tonic::Code::PermissionDenied)).await;
+        let storage_addr = start_fos(StatResp::Err(Status::permission_denied("mock"))).await;
         let body = serde_json::json!({ "resource_address": "https://storage.test/forbidden.png" });
         let resp = post_create(state_with_storage(storage_addr), body, Some("test-token")).await;
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);

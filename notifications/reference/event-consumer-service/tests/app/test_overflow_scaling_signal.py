@@ -86,11 +86,12 @@ Stated here so a row cannot be deleted without noticing what it was for:
 
 Scope boundaries -- deliberate non-duplication
 ----------------------------------------------
-- ``tests/app/rest/test_routes.py`` (``TestChannelPoolMetrics``) owns the
-  response model's numeric-bound property: a cap-scale reading (20,000 streams)
-  cannot turn the feed non-200. That is availability under an unbounded field;
-  this file is signal SEMANTICS across the band. No bare 200-at-cap-scale row
-  is re-added here, and that file is not edited.
+- ``tests/app/rest/routes/test_channel_pool_metrics.py``
+  (``TestChannelPoolMetrics``) owns the response model's numeric-bound
+  property: a cap-scale reading (20,000 streams) cannot turn the feed non-200.
+  That is availability under an unbounded field; this file is signal SEMANTICS
+  across the band. No bare 200-at-cap-scale row is re-added here, and that file
+  is not edited.
 - ``tests/app/test_capacity_surface_consistency.py`` and
   ``tests/app/test_memory_cap_surface_isolation.py`` own cap/shed ISOLATION,
   asserted differentially (identical answers with a threshold binding versus
@@ -129,7 +130,7 @@ from app.config import settings
 from app.grpc.channel_pool_health_servicer import ChannelPoolHealthServicer
 from app.lib.rabbitmq.rabbitmq_base import rabbitmq_connector
 from app.rest.rest_server import rest_server
-from tests.app.rest.test_routes import METRICS_PATH
+from tests.app.rest.routes.rest_calls import METRICS_PATH
 
 SERVING = health_pb2.HealthCheckResponse.SERVING
 NOT_SERVING = health_pb2.HealthCheckResponse.NOT_SERVING

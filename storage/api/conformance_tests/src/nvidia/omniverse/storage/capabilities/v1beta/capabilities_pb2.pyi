@@ -34,8 +34,24 @@ class ListTopLevelAddressesResponse(_message.Message):
     items: _containers.RepeatedCompositeFieldContainer[TopLevelAddressEntry]
     def __init__(self, items: _Optional[_Iterable[_Union[TopLevelAddressEntry, _Mapping]]] = ...) -> None: ...
 
+class ListRoutesRequest(_message.Message):
+    __slots__ = ()
+    def __init__(self) -> None: ...
+
+class ListRoutesResponse(_message.Message):
+    __slots__ = ("items",)
+    ITEMS_FIELD_NUMBER: _ClassVar[int]
+    items: _containers.RepeatedCompositeFieldContainer[Route]
+    def __init__(self, items: _Optional[_Iterable[_Union[Route, _Mapping]]] = ...) -> None: ...
+
 class TopLevelAddressEntry(_message.Message):
     __slots__ = ("top_level_address",)
     TOP_LEVEL_ADDRESS_FIELD_NUMBER: _ClassVar[int]
     top_level_address: str
     def __init__(self, top_level_address: _Optional[str] = ...) -> None: ...
+
+class Route(_message.Message):
+    __slots__ = ("wildcard_pattern",)
+    WILDCARD_PATTERN_FIELD_NUMBER: _ClassVar[int]
+    wildcard_pattern: str
+    def __init__(self, wildcard_pattern: _Optional[str] = ...) -> None: ...

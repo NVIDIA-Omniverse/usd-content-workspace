@@ -55,6 +55,8 @@ pub enum Action {
     GetFolderMode,
     MoveFrom,
     MoveTo,
+    GetOptimisticLockingSupport,
+    GetNativeMetadataSupport,
 }
 
 impl Action {
@@ -86,7 +88,9 @@ impl Action {
             | Self::CreateFolder
             | Self::DeleteFolder
             | Self::MoveFrom
-            | Self::MoveTo => ACTION_NAME_WRITE,
+            | Self::MoveTo
+            | Self::GetOptimisticLockingSupport
+            | Self::GetNativeMetadataSupport => ACTION_NAME_WRITE,
         }
     }
 }

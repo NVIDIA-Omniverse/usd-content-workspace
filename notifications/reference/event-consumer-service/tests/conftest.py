@@ -4,6 +4,7 @@
 import importlib
 import os
 import time
+import urllib.parse
 from asyncio import Future
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -18,6 +19,7 @@ import pytest_asyncio
 from google.protobuf.timestamp_pb2 import Timestamp
 from grpc.aio import insecure_channel
 from notification_common.auth.principal_source import PrincipalSource
+from notification_common.config.auth_settings import AuthSettings
 from notification_common.errors.errors import ChannelNotAvailableError
 from notification_common.test_tools.mock_auth_settings import mock_auth_settings
 
@@ -54,13 +56,52 @@ _config_path = Path(__file__).parent / "fixtures/test_event_permissions.yml"
 os.environ["OMNI_EVENTS_PERMISSIONS_YAML_FILE_PATH"] = str(_config_path)
 os.environ["OMNI_EVENTS_PERMISSIONS_ENDPOINT"] = "http://test-permissions:8080"
 
+# The suite runs with the RabbitMQ management API switch at its product
+# default, off, and the switch-on tests opt in with the ``management_api_on``
+# fixture. Pinned rather than left unset, so a shell that exported the variable
+# for a local service run cannot turn every switch-off test into a switch-on
+# one.
+os.environ["OMNI_EVENTS_RABBITMQ_MANAGEMENT_ENABLED"] = "false"
+
+
+def _default_management_api_env() -> None:
+    """
+    Point the RabbitMQ management API settings at the broker the suite uses.
+
+    Settings imports fine without them (only ``app.main`` requires them, at
+    startup, and only while ``rabbitmq_management_enabled`` is on), so this is
+    not about construction: it is so a live-broker run with the switch on (the
+    ``management_api_on`` fixture) can reach the real management API when it
+    reads a queue's bindings through ``app.lib.rabbitmq.management_api``. While
+    the switch is off, its product default, these values are inert. Each
+    default is derived from the AMQP URI the suite runs against, exactly as
+    the integration rig in
+    tests/integration_tests/rabbitmq/test_consumer_timeout_policy.py derives
+    its own fallbacks (management port 15672 on the AMQP host, the AMQP
+    userinfo, then `guest`), so that rig sees the values it would have chosen
+    anyway. A value already set in the environment wins. Unit tests never
+    reach the API: they mock the reader.
+    """
+    parsed = urllib.parse.urlsplit(
+        os.environ.get("OMNI_EVENTS_RABBITMQ_URI", "amqp://127.0.0.1:5672")
+    )
+    os.environ.setdefault(
+        "OMNI_EVENTS_RABBITMQ_MANAGEMENT_URL",
+        f"http://{parsed.hostname or 'localhost'}:15672",
+    )
+    os.environ.setdefault(
+        "OMNI_EVENTS_RABBITMQ_MANAGEMENT_USERNAME", parsed.username or "guest"
+    )
+    os.environ.setdefault(
+        "OMNI_EVENTS_RABBITMQ_MANAGEMENT_PASSWORD", parsed.password or "guest"
+    )
+
+
+_default_management_api_env()
+
 mock_auth_settings()
 
 
-# Imported only after mock_auth_settings(): importing the module builds the
-# auth_settings singleton from the environment, and the library refuses its
-# default principal_source (jwtUnverified) without the explicit opt-in.
-from notification_common.config.auth_settings import AuthSettings
 from notification_common.auth.auth_context import auth_token_var
 from notification_common.auth.auth_tokens import jwt_decoder
 from notification_common.config.common_settings import common_settings
@@ -80,6 +121,7 @@ from app.lib.permissions.storage_permissions.storage_cache import StorageCache
 from app.lib.rabbitmq.rabbitmq_base import RabbitMQBase
 from app.lib.observability.consumer_metrics import consumer_metrics
 from app.lib.permissions import permissions
+from app.lib.rabbitmq.durable_denials import reset_grant_check_dedup
 from app.config import settings
 from notification_common.redis import redis_client
 
@@ -202,6 +244,31 @@ def authentication_enabled(mocker):
 
 
 @pytest.fixture
+def storage_gate_on(mocker):
+    """
+    Turn the storage permission gate (``storage_permissions_enabled``) on for
+    one test, on the live settings instance the storage readers look up at
+    each call.
+    """
+    mocker.patch.object(settings.settings, "storage_permissions_enabled", True)
+
+
+@pytest.fixture
+def management_api_on(mocker):
+    """
+    Turn the RabbitMQ management API switch (``rabbitmq_management_enabled``)
+    on for one test, on the live settings instance its readers look up at each
+    call.
+
+    The suite runs at the product default, off; every test of the switch-on
+    behavior (UpdateDurableQueue replacing from the broker's bindings, the
+    durable grant-gap check and the dead-letter delivery-limit check) opts in
+    with this fixture.
+    """
+    mocker.patch.object(settings.settings, "rabbitmq_management_enabled", True)
+
+
+@pytest.fixture
 def mock_queue_id():
     return "test-queue-id"
 
@@ -264,7 +331,13 @@ def mocked_non_durable_consumer(mock_queue_name):
     # ``test_a_token_only_reconnect_gets_no_acknowledgement``.
     consumer.connect_time_update_changed = True
 
-    return consumer
+    yield consumer
+
+    # Drop the channel so the consumer's ``__del__`` has nothing to release.
+    # Left set, the garbage collector may free this consumer while a later
+    # test's loop runs, and its ``__del__`` would then release this mock
+    # channel through that test's patched ``return_channel``.
+    consumer.channel = None
 
 
 @pytest.fixture(autouse=True)
@@ -309,6 +382,14 @@ def before_each(mock_conn, mock_chan, mocker):
     # fails closed. Tests that need a path to reject configure this same
     # mock -- see make_capacity_side_effect below for split scenarios.
     mocker.patch.object(capacity_guard, "raise_if_at_capacity")
+
+    # The connect-time storage grant check's record of (queue id, principal)
+    # pairs it has claimed is module-level state. Any test that patches
+    # common_settings.permissions_enabled to True and opens a durable stream
+    # without patching check_storage_grants claims a pair in it, and the claim
+    # would carry over to later tests in the same xdist worker, silently
+    # skipping their check for the same pair. Reset it per test.
+    reset_grant_check_dedup()
 
     yield
 

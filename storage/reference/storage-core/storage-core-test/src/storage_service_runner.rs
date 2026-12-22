@@ -240,6 +240,81 @@ impl StorageServiceRunner {
         }
     }
 
+    /// Get the v1alpha REST file folder client.
+    pub fn rest_file_folder_v1alpha_client(&self) -> crate::clients::rest::filefolder::v1alpha::FileFolderClient {
+        crate::clients::rest::filefolder::v1alpha::FileFolderClient::new(self.rest_port, self.headers_config.clone())
+    }
+
+    /// Get the v1beta REST file folder client.
+    pub fn rest_file_folder_v1beta_client(&self) -> crate::clients::rest::filefolder::v1beta::FileFolderClient {
+        crate::clients::rest::filefolder::v1beta::FileFolderClient::new(self.rest_port, self.headers_config.clone())
+    }
+
+    /// Get the v1beta2 REST file folder client.
+    pub fn rest_file_folder_v1beta2_client(&self) -> crate::clients::rest::filefolder::v1beta2::FileFolderClient {
+        crate::clients::rest::filefolder::v1beta2::FileFolderClient::new(self.rest_port, self.headers_config.clone())
+    }
+
+    /// Get a v1beta2 file object client.
+    pub async fn file_object_v1beta2_client(
+        &self,
+        interface: Interface,
+    ) -> Box<dyn crate::clients::traits::v1beta2::FileObjectV1Beta2> {
+        match interface {
+            Interface::Grpc => Box::new(
+                crate::clients::grpc::fileobject::v1beta2::FileObjectClient::new(
+                    self.address.clone(),
+                    self.headers_config.clone(),
+                )
+                .await,
+            ),
+            Interface::Rest => Box::new(crate::clients::rest::fileobject::v1beta2::FileObjectClient::new(
+                self.rest_port,
+                self.headers_config.clone(),
+            )),
+        }
+    }
+
+    /// Get a v1beta2 file folder client.
+    pub async fn file_folder_v1beta2_client(
+        &self,
+        interface: Interface,
+    ) -> Box<dyn crate::clients::traits::v1beta2::FileFolderV1Beta2> {
+        match interface {
+            Interface::Grpc => Box::new(
+                crate::clients::grpc::filefolder::v1beta2::FileFolderClient::new(
+                    self.address.clone(),
+                    self.headers_config.clone(),
+                )
+                .await,
+            ),
+            Interface::Rest => Box::new(crate::clients::rest::filefolder::v1beta2::FileFolderClient::new(
+                self.rest_port,
+                self.headers_config.clone(),
+            )),
+        }
+    }
+
+    /// Get a v1beta2 versioning client.
+    pub async fn versioning_v1beta2_client(
+        &self,
+        interface: Interface,
+    ) -> Box<dyn crate::clients::traits::v1beta2::VersioningV1Beta2> {
+        match interface {
+            Interface::Grpc => Box::new(
+                crate::clients::grpc::versioning::v1beta2::VersioningClient::new(
+                    self.address.clone(),
+                    self.headers_config.clone(),
+                )
+                .await,
+            ),
+            Interface::Rest => Box::new(crate::clients::rest::versioning::v1beta2::VersioningClient::new(
+                self.rest_port,
+                self.headers_config.clone(),
+            )),
+        }
+    }
+
     /// Get a versioning client.
     pub async fn versioning_client(
         &self,

@@ -17,7 +17,7 @@ use crate::http::middlewares::access_log::AccessLog;
 use crate::http::rest_api_version;
 use crate::http::ErrorString;
 use crate::service::authorization::{
-    access_detail_single, access_details_batch, access_params_batch, access_params_single,
+    access_detail_single, access_details_batch, access_params_single, record_access_params_batch,
     AuthorizationBatchRequest, AuthorizationBatchResponse, AuthorizationPayload,
     AuthorizationResponse,
 };
@@ -45,11 +45,15 @@ const AUTHORIZATION_TAG: &str = "authorization";
             description = "Returned when the authorization information is returned successfully. \
                 The status code does not specify if access is granted, the corresponding payload must be checked instead."
         ),
-        (status = BAD_REQUEST, body = ErrorString, description = "The payload was parsed correctly but the operation failed due to invalid information being provided."),
-        (status = UNAUTHORIZED, body = ErrorString, description = "Returned if the user lacks valid authentication credentials to call this API."),
-        (status = FORBIDDEN, body = ErrorString, description = "Returned when the user does not have access to check authorization for the specified payload."),
-        (status = TOO_MANY_REQUESTS, body = ErrorString, description = "Returned when the client sends too many requests and needs to slow down."),
-        (status = INTERNAL_SERVER_ERROR, body = ErrorString, description = "Returned when an unexpected server error occurs."),
+        (status = BAD_REQUEST, body = ErrorString, content_type = "text/plain", description = "Returned when the request body is not valid JSON, or when the payload is valid but cannot be evaluated, for example a resource id that cannot be encoded."),
+        (status = UNAUTHORIZED, body = ErrorString, content_type = "text/plain", description = "Returned if the user lacks valid authentication credentials to call this API."),
+        (status = FORBIDDEN, body = ErrorString, content_type = "text/plain", description = "Returned when the user does not have access to check authorization for the specified payload."),
+        (status = PAYLOAD_TOO_LARGE, body = ErrorString, content_type = "text/plain", description = "Returned when the request body is larger than the maximum allowed size (2 MB)."),
+        (status = UNSUPPORTED_MEDIA_TYPE, body = ErrorString, content_type = "text/plain", description = "Returned when the `Content-Type` header is missing or is not a JSON media type."),
+        (status = UNPROCESSABLE_ENTITY, body = ErrorString, content_type = "text/plain", description = "Returned when the request payload fails validation."),
+        (status = TOO_MANY_REQUESTS, body = ErrorString, content_type = "text/plain", description = "Returned when the client sends too many requests and needs to slow down."),
+        (status = INTERNAL_SERVER_ERROR, body = ErrorString, content_type = "text/plain", description = "Returned when an unexpected server error occurs."),
+        (status = SERVICE_UNAVAILABLE, body = ErrorString, content_type = "text/plain", description = "Returned when the authentication credentials cannot be verified right now, for example because the identity provider is unavailable."),
     )
 )]
 #[tracing::instrument(level = "info", skip(requester, access, state, payload))]
@@ -101,11 +105,15 @@ pub async fn authorize(
             description = "Returned when the authorization information is returned successfully. \
                 The status code does not specify if access is granted, the corresponding payload must be checked instead."
         ),
-        (status = BAD_REQUEST, body = ErrorString, description = "The payload was parsed correctly but the operation failed due to invalid information being provided."),
-        (status = UNAUTHORIZED, body = ErrorString, description = "Returned if the user lacks valid authentication credentials to call this API."),
-        (status = FORBIDDEN, body = ErrorString, description = "Returned when the user does not have access to check authorization for the specified payload."),
-        (status = TOO_MANY_REQUESTS, body = ErrorString, description = "Returned when the client sends too many requests and needs to slow down."),
-        (status = INTERNAL_SERVER_ERROR, body = ErrorString, description = "Returned when an unexpected server error occurs."),
+        (status = BAD_REQUEST, body = ErrorString, content_type = "text/plain", description = "Returned when the request body is not valid JSON, or when the payload is valid but cannot be evaluated, for example a resource id that cannot be encoded."),
+        (status = UNAUTHORIZED, body = ErrorString, content_type = "text/plain", description = "Returned if the user lacks valid authentication credentials to call this API."),
+        (status = FORBIDDEN, body = ErrorString, content_type = "text/plain", description = "Returned when the user does not have access to check authorization for the specified payload."),
+        (status = PAYLOAD_TOO_LARGE, body = ErrorString, content_type = "text/plain", description = "Returned when the request body is larger than the maximum allowed size (2 MB)."),
+        (status = UNSUPPORTED_MEDIA_TYPE, body = ErrorString, content_type = "text/plain", description = "Returned when the `Content-Type` header is missing or is not a JSON media type."),
+        (status = UNPROCESSABLE_ENTITY, body = ErrorString, content_type = "text/plain", description = "Returned when the request payload fails validation."),
+        (status = TOO_MANY_REQUESTS, body = ErrorString, content_type = "text/plain", description = "Returned when the client sends too many requests and needs to slow down."),
+        (status = INTERNAL_SERVER_ERROR, body = ErrorString, content_type = "text/plain", description = "Returned when an unexpected server error occurs."),
+        (status = SERVICE_UNAVAILABLE, body = ErrorString, content_type = "text/plain", description = "Returned when the authentication credentials cannot be verified right now, for example because the identity provider is unavailable."),
     )
 )]
 #[tracing::instrument(level = "info", skip(requester, access, state, request))]
@@ -115,15 +123,12 @@ pub async fn authorize_batch(
     State(state): State<AppState>,
     Json(request): Json<AuthorizationBatchRequest>,
 ) -> Result<(HeaderMap, Json<AuthorizationBatchResponse>), (StatusCode, String)> {
-    if access.is_enabled() {
-        access.items(access_params_batch(request.condition, &request.batches));
-    }
+    let batches = record_access_params_batch(&access, &request);
 
     request
         .validate()
         .map_err(|e| access.fail(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))?;
 
-    let batches = access.is_enabled().then(|| request.batches.clone());
     match crate::service::authorization::authorize_batch(request, state.clone(), &requester).await {
         Ok(response) => {
             if let Some(batches) = &batches {

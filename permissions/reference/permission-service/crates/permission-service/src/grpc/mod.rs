@@ -24,6 +24,7 @@ use crate::grpc::authorization::PermissionServiceImpl;
 use crate::grpc::capabilities::CapabilitiesServiceImpl;
 use crate::grpc::interceptors::auth::AuthInterceptor;
 use crate::grpc::metrics::GrpcMetricsLayer;
+use crate::shutdown::{self, ServerResult, Shutdown};
 use crate::state::AppState;
 use axum::http::Request;
 use clap::Args;
@@ -31,13 +32,13 @@ use opentelemetry::trace::TraceContextExt;
 use opentelemetry_http::HeaderExtractor;
 use permission_service_capabilities_proto::nvidia::omniverse::discovery::capabilities::v2alpha::capabilities_service_server::CapabilitiesServiceServer;
 use permission_service_proto::nvidia::omniverse::permission::v1beta::permission_service_server::PermissionServiceServer;
-use std::error::Error;
 use tokio::net::TcpListener;
-use tonic::codegen::tokio_stream;
 use tonic::server::NamedService;
+use tonic::transport::server::TcpIncoming;
 use tonic::transport::Server;
 use tonic_async_interceptor::async_interceptor;
-use tonic_health::server::health_reporter;
+use tonic_health::server::{health_reporter, HealthReporter};
+use tonic_health::ServingStatus;
 use tower::ServiceBuilder;
 use tower_http::trace::TraceLayer;
 use tracing::{field, info_span, Span};
@@ -63,7 +64,18 @@ pub struct GrpcArgs {
     pub tonic_max_decoding_message_size: usize,
 }
 
-pub async fn start_grpc_service(state: AppState) -> Result<(), Box<dyn Error + Sync + Send>> {
+pub async fn start_grpc_service(state: AppState, shutdown: Shutdown) -> ServerResult {
+    let listener = TcpListener::bind("0.0.0.0:3010").await?;
+    tracing::info!("Listening gRPC on 0.0.0.0:3010");
+    serve_grpc(listener, state, shutdown).await
+}
+
+/// Serves the gRPC API on `listener` until the service has drained.
+pub async fn serve_grpc(
+    listener: TcpListener,
+    state: AppState,
+    shutdown: Shutdown,
+) -> ServerResult {
     let (health_reporter, health_service) = health_reporter();
     health_reporter
         .set_serving::<PermissionServiceServer<PermissionServiceImpl>>()
@@ -71,6 +83,10 @@ pub async fn start_grpc_service(state: AppState) -> Result<(), Box<dyn Error + S
     health_reporter
         .set_serving::<CapabilitiesServiceServer<CapabilitiesServiceImpl>>()
         .await;
+    tokio::spawn(report_not_serving_on_termination(
+        health_reporter,
+        shutdown.clone(),
+    ));
 
     let reflection_service_v1 = tonic_reflection::server::Builder::configure()
         .register_encoded_file_descriptor_set(
@@ -121,14 +137,10 @@ pub async fn start_grpc_service(state: AppState) -> Result<(), Box<dyn Error + S
             ServiceBuilder::new()
                 .layer(GrpcMetricsLayer::new(state.metrics.clone()))
                 .layer(GrpcAccessLogLayer::new(
-                    state
-                        .config
-                        .access_log
-                        .config(state.config.tracing.structured),
+                    state.access_log.clone(),
                     access_log_skip_services,
                 ))
                 .layer(TraceLayer::new_for_grpc().make_span_with(make_span))
-                .map_request(accept_trace)
                 .map_request(record_trace_id),
         )
         .initial_connection_window_size(state.config.grpc.tonic_initial_connection_window_size)
@@ -143,14 +155,36 @@ pub async fn start_grpc_service(state: AppState) -> Result<(), Box<dyn Error + S
                 .service(permission_service),
         );
 
-    let listener = TcpListener::bind("0.0.0.0:3010").await?;
-
-    tracing::info!("Listening gRPC on 0.0.0.0:3010");
-    grpc.serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
-        .await?;
+    let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+    grpc.serve_with_incoming_shutdown(
+        shutdown::until_draining(incoming, shutdown),
+        std::future::pending(),
+    )
+    .await?;
     Ok(())
 }
 
+/// Switches every reported gRPC health status, including the overall server
+/// status, to `NOT_SERVING` once the service starts terminating.
+async fn report_not_serving_on_termination(health_reporter: HealthReporter, shutdown: Shutdown) {
+    shutdown.terminating().await;
+    health_reporter
+        .set_service_status("", ServingStatus::NotServing)
+        .await;
+    health_reporter
+        .set_not_serving::<PermissionServiceServer<PermissionServiceImpl>>()
+        .await;
+    health_reporter
+        .set_not_serving::<CapabilitiesServiceServer<CapabilitiesServiceImpl>>()
+        .await;
+}
+
+/// Creates the span of a gRPC request, continuing the trace that the caller
+/// propagated in the request metadata, if any.
+///
+/// The parent is set before the span is returned: once `TraceLayer` enters
+/// the span, the OpenTelemetry span is started and its parent can no longer
+/// change.
 fn make_span<B>(request: &Request<B>) -> Span {
     let path = request.uri().path();
     let span = info_span!(
@@ -159,16 +193,12 @@ fn make_span<B>(request: &Request<B>) -> Span {
         otel.kind = "server",
         trace_id = field::Empty
     );
-    span
-}
-
-pub fn accept_trace<B>(request: Request<B>) -> Request<B> {
-    // Current context, if no or invalid data is received.
+    // Without valid trace context in the request, the span starts a new trace.
     let parent_context = opentelemetry::global::get_text_map_propagator(|propagator| {
         propagator.extract(&HeaderExtractor(request.headers()))
     });
-    let _ = Span::current().set_parent(parent_context);
-    request
+    let _ = span.set_parent(parent_context);
+    span
 }
 
 pub fn record_trace_id<B>(request: Request<B>) -> Request<B> {
@@ -178,4 +208,110 @@ pub fn record_trace_id<B>(request: Request<B>) -> Request<B> {
     span.record("trace_id", trace_id.to_string());
 
     request
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::time::timeout;
+    use tonic::Request;
+    use tonic_health::pb::health_check_response::ServingStatus as ReportedStatus;
+    use tonic_health::pb::health_server::Health;
+    use tonic_health::pb::HealthCheckRequest;
+    use tonic_health::server::HealthService;
+
+    #[tokio::test]
+    async fn reports_not_serving_once_terminating() {
+        let (health_reporter, _) = health_reporter();
+        health_reporter
+            .set_serving::<PermissionServiceServer<PermissionServiceImpl>>()
+            .await;
+        health_reporter
+            .set_serving::<CapabilitiesServiceServer<CapabilitiesServiceImpl>>()
+            .await;
+        let health = HealthService::from_health_reporter(health_reporter.clone());
+        let shutdown = Shutdown::default();
+        let reporting = tokio::spawn(report_not_serving_on_termination(
+            health_reporter,
+            shutdown.clone(),
+        ));
+        assert_eq!(statuses(&health).await, [ReportedStatus::Serving; 3]);
+
+        shutdown.terminate();
+        timeout(REPORTING_TIMEOUT, reporting)
+            .await
+            .expect("health statuses were not updated")
+            .unwrap();
+
+        assert_eq!(statuses(&health).await, [ReportedStatus::NotServing; 3]);
+    }
+
+    const REPORTING_TIMEOUT: Duration = Duration::from_secs(10);
+
+    async fn statuses(health: &HealthService) -> Vec<ReportedStatus> {
+        let mut statuses = Vec::new();
+        for service in REPORTED_SERVICES {
+            let request = Request::new(HealthCheckRequest {
+                service: service.to_string(),
+            });
+            let response = health.check(request).await.unwrap().into_inner();
+            statuses.push(response.status());
+        }
+        statuses
+    }
+
+    const REPORTED_SERVICES: [&str; 3] = [
+        "",
+        <PermissionServiceServer<PermissionServiceImpl> as NamedService>::NAME,
+        <CapabilitiesServiceServer<CapabilitiesServiceImpl> as NamedService>::NAME,
+    ];
+
+    /// A gRPC request carrying W3C trace context is served in the caller's
+    /// trace, through the same span layers as the server.
+    #[tokio::test]
+    async fn continues_the_trace_of_the_caller() {
+        use opentelemetry::trace::{TraceId, TracerProvider};
+        use opentelemetry_sdk::propagation::TraceContextPropagator;
+        use opentelemetry_sdk::trace::SdkTracerProvider;
+        use std::convert::Infallible;
+        use std::sync::{Arc, Mutex};
+        use tower::{service_fn, ServiceExt};
+        use tracing_subscriber::layer::SubscriberExt;
+
+        opentelemetry::global::set_text_map_propagator(TraceContextPropagator::new());
+        let provider = SdkTracerProvider::builder().build();
+        let subscriber = tracing_subscriber::registry()
+            .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("test")));
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let served_in = Arc::new(Mutex::new(None));
+        let served_in_handler = served_in.clone();
+        let service = ServiceBuilder::new()
+            .layer(TraceLayer::new_for_grpc().make_span_with(make_span))
+            .map_request(record_trace_id)
+            .service(service_fn(move |_request: axum::http::Request<String>| {
+                let served_in = served_in_handler.clone();
+                async move {
+                    let trace_id = Span::current().context().span().span_context().trace_id();
+                    *served_in.lock().unwrap() = Some(trace_id);
+                    Ok::<_, Infallible>(axum::http::Response::new(String::new()))
+                }
+            }));
+
+        let request = axum::http::Request::builder()
+            .uri("/nvidia.omniverse.permission.v1beta.PermissionService/CheckPermissionBatch")
+            .header(
+                "traceparent",
+                "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            )
+            .body(String::new())
+            .unwrap();
+        service.oneshot(request).await.unwrap();
+
+        assert_eq!(
+            *served_in.lock().unwrap(),
+            Some(TraceId::from_hex("4bf92f3577b34da6a3ce929d0e0e4736").unwrap())
+        );
+    }
 }

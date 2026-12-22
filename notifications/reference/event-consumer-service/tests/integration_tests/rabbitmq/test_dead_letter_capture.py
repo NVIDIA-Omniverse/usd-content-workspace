@@ -16,9 +16,13 @@ is removed from its origin queue and lands in the dead-letter queue its origin
 queue points at, tagged with the corresponding ``x-death`` reason and its
 origin-queue name.
 
-Quorum ``delivery-limit`` dead-lettering requires RabbitMQ 4.x; the topology
-under assertion (DLX/DLQ arguments, routing key, origin-queue args) is read
-from ``app/config/settings.py`` and the provisioning code, not hard-coded.
+Quorum ``delivery-limit`` dead-lettering requires RabbitMQ 4.x. The
+``delivery_limit`` test spends the limit by closing the channel that holds the
+message, a return RabbitMQ 4.1 and 4.3 both count (from 4.3 a
+``basic.nack(requeue=True)`` no longer counts), so it means the same thing on
+every broker it runs against. The topology under assertion (DLX/DLQ
+arguments, routing key, origin-queue args) is read from
+``app/config/settings.py`` and the provisioning code, not hard-coded.
 
 Scope/isolation notes -- why each reason test gets its OWN DLX/DLQ pair:
 
@@ -62,6 +66,9 @@ import pytest_asyncio
 
 from app.config import settings
 from app.lib.rabbitmq.event_consumer_connector import EventConsumerConnector
+from tests.integration_tests.rabbitmq.test_dead_letter_delivery_limit_policy import (
+    _return_by_channel_close,
+)
 
 _ORIGIN_QUEUE_PREFIX = "test-dlq-origin"
 
@@ -192,11 +199,14 @@ async def _drain_dlq_for(connection, topology, correlation_id):
     count. The two alternatives both broke under ``-n auto`` against the
     shared global DLQ:
 
-    - Nack-requeueing each foreign message spends one of the DLQ's quorum
-      ``delivery-limit`` hand-backs per poll interval. Measured against this
-      deployment's RabbitMQ 4.x, the default budget is 20: a poller running
-      beside another worker's episode burned it in about five seconds and the
-      broker DISCARDED the other worker's dead letter.
+    - Before RabbitMQ 4.3, nack-requeueing each foreign message spends one of
+      the DLQ's quorum ``delivery-limit`` hand-backs per poll interval.
+      Measured on this deployment's pre-4.3 broker, the default budget is 20:
+      a poller running beside another worker's episode burned it in about
+      five seconds and the broker DISCARDED the other worker's dead letter.
+      On RabbitMQ 4.3 and later a nack spends no hand-back, so the message is
+      never discarded, but it keeps coming back to the pollers instead, so
+      nack-requeueing is still wrong here.
     - Holding foreign messages unacked until the channel closes fixed the
       budget burn and introduced a deadlock instead. With N concurrent
       pollers and N dead letters, each poller checks out a message that is
@@ -306,20 +316,13 @@ class TestDeliveryLimitDeadLetter:
         try:
             await _publish_to_origin(connection, origin_name, correlation_id)
 
-            # Consume-and-nack-with-requeue until the broker's delivery count
-            # exceeds the limit and the message is dead-lettered. Quorum
-            # queues dead-letter once x-delivery-count > x-delivery-limit.
-            consume_channel = await connection.channel()
-            try:
-                origin = await consume_channel.get_queue(origin_name, ensure=False)
-                for _ in range(delivery_limit + 3):
-                    message = await origin.get(fail=False, timeout=5)
-                    if message is None:
-                        break
-                    await message.nack(requeue=True)
-                    await asyncio.sleep(0.1)
-            finally:
-                await consume_channel.close()
+            # Take the message and close its channel without settling it, once
+            # per return, until the returns go past the limit. A quorum queue
+            # dead-letters a message on the return that takes it past
+            # x-delivery-limit, so delivery_limit + 1 returns are enough. A
+            # channel close is a return every RabbitMQ 4.x counts; a
+            # basic.nack(requeue=True) is not counted from 4.3.
+            await _return_by_channel_close(connection, origin_name, delivery_limit + 1)
 
             dead_letter = await _drain_dlq_for(connection, topology, correlation_id)
             assert dead_letter is not None, (

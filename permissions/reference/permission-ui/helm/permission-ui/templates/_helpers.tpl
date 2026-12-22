@@ -1,5 +1,5 @@
 {{/*
-SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-FileCopyrightText: Copyright 2026 NVIDIA CORPORATION & AFFILIATES
 SPDX-License-Identifier: Apache-2.0
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -79,10 +79,6 @@ Create the name of the service account to use
 
 {{- define "permission-ui.imagePullSecrets" -}}
   {{- $pullSecrets := list }}
-
-  {{- range ((.global).imagePullSecrets) -}}
-    {{- $pullSecrets = append $pullSecrets (get . "name") -}}
-  {{- end -}}
 
   {{- range .images -}}
     {{- range .pullSecrets -}}

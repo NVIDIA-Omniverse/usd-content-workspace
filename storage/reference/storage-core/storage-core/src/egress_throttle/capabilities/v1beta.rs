@@ -4,7 +4,10 @@
 use async_trait::async_trait;
 
 use storage_core_builder::traits::{
-    capabilities::v1beta::{Capabilities, ListTopLevelAddressesRequest, ListTopLevelAddressesResponse},
+    capabilities::v1beta::{
+        Capabilities, ListRoutesRequest, ListRoutesResponse, ListTopLevelAddressesRequest,
+        ListTopLevelAddressesResponse,
+    },
     error::Result,
     Request,
 };
@@ -26,5 +29,10 @@ where
     ) -> Result<ListTopLevelAddressesResponse> {
         let _permit = self.semaphore.acquire().await;
         self.inner.list_top_level_addresses(request).await
+    }
+
+    async fn list_routes(&self, request: Request<ListRoutesRequest>) -> Result<ListRoutesResponse> {
+        let _permit = self.semaphore.acquire().await;
+        self.inner.list_routes(request).await
     }
 }

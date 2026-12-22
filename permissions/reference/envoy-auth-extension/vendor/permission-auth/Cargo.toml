@@ -13,13 +13,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Vendored from permission-auth 0.0.54-rc.3 (permission-service); see README.md.
+# Vendored from permission-auth 0.0.54 (permission-service); see README.md.
 
 [package]
 edition = "2021"
 rust-version = "1.88.0"
 name = "permission-auth"
-version = "0.0.54-rc.3"
+version = "0.0.54"
 authors = ["NVIDIA"]
 build = false
 publish = false
@@ -64,7 +64,7 @@ version = "0.12.10"
 features = ["future"]
 
 [dependencies.permission-core]
-version = "0.0.54-rc.3"
+version = "0.0.54"
 path = "../permission-core"
 
 [dependencies.reqwest]

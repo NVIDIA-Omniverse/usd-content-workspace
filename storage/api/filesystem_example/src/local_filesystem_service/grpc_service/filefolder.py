@@ -62,8 +62,8 @@ def make_filefolder_service_servicer(fileobject_version, pb2_version, pb2_grpc_v
                     message types (ListResponse, CreateFolderResponse, etc.).
         pb2_grpc_version: The filefolder gRPC module containing the servicer
                          base class.
-        is_alpha: Boolean indicating if this is v1alpha (True) or v1beta (False).
-                 v1alpha includes CreateFolder and GetFolderMode methods;
+        is_alpha: Boolean indicating if this is v1alpha (True) or v1beta/v1beta2 (False).
+                 CreateFolder and GetFolderMode are served wherever the version declares them (v1alpha, v1beta2);
                  v1beta only includes List, ListStat, and DeleteFolder.
 
     Returns:
@@ -330,7 +330,8 @@ def make_filefolder_service_servicer(fileobject_version, pb2_version, pb2_grpc_v
         else:
             raise ValueError(f"Unsupported folder mode: {folder_mode}")
 
-    if is_alpha:
+    # v1alpha and v1beta2 have CreateFolder and GetFolderMode; v1beta does not.
+    if hasattr(pb2_version, "CreateFolderRequest"):
         cls = type(
             "FileFolderService",
             (pb2_grpc_version.FileFolderServiceServicer,),

@@ -132,10 +132,10 @@ const HEALTH_TAG: &str = "health";
     tag = HEALTH_TAG,
     responses(
         (status = OK),
-        (status = BAD_REQUEST, body = ErrorString, description = "The payload was parsed correctly but the operation failed due to invalid information being provided."),
-        (status = UNAUTHORIZED, body = ErrorString, description = "Returned if the user lacks valid authentication credentials to call this API."),
-        (status = TOO_MANY_REQUESTS, body = ErrorString, description = "Returned when the client sends too many requests and needs to slow down."),
-        (status = INTERNAL_SERVER_ERROR, body = ErrorString, description = "Returned when an unexpected server error occurs."),
+        (status = BAD_REQUEST, body = ErrorString, content_type = "text/plain", description = "The payload was parsed correctly but the operation failed due to invalid information being provided."),
+        (status = UNAUTHORIZED, body = ErrorString, content_type = "text/plain", description = "Returned if the user lacks valid authentication credentials to call this API."),
+        (status = TOO_MANY_REQUESTS, body = ErrorString, content_type = "text/plain", description = "Returned when the client sends too many requests and needs to slow down."),
+        (status = INTERNAL_SERVER_ERROR, body = ErrorString, content_type = "text/plain", description = "Returned when an unexpected server error occurs."),
     )
 )]
 pub async fn health() -> StatusCode {
@@ -269,5 +269,33 @@ mod tests {
         );
         assert_eq!(doc["info"]["title"], "Permission Service");
         assert!(doc.get("tags").is_none());
+    }
+
+    #[test]
+    fn openapi_error_responses_are_plain_text() {
+        let (_, openapi) = routes();
+        let doc = serde_json::to_value(&openapi).unwrap();
+        let error_schema = serde_json::json!({ "$ref": "#/components/schemas/ErrorString" });
+
+        let error_media_types: Vec<String> = doc["paths"]
+            .as_object()
+            .unwrap()
+            .values()
+            .flat_map(|path_item| path_item.as_object().unwrap().values())
+            .filter_map(|operation| operation.get("responses")?.as_object())
+            .flat_map(|responses| responses.values())
+            .filter_map(|response| response.get("content")?.as_object())
+            .flat_map(|content| content.iter())
+            .filter(|(_, media)| media["schema"] == error_schema)
+            .map(|(media_type, _)| media_type.clone())
+            .collect();
+
+        assert!(!error_media_types.is_empty());
+        assert!(
+            error_media_types
+                .iter()
+                .all(|media_type| media_type == "text/plain"),
+            "ErrorString responses must be advertised as text/plain: {error_media_types:?}"
+        );
     }
 }

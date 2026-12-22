@@ -9,36 +9,106 @@ metadata:
   labels:
     {{- include "event-aggregation-service.labels" . | nindent 4 }}
 data:
-  # Observability (OpenTelemetry over OTLP/gRPC).
-  # The standardized `observability` block takes precedence; the service uses
-  # gRPC, so endpoints are read from `.endpoint.grpc`. notification-common gates
-  # the metrics and tracing signals independently via OMNI_EVENTS_METRICS_ENABLED
-  # and OMNI_EVENTS_TRACING_ENABLED, so each toggle maps straight to its own env
-  # var. There is no dedicated logs signal or endpoint in the standardized
-  # schema: notification-common ships logs whenever either signal is enabled and
-  # reuses the tracing endpoint (falling back to the metrics endpoint when only
-  # metrics is enabled). Each unset endpoint falls back to the other signal's
-  # endpoint so no OTLP endpoint is emitted empty (all point at the same
-  # collector). When neither signal is enabled, the legacy `telemetry` block is
-  # used so existing values render identically.
-  {{- $obs := .Values.observability }}
-  {{- if or $obs.metrics.enabled $obs.tracing.enabled }}
-  {{- $metricsEndpoint := dig "endpoint" "grpc" "" $obs.metrics }}
-  {{- $tracingEndpoint := dig "endpoint" "grpc" "" $obs.tracing }}
-  {{- if and $obs.metrics.enabled (not $metricsEndpoint) }}{{ fail "observability.metrics.endpoint.grpc must be set when observability.metrics.enabled is true" }}{{ end }}
-  {{- if and $obs.tracing.enabled (not $tracingEndpoint) }}{{ fail "observability.tracing.endpoint.grpc must be set when observability.tracing.enabled is true" }}{{ end }}
-  {{- $metricsEndpoint = $metricsEndpoint | default $tracingEndpoint }}
-  {{- $tracingEndpoint = $tracingEndpoint | default $metricsEndpoint }}
-  OMNI_EVENTS_METRICS_ENABLED: "{{ $obs.metrics.enabled }}"
-  OMNI_EVENTS_TRACING_ENABLED: "{{ $obs.tracing.enabled }}"
+  # Observability, from the `observability` block.
+  # Logs go to stdout only, as text or, with logging.structured.enabled, as one
+  # JSON object per line; they are never exported over OTLP. The log level, the
+  # log format and the service name rows below are always rendered. The
+  # service name falls back to the chart name when the value is empty, so the
+  # row is never empty; it names the service in telemetry only, never in
+  # permission checks. The access-records row is always rendered; the header
+  # map row is rendered only while access records are enabled, as a JSON
+  # object, and the accessLogHeaders helper fails the render on a map that is
+  # not string to string. The two operation-filter rows are each rendered,
+  # comma-separated, only while their list is non-empty, whether access
+  # records are on or off; the accessLogOperations helper fails the render on a
+  # malformed or blank entry, on both lists set, and, while access records are
+  # on, on a name the service does not publish. The forwarded-headers row is
+  # always rendered, comma-separated ("" forwards nothing).
+  # Traces and metrics are exported over OTLP/gRPC, so each signal reads its
+  # endpoint from its own `.endpoint.grpc`. While either observability signal
+  # is enabled, each endpoint row is rendered only while its own signal is
+  # enabled, and enabling a signal without its endpoint fails the render. While
+  # both are off, the endpoint rows come from the deprecated `telemetry` block.
+  # The sampling ratio row is rendered only while observability.tracing is
+  # enabled, so tracing enabled through the deprecated `telemetry` block keeps
+  # the service's default sampler. The traceSamplingRatio helper fails the
+  # render on a ratio that is not a number from 0 to 1, or that is nonzero and
+  # yet converts to 0.
+  # The OMNI_EVENTS_TRACING_ENABLED and OMNI_EVENTS_METRICS_ENABLED rows are
+  # rendered only while at least one observability signal is enabled. The
+  # service falls back to OMNI_EVENTS_TELEMETRY_ENABLED only for a signal flag
+  # that is unset, so rendering them as "false" would switch off the legacy
+  # block. The deprecated `telemetry` block applies only while both
+  # observability signals are off.
+  # The block is read nil-safely (`dig` below, and the logLevel,
+  # traceSamplingRatio, accessLogHeaders, accessLogOperations and forwardHeaders
+  # helpers), so a values file that sets `observability` or one of its
+  # sub-blocks to null renders the defaults.
+  # The tracing, metrics and access-records switches decide which rows render,
+  # so they are read the way the service reads the rendered string (the
+  # pydanticBool helper): Go template truthiness would treat a quoted "false"
+  # or "0" as true. An empty value counts as false, as an absent or null one
+  # does, and renders as "false", because the service cannot read an empty
+  # string as a bool. Any other value the service could not read as a bool
+  # fails the render, so the rows these switches decide agree with what the
+  # service will do. Otherwise each switch's own row renders the value as
+  # given, which the service reads the same way.
+  {{- /*
+  The log-format switch, logging.structured.enabled, is read under the same
+  rules, so a value the service would refuse at startup fails the render
+  instead of crash-looping the pods.
+  */}}
+  {{- $obs := .Values.observability | default dict }}
+  {{- $tracingValue := dig "tracing" "enabled" false $obs }}
+  {{- $metricsValue := dig "metrics" "enabled" false $obs }}
+  {{- $accessValue := dig "logging" "access" "enabled" false $obs }}
+  {{- $structuredValue := dig "logging" "structured" "enabled" false $obs }}
+  {{- if eq (toString $tracingValue) "" }}{{ $tracingValue = false }}{{ end }}
+  {{- if eq (toString $metricsValue) "" }}{{ $metricsValue = false }}{{ end }}
+  {{- if eq (toString $accessValue) "" }}{{ $accessValue = false }}{{ end }}
+  {{- if eq (toString $structuredValue) "" }}{{ $structuredValue = false }}{{ end }}
+  {{- range $key, $value := dict "observability.tracing.enabled" $tracingValue "observability.metrics.enabled" $metricsValue "observability.logging.access.enabled" $accessValue "observability.logging.structured.enabled" $structuredValue }}
+  {{- if not (include "event-aggregation-service.pydanticBool" $value) }}
+  {{- fail (printf "%s must be true or false (got %q). Any case is accepted, and so are 1, yes, on, t and y for true and 0, no, off, f and n for false." $key (toString $value)) }}
+  {{- end }}
+  {{- end }}
+  {{- $tracingEnabled := eq (include "event-aggregation-service.pydanticBool" $tracingValue) "true" }}
+  {{- $metricsEnabled := eq (include "event-aggregation-service.pydanticBool" $metricsValue) "true" }}
+  {{- $accessEnabled := eq (include "event-aggregation-service.pydanticBool" $accessValue) "true" }}
+  OMNI_EVENTS_LOG_LEVEL: {{ include "event-aggregation-service.logLevel" . | quote }}
+  OMNI_EVENTS_STRUCTURED_LOGGING: "{{ $structuredValue }}"
+  OMNI_EVENTS_SERVICE_NAME: {{ dig "serviceName" "" $obs | toString | trim | default .Chart.Name | quote }}
+  OMNI_EVENTS_ACCESS_LOG_ENABLED: "{{ $accessValue }}"
+  {{- if $accessEnabled }}
+  OMNI_EVENTS_ACCESS_LOG_HEADERS: {{ include "event-aggregation-service.accessLogHeaders" . | quote }}
+  {{- end }}
+  {{- $accessOperations := include "event-aggregation-service.accessLogOperations" . | fromJson }}
+  {{- with $accessOperations.include }}
+  OMNI_EVENTS_ACCESS_LOG_INCLUDE_OPERATIONS: {{ . | quote }}
+  {{- end }}
+  {{- with $accessOperations.exclude }}
+  OMNI_EVENTS_ACCESS_LOG_EXCLUDE_OPERATIONS: {{ . | quote }}
+  {{- end }}
+  OMNI_EVENTS_FORWARD_HEADERS: {{ include "event-aggregation-service.forwardHeaders" . | quote }}
+  {{- if or $tracingEnabled $metricsEnabled }}
+  {{- $tracingEndpoint := dig "tracing" "endpoint" "grpc" "" $obs }}
+  {{- $metricsEndpoint := dig "metrics" "endpoint" "grpc" "" $obs }}
+  {{- if and $metricsEnabled (not $metricsEndpoint) }}{{ fail "observability.metrics.endpoint.grpc must be set when observability.metrics.enabled is true" }}{{ end }}
+  {{- if and $tracingEnabled (not $tracingEndpoint) }}{{ fail "observability.tracing.endpoint.grpc must be set when observability.tracing.enabled is true" }}{{ end }}
+  OMNI_EVENTS_TRACING_ENABLED: "{{ $tracingValue }}"
+  OMNI_EVENTS_METRICS_ENABLED: "{{ $metricsValue }}"
+  {{- if $tracingEnabled }}
   OMNI_EVENTS_OTLP_TRACING_ENDPOINT: {{ $tracingEndpoint | quote }}
+  OMNI_EVENTS_TRACE_SAMPLING_RATIO: {{ include "event-aggregation-service.traceSamplingRatio" . | quote }}
+  {{- end }}
+  {{- if $metricsEnabled }}
   OMNI_EVENTS_OTLP_METRICS_ENDPOINT: {{ $metricsEndpoint | quote }}
-  OMNI_EVENTS_OTLP_LOGS_ENDPOINT: {{ $tracingEndpoint | quote }}
+  {{- end }}
   {{- else }}
+  # The deprecated `telemetry` block (both observability signals are off).
   OMNI_EVENTS_TELEMETRY_ENABLED: "{{ .Values.telemetry.enabled }}"
   OMNI_EVENTS_OTLP_TRACING_ENDPOINT: "{{ .Values.telemetry.otlp_tracing_endpoint }}"
   OMNI_EVENTS_OTLP_METRICS_ENDPOINT: "{{ .Values.telemetry.otlp_metrics_endpoint }}"
-  OMNI_EVENTS_OTLP_LOGS_ENDPOINT: "{{ .Values.telemetry.otlp_logs_endpoint }}"
   {{- end }}
   OMNI_EVENTS_GRPC_PORT: "[::]:{{ .Values.service.port }}"
   OMNI_EVENTS_REST_API_ENABLED: "{{ .Values.rest.enabled }}"
@@ -48,12 +118,13 @@ data:
   # large as a float64 and would otherwise render it in scientific notation
   # (4.194304e+06), which the service cannot parse as an integer.
   OMNI_EVENTS_REST_MAX_REQUEST_BYTES: "{{ .Values.rest.maxRequestBytes | int64 }}"
-  OMNI_EVENTS_LOG_LEVEL: "{{ .Values.logging.level }}"
-  OMNI_EVENTS_GRPC_HEALTH_CHECKING_ENABLE: "True"
+  OMNI_EVENTS_GRPC_HEALTH_CHECKING_ENABLED: "{{ .Values.service.grpc.healthCheckingEnabled }}"
+  OMNI_EVENTS_GRPC_REFLECTION_ENABLED: "{{ .Values.service.grpc.reflectionEnabled }}"
+  OMNI_EVENTS_GRPC_CAPABILITIES_ENABLED: "{{ .Values.service.grpc.capabilitiesEnabled }}"
   OMNI_EVENTS_PERMISSIONS_ENDPOINT: "{{ .Values.permissions.endpoint }}"
   OMNI_EVENTS_PERMISSIONS_TTL_SECONDS: "{{ .Values.permissions.ttl_seconds }}"
   {{- /*
-  The helpers in _helpers.tpl select the effective principalSource and fail
+  The helpers in _helpers.tpl resolve the effective principalSource and fail
   the render on any auth combination the service would refuse at startup
   (notification-common's AuthSettings, and permissions.enabled without
   permissions.endpoint).
@@ -62,7 +133,6 @@ data:
   {{- $ps := include "event-aggregation-service.principalSource" . }}
   OMNI_EVENTS_PERMISSIONS_ENABLED: "{{ .Values.permissions.enabled }}"
   OMNI_EVENTS_PRINCIPAL_SOURCE: "{{ $ps }}"
-  OMNI_EVENTS_ALLOW_UNVERIFIED_JWT: "{{ include "event-aggregation-service.allowUnverifiedJwt" . }}"
   OMNI_EVENTS_USER_INFO_SERVICE_URI: "{{ .Values.userInfoService.uri }}"
   OMNI_EVENTS_OPENID_ENABLED: "{{ .Values.openId.enabled }}"
   OMNI_EVENTS_TOKEN_VERIFICATION_TYPE: "{{ .Values.openId.tokenVerificationType | default "jwt" }}"

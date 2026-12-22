@@ -168,6 +168,11 @@ Url-remapper aliases in both listings are evaluated against their remapped (orig
 
 Endpoints that opted out of permission enforcement (``permissionsEnabled: false``) are always listed, as are aliases whose remapped address resolves to such an endpoint.
 
+Metadata namespace permissions
+------------------------------
+
+Metadata requests are authorized against the object or folder they address. A metadata backend can also require a permission for each metadata namespace through the ``MetadataNamespace`` resource type; see :ref:`metadata-namespace-permissions`.
+
 .. _permission-action-names:
 
 Action name mapping

@@ -20,6 +20,13 @@ Expected behaviour:
   - events list exceeding 1000 items → 422.
   - An event whose message encodes to more than 65536 JSON bytes → 422 for
     the whole batch.
+  - An event whose event_type does not match ^[a-zA-Z0-9._-]+$ → 422 for the
+    whole batch.
+  - A request body one byte over the service's REST request-body limit
+    (CONFORMANCE_REST_MAX_REQUEST_BYTES, default 4194304) → 413 with an
+    application/json body whose detail is a non-empty string, whether the body
+    is sent with a Content-Length or chunked without one.
+  - A request body of exactly that limit → 200: the limit is inclusive.
   - Returns HTTP 401 when auth is required and no token is sent (requires_auth).
 """
 
@@ -28,11 +35,41 @@ import pytest
 from conformance_tests.conftest import (
     AUTH_REQUIRED,
     MAX_EVENT_MESSAGE_BYTES,
+    REST_MAX_REQUEST_BYTES,
+    detail_of,
     make_rest_event,
     message_of_size,
+    post_padded_publish,
 )
 
 pytestmark = pytest.mark.rest
+
+
+# Each size-limit request carries several MiB, so each is sent once per module
+# and its response shared by the tests that assert on it.
+
+
+@pytest.fixture(scope="module")
+def over_limit_response():
+    """Response to a valid batch padded to one byte over the limit."""
+    return post_padded_publish(
+        "/api/v1beta/events/batch",
+        "events",
+        REST_MAX_REQUEST_BYTES + 1,
+        retry_on_reset=True,
+    )
+
+
+@pytest.fixture(scope="module")
+def chunked_over_limit_response():
+    """Response to the same over-limit batch sent chunked, without a length."""
+    return post_padded_publish(
+        "/api/v1beta/events/batch",
+        "events",
+        REST_MAX_REQUEST_BYTES + 1,
+        chunked=True,
+        retry_on_reset=True,
+    )
 
 
 class TestBatchPublishEvents:
@@ -169,6 +206,23 @@ class TestBatchPublishEvents:
             f"but got {response.status_code}. Body: {response.text[:500]}"
         )
 
+    def test_batch_with_event_type_with_spaces_returns_422(self, http_client):
+        """
+        A batch where one event's event_type contains spaces, which violates
+        the pattern ^[a-zA-Z0-9._-]+$, must return HTTP 422 for the whole
+        batch.
+        """
+        invalid = make_rest_event()
+        invalid["event_type"] = "invalid event type"
+        response = http_client.post(
+            "/api/v1beta/events/batch",
+            json={"events": [make_rest_event(), invalid]},
+        )
+        assert response.status_code == 422, (
+            f"Expected HTTP 422 for a batch with an event_type with spaces, "
+            f"but got {response.status_code}. Body: {response.text[:500]}"
+        )
+
     def test_batch_invalid_json_returns_422(self, http_client):
         """
         POST /api/v1beta/events/batch with a non-JSON body must return HTTP 422.
@@ -181,6 +235,110 @@ class TestBatchPublishEvents:
         assert response.status_code == 422, (
             f"Expected HTTP 422 for invalid JSON body, "
             f"but got {response.status_code}. Body: {response.text}"
+        )
+
+    def test_batch_body_over_limit_returns_413(self, over_limit_response):
+        """
+        A batch request body one byte over the service's REST request-body
+        limit, sent with a Content-Length, must return HTTP 413.
+        """
+        assert over_limit_response.status_code == 413, (
+            f"Expected HTTP 413 for a {REST_MAX_REQUEST_BYTES + 1}-byte body "
+            f"(limit {REST_MAX_REQUEST_BYTES} bytes) sent with a Content-Length, "
+            f"but got {over_limit_response.status_code}. "
+            f"Body: {over_limit_response.text[:500]}"
+        )
+
+    def test_batch_body_over_limit_returns_json_detail(self, over_limit_response):
+        """
+        The refusal of an over-limit batch body sent with a Content-Length must
+        be a JSON object whose detail is a non-empty string.
+        """
+        detail = detail_of(over_limit_response)
+        assert isinstance(detail, str) and detail, (
+            f"Expected a JSON body with a non-empty string detail for a "
+            f"{REST_MAX_REQUEST_BYTES + 1}-byte body (limit "
+            f"{REST_MAX_REQUEST_BYTES} bytes) sent with a Content-Length, "
+            f"but got HTTP {over_limit_response.status_code}. "
+            f"Body: {over_limit_response.text[:500]}"
+        )
+
+    def test_batch_body_over_limit_returns_json_media_type(self, over_limit_response):
+        """
+        The refusal of an over-limit batch body sent with a Content-Length must
+        declare the application/json media type; parameters such as charset
+        are ignored.
+        """
+        content_type = over_limit_response.headers.get("content-type", "")
+        media_type = content_type.split(";")[0].strip().lower()
+        assert media_type == "application/json", (
+            f"Expected Content-Type application/json for the refusal of a "
+            f"{REST_MAX_REQUEST_BYTES + 1}-byte body (limit "
+            f"{REST_MAX_REQUEST_BYTES} bytes) sent with a Content-Length, "
+            f"but got {content_type!r} with HTTP "
+            f"{over_limit_response.status_code}."
+        )
+
+    def test_batch_chunked_body_over_limit_returns_413(
+        self, chunked_over_limit_response
+    ):
+        """
+        A batch request body one byte over the limit, sent chunked with no
+        Content-Length, must return HTTP 413: the limit applies to the bytes
+        received, not only to a declared length.
+        """
+        assert chunked_over_limit_response.status_code == 413, (
+            f"Expected HTTP 413 for a {REST_MAX_REQUEST_BYTES + 1}-byte body "
+            f"(limit {REST_MAX_REQUEST_BYTES} bytes) sent chunked, "
+            f"but got {chunked_over_limit_response.status_code}. "
+            f"Body: {chunked_over_limit_response.text[:500]}"
+        )
+
+    def test_batch_chunked_body_over_limit_returns_json_detail(
+        self, chunked_over_limit_response
+    ):
+        """
+        The refusal of an over-limit batch body sent chunked must be a JSON
+        object whose detail is a non-empty string.
+        """
+        detail = detail_of(chunked_over_limit_response)
+        assert isinstance(detail, str) and detail, (
+            f"Expected a JSON body with a non-empty string detail for a "
+            f"{REST_MAX_REQUEST_BYTES + 1}-byte body (limit "
+            f"{REST_MAX_REQUEST_BYTES} bytes) sent chunked, "
+            f"but got HTTP {chunked_over_limit_response.status_code}. "
+            f"Body: {chunked_over_limit_response.text[:500]}"
+        )
+
+    def test_batch_chunked_body_over_limit_returns_json_media_type(
+        self, chunked_over_limit_response
+    ):
+        """
+        The refusal of an over-limit batch body sent chunked must declare the
+        application/json media type; parameters such as charset are ignored.
+        """
+        content_type = chunked_over_limit_response.headers.get("content-type", "")
+        media_type = content_type.split(";")[0].strip().lower()
+        assert media_type == "application/json", (
+            f"Expected Content-Type application/json for the refusal of a "
+            f"{REST_MAX_REQUEST_BYTES + 1}-byte body (limit "
+            f"{REST_MAX_REQUEST_BYTES} bytes) sent chunked, "
+            f"but got {content_type!r} with HTTP "
+            f"{chunked_over_limit_response.status_code}."
+        )
+
+    def test_batch_body_at_limit_returns_200(self):
+        """
+        A batch request body of exactly the service's REST request-body limit
+        must be published: the limit is inclusive.
+        """
+        response = post_padded_publish(
+            "/api/v1beta/events/batch", "events", REST_MAX_REQUEST_BYTES
+        )
+        assert response.status_code == 200, (
+            f"Expected HTTP 200 for a body of exactly the "
+            f"{REST_MAX_REQUEST_BYTES}-byte limit, "
+            f"but got {response.status_code}. Body: {response.text[:500]}"
         )
 
     @pytest.mark.skipif(not AUTH_REQUIRED, reason="AUTH_REQUIRED not set")

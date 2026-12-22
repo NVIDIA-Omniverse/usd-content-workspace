@@ -81,10 +81,13 @@ The image already runs as user and group `1000`. Verify any additional volumes a
 
 | Symptom | Checks |
 |---|---|
-| Catalog is empty | Confirm target Services have the configured discovery annotation set to `"true"`, are in the watched namespace, and expose a resolvable gRPC port. |
+| Catalog is empty | Confirm target Services have the configured discovery annotation set to `"true"`, are in the watched namespace, and expose a resolvable gRPC or REST port. Look for the "no gRPC or REST port" warning in the logs. |
+| `services is forbidden` in the logs | With `rbac.create` disabled, grant the service account `get`, `list`, and `watch` on Services and HTTPProxies in each watched namespace. With the chart's default Roles, check that no `extraVars` entry named `KUBE_NAMESPACE` is empty or lists a namespace the Roles do not cover (those in `config.kubeNamespace`, or the release namespace when it is empty); remove the entry and set `config.kubeNamespace`, or set `rbac.clusterWide=true`. Right after an upgrade that changed `config.kubeNamespace`, the old Pod logs this error until the rollout finishes. |
 | A target disappears only from the external listener | Confirm its visibility permits external output and that an explicit external endpoint or matching HTTPProxy route exists. |
-| REST block is absent | Confirm the target advertises at least one REST capability and its Kubernetes Service has a port named `http` or `rest`, or an external REST override. |
+| REST block is absent | Confirm the target advertises at least one REST capability and its Kubernetes Service has a REST-port annotation or a port named `http` or `rest`, or an external REST override. |
 | gRPC query fails | Confirm the target port annotation or `grpc` Service port, network reachability, and `CapabilitiesService.ListServices` support. |
+| REST capability query fails | Applies to targets without a gRPC port. Confirm the REST-port annotation or `http`/`rest` Service port, and that `GET /v1beta/services` returns HTTP 200 with a JSON object. Only plain `http` is supported. |
+| A target with a gRPC-port annotation is missing | An invalid annotation value is logged with `ignoring annotation: not a valid port number`. Without a port named `grpc` to fall back to, the target is skipped rather than queried over REST. |
 | Version 1 endpoint returns 404 | Enable `config.v1Endpoints` and provide at least one mapping. |
 | Auth-config endpoint returns 404 | Enable `openId` and supply valid provider and client registration values. |
 | Updated version 1 mappings are not visible | Restart the Deployment after the Helm upgrade because the ConfigMap does not trigger an automatic rollout. |

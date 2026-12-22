@@ -86,6 +86,14 @@ pub mod v1beta {
                 .map(Response::into_inner)
         }
 
+        pub async fn list_routes(&self, request: ListRoutesRequest) -> Result<ListRoutesResponse, Status> {
+            self.client
+                .clone()
+                .list_routes(request_with_headers(request))
+                .await
+                .map(Response::into_inner)
+        }
+
         pub async fn list_top_level_addresses(
             &self,
             request: ListTopLevelAddressesRequest,

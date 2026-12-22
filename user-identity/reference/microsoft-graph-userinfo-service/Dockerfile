@@ -37,7 +37,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     tar -cf - /root/.cache/vendor | pbzip2 -c > /vendor/vendor.tar.bz2
 
 
-FROM nvcr.io/nvidia/distroless/cc:v4.1.4
+FROM nvcr.io/nvidia/distroless/cc:v4.2.1
 
 WORKDIR /app
 COPY --from=builder /usr/src/app/target/release/microsoft-graph-userinfo-service /app/microsoft-graph-userinfo-service

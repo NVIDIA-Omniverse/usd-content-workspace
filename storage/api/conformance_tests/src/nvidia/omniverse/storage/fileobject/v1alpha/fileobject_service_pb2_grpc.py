@@ -143,7 +143,8 @@ class FileObjectServiceServicer:
         raise NotImplementedError('Method not implemented!')
 
     def Read(self, request, context):
-        """Read the binary data of a specific data object instance, providing the ResourceIdentity
+        """Deprecated: use v1beta2, which addresses resources by resource_address + etag.
+        Read the binary data of a specific data object instance, providing the ResourceIdentity
         (-- api-linter: core::0131::synonyms=disabled
         aip.dev/not-precedent: In storage, we use Read and Write instead of Get and Create. --)
         (-- api-linter: core::0136::verb-noun=disabled
@@ -243,7 +244,8 @@ class FileObjectServiceServicer:
         raise NotImplementedError('Method not implemented!')
 
     def Copy(self, request, context):
-        """Copy a file object in storage. The operation completes synchronously and may fail if performed over
+        """Deprecated: use v1beta2, which addresses resources by resource_address + etag.
+        Copy a file object in storage. The operation completes synchronously and may fail if performed over
         resources stored in incompatible backends. In such a case clients must use a composition of Read and
         Write operations to perform a manual copy.
         Write a file object into the storage, sending first a URL to write to and then one or more data chunks
@@ -255,7 +257,8 @@ class FileObjectServiceServicer:
         raise NotImplementedError('Method not implemented!')
 
     def Move(self, request, context):
-        """Move a file object from a source location to a new destination.
+        """Deprecated: use v1beta2, which addresses resources by resource_address + etag.
+        Move a file object from a source location to a new destination.
         The response will return the identity of the newly created resource at the destination.
         (-- api-linter: core::0136::verb-noun=disabled
         aip.dev/not-precedent: A better name would be MoveObject --)

@@ -7,9 +7,10 @@ on:
   push:
     branches:
       - main
-      # The mirrored release branch in the public repository, whose pull
-      # request is opened with GITHUB_TOKEN and so gets no pull_request run.
-      - "release/v*"
+      # Check incoming service snapshots and mirrored public releases.
+      # Pull requests created with GITHUB_TOKEN get no pull_request run.
+      - "release/**"
+  merge_group:
   pull_request:
     branches:
       - main
@@ -27,12 +28,29 @@ jobs:
       - name: Check links into private paths
         run: python3 .github/scripts/check_private_paths.py
 
-      - name: Check skill versions are released
+      - name: Check workspace skill coverage of the developer guide
+        run: python3 .github/scripts/check_skill_docs.py
+
+      - name: Check service versions in documentation and skills
+        run: python3 .github/scripts/service_versions.py
+
+      - name: Check skill release guidance
         run: python3 .github/scripts/check_skill_versions.py
+
+      - name: Test service version updates in a temporary repository
+        run: python3 .github/scripts/test_service_versions.py
+
+      - name: Test public export cleanup
+        run: python3 .github/scripts/test_public_tree.py
 
       - name: Check publish export
         run: |
           export_dir="$(mktemp -d)"
-          git archive HEAD -- . ':(exclude).ovplc' ':(exclude)docs/plc' ':(exclude,glob)**/evals/**' \
+          tree="$(python3 .github/scripts/public_tree.py)"
+          git archive "$tree" -- . ':(exclude).ovplc' ':(exclude)docs/plc' ':(exclude,glob)**/evals/**' \
             | tar -x -C "$export_dir"
+          # Evals next to a skill are published; add them back.
+          if [ -n "$(git ls-files -- ':(glob)skills/*/evals/**')" ]; then
+            git archive HEAD -- ':(glob)skills/*/evals/**' | tar -x -C "$export_dir"
+          fi
           python3 .github/scripts/check_private_paths.py --tree "$export_dir"

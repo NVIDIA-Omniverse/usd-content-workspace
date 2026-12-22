@@ -166,7 +166,7 @@ static_resources:
               - endpoint:
                   address:
                     socket_address:
-                      address: host.docker.internal #envoy-auth-ext-service
+                      address: host.docker.internal #envoy-auth-extension-service
                       port_value: 50051
 
       # This timeout controls the initial TCP handshake timeout - not the timeout for the

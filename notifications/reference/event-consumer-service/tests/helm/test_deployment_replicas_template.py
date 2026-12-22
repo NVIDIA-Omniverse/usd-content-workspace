@@ -24,12 +24,12 @@ from pathlib import Path
 import pytest
 import yaml
 
-from tests.helm.conftest import disable_policy_hook, select_tokenless_auth
+from tests.helm.conftest import disable_policy_hook
 
 CHART_PATH = Path(__file__).resolve().parents[2] / "helm" / "event-consumer-service"
 
-# The chart default at values.yaml:10; channelPoolAutoscaling.enabled
-# defaults to true at values.yaml:566.
+# The chart's replicaCount default; channelPoolAutoscaling.enabled
+# defaults to true in values.yaml.
 DEFAULT_REPLICA_COUNT = 1
 OVERRIDE_REPLICA_COUNT = 4
 
@@ -46,7 +46,6 @@ def _render(*extra_set: str, show_only: str | None = None) -> str:
     # Before the caller's own overrides: helm takes the last --set, so an
     # explicit policyHook setting in extra_set still wins.
     disable_policy_hook(args)
-    select_tokenless_auth(args)
     for kv in extra_set:
         args.extend(["--set", kv])
     result = subprocess.run(args, capture_output=True, text=True)

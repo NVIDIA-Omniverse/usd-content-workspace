@@ -9,6 +9,7 @@ from opentelemetry.metrics import CallbackOptions, Observation
 
 from notification_common.config.common_settings import common_settings
 from notification_common.config.metadata import project_name
+from notification_common.observability import safe_exceptions
 
 logger = logging.getLogger(__name__)
 
@@ -114,15 +115,17 @@ class ChannelPoolMetrics:
                     value = stats.get(stat_key)
                     if value is not None:
                         yield Observation(value, {"pool": pool_name})
-            except Exception:
+            except Exception as exc:
                 # This callback runs on the exporter's collection thread; a
                 # raising callback drops the entire scrape. Swallow any error so
                 # one stray scrape is skipped instead. Logged at debug only --
                 # this is off the hot path but should stay cheap.
-                logger.debug(
+                safe_exceptions.log_exception(
+                    logger,
+                    logging.DEBUG,
                     "channel_pool.%s gauge scrape skipped after error",
                     stat_key,
-                    exc_info=True,
+                    exc=exc,
                 )
 
         return _observe

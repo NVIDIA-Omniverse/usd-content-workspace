@@ -1,11 +1,26 @@
 # Storage Navigator Changelog
 
+# 1.0.6
+
+- Update React and React DOM to 19.3.1 to address BDSA-2026-38550.
+- Fix duplicate notification streams by closing the previous connection before reconnecting after authentication or stale reconnect token errors.
+- Keep folder context menus visible with disabled actions while the Path Tree or main content area shows a listing error, and enable actions after a successful refresh.
+- Fix delete task cancellation so queued deletes stop immediately, active delete requests and folder listings are aborted, and the task stays marked as cancelled.
+- Show the versions of all services reported by discovery in the About dialog, for the active connection when opened from the application menu, or for a specific connection through the new "About..." option in its Path Tree context menu.
+- Add the `features.archiveService` deployment flag (Helm value `config.features.archiveService`) to turn off archive service downloads in favor of the browser download flow.
+- Add the `features.usdSearch` deployment flag (Helm value `config.features.usdSearch`), enabled by default, to hide USD Search controls and stop search requests while keeping folder browsing available. The flag also supports per-tab console overrides.
+- Rename the USD Search cutoff setting from `search.cutoffThreshold` to `usdSearch.cutoffThreshold` in `config.json`, and from `config.search.cutoffThreshold` to `config.usdSearch.cutoffThreshold` in Helm values. Update existing configuration to use the new keys.
+- Show a configuration error instead of starting with built-in defaults when fetching `config.json` returns HTTP 404 or fails. For local development, copy `config.example.json` to `public/config.json`.
+- Report a missing `config.json` as not found, instead of as invalid JSON, when the server answers with its `index.html` fallback page (the Vite dev server and the Helm chart's nginx).
+- Fix the Tags tab showing an empty tag list instead of an error when tags can't be read.
+
 # 1.0.5
 
-- Build the container image on the public nginxinc/nginx-unprivileged image by default; NVIDIA builds still use simple-nginx through the SERVE_IMAGE build argument.
 - Fix "URI malformed" error when listing a folder containing a file whose name includes a percent sign.
 - Fix renaming a folder in the Path Tree so it stays in its parent folder, and refresh expanded Path Tree nodes.
+- Sort top-level addresses in the Path Tree alphabetically by full address, including the scheme.
 - Build the container image and pin local development (`.nvmrc`) on Node.js 22, which the app and its tests require.
+- Update simple-nginx to 1.1.8.
 
 # 1.0.4
 
@@ -17,9 +32,9 @@
 - Fix Path Tree rendering and selection glitches when the same resource address appears in more than one location in the tree.
 - Fix duplicate files when notification and listStat resource addresses encode parentheses differently.
 - Decode resource addresses used by the thumbnail query cache.
-- Add optional overwrite control for file copy and move operations. OMPE-106333
+- Add optional overwrite control for file copy and move operations.
 - Retry transient failures during direct, redirected, and multipart file uploads.
-- Prefer the top-level v1beta metadata API and fall back to v1alpha when a deployment does not advertise it. OMPE-105917
+- Prefer the top-level v1beta metadata API and fall back to v1alpha when a deployment does not advertise it.
 - Download selected files and folders as a single ZIP archive through the archive service when the deployment advertises it on the same site as the app.
 - Update react-router-dom to 7.18.4.
 - Update simple-nginx to 1.1.7.
@@ -36,23 +51,23 @@
 - Prevent false error notification when downloading zero byte files.
 - Update React to 19.2.7 and Mantine to 9.4.1
 - Update simple-nginx to 1.1.6.
-- Display file thumbnail for omni.thumbnail.associated notifications. OMPE-64164
+- Display file thumbnail for omni.thumbnail.associated notifications.
 - Display file dates in local time.
 - Invalidate the version query cache on file upload, copy or move operations.
-- Fix chevron click to reliably toggle folder expansion in Path Tree. OMPE-94351
-- Cache current folder metadata in context menu via query client. OMPE-98566
+- Fix chevron click to reliably toggle folder expansion in Path Tree.
+- Cache current folder metadata in context menu via query client.
 - Display file thumbnail if available in path grid view.
-- Update clipboard confirmation dialog title and button. OMPE-94343
+- Update clipboard confirmation dialog title and button.
 - Call complete after a successful redirected upload. Relax response code checks to accept any 2xx response as success.
 - Call delete folder after a successful folder move operation.
-- Show current user email next to connection in path tree. NVBUG-6371364
-- Remember last selected side panel tab across path selections. NVBUG-6371365
+- Show current user email next to connection in path tree.
+- Remember last selected side panel tab across path selections.
 - Replace the allotment package with the Mantine Splitter component for resizable panels.
 
 # 1.0.2
 
-- Fix duplicate entry on omni.storage.created event OMPE-85347
-- Fix for file/folder decoding at render OMPE-85348
+- Fix duplicate entry on omni.storage.created event
+- Fix for file/folder decoding at render
 - Update copy to use the production API route v1alpha instead of v1testcopy
 - Fixed path encoding behavior in clipboard by URL-encoding copied/pasted file and folder names consistently when constructing destination paths
 - Improve error message for notification service errors
@@ -65,7 +80,7 @@
 - Reduce the minimum width of the content pane to 200px
 - Display the context menu for folders and top-level addresses in the tree
 - Improve folder navigation and handle deleted folders gracefully
-- Add About dialog to display the application version and OSS licenses. OMPE-87939
+- Add About dialog to display the application version and OSS licenses.
 - Fix the folder thumbnail size to be aligned with file thumbnail on the grid view
 - Throttle concurrent requests during folder copy/paste and delete operations
 - Fix tree selection highlight width and auto-scroll to selected node
@@ -73,9 +88,9 @@
 
 # 0.0.49 - 2026-03-11
 
-- Add option to multi-select table/grid items using shift-select and ctrl-select. OMPE-84457
-- Improve selection performance in the grid and table by replacing repeated linear lookups with O(1) map lookups OMPE-84453
-- Add batching for context menu metadata API calls, add 'checking permissions' message for context menu while metadata is loading OMPE-84631
+- Add option to multi-select table/grid items using shift-select and ctrl-select.
+- Improve selection performance in the grid and table by replacing repeated linear lookups with O(1) map lookups
+- Add batching for context menu metadata API calls, add 'checking permissions' message for context menu while metadata is loading
 
 # 0.0.48 - 2026-02-27
 
@@ -101,7 +116,7 @@
 # 0.0.43 - 2026-02-09
 
 - Encode/decode resource path segments for URLs and display
-- add readiness/liveness probes OMPE-79489
+- add readiness/liveness probes
 - Fixed an error where endpoints were not updated correctly in usePathNavigation.ts
 
 # 0.0.42 - 2026-02-06
@@ -191,11 +206,11 @@
 # 0.0.24 - 2025-09-19
 
 - Update Storage API routes to use v1alpha
-- Add NSPECT security scanning support OMPE-64082
+- Add NSPECT security scanning support
 - Limit retries to notifications for network errors
-- Add storage-api-dev publishing for NGC dev environment OMPE-63670
+- Add storage-api-dev publishing for NGC dev environment
 - Include additionalHeaders when download via a redirect
-- Migrate storage-navigator to CDS Components with Dual Publishing OMPE-62750
+- Migrate storage-navigator to CDS Components with Dual Publishing
 
 # 0.0.23 - 2025-09-13
 
@@ -205,9 +220,9 @@
 - fix(ci): Correct undefined need for helm:package
 - refactor(ci): Standardize job naming convention
 - chore(ci): Remove latest tag and force push from staging publish
-- storage-navigator CI: align envsubst install with UCC pattern OMPE-62750
-- storage-navigator CI: remove unsupported build-pre-build-script OMPE-62750
-- storage-navigator CI: fix docker-push inputs and pre-build script OMPE-62750
+- storage-navigator CI: align envsubst install with UCC pattern
+- storage-navigator CI: remove unsupported build-pre-build-script
+- storage-navigator CI: fix docker-push inputs and pre-build script
 - Fix "Unable to locate package gettext" error in build job
 - Migrate storage-navigator to CDS Components and align versions
 
@@ -313,13 +328,13 @@
 
 # 0.0.8 - 2025-05-07
 
-- update file operations to use batch processing OMPE-46843
+- update file operations to use batch processing
 - Update the URL for listing top level addresses
 - Add folder download functionality
 - Delete files in parallel
 - Implement copy-paste functionality
-- disable context menu when viewing root folder content OMPE-46065
-- file and folder upload OMPE-29082
+- disable context menu when viewing root folder content
+- file and folder upload
 - remove queue from useFileDownload
 - Switch to swc compiler
 - Add /api/v1/auth-config endpoint for retrieving the auth configuration

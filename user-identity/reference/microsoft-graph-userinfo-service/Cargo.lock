@@ -303,38 +303,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "camino"
-version = "1.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e629a66d692cb9ff1a1c664e41771b3dcaf961985a9774c0eb0bd1b51cf60a48"
-dependencies = [
- "serde_core",
-]
-
-[[package]]
-name = "cargo-platform"
-version = "0.1.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e35af189006b9c0f00a064685c727031e3ed2d8020f7ba284d78cc2671bd36ea"
-dependencies = [
- "serde",
-]
-
-[[package]]
-name = "cargo_metadata"
-version = "0.19.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dd5eb614ed4c27c5d706420e4320fbe3216ab31fa1c33cd8246ac36dae4479ba"
-dependencies = [
- "camino",
- "cargo-platform",
- "semver",
- "serde",
- "serde_json",
- "thiserror",
-]
-
-[[package]]
 name = "cc"
 version = "1.2.56"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1689,7 +1657,7 @@ checksum = "f8ca58f447f06ed17d5fc4043ce1b10dd205e060fb3ce5b979b8ed8e59ff3f79"
 
 [[package]]
 name = "microsoft-graph-userinfo-capabilities-proto"
-version = "0.0.9"
+version = "0.0.10"
 dependencies = [
  "bytes",
  "prost",
@@ -1699,17 +1667,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "microsoft-graph-userinfo-licensing"
-version = "0.0.9"
-dependencies = [
- "cargo_metadata",
- "reqwest",
- "serde_json",
-]
-
-[[package]]
 name = "microsoft-graph-userinfo-publishing"
-version = "0.0.9"
+version = "0.0.10"
 dependencies = [
  "clap",
  "walkdir",
@@ -1718,7 +1677,7 @@ dependencies = [
 
 [[package]]
 name = "microsoft-graph-userinfo-service"
-version = "0.0.9"
+version = "0.0.10"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -1764,7 +1723,7 @@ dependencies = [
 
 [[package]]
 name = "microsoft-graph-userinfo-smoke-test"
-version = "0.0.9"
+version = "0.0.10"
 dependencies = [
  "chrono",
  "clap",
@@ -2619,9 +2578,7 @@ checksum = "eddd3ca559203180a307f12d114c268abf583f59b03cb906fd0b3ff8646c1147"
 dependencies = [
  "base64",
  "bytes",
- "futures-channel",
  "futures-core",
- "futures-util",
  "http",
  "http-body",
  "http-body-util",
@@ -2897,10 +2854,6 @@ name = "semver"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d767eb0aabc880b29956c35734170f26ed551a859dbd361d140cdbeca61ab1e2"
-dependencies = [
- "serde",
- "serde_core",
-]
 
 [[package]]
 name = "serde"
@@ -3753,7 +3706,7 @@ dependencies = [
 
 [[package]]
 name = "userinfo-conformance-test"
-version = "0.0.9"
+version = "0.0.10"
 dependencies = [
  "chrono",
  "clap",

@@ -18,13 +18,45 @@ read, its default, and the Helm value that sets it. For the deployment walkthrou
   **Booleans** accept `true`/`false`/`1`/`0`, case-insensitively.
 - **Endpoints are plaintext.** Every gRPC dependency endpoint is reached over plaintext HTTP/2 inside the
   cluster; a value beginning `https://` is refused at startup with an explanation. Supply a scheme-less or
-  `http://` address. TLS terminates at the ingress.
+  `http://` address. The authority (host and optional port) must fit within 512 bytes,
+  so generated transport fields fit the outbound metadata allowance. TLS terminates at the ingress.
 - **Helm mapping.** The chart injects these variables from the values listed in the *Helm value* column;
   anything not exposed as a value can be added through `thumbnailService.extraVars` or
   `thumbnailWorker.extraVars`.
 
 (thumbnail-service-configuration-server-environment-variables)=
 ## Server environment variables
+
+(thumbnail-service-configuration-execution-mode)=
+### Execution mode
+
+| Variable | Default | Helm value | Purpose |
+|---|---|---|---|
+| `SYNCHRONOUS_MODE` | `false` | `synchronousMode` | Complete image generation and association in the API service before responding. Suppresses all Notification clients, queue provisioning, consumption and publication, regardless of inherited consumer settings. |
+
+The default mode publishes generation work for the separate worker. In sync mode the chart omits all
+worker resources, retains service identity and Storage configuration, and applies the processing
+settings below to the service. Set the root mode value rather than overriding `SYNCHRONOUS_MODE` in
+`extraVars`; the chart ignores Notification and consumer overrides in `extraVars` when sync is enabled.
+Mode and processing settings are read at startup; changing their chart values rolls the service.
+
+(thumbnail-service-configuration-inline-processing-limits)=
+### Inline processing limits
+
+These settings are shared with the worker, but the chart injects them into the API service only in sync
+mode. They retain their `workerRuntime` value names. Set service resources separately; see
+{ref}`Synchronous deployment <thumbnail-service-deployment-synchronous-deployment>`.
+
+| Variable | Default | Helm value | Purpose |
+|---|---|---|---|
+| `MAX_CONCURRENT_CONVERSIONS` | `2` | `workerRuntime.maxConcurrentConversions` | Concurrent output attempts per replica (at least 1), covering download through association. |
+| `MAX_SOURCE_BYTES` | `67108864` (64 MiB) | `workerRuntime.maxSourceBytes` | Largest source accepted for download and decode. |
+| `MAX_DECODED_PIXELS` | `64000000` (64 MP) | `workerRuntime.maxDecodedPixels` | Largest decoded image accepted for allocation. |
+| `MAX_TRANSFORM_PEAK_BYTES` | `1073741824` (1 GiB) | `workerRuntime.maxTransformPeakBytes` | Largest estimated peak allocation accepted for one resample. |
+
+`OUTBOUND_REQUEST_TIMEOUT` also becomes a per-output deadline in sync mode, including capacity
+waiting, download, conversion, upload and association. See
+{ref}`Synchronous generation limits <thumbnail-service-generation-pipeline-synchronous-generation-limits>`.
 
 (thumbnail-service-configuration-listeners-and-request-handling)=
 ### Listeners and request handling
@@ -33,7 +65,7 @@ read, its default, and the Helm value that sets it. For the deployment walkthrou
 |---|---|---|---|
 | `PORT` | `3000` | `service.restPort` | REST listener port. |
 | `GRPC_PORT` | `0.0.0.0:50051` | `service.grpcPort` (rendered as `0.0.0.0:<port>`) | gRPC bind address, host and port together. |
-| `OUTBOUND_REQUEST_TIMEOUT` | `30s` | — | Per-call deadline on the service's own unary outbound calls: the generate publish and the association-event publish. Deliberately per call rather than on the channel, because the same channel carries the long-lived consume stream. |
+| `OUTBOUND_REQUEST_TIMEOUT` | `30s` | `workerRuntime.outboundRequestTimeout` in sync mode; otherwise `thumbnailService.extraVars` | Async: per-call deadline for generate and association-event publication. Sync: one deadline for the complete output attempt, including capacity waiting and association. |
 | `ENABLE_CORS` | `false` | — | Answer cross-origin REST requests. |
 | `CORS_ALLOWED_ORIGINS` | `""` | — | Comma-separated origins permitted when CORS is enabled. Empty permits **none**; only `GET`, `POST`, `DELETE`, `OPTIONS` and the `Authorization`, `Content-Type`, `Accept` headers are ever allowed. |
 | `DEVELOPMENT_MODE` | `false` | — | **Never set in a deployed environment.** Makes `GET /v1alpha/thumbnails` return fabricated data without calling storage, which skips the only authorization check the read path has. |
@@ -43,13 +75,18 @@ read, its default, and the Helm value that sets it. For the deployment walkthrou
 
 | Variable | Default | Helm value | Purpose |
 |---|---|---|---|
-| `STORAGE_GRPC_ENDPOINT` | `localhost:50001` | `storage.endpoint` (default `storage-service:8011`) | Storage service gRPC endpoint for `Stat`, metadata, and blob deletion. |
+| `STORAGE_GRPC_ENDPOINT` | `localhost:50001` | `storage.endpoint` (default `storage-service:8011`) | Storage service gRPC endpoint for `Stat`, metadata, blob deletion, and inline source reads/thumbnail writes in sync mode. |
 | `NOTIFICATIONS_EVENT_CONSUMER_ENDPOINT` | — | `notifications.eventConsumer.endpoint` (default `event-consumer-service:50051`) | Notification Event Consumer API. **Required** when this process is the assigned, enabled storage-event consumer. |
 | `NOTIFICATIONS_EVENT_AGGREGATION_ENDPOINT` | — | `notifications.eventAggregation.endpoint` (default `event-aggregation-service:50051`, injected when `notifications.eventAggregation.enabled`) | Notification Event Aggregation API where `omni.thumbnail.generate`, `omni.thumbnail.associated`, and `omni.thumbnail.disassociated` are published. Unset disables association events and makes every generate dispatch fail as retryable. |
 | `NOTIFICATIONS_QUEUE_RESOURCE_PREFIXES` | — | `notifications.eventConsumer.resourcePrefixes` (list, joined with `,`) | Comma-separated storage-container URL prefixes. Each entry becomes one greedy-prefix filter on StorageEventQueue and is an input to the derived queue id. **Required** for the consumer; blank entries (`a,,b`) are rejected. |
 
+The three Notification settings apply only to async mode. Sync mode neither requires them nor
+connects to their endpoints, and the chart does not inject them.
+
 (thumbnail-service-configuration-event-consumer)=
 ### Event consumer
+
+These settings apply only when `SYNCHRONOUS_MODE=false`; sync takes precedence and skips the consumer.
 
 | Variable | Default | Helm value | Purpose |
 |---|---|---|---|
@@ -136,6 +173,10 @@ flows.
 
 | Variable | Default | Helm value | Purpose |
 |---|---|---|---|
+| `ACCESS_LOG_ENABLED` | `false` | `observability.logging.access.enabled` | Orchestrator only: enable {ref}`Access logs <thumbnail-service-access-logs-access-logs>`. |
+| `ACCESS_LOG_HEADERS` | `{}` | `observability.logging.access.headers` | Orchestrator only: JSON field-to-header map, parsed only when enabled. |
+| `FORWARD_HEADERS` | `""` | `observability.headers.forward` (default `[]`) | Orchestrator only: comma-separated incoming header names eligible for forwarding to Storage and Notifications within each call's total metadata budget. Names match case-insensitively; service-owned headers take precedence. |
+| `FORWARD_HEADERS_TO_WORKER` | `""` | `observability.headers.forwardToWorker` (default `[]`) | Orchestrator only. Subset of `FORWARD_HEADERS` persisted in generate events. Startup rejects `authorization`, `proxy-authorization`, `cookie`, and `set-cookie`. Use correlation IDs and omit client-attribution headers. |
 | `RUST_LOG` | `info` | `observability.logging.level` | Log filter: a level (`info`, `debug`), or comma-separated `<component>=<level>` pairs to set the level per component. An unparseable value falls back to `info` rather than failing startup. |
 | `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | — | `observability.tracing.endpoint.grpc` | OTLP/gRPC collector for trace spans. Injected only when `observability.tracing.enabled` is true and the endpoint is set; otherwise the chart injects `OTEL_TRACES_EXPORTER=none`. |
 | `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` | — | `observability.metrics.endpoint.grpc` | OTLP/gRPC collector for metrics, independent of the tracing endpoint. Injected only when `observability.metrics.enabled` is true and the endpoint is set; otherwise `OTEL_METRICS_EXPORTER=none`. |
@@ -180,31 +221,37 @@ authentication variables above apply unchanged.
 (thumbnail-service-configuration-helm-values-to-environment-variables)=
 ## Helm values to environment variables
 
-The table below is the reverse index: which Deployment each root value reaches.
+The table below is the reverse index: which Deployment each root value reaches. The worker column
+applies only when the worker is rendered (`synchronousMode: false` and `thumbnailWorker.enabled: true`).
 
 | Helm value | Environment variable | orchestrator | worker |
 |---|---|---|---|
+| `synchronousMode` | `SYNCHRONOUS_MODE` | yes | — |
 | `storage.endpoint` | `STORAGE_GRPC_ENDPOINT` | yes | yes |
-| `notifications.eventConsumer.endpoint` | `NOTIFICATIONS_EVENT_CONSUMER_ENDPOINT` | when consumer enabled | yes |
-| `notifications.eventConsumer.resourcePrefixes` | `NOTIFICATIONS_QUEUE_RESOURCE_PREFIXES` | when consumer enabled | yes |
+| `notifications.eventConsumer.endpoint` | `NOTIFICATIONS_EVENT_CONSUMER_ENDPOINT` | async, when consumer enabled | yes |
+| `notifications.eventConsumer.resourcePrefixes` | `NOTIFICATIONS_QUEUE_RESOURCE_PREFIXES` | async, when consumer enabled | yes |
 | `notifications.eventConsumer.storageEventQueue.enabled: false` | `DISABLE_EVENT_CONSUMPTION=true` | yes | — |
-| `notifications.eventAggregation.endpoint` | `NOTIFICATIONS_EVENT_AGGREGATION_ENDPOINT` | when enabled | — |
+| `notifications.eventAggregation.endpoint` | `NOTIFICATIONS_EVENT_AGGREGATION_ENDPOINT` | async, when enabled | — |
 | `streaming.maxConcurrent` | `EVENT_PROCESSING_MAX_CONCURRENT` | yes | — |
 | `streaming.streamTimeoutSecs` | `STREAM_TIMEOUT_SECS` | yes | yes |
 | `streaming.maxReconnectBackoffSecs` | `MAX_RECONNECT_BACKOFF_SECONDS` | yes | yes |
 | `thumbnailPathTemplate` | `THUMBNAIL_PATH_TEMPLATE` | yes | — |
 | `thumbnailSizes` | `THUMBNAIL_SIZES` | yes | — |
 | `thumbnailConfig.*` | `THUMBNAIL_ENCODING_FORMAT`, `THUMBNAIL_TRANSFORM_TYPE`, `THUMBNAIL_CROP_STRATEGY`, `THUMBNAIL_QUALITY`, `THUMBNAIL_PRESERVE_ASPECT_RATIO` | yes | — |
-| `workerRuntime.*` | `HEALTH_PORT`, `MAX_CONCURRENT_CONVERSIONS`, `REDELIVERY_RECYCLE_INTERVAL`, `OUTBOUND_REQUEST_TIMEOUT`, `SHUTDOWN_DRAIN_TIMEOUT`, `MAX_SOURCE_BYTES`, `MAX_DECODED_PIXELS`, `MAX_TRANSFORM_PEAK_BYTES` | — | yes |
+| `workerRuntime.maxConcurrentConversions`, `.maxSourceBytes`, `.maxDecodedPixels`, `.maxTransformPeakBytes`, `.outboundRequestTimeout` | `MAX_CONCURRENT_CONVERSIONS`, `MAX_SOURCE_BYTES`, `MAX_DECODED_PIXELS`, `MAX_TRANSFORM_PEAK_BYTES`, `OUTBOUND_REQUEST_TIMEOUT` | sync only | yes |
+| Other `workerRuntime.*` | `HEALTH_PORT`, `REDELIVERY_RECYCLE_INTERVAL`, `SHUTDOWN_DRAIN_TIMEOUT` | — | yes |
 | `service.grpcPort` (with the Service name) | `THUMBNAIL_SERVICE_GRPC_ENDPOINT` | — | yes |
 | `serviceIdentity.*` | the outbound authentication variables | yes | yes |
 | `observability.logging.level` | `RUST_LOG` | yes | yes |
+| `observability.logging.access.*` | `ACCESS_LOG_*` | yes | no |
+| `observability.headers.forward` | `FORWARD_HEADERS` | yes | no |
+| `observability.headers.forwardToWorker` | `FORWARD_HEADERS_TO_WORKER` | yes | no; receives selected headers in each generate event |
 | `observability.tracing.*`, `observability.metrics.*`, `observability.resourceAttributes` | `OTEL_*` | yes | yes |
 | `thumbnailService.extraVars` / `thumbnailWorker.extraVars` | any | yes | yes |
 
 `thumbnailWorker.enabled` (default `true`) is a Deployment-level toggle, not an environment variable, so it has
-no row above: setting it `false` skips rendering the worker Deployment (and its HPA, ServiceAccount, and
-Secret) entirely rather than changing anything either binary reads. See
+no row above: setting it `false` skips rendering the worker Deployment, HPA and worker-specific
+ServiceAccount. It does not enable inline generation; use `synchronousMode: true` for that. See
 {ref}`Thumbnail Service Configuration <thumbnail-service-deployment-thumbnail-service-configuration>` for the
 orchestrator-only install path.
 
@@ -216,3 +263,6 @@ orchestrator-only install path.
 - {ref}`Thumbnail destination path template <thumbnail-service-destination-path-template-thumbnail-destination-path-template>` — what `THUMBNAIL_PATH_TEMPLATE` accepts and how it is validated.
 - {ref}`Storage event consumption <thumbnail-service-event-consumption-storage-event-consumption>` — how the stream and redelivery settings behave at runtime.
 - {ref}`Thumbnail generation worker <thumbnail-service-generation-pipeline-thumbnail-generation-worker>` — what the worker's bounds and concurrency settings control.
+
+For `FORWARD_HEADERS` and `FORWARD_HEADERS_TO_WORKER`, see
+{ref}`Request header forwarding <thumbnail-service-observability-request-header-forwarding>`.

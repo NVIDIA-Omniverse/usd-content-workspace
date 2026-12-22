@@ -15,6 +15,9 @@ Expected behaviour:
   - An event whose message encodes to more than 65536 JSON bytes, whose
     event_type exceeds 256 characters, or whose resource_id exceeds 2048
     characters must return INVALID_ARGUMENT.
+  - An event whose event_type does not match ^[a-zA-Z0-9._-]+$ must return
+    INVALID_ARGUMENT naming event_type: both APIs accept the same event types,
+    and REST refuses such a type with 422.
 """
 
 import grpc
@@ -196,6 +199,24 @@ class TestPublishEvent:
         assert response.result.success is True, (
             f"Expected success for an event_type of exactly 256 characters, "
             f"but got failure_reason={response.result.failure_reason!r}"
+        )
+
+    def test_publish_event_type_with_spaces_returns_invalid_argument(
+        self, publisher_stub, grpc_metadata, pb2
+    ):
+        """
+        PublishEvent with an event_type containing spaces, which violates the
+        pattern ^[a-zA-Z0-9._-]+$, must return gRPC status INVALID_ARGUMENT
+        naming event_type.
+        """
+        event = make_event_proto(pb2)
+        event.event_type = "invalid event type"
+        expect_invalid_argument(
+            lambda: publisher_stub.PublishEvent(
+                pb2.PublishEventRequest(event=event), metadata=grpc_metadata
+            ),
+            what="an event_type with spaces",
+            field="event_type",
         )
 
     def test_publish_resource_id_exceeding_max_length_returns_invalid_argument(

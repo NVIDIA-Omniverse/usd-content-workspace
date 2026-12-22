@@ -13,6 +13,7 @@ from notification_common.test_tools.any_instance_of import AnyInstanceOf
 from app import main
 from app.config.settings import settings
 from app.grpc.event_aggregation_servicer import EventAggregationServicer
+from app.lib.observability.access_log_hooks import ACCESS_LOG_HOOKS
 from app.lib.rabbitmq import rabbitmq_connector
 from app.main import GrpcServer
 from app.rest.rest_server import RestServer
@@ -54,6 +55,12 @@ class TestServer:
                 "publisher.v1beta.EventPublishingService"
             )
             assert service_name == expected_service_name
+
+    class TestAccessLogHooks:
+        def test_returns_the_hooks_the_rest_server_returns(self):
+            # One object for both transports, so the two name and extract
+            # alike.
+            assert main.GrpcServer.access_log_hooks() is ACCESS_LOG_HOOKS
 
 
 @pytest.mark.asyncio

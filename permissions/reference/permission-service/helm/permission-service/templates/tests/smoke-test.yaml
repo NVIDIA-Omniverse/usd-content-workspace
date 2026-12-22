@@ -80,7 +80,7 @@ spec:
               value: {{ $serviceUrl | quote }}
             - name: DATABASE_TYPE
               value: "{{ .Values.database.type }}"
-            {{- if .Values.database.init.policies }}
+            {{- if or .Values.database.init.policies (ne .Values.database.type "config-file") }}
             - name: INIT_POLICIES_FILE
               value: "/etc/permission-config/policies.yaml"
             {{- end }}
@@ -117,7 +117,7 @@ spec:
               value: {{ .Values.serviceIdentity.accessTokenFile.pollInterval | quote }}
             {{- end }}
           volumeMounts:
-            {{- if or .Values.database.init.policies .Values.database.init.services }}
+            {{- if or .Values.database.init.policies .Values.database.init.services (ne .Values.database.type "config-file") }}
             - name: permission-config-files
               readOnly: true
               mountPath: "/etc/permission-config"
@@ -140,7 +140,7 @@ spec:
             {{- toYaml . | nindent 12 }}
           {{- end }}
       volumes:
-        {{- if or .Values.database.init.policies .Values.database.init.services }}
+        {{- if or .Values.database.init.policies .Values.database.init.services (ne .Values.database.type "config-file") }}
         - name: permission-config-files
           configMap:
             name: {{ include "permissions.fullname" . }}-config-files

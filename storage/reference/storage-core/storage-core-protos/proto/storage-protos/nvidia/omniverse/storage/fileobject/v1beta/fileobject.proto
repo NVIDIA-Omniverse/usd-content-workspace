@@ -60,13 +60,17 @@ message AddressInfo {
 // The ResourceInfo message contains the information about a single data object as retrieved by Stat() or Enumerate()
 message ResourceInfo {
   // The ResourceIdentity of the data object, which can be used to download the data via Read()
-  ResourceIdentity resource_identity = 1;
+  // Deprecated: use v1beta2, which addresses resources by resource_address + etag.
+  ResourceIdentity resource_identity = 1 [deprecated = true];
   // The Metadata of the data object
   Metadata metadata = 2;
 }
 
+// Deprecated: use v1beta2, which addresses resources by resource_address + etag.
 // The ResourceIdentity message is used to transport all information required by the storage service to perform a Read() operation of that object at a later point in time
 message ResourceIdentity {
+  option deprecated = true;
+
   // Storage service specific data that is delivered by ResourceInfo messages, and used by Read() operations
   string encoded_identity = 1;
 }

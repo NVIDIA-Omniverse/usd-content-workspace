@@ -1,0 +1,9 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+config:
+  defaultDiscovery: https://discovery.example.com
+httpProxy:
+  enabled: true
+  fqdn: {host: navigator, domain: example.com}
+  tls: {enabled: true, secretName: navigator-tls}

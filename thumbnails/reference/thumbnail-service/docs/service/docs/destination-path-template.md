@@ -1,7 +1,12 @@
 (thumbnail-service-destination-path-template-thumbnail-destination-path-template)=
 # Thumbnail destination path template
 
-Thumbnail Service decides **where every generated thumbnail is written**. It resolves one exact, absolute storage address per thumbnail from a single operator-supplied template, `THUMBNAIL_PATH_TEMPLATE` (Helm value `thumbnailPathTemplate`), and sends that address as `destination_resource_address` on every `omni.thumbnail.generate` event. The generation worker writes the blob to exactly that address — it holds no template and performs no derivation of its own. Event-driven generation, `POST /v1alpha/thumbnails`, and gRPC `CreateThumbnails` all go through the same resolution, so the layout of the thumbnail tree is operator policy expressed once, not code.
+Thumbnail Service resolves an absolute storage address for each thumbnail from
+`THUMBNAIL_PATH_TEMPLATE` (Helm value `thumbnailPathTemplate`). In the default asynchronous mode,
+the service publishes an `omni.thumbnail.generate` event for each output requested through REST,
+gRPC, or an eligible Storage CREATE event. The worker writes the blob to the event's
+`destination_resource_address`. In synchronous mode, the API service uses the same template,
+writes the blob, and associates the thumbnail before returning success.
 
 The template is **required**: there is no default, and the service fails fast at startup when the value is missing or cannot satisfy the rules below. The variables it may reference are fixed and substituted verbatim; there are no functions, conditionals, or per-request overrides.
 
@@ -99,12 +104,14 @@ Whether a **new version** of a source produces a new thumbnail file is a templat
 - Without `{resource_identity_md5}`, a new `resource_identity` of the same address resolves to the **same** destination, and the previous thumbnail is overwritten.
 - With `{resource_identity_md5}`, a new identity resolves to a **different** destination, and thumbnails of earlier versions remain in storage.
 
-Changing the template (or the configured `THUMBNAIL_SIZES`) after thumbnails exist makes previously generated blobs unreachable by derivation. They are not moved or deleted automatically; the storage-deleted sweep still reclaims them because it enumerates association metadata rather than re-rendering the template (see {ref}`Blob deletion policy <thumbnail-service-associations-blob-deletion-policy>`).
+Changing the template or `THUMBNAIL_SIZES` affects future generation. Existing blobs stay at their original addresses. In async mode, when the storage-event consumer receives `omni.storage.deleted` for a source, it enumerates the source's remaining associations and attempts to delete the service-generated blobs they identify. An earlier blob whose association was replaced or removed needs separate cleanup. See {ref}`Blob deletion policy <thumbnail-service-associations-blob-deletion-policy>`.
+
+In sync mode, the service does not consume storage-deletion events. To retire old outputs, disassociate any remaining entries and delete the blobs through Storage.
 
 (thumbnail-service-destination-path-template-generated-output-recursion-prevention)=
 ## Generated-output recursion prevention
 
-A thumbnail write is itself a storage CREATE event under a watched prefix. Without a guard the service would re-submit its own output for generation, appending another `.auto.<ext>` on every pass. Two checks run, in order, on every `omni.storage.created` delivery, independent of which layout the template configures:
+In asynchronous mode, a worker writing a thumbnail under a watched prefix can trigger another storage CREATE event. The service checks each `omni.storage.created` delivery for generated output before scheduling more work.
 
 1. **Event markers and writer principal.** An event carrying `generated_by_thumbnail_pipeline: true` is skipped. When `GENERATED_THUMBNAIL_PRINCIPAL_IDENTITY` is configured, an event whose `principal_identity` equals it is skipped as well; the value names the principal under which the generation worker writes. Storage does not yet stamp either signal on CREATE events, so this check is **inert in every environment today**. The variable has no Helm value; inject it through `thumbnailService.extraVars` if an environment needs it.
 2. **Template-output shape matching.** An address whose shape matches the configured template's rendered output is skipped. The match is structural: literals must match exactly, `{resource_address_md5}` and `{resource_identity_md5}` slots accept 32 hex characters, `{width}`, `{height}`, and `{quality}` accept digits, `{output_encoding}` accepts the supported encodings, and `{resource_path}` / `{resource_filename}` match greedily up to the next literal. Query strings and fragments are stripped before matching. This is the guard that carries recursion prevention in practice.

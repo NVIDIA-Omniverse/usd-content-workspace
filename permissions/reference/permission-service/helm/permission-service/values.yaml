@@ -103,14 +103,15 @@ database:
   ## The content below is mounted as YAML files inside the container via a ConfigMap.
   ##
   ## In config-file mode, these files are used as the storage backend.
-  ## In postgres mode, policies are loaded as system policies on startup.
+  ## In postgres mode, policies are loaded as system policies on startup, and the
+  ## policy file is always rendered: an empty list removes all system policies.
   init:
     ## @param database.init.policies
     ## YAML array for policy entries in the policy configuration file.
     ##
     ## Format:
     ##   - policy: "<cedar_policy_text>"   # required
-    ##     order: <integer>                # optional, default from config.defaultPolicyOrder (lower = evaluated first)
+    ##     order: <integer>                # optional, default 0, must be 0 or greater (lower = evaluated first)
     ##     comment: "<free-form note>"     # optional, administrator-supplied description of what the policy
     ##                                     # does or who it was created for. Stored as metadata only and
     ##                                     # never used during authorization, so changing or removing a
@@ -192,6 +193,8 @@ database:
             evaluationPriority: "permit"
             parentType: "folder"
           - type: "folder"
+            evaluationPriority: "permit"
+          - type: "MetadataNamespace"
             evaluationPriority: "permit"
 
       - name: "event-consumer-service"
@@ -372,10 +375,32 @@ openId:
   ## base64 decoding on arbitrarily large inputs.
   maxTokenLength: 8192
 
+  ## Reading the access token from cookies, for clients that cannot send the `Authorization`
+  ## header (for example, browser applications using cookie-based sessions).
+  cookies:
+    ## @param openId.cookies.enabled
+    ## Determines if the service reads the access token from the cookies listed in `names`.
+    ## Cookies are checked only when a request has no `Authorization` header; a present but
+    ## invalid header is rejected without falling back to cookies.
+    ## When true, `names` must list at least one cookie.
+    enabled: false
+
+    ## @param openId.cookies.names
+    ## Ordered list of cookie names that may carry the access token. The first listed cookie
+    ## with a non-empty value is used, and its token is verified like a bearer token.
+    ## Names must be valid cookie names (RFC 6265) and must not contain commas.
+    ## Ignored when `openId.cookies.enabled` is false.
+    names:
+      - "access-token"
+
 
 ## Configuration for the main service logic
 config:
   ## @param config.enableDenyReason Toggles returning the "reason" field for denied authorization requests.
+
+  ## @param config.defaultPolicyOrder
+  ## Order assigned to a policy created through the policy management API without an explicit `order`.
+  ## Lower values are evaluated first. Must be 0 or greater; a negative value is rejected at startup.
 
   ## @param config.cacheControlMaxAge
   ## Defines for how many seconds the clients can cache authorization results.
@@ -514,6 +539,28 @@ config:
       ## @param config.clientTimeouts.idp.idle
       ## How long an idle keep-alive connection to the IdP stays in the pool.
       idle: "90s"
+
+  ## Graceful shutdown when the pod is terminated (SIGTERM). The service first
+  ## reports NOT_SERVING on the gRPC health service and keeps accepting
+  ## connections for `delay`, so load balancers and clients stop routing to the
+  ## pod. It then stops accepting connections, asks gRPC clients to reconnect
+  ## elsewhere, and waits up to `timeout` for in-flight requests to finish.
+  ## Keep `delay` + `timeout` at least 15 seconds below
+  ## `terminationGracePeriodSeconds`, so the service can still publish pending
+  ## change events, export pending metrics and traces, and stop before
+  ## Kubernetes kills the container.
+  shutdown:
+    ## @param config.shutdown.delay
+    ## How long the service keeps accepting connections after SIGTERM before it
+    ## starts draining (e.g. "5s"). Increase it if requests still arrive at a
+    ## terminating pod.
+    delay: "5s"
+
+    ## @param config.shutdown.timeout
+    ## Maximum time to wait for in-flight requests and open connections to
+    ## finish once draining starts (e.g. "15s"). Connections still open after
+    ## this time are closed.
+    timeout: "15s"
 
 ## Configures the service identity used to authenticate outgoing requests to other services.
 serviceIdentity:
@@ -693,11 +740,27 @@ observability:
       enabled: false
       ## @param observability.logging.access.headers
       ## Map of access field name to request header name. Each present header
-      ## is copied as a top-level key under access (e.g. ip, ua). Authorization
-      ## is never copied. Keys operation, request, and response are reserved
+      ## is copied as a top-level key under access (e.g. ip, ua). Header names
+      ## match case-insensitively. Authorization and Cookie are never copied.
+      ## Keys transport, operation, endpoint, request, and response are reserved
       ## and ignored. Map a gateway correlation header here if unwound lines
       ## must be grouped (there is no built-in request.id).
       headers: {}
+      ## Operation filter: selects which operations produce access records, by
+      ## the access-record `operation` name (for example authorization or
+      ## list_policies; see the access-log documentation for the full list).
+      ## Set at most one of the two lists. Requests that match no endpoint have
+      ## no operation and are always logged. When access logs are enabled,
+      ## unknown names stop the service at startup.
+      operations:
+        ## @param observability.logging.access.operations.include
+        ## Operation names to log; all other operations are dropped.
+        ## Must be empty when exclude is set. Entries must not contain a comma.
+        include: []
+        ## @param observability.logging.access.operations.exclude
+        ## Operation names never logged; all other operations are logged.
+        ## Must be empty when include is set. Entries must not contain a comma.
+        exclude: []
 
   ## @param observability.serviceName The service name defined in metrics and traces ("permission-service" by default).
   serviceName: "permission-service"
@@ -892,19 +955,74 @@ resources:
     cpu: 6
     memory: 4Gi
 
+## @param terminationGracePeriodSeconds
+## Time Kubernetes gives the pod to shut down after SIGTERM before killing it.
+## Keep it at least 15 seconds above `config.shutdown.delay` +
+## `config.shutdown.timeout`.
+## https://kubernetes.io/docs/concepts/workloads/pods/pod-termination/
+terminationGracePeriodSeconds: 45
+
+## @param livenessProbe Liveness probe of the permission-service container.
+## The timing values are the Kubernetes defaults, set explicitly so they can be tuned.
+## The container is restarted after `failureThreshold` consecutive probes that fail or take
+## longer than `timeoutSeconds`.
+## https://kubernetes.io/docs/reference/kubernetes-api/workload-resources/pod-v1/#Probe
 livenessProbe:
   httpGet:
     path: /health
     port: http
+  timeoutSeconds: 1
+  periodSeconds: 10
+  failureThreshold: 3
+## @param readinessProbe Readiness probe of the permission-service container.
+## The timing values other than `initialDelaySeconds` are the Kubernetes defaults, set explicitly
+## so they can be tuned. The pod stops receiving traffic from the Services after
+## `failureThreshold` consecutive probes that fail or take longer than `timeoutSeconds`.
 readinessProbe:
   httpGet:
     path: /health
     port: http
   initialDelaySeconds: 10
+  timeoutSeconds: 1
+  periodSeconds: 10
+  failureThreshold: 3
 
+## Horizontal Pod Autoscaler (`autoscaling/v2`) for the permission-service Deployment.
+## Scales on the CPU and memory usage reported by the Kubernetes resource metrics API (metrics-server),
+## as a percentage of `resources.requests`. When enabled, the Deployment does not set `replicas`,
+## so `replicaCount` is ignored.
+## In postgres mode, a `maxReplicas` above 1 requires `notifications.publisher.enabled` and
+## `notifications.consumer.enabled`; rendering fails otherwise.
+## https://kubernetes.io/docs/concepts/workloads/autoscaling/horizontal-pod-autoscale/
 autoscaling:
+  ## @param autoscaling.enabled Render a HorizontalPodAutoscaler for the Deployment.
   enabled: false
-  # targetMemoryUtilizationPercentage: 80
+  ## @param autoscaling.minReplicas Lowest number of replicas, at least 1. Required when autoscaling is enabled.
+  minReplicas: ""
+  ## @param autoscaling.maxReplicas Highest number of replicas, at least `minReplicas`. Required when autoscaling is enabled.
+  ## Every replica opens up to `database.postgres.connections` connections to Postgres.
+  maxReplicas: ""
+  ## @param autoscaling.targetCPUUtilizationPercentage Average CPU usage across the pods, as a percentage of `resources.requests.cpu`, that the autoscaler keeps the replica count at.
+  ## At least one of the two targets is required when autoscaling is enabled.
+  targetCPUUtilizationPercentage: ""
+  ## @param autoscaling.targetMemoryUtilizationPercentage Average memory usage across the pods, as a percentage of `resources.requests.memory`, that the autoscaler keeps the replica count at.
+  targetMemoryUtilizationPercentage: ""
+  ## @param autoscaling.behavior Scale-up and scale-down behavior, rendered verbatim as the HorizontalPodAutoscaler `spec.behavior`.
+  ## Empty uses the Kubernetes defaults.
+  ## https://kubernetes.io/docs/concepts/workloads/autoscaling/horizontal-pod-autoscale/#configurable-scaling-behavior
+  behavior: {}
+
+## PodDisruptionBudget (`policy/v1`) that limits how many service pods voluntary disruptions,
+## such as node drains, may evict at once.
+## https://kubernetes.io/docs/tasks/run-application/configure-pdb/
+podDisruptionBudget:
+  ## @param podDisruptionBudget.enabled Render a PodDisruptionBudget for the service pods.
+  enabled: false
+  ## @param podDisruptionBudget.minAvailable Pods that must stay available, as a number or a percentage such as "50%".
+  ## Set exactly one of `minAvailable` and `maxUnavailable` when the budget is enabled.
+  minAvailable: ""
+  ## @param podDisruptionBudget.maxUnavailable Pods that may be unavailable, as a number or a percentage such as "25%".
+  maxUnavailable: ""
 
 # Additional volumes on the output Deployment definition.
 volumes: []
@@ -923,3 +1041,13 @@ nodeSelector: {}
 tolerations: []
 
 affinity: {}
+
+## @param topologySpreadConstraints Topology spread constraints of the service pods, rendered as the pod `topologySpreadConstraints`.
+## A constraint without `labelSelector` gets one that matches the pods of this release.
+## https://kubernetes.io/docs/concepts/scheduling-eviction/topology-spread-constraints/
+topologySpreadConstraints: []
+#  - maxSkew: 1
+#    topologyKey: topology.kubernetes.io/zone
+#    whenUnsatisfiable: ScheduleAnyway
+#    matchLabelKeys:
+#      - pod-template-hash

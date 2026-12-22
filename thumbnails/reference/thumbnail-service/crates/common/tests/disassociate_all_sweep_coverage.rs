@@ -160,6 +160,64 @@ async fn disassociate_all_non_thumbnail_keys_are_ignored() {
     );
 }
 
+#[tokio::test]
+async fn streamed_sweep_finds_associations_after_more_than_one_hundred_unrelated_keys() {
+    use thumbnail_common::test_fixtures::mock_storage_server::FileOp;
+
+    init();
+    let source = unique_test_address("streamed-sweep-source.png");
+    let generated = unique_test_address("streamed-sweep-generated.png");
+    let manual = unique_test_address("streamed-sweep-manual.png");
+    for index in 0..110 {
+        mock_storage().seed(
+            &source,
+            &format!("config_{index:03}"),
+            serde_json::json!(index),
+        );
+    }
+    seed_association(&source, "thumbnail_generated", &generated);
+    seed_association(&source, "thumbnail_manual", &manual);
+    let mut manual_value = mock_storage().metadata(&source)["thumbnail_manual"].clone();
+    manual_value["specification"] = serde_json::json!({
+        "type": "MANUAL", "width": 64, "height": 64, "encoding_format": "PNG"
+    });
+    mock_storage().seed(&source, "thumbnail_manual", manual_value);
+    mock_storage().seed_blob(&generated, vec![1, 2, 3]);
+    mock_storage().seed_blob(&manual, vec![4, 5, 6]);
+
+    let outcome = disassociate_all_thumbnails(
+        &source,
+        AssociationTargetKind::File,
+        "test-token",
+        outbound(),
+    )
+    .await;
+
+    assert!(outcome.aborted.is_none());
+    assert!(outcome.failed.is_empty());
+    assert_eq!(outcome.succeeded.len(), 2);
+    let remaining = mock_storage().metadata(&source);
+    assert_eq!(remaining.len(), 110);
+    assert!(remaining.keys().all(|key| key.starts_with("config_")));
+    assert!(!mock_storage().has_key(&generated, THUMBNAIL_METADATA_KEY));
+    assert!(!mock_storage().has_key(&manual, THUMBNAIL_METADATA_KEY));
+    assert!(!mock_storage().has_blob(&generated));
+    assert_eq!(mock_storage().blob(&manual), Some(vec![4, 5, 6]));
+    assert!(mock_storage()
+        .file_calls_for(&generated)
+        .iter()
+        .any(|call| call.op == FileOp::Delete));
+    assert!(mock_storage().file_calls_for(&manual).is_empty());
+    assert_eq!(
+        mock_storage()
+            .calls_for(&source)
+            .iter()
+            .filter(|call| call.op == MetadataOp::Query)
+            .count(),
+        1
+    );
+}
+
 // ── Gap 2: malformed entry produces a failed outcome, no storage changes ──────
 
 #[tokio::test]
@@ -349,7 +407,7 @@ async fn disassociate_all_thumbnails_aborts_on_rejected_token_during_enumeration
 
     seed_association(&source_address, source_key, &thumbnail_address);
 
-    // The rejection fires on the very first RPC (GetMetadata / enumeration),
+    // The rejection fires on the very first RPC (QueryMetadata / enumeration),
     // aborting the sweep before any delete is issued.
     mock_storage().reject_token("sweep-rejected-token");
 

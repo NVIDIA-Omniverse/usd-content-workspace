@@ -13,6 +13,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// v1alpha and v1beta keep the resource identity surface, deprecated in favour of v1beta2.
+#![allow(deprecated)]
+
 use std::future::Future;
 
 use futures::{Stream, TryStreamExt};
@@ -431,6 +434,116 @@ async fn test_fileobject_fetch_write_type_info_unknown(service: &Service) {
         .expect_err("fetch write type info is expected to fail");
 
     assert_unsupported_address_status(status);
+}
+
+#[rstest]
+#[test_log::test(tokio::test)]
+async fn test_fileobject_get_optimistic_locking_support(
+    service: &Service,
+    #[values(Backend::Azure, Backend::S3)] backend: Backend,
+    #[values(Interface::Grpc, Interface::Rest)] interface: Interface,
+) {
+    use common::clients::fileobject::types::v1alpha::{
+        GetOptimisticLockingSupportRequest, GetOptimisticLockingSupportResponse,
+    };
+
+    let path = get_random_path();
+    let fileobject_client = service.fileobject_v1alpha_client(interface).await;
+
+    let response = fileobject_client
+        .get_optimistic_locking_support(GetOptimisticLockingSupportRequest {
+            resource_address: service.url_builder(backend).path(path).to_string(),
+        })
+        .await
+        .expect("optimistic locking support query failed");
+
+    let expected = match backend {
+        // Azure supports every conditional operation.
+        Backend::Azure => GetOptimisticLockingSupportResponse {
+            supports_write: true,
+            supports_delete: true,
+            supports_copy: true,
+            supports_move: true,
+            supports_write_fail_if_exists: true,
+            supports_copy_fail_if_exists: true,
+            supports_move_fail_if_exists: true,
+        },
+        // The test S3 endpoint is a non-AWS S3-compatible server, for which only conditional
+        // writes are reported.
+        Backend::S3 => GetOptimisticLockingSupportResponse {
+            supports_write: true,
+            supports_delete: false,
+            supports_copy: false,
+            supports_move: false,
+            supports_write_fail_if_exists: true,
+            supports_copy_fail_if_exists: false,
+            supports_move_fail_if_exists: false,
+        },
+    };
+    assert_eq!(response, expected);
+}
+
+#[rstest]
+#[test_log::test(tokio::test)]
+async fn test_fileobject_get_optimistic_locking_support_unknown(
+    service: &Service,
+    #[values(Interface::Grpc, Interface::Rest)] interface: Interface,
+) {
+    use common::clients::fileobject::types::v1alpha::GetOptimisticLockingSupportRequest;
+
+    let fileobject_client = service.fileobject_v1alpha_client(interface).await;
+
+    let status = fileobject_client
+        .get_optimistic_locking_support(GetOptimisticLockingSupportRequest {
+            resource_address: "https://unsupported".into(),
+        })
+        .await
+        .expect_err("optimistic locking support query is expected to fail");
+
+    assert_eq!(status.code(), Code::InvalidArgument);
+}
+
+#[rstest]
+#[test_log::test(tokio::test)]
+
+async fn test_fileobject_get_native_metadata_support(
+    service: &Service,
+    #[values(Backend::Azure, Backend::S3)] backend: Backend,
+    #[values(Interface::Grpc, Interface::Rest)] interface: Interface,
+) {
+    use common::clients::fileobject::types::v1alpha::GetNativeMetadataSupportRequest;
+
+    let path = get_random_path();
+    let fileobject_client = service.fileobject_v1alpha_client(interface).await;
+
+    let response = fileobject_client
+        .get_native_metadata_support(GetNativeMetadataSupportRequest {
+            resource_address: service.url_builder(backend).path(path).to_string(),
+        })
+        .await
+        .expect("native metadata support query failed");
+
+    assert!(!response.supports_native_metadata);
+}
+
+#[rstest]
+#[test_log::test(tokio::test)]
+async fn test_fileobject_get_native_metadata_support_unknown(
+    service: &Service,
+    #[values(Interface::Grpc, Interface::Rest)] interface: Interface,
+) {
+    use common::clients::fileobject::types::v1alpha::GetNativeMetadataSupportRequest;
+
+    let fileobject_client = service.fileobject_v1alpha_client(interface).await;
+
+    let status = fileobject_client
+        .get_native_metadata_support(GetNativeMetadataSupportRequest {
+            resource_address: "https://unsupported".into(),
+        })
+        .await
+        .expect_err("native metadata support query is expected to fail");
+
+    assert_eq!(status.code(), Code::InvalidArgument);
 }
 
 #[rstest]
@@ -1023,6 +1136,68 @@ async fn test_capabilities_list_routes(service: &Service) {
     }));
     assert!(response.items.contains(&Route {
         route_type: Some(RouteType::WildcardPattern("https://*.blob.core.windows.net/**".into()))
+    }));
+}
+
+#[rstest]
+#[test_log::test(tokio::test)]
+async fn test_capabilities_list_routes_azure_containers(service: &Service) {
+    use common::{
+        clients::capabilities::types::v1alpha::{route::RouteType, Route},
+        env::get_env,
+    };
+
+    let env = get_env().unwrap_azure();
+    let capabilities_client = service.capabilities_v1alpha_client(Interface::Grpc).await;
+    let route = |prefix: String| Route {
+        route_type: Some(RouteType::WildcardPattern(format!("{prefix}**"))),
+    };
+
+    // A storage account cannot be listed, so it is advertised through its containers.
+    let response = capabilities_client
+        .list_routes(Default::default())
+        .await
+        .expect("routes list failed");
+
+    assert!(response.items.contains(&route(env.storage_container_url())));
+    assert!(!response.items.contains(&route(env.storage_account_url())));
+}
+
+#[test_log::test(tokio::test)]
+async fn test_routes_hide_containers_of_azure_account_hidden_from_routes() {
+    use common::{clients::capabilities::types::v1alpha::route::RouteType, env::get_env};
+    use serde_json::json;
+
+    let env = get_env().unwrap_azure();
+    let account_url = env.storage_account_url();
+    let service = Service::start_with_config(json!({
+        "storage": {
+            "s3": { "enabled": false },
+            "azure_blob": {
+                "endpoints": {
+                    &account_url: {
+                        "credentials": {
+                            "storage_key": {
+                                "storage_key": &env.storage_key,
+                            },
+                        },
+                        "list_in_routes": false,
+                    },
+                },
+            },
+        },
+        "rest": { "addr": "0.0.0.0", "port": 0 },
+        "grpc": { "addr": "0.0.0.0", "port": 0 },
+    }));
+    let client = service.capabilities_v1alpha_client(Interface::Grpc).await;
+
+    let response = client
+        .list_routes(Default::default())
+        .await
+        .expect("routes list failed");
+
+    assert!(!response.items.iter().any(|item| {
+        matches!(&item.route_type, Some(RouteType::WildcardPattern(pattern)) if pattern.starts_with(&account_url))
     }));
 }
 

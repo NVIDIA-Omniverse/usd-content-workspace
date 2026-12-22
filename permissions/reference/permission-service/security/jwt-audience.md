@@ -9,15 +9,15 @@ setup, it also records how the presence of these claims is enforced.
 
 ## Scope
 
-- **Producer:** `helm/permission-service/values.yaml` (L307–311, `openId.allowedJwtAudience`),
-  `helm/permission-service/templates/_helpers.tpl` (L117, `permissions.jwtAudience`), and
-  `helm/permission-service/templates/deployment.yaml` (L166–169), which renders `JWT_AUDIENCE` only when the list
-  is non-empty.
-- **Consumers:** `crates/permission-auth/src/config.rs` (L60–68, `jwt_audience`; required by `AuthConfig::load`
-  at L239–245 when authentication is enabled with the `jwt` or `jwtuserinfo` type) and `decode_principal_from_key`
-  in `crates/permission-auth/src/lib.rs` (L466–482), which passes the list to `jsonwebtoken`
+- **Producer:** `helm/permission-service/values.yaml` (`openId.allowedJwtAudience`),
+  `helm/permission-service/templates/_helpers.tpl` (`permissions.jwtAudience`), and
+  `helm/permission-service/templates/deployment.yaml` (the `JWT_AUDIENCE` entry), which renders `JWT_AUDIENCE`
+  only when the list is non-empty.
+- **Consumers:** `crates/permission-auth/src/config.rs` (`jwt_audience`; required by `AuthConfig::load`
+  when authentication is enabled with the `jwt` or `jwtuserinfo` type) and `decode_principal_from_key`
+  in `crates/permission-auth/src/lib.rs`, which passes the list to `jsonwebtoken`
   `Validation::set_audience`, marks `aud` (and `iss` when issuers are configured) as required, and enables `nbf`
-  validation. The `opaque` type never reaches that function (`lib.rs` L127–130).
+  validation. The `opaque` type never reaches that function (`lib.rs`).
 - **Upstream dependencies:** the OpenID identity provider that stamps `aud` into the tokens it issues.
 
 ## Baseline posture
@@ -29,9 +29,9 @@ setup, it also records how the presence of these claims is enforced.
 | Empty list with `openId.enabled: true` and `jwt` / `jwtuserinfo` | `JWT_AUDIENCE` is omitted; the service exits at startup | Fail closed: the service never verifies JWTs without an audience check. |
 | Empty list with `openId.enabled: true` and `opaque` | The service starts; no audience is checked | Opaque tokens are validated by the IdP `userinfo` endpoint and are not decoded as JWTs, so there is no `aud` claim to check. |
 | Token without `aud`, or with an `aud` that is neither a string nor a list of strings | Rejected (`401`) | Presence is enforced, not just equality; otherwise a token minted without `aud` bypasses the allow-list. |
-| Token without `iss` while `JWT_ISSUERS` is non-empty | Rejected (`401`) | Same presence rule for the issuer allow-list. With no issuers configured, `iss` is not checked (see `config.rs` L70–77). |
+| Token without `iss` while `JWT_ISSUERS` is non-empty | Rejected (`401`) | Same presence rule for the issuer allow-list. With no issuers configured, `iss` is not checked (see `config.rs`). |
 | Token whose `nbf` is in the future (beyond `JWT_LEEWAY`) | Rejected (`401`) | RFC 7519 §4.1.5: the token must not be accepted before `nbf`. |
-| Rendering | Sorted, deduplicated, comma-separated | Same shape as `JWT_ISSUERS`; the service trims entries and rejects blank ones (`config.rs` L183–193). |
+| Rendering | Sorted, deduplicated, comma-separated | Same shape as `JWT_ISSUERS`; the service trims entries and rejects blank ones (`config.rs`). |
 
 ## Trust boundaries
 
@@ -69,14 +69,14 @@ Non-goals:
 `openId.clientRegistrations[*].clientId` merged with `openId.additionalJwtAudience`. The registrations carried
 `name` and `scope` fields that the service never used, and the chart shipped a placeholder registration
 (`some_client_id`) that became an accepted audience in any deployment that did not override it. Accepted
-audiences now come only from `openId.allowedJwtAudience` (`_helpers.tpl` L117), so what the operator lists is
+audiences now come only from `openId.allowedJwtAudience` (`_helpers.tpl`), so what the operator lists is
 exactly what the service accepts.
 
-**Decision: omit `JWT_AUDIENCE` when the list is empty and let startup fail.** `deployment.yaml` (L166–169)
-renders the variable only when the helper yields a value, mirroring `JWT_ISSUERS`. `AuthConfig::load`
-(`config.rs` L239–245) rejects a missing audience for the `jwt` and `jwtuserinfo` types before contacting the
-IdP, and `main.rs` (L79–83) exits with `Failed to initialize authentication: JWT audience is not specified`
-(verified by running the service with `ENABLE_AUTH=true`, `AUTH_TYPE=jwt`, and no `JWT_AUDIENCE`). Rendering an
+**Decision: omit `JWT_AUDIENCE` when the list is empty and let startup fail.** `deployment.yaml` (the
+`JWT_AUDIENCE` entry) renders the variable only when the helper yields a value, mirroring `JWT_ISSUERS`.
+`AuthConfig::load` (`config.rs`) rejects a missing audience for the `jwt` and `jwtuserinfo` types before
+contacting the IdP, and `run_service` in `main.rs` exits with
+`Failed to initialize authentication: JWT audience is not specified` (verified by running the service with `ENABLE_AUTH=true`, `AUTH_TYPE=jwt`, and no `JWT_AUDIENCE`). Rendering an
 empty string instead would depend on how the argument parser treats empty environment values, which is not a
 behavior the chart should rely on.
 
@@ -91,21 +91,21 @@ declaration because clap 4.5 cannot express "required unless another argument eq
 **Decision: require `aud`, and `iss` when issuers are configured, to be present.** In `jsonwebtoken` 9.3.1,
 `Validation::new` requires only `exp`, and the `aud` and `iss` comparisons run only when the claim is present and
 parses as a string or a list of strings; an absent or mistyped claim falls through to `_ => {}` and is accepted
-([`src/validation.rs` L113–133 and L255–332](https://docs.rs/jsonwebtoken/9.3.1/src/jsonwebtoken/validation.rs.html#255-332)).
+([`src/validation.rs`](https://docs.rs/jsonwebtoken/9.3.1/src/jsonwebtoken/validation.rs.html)).
 The field documentation states that validation "only happens if `aud` claim is present in the token. Adding `aud`
 to `required_spec_claims` will make it required"
 ([`Validation`](https://docs.rs/jsonwebtoken/9.3.1/jsonwebtoken/struct.Validation.html)). `decode_principal_from_key`
-therefore inserts `aud` into `required_spec_claims` whenever an audience is configured (`lib.rs` L468), and `iss`
-whenever a non-empty issuer list is configured (`lib.rs` L478). A required claim must parse to count as present
-(`validation.rs` L255–269), so a mistyped `aud` or `iss` is rejected with `MissingRequiredClaim`. Without this, a
+therefore inserts `aud` into `required_spec_claims` whenever an audience is configured (`lib.rs`), and `iss`
+whenever a non-empty issuer list is configured (`lib.rs`). A required claim must parse to count as present
+(`validation.rs`), so a mistyped `aud` or `iss` is rejected with `MissingRequiredClaim`. Without this, a
 token validly signed by the IdP but minted without `aud` — for example an Amazon Cognito access token issued
 without a resource binding, which shares the pool's keys and `iss` with every app client
 ([Cognito access token reference](https://docs.aws.amazon.com/cognito/latest/developerguide/amazon-cognito-user-pools-using-the-access-token.html))
 — would be accepted regardless of `JWT_AUDIENCE`.
 
 **Decision: validate `nbf`.** `Validation::new` sets `validate_nbf: false`. `decode_principal_from_key` sets it to
-`true` (`lib.rs` L481), so a token is rejected with `ImmatureSignature` while `nbf` is later than now plus
-`JWT_LEEWAY`, which is the same skew already applied to `exp` (capped at 300 s, `config.rs` L23–31). `nbf` itself
+`true` (`lib.rs`), so a token is rejected with `ImmatureSignature` while `nbf` is later than now plus
+`JWT_LEEWAY`, which is the same skew already applied to `exp` (capped at 300 s, `config.rs`). `nbf` itself
 stays optional, as RFC 7519 §4.1.5 defines it.
 
 ## Accepted trade-offs

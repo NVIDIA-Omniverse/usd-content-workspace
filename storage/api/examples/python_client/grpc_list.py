@@ -13,11 +13,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import os
+import sys
 from argparse import ArgumentParser
 
 from grpc import (
     Channel,
+    RpcError,
     insecure_channel,
 )
 from nvidia.omniverse.storage.filefolder.v1alpha.filefolder_service_pb2 import (
@@ -30,8 +31,7 @@ from nvidia.omniverse.storage.filefolder.v1alpha.filefolder_service_pb2 import (
 from nvidia.omniverse.storage.filefolder.v1alpha.filefolder_service_pb2_grpc import (
     FileFolderServiceStub,
 )
-
-GRPC_SERVICE_ADDRESS = os.environ.get("TEST_STORAGE_API_GRPC_ENDPOINT", "localhost:50051")
+from utils import GRPC_SERVICE_ENDPOINT
 
 
 # start example
@@ -77,8 +77,12 @@ def main():
 
     args = parser.parse_args()
 
-    with insecure_channel(GRPC_SERVICE_ADDRESS) as channel:
-        list_file_folders(channel, args.resource_address, args.stat)
+    try:
+        with insecure_channel(GRPC_SERVICE_ENDPOINT) as channel:
+            list_file_folders(channel, args.resource_address, args.stat)
+    except RpcError as e:
+        print(f"Failed to list {args.resource_address}: {e}", file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

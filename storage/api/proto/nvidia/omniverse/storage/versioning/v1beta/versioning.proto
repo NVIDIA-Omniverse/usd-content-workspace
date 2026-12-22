@@ -51,6 +51,14 @@ message VersionInfo {
 
   // sorting_key for sorting
   optional string sorting_key = 2;
+
+  // The resource address of this version, to read it with fileobject ReadFromAddress (or v1beta2 Read): the address
+  // v1beta2 reports as the version's ResourceInfo.versioned_resource_address. Its form is storage specific and opaque
+  // to clients, for example "<address>?version-id=<id>" on object stores with versions and "<address>?&<N>" for
+  // checkpoints of aliased (omniverse://) storage. Empty on storage without versions, where the plain resource address
+  // already names the only instance, and from services that predate this field: read the version through the
+  // resource identity in resource_info then.
+  string resource_address = 3;
 }
 
 // An enum for the different type of versions order.
@@ -58,10 +66,10 @@ enum VersionsOrder {
   // ORDER_UNSPECIFIED to detect unset or invalid values.
   VERSIONS_ORDER_UNSPECIFIED = 0;
 
-  // From latest to newest
+  // Newest version first, oldest last.
   VERSIONS_ORDER_NEWEST_FIRST = 1;
 
-  // From newest to latest
+  // Oldest version first, newest last.
   VERSIONS_ORDER_OLDEST_FIRST = 2;
 
   // Sort versions by sorting_key in ascending lexicographical order.

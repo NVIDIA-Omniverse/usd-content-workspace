@@ -3,13 +3,13 @@
 
 """FastAPI application for the Event Aggregation service."""
 
-import tomllib
-from pathlib import Path
-
 from fastapi.openapi.utils import get_openapi
+from notification_common.access_log import AccessLogHooks
 from notification_common.rest.notification_rest_server import NotificationRestServer
 
+from app.config.app_metadata import api_path_prefix, api_version
 from app.config.settings import settings
+from app.lib.observability.access_log_hooks import ACCESS_LOG_HOOKS
 from app.rest.middleware.body_size_limit import BodySizeLimitMiddleware
 from app.rest.routes import router
 
@@ -58,6 +58,12 @@ VALIDATION_ERROR_SCHEMA = {
 class RestServer(NotificationRestServer):
     """REST server for the Event Aggregation service."""
 
+    @classmethod
+    def access_log_hooks(cls) -> AccessLogHooks:
+        # The same object the gRPC server returns, so both transports name and
+        # extract alike (see access_log_hooks).
+        return ACCESS_LOG_HOOKS
+
 
 # Create and configure the REST server
 rest_server = RestServer.create_app(
@@ -73,19 +79,34 @@ rest_server = RestServer.create_app(
     cors_allow_origins=settings.cors_allow_origins,
 )
 
-# Added last so it lands outermost: `add_middleware` inserts at index 0 of the
-# user middleware list and the stack is built in reverse, so the body cap runs
-# ahead of CORS, error handling, auth, and tracing. An oversize request is
-# refused before it is authenticated or parsed.
+# Added last so it lands outermost of the user middleware: `add_middleware`
+# inserts at index 0 of that list and the stack is built in reverse, so the
+# body cap runs ahead of CORS, error handling, and auth. An oversize request is
+# refused before it is authenticated or parsed. It still runs inside the layers
+# that notification-common's `build_middleware_stack` wraps around the whole
+# Starlette stack, outermost first: tracing, the access log, and header
+# forwarding (only while OMNI_EVENTS_FORWARD_HEADERS lists a forwardable
+# header). So a 413 gets a span while tracing is on, a request-duration point
+# while metrics are on, and one call-level access record, carrying the 413's
+# detail, while access records are on.
 # noinspection PyTypeChecker
 rest_server.add_middleware(
     BodySizeLimitMiddleware, max_bytes=settings.rest_max_request_bytes
 )
 
-_pyproject = tomllib.loads(Path("pyproject.toml").read_text())
-rest_server.version = _pyproject["tool"]["app"]["api_version"]
+rest_server.version = api_version()
+# Published as the OpenAPI info.license.
+rest_server.license_info = {
+    "name": "Apache-2.0",
+    "url": "https://www.apache.org/licenses/LICENSE-2.0",
+}
 
-rest_server.include_router(router, prefix="/api/v1beta")
+# The Discovery advertisement in app/main.py names this same prefix, so the
+# served and advertised paths move together on an api_version bump. The
+# unauthenticated, untraced `/health` exemptions are notification-common's
+# literal defaults (`/api/v1/health`, `/api/v1beta/health`) and do not follow
+# this prefix.
+rest_server.include_router(router, prefix=api_path_prefix())
 
 
 def custom_openapi():
@@ -100,6 +121,7 @@ def custom_openapi():
         title=rest_server.title,
         version=rest_server.version,
         description=rest_server.description,
+        license_info=rest_server.license_info,
         routes=rest_server.routes,
     )
 

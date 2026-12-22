@@ -11,7 +11,7 @@ readers.
 The store is required for the recommended synchronized-directory deployment. It is **not**
 required for the reader-only live mode, in which every request is answered directly from the
 identity provider and no database is used. See
-{ref}`User Info Service Configuration <userinfo-service-deployment-configuration>` for how to choose between the two
+{ref}`User Info Service Configuration <userinfo-service-deployment-user-info-service-configuration>` for how to choose between the two
 deployments.
 
 (userinfo-service-database-the-shared-store)=
@@ -71,7 +71,7 @@ and ignores these settings.
 
 The database user needs permission to read and write the service's data and to create the
 structures it uses on first startup. Any PostgreSQL-compatible database can be used. The
-{ref}`deployment guide <userinfo-service-deployment-configuration>` recommends Azure Database for PostgreSQL for production
+{ref}`deployment guide <userinfo-service-deployment-user-info-service-configuration>` recommends Azure Database for PostgreSQL for production
 and shows an in-cluster CloudNativePG cluster as an alternative.
 
 ```{note}
@@ -153,11 +153,13 @@ providers:
           container: {}   # the token-provider container to run alongside the service
 ```
 
-The settings that control this behavior:
+The settings that control this behavior are listed below. As in
+{ref}`Connection Settings <userinfo-service-database-connection-settings>`, the defaults are the
+service's built-in defaults; where the chart's own value differs, the description says so.
 
 | Setting | Environment variable | Helm value (`providers.cache.postgres.tokenFile.*`) | Default | Description |
 |---|---|---|---|---|
-| Token file | `POSTGRES_TOKEN_FILE` | `path` | `/etc/secrets/postgres-token/token` | Location of the token file inside the container. The chart sets this, and the settings below, only when `tokenFile.enabled` is `true`. |
+| Token file | `POSTGRES_TOKEN_FILE` | `path` | _(unset)_ | Location of the token file inside the container. When unset, the static password is used. The chart's `path` defaults to `/etc/secrets/postgres-token/token`; the chart sets this, and the settings below, only when `tokenFile.enabled` is `true`. |
 | Rotation check interval | `POSTGRES_TOKEN_FILE_POLL_INTERVAL` | `pollInterval` | `15s` | How often the file is checked for a rotated credential. |
 | Startup wait timeout | `POSTGRES_TOKEN_FILE_WAIT_TIMEOUT` | `waitTimeout` | `30s` | How long to wait at startup for the file to appear before giving up. |
 | Startup wait interval | `POSTGRES_TOKEN_FILE_WAIT_INTERVAL` | `waitInterval` | `1s` | How often to re-check for the file while waiting at startup. |
@@ -167,7 +169,7 @@ or not-yet-written file is retried during the startup wait window rather than tr
 immediate failure. A credential that is empty or already expired is rejected. The token file
 uses the same JSON format as the service-identity access-token file.
 
-(userinfo-service-database-recommended-azure)=
+(userinfo-service-database-recommended-azure-database-for-postgresql-flexible-server)=
 ## Recommended: Azure Database for PostgreSQL Flexible Server
 
 For production, run the shared store on

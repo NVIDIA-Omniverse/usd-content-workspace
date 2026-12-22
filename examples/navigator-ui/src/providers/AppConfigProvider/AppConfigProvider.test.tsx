@@ -30,7 +30,13 @@ vi.mock("@/hooks/useAppConfig", async (importOriginal) => {
 
 describe("AppConfigProvider", () => {
   it("renders children when the config loads successfully", () => {
-    useAppConfig.mockReturnValue({ defaultDiscovery: "", references: [], requestTimeout: 30000, batchSize: 25 });
+    useAppConfig.mockReturnValue({
+      defaultDiscovery: "",
+      references: [],
+      requestTimeout: 30000,
+      batchSize: 25,
+      features: { archiveService: true, usdSearch: true },
+    });
 
     render(
       <AppConfigProvider>

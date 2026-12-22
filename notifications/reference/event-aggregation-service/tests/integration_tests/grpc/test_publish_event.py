@@ -4,6 +4,7 @@
 import aio_pika
 import grpc
 import pytest
+import pytest_asyncio
 from grpc.aio import AioRpcError
 from notification_common.rabbitmq.omni_event import OmniEvent
 
@@ -19,9 +20,25 @@ from nvidia.omniverse.notifications.publisher.v1beta.event_publisher_pb2 import 
     PublishEventResponse,
     Event,
 )
-from tests.conftest import make_timestamp
+from tests.conftest import EMAIL_SHAPED_TYPE, OFF_GRAMMAR_TYPES, make_timestamp
 
 pytestmark = pytest.mark.asyncio
+
+
+@pytest.fixture
+def refusal_of(event_aggregation_stub, metadata, event_with):
+    """Return a sender of an event of a given type that must be refused.
+
+    It awaits the call and returns the error the client reads.
+    """
+
+    async def _send(event_type: str) -> AioRpcError:
+        request = PublishEventRequest(event=event_with(event_type=event_type))
+        with pytest.raises(AioRpcError) as exc_info:
+            await event_aggregation_stub.PublishEvent(request, metadata=metadata)
+        return exc_info.value
+
+    return _send
 
 
 @pytest.fixture
@@ -69,7 +86,7 @@ async def test_returns_response(
     [
         ("occurred_at", "event.occurred_at must be specified"),
         ("message", "message must be specified"),
-        ("event_type", "event_type must be specified"),
+        ("event_type", "event.event_type must be specified"),
     ],
 )
 async def test_returns_invalid_argument_status_code_when_missing_event(
@@ -91,7 +108,7 @@ async def test_returns_invalid_argument_status_code_when_missing_event(
         await event_aggregation_stub.PublishEvent(request, metadata=metadata)
 
     assert exc_info.value.code().value[0] == grpc.StatusCode.INVALID_ARGUMENT.value[0]
-    assert expected_error in str(exc_info.value.details())
+    assert exc_info.value.details() == expected_error
 
 
 async def test_uses_undetermined_when_auth_disabled(
@@ -230,3 +247,32 @@ class TestPublishEvent:
             await event_aggregation_stub.PublishEvent(request, metadata=metadata)
 
             publisher.publish.assert_called_once()
+
+    @pytest.mark.parametrize("event_type", OFF_GRAMMAR_TYPES)
+    class TestWhenTheEventTypeIsOffTheGrammar:
+        """An event type outside the grammar is refused, as on REST."""
+
+        @pytest_asyncio.fixture
+        async def refusal(self, refusal_of, event_type) -> AioRpcError:
+            return await refusal_of(event_type)
+
+        async def test_returns_invalid_argument(self, refusal):
+            assert refusal.code() == grpc.StatusCode.INVALID_ARGUMENT
+
+        async def test_names_the_field_and_the_rule(self, refusal):
+            assert refusal.details() == (
+                "event.event_type must match ^[a-zA-Z0-9._-]+$"
+            )
+
+        async def test_does_not_publish(self, refusal):
+            # The permission check runs inside the publish, so it is not
+            # reached either.
+            publisher.publish.assert_not_called()
+
+    class TestWhenTheEventTypeIsEmailShaped:
+        """The refusal never quotes the type, which can be any caller text."""
+
+        async def test_details_do_not_quote_the_type(self, refusal_of):
+            refusal = await refusal_of(EMAIL_SHAPED_TYPE)
+
+            assert EMAIL_SHAPED_TYPE not in refusal.details()

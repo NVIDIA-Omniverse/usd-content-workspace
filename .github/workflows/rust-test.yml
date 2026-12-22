@@ -5,6 +5,23 @@
 # storage backend stay out of CI until those dependencies are provisioned.
 # Widening this — Postgres and Redis are available here as service containers —
 # is the next step, not a thing to guess at.
+#
+# Every suite runs under cargo-nextest, for two reasons:
+#
+# - Results. Stable `cargo test` cannot write JUnit XML (`--format junit` is
+#   nightly-only); nextest writes it from a profile. The job publishes it as an
+#   omni-github test-result artifact, and summarizes it on the run page.
+# - Isolation. nextest runs each test in a process of its own. Some suites
+#   need that: in common/observability every test builds a tracing subscriber,
+#   and otel-tools' builder ends in
+#   `tracing::subscriber::set_global_default(...).expect(...)`, which can only
+#   succeed once per process. Under `cargo test` the first test wins and every
+#   later one panics with "a global default trace dispatcher has already been
+#   set"; `--test-threads=1` does not help, the conflict is over a
+#   per-process global.
+#
+# nextest cannot run doctests (nextest-rs/nextest#16), so they get a second
+# `cargo test --doc` pass, controlled by `doctest-args`.
 
 name: rust-test
 
@@ -15,48 +32,85 @@ on:
         description: Path to the component's workspace root, relative to the repository root.
         required: true
         type: string
+      runner:
+        description: >-
+          `nextest` (the default) or `cargo-test`. `cargo-test` is an opt-out
+          for a suite whose tests only pass when they share a process: it runs
+          `cargo test ${test-args}` (doctests included) and publishes no
+          results, because stable `cargo test` cannot write JUnit.
+        required: false
+        default: nextest
+        type: string
       test-args:
         description: >-
-          Arguments passed to the test runner. Defaults to the whole workspace;
-          components override it to exclude suites that need live services.
-          Note that with nextest: true this is passed to `cargo nextest run`,
-          whose filter syntax differs from libtest's (`-E` expressions rather
-          than a trailing `-- --skip`).
+          Arguments passed to `cargo nextest run` (or `cargo test`, see
+          `runner`). Defaults to the whole
+          workspace; components override it to exclude suites that need live
+          services. nextest takes libtest's `-- --skip <pattern>` and
+          `-- --exact` after the `--`, and `-E` filtersets before it; other
+          libtest flags do not work there (`--test-threads` is a nextest option
+          and goes before the `--`).
         required: false
         default: '--workspace'
         type: string
-      nextest:
+      doctest-args:
         description: >-
-          Run the suite under `cargo nextest run` instead of `cargo test`, and
-          run the doctests separately with `cargo test --doc`.
-
-          This is not a preference. A suite needs it when its tests install
-          process-global state that only one of them can own. common/observability
-          is the case in hand: every test builds a tracing subscriber, and
-          otel-tools' builder ends in
-          `tracing::subscriber::set_global_default(...).expect(...)`. The global
-          default can be set once per process, so under `cargo test` -- one
-          process, all tests -- the first test wins and every later one panics
-          with "a global default trace dispatcher has already been set".
-          `--test-threads=1` does not help: the conflict is over a per-process
-          global, not a race between threads. nextest forks a process per test,
-          so each one gets its own global and the suite passes.
-
-          Leave this false unless a component demonstrably needs it: nextest
-          cannot run doctests (nextest-rs/nextest#16), so the doctests move to a
-          second `cargo test --doc` invocation and lose the shared compilation.
+          Arguments for the separate `cargo test --doc` pass. nextest cannot run
+          doctests (nextest-rs/nextest#16). Empty skips the pass, for suites
+          that were never meant to include them (a `--lib` selection, say).
+          Library targets with `doctest = false` are excluded automatically:
+          plain `cargo test` honours that setting, `cargo test --doc` does not.
+        required: false
+        default: '--workspace'
+        type: string
+      results-name:
+        description: >-
+          Name of the suite in the published test results. Defaults to the last
+          path element of `component`.
+        required: false
+        default: ''
+        type: string
+      test-category:
+        description: >-
+          Category the published results give every test, unless an entry in
+          `category-overrides` matches: unit, integration, e2e or smoke.
+        required: false
+        default: unit
+        type: string
+      coverage:
+        description: >-
+          Measure line coverage with cargo-llvm-cov instead of publishing test
+          results: the suite runs once, instrumented, under the same nextest
+          profile and selection, and the job uploads a Cobertura report and a
+          JSON summary as artifact `coverage-<results-name>`. Doctests are not
+          measured (that needs a nightly toolchain). With `runner: cargo-test`
+          the suite runs under `cargo llvm-cov` (libtest) instead.
         required: false
         default: false
         type: boolean
+      coverage-ignore:
+        description: >-
+          Regex of source paths left out of the coverage report, on top of the
+          vendored crates under vendor/.
+        required: false
+        default: ''
+        type: string
+      category-overrides:
+        description: >-
+          Lines of `<regex>=<category>` matched against `<binary id>::<test
+          name>`, for the tests in a suite that need a live database or cache.
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: read
 
 jobs:
   test:
-    name: ${{ inputs.nextest && 'cargo nextest' || 'cargo test' }}
+    name: ${{ inputs.coverage && 'cargo llvm-cov' || inputs.runner == 'cargo-test' && 'cargo test' || 'cargo nextest' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: ${{ inputs.coverage && 90 || 60 }}
 
     # Postgres is started for every component rather than conditionally: a
     # reusable workflow cannot take `services` as an input, and the container
@@ -102,6 +156,14 @@ jobs:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
       POSTGRES_DBNAME: permissions
+      # storage-service's Postgres migration tests read the PG_* names that its
+      # scripts/env.sh exports. Each test creates and drops a schema of its own,
+      # so the same database serves them alongside the permission-db suite.
+      PG_HOST: 127.0.0.1
+      PG_PORT: '5432'
+      PG_USER: postgres
+      PG_PASSWORD: postgres
+      PG_DBNAME: permissions
       REDIS_HOST: 127.0.0.1
       REDIS_PORT: '6379'
       # Debug info dominates the size of a Rust test build and is of no use to
@@ -150,40 +212,176 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             ${{ inputs.component }}/target
-          key: cargo-test-${{ runner.os }}-${{ inputs.component }}-${{ hashFiles(format('{0}/**/Cargo.toml', inputs.component), format('{0}/Cargo.lock', inputs.component)) }}
+          # Coverage builds are instrumented, so they keep a cache of their own.
+          key: cargo-${{ inputs.coverage && 'cov' || 'test' }}-${{ runner.os }}-${{ inputs.component }}-${{ hashFiles(format('{0}/**/Cargo.toml', inputs.component), format('{0}/Cargo.lock', inputs.component)) }}
           restore-keys: |
-            cargo-test-${{ runner.os }}-${{ inputs.component }}-
+            cargo-${{ inputs.coverage && 'cov' || 'test' }}-${{ runner.os }}-${{ inputs.component }}-
 
       # The pre-built binary rather than `cargo install --locked
       # cargo-nextest`: the latter compiles the runner from source on every
       # cache miss, which costs minutes and is pure overhead for a tool we only
       # ever invoke. get.nexte.st is the project's own documented CI install.
+      # The version is pinned: the callers' skip lists rely on nextest taking
+      # libtest's `-- --skip`, which a new release must not change unseen.
       - name: Install cargo-nextest
-        if: ${{ inputs.nextest }}
+        id: nextest
+        if: ${{ inputs.runner != 'cargo-test' }}
+        env:
+          NEXTEST_VERSION: 0.9.154
         run: |
-          curl -LsSf https://get.nexte.st/latest/linux \
+          curl -LsSf "https://get.nexte.st/${NEXTEST_VERSION}/linux" \
             | tar zxf - -C "${CARGO_HOME:-$HOME/.cargo}/bin"
           cargo nextest --version
+          echo "version=$(cargo nextest --version | awk 'NR == 1 { print $2 }')" >> "$GITHUB_OUTPUT"
 
-      - name: cargo test
-        if: ${{ !inputs.nextest }}
+      # The CI profile is added to the checkout, not to the component: the
+      # component's sources are a release snapshot, replaced wholesale by the
+      # next one. A custom profile inherits `default`, so a component's own
+      # default-filter (storage-core has one) still applies.
+      #
+      # target/ comes from the cache, and with it the previous run's report;
+      # it is removed so a build that fails this time publishes nothing rather
+      # than stale results.
+      - name: Add the CI nextest profile
+        id: profile
+        working-directory: ${{ inputs.component }}
+        env:
+          RESULTS_NAME: ${{ inputs.results-name }}
+        run: |
+          rm -f target/nextest/ucw-ci/junit.xml
+          echo "results-name=${RESULTS_NAME:-$(basename "$PWD")}" >> "$GITHUB_OUTPUT"
+          mkdir -p .config
+          cat >> .config/nextest.toml <<'EOF'
+
+          [profile.ucw-ci]
+          # Run every test, as `cargo test --no-fail-fast` would, so the
+          # results list all failures rather than the first.
+          fail-fast = false
+          failure-output = "immediate-final"
+
+          [profile.ucw-ci.junit]
+          path = "junit.xml"
+          EOF
+
+      - name: cargo nextest run
+        if: ${{ inputs.runner != 'cargo-test' && !inputs.coverage }}
         working-directory: ${{ inputs.component }}
         # Passed through the environment so the shell treats it as data, not script.
         env:
           TEST_ARGS: ${{ inputs.test-args }}
-        run: cargo test ${TEST_ARGS}
+        run: cargo nextest run --profile ucw-ci ${TEST_ARGS}
 
-      - name: cargo nextest run
-        if: ${{ inputs.nextest }}
+      # `cargo test --doc` only ever builds and runs doctests, so it does not
+      # re-run -- or re-trip over -- the suite nextest just executed.
+      #
+      # `cargo test --doc` runs the doctests of a library even when its
+      # manifest says `doctest = false` (generated protobuf code, whose doc
+      # comments are not Rust), where plain `cargo test` skips them. Those
+      # packages are excluded here, so the pass covers what `cargo test` did.
+      - name: cargo test --doc
+        if: ${{ inputs.runner != 'cargo-test' && !inputs.coverage && inputs.doctest-args != '' }}
+        working-directory: ${{ inputs.component }}
+        env:
+          DOCTEST_ARGS: ${{ inputs.doctest-args }}
+        run: |
+          metadata=$(cargo metadata --no-deps --format-version 1)
+          libs() {
+            jq -r --argjson doctest "$1" '.packages[]
+              | select(any(.targets[];
+                  (.kind | index("lib") or index("rlib") or index("proc-macro"))
+                  and .doctest == $doctest))
+              | .name' <<< "$metadata"
+          }
+          if [ -z "$(libs true)" ]; then
+            echo "No library in this workspace has doctests enabled."
+            exit 0
+          fi
+          read -ra args <<< "$DOCTEST_ARGS"
+          while read -r package; do
+            [ -n "$package" ] && args+=(--exclude "$package")
+          done < <(libs false)
+          echo "cargo test --doc ${args[*]}"
+          cargo test --doc "${args[@]}"
+
+      - name: cargo test
+        if: ${{ inputs.runner == 'cargo-test' && !inputs.coverage }}
         working-directory: ${{ inputs.component }}
         env:
           TEST_ARGS: ${{ inputs.test-args }}
-        run: cargo nextest run ${TEST_ARGS}
+        run: cargo test ${TEST_ARGS}
 
-      # nextest cannot run doctests (nextest-rs/nextest#16), so they need their
-      # own pass. `cargo test --doc` only ever builds and runs doctests, so it
-      # does not re-run -- or re-trip over -- the suite nextest just executed.
-      - name: cargo test --doc
-        if: ${{ inputs.nextest }}
+      # The project's pre-built release binary, for the same reason as nextest.
+      # Pinned like cargo-nextest, so a new release cannot change the numbers
+      # unseen.
+      - name: Install cargo-llvm-cov
+        if: ${{ inputs.coverage }}
+        env:
+          LLVM_COV_VERSION: 0.9.4
+        run: |
+          rustup component add llvm-tools-preview
+          curl -LsSf "https://github.com/taiki-e/cargo-llvm-cov/releases/download/v${LLVM_COV_VERSION}/cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz" \
+            | tar xzf - -C "${CARGO_HOME:-$HOME/.cargo}/bin"
+          cargo llvm-cov --version
+
+      # A failing test does not stop the report: coverage of a red suite is
+      # still a measurement, and the step's own result shows the failure.
+      - name: cargo llvm-cov
+        id: coverage
+        if: ${{ inputs.coverage }}
         working-directory: ${{ inputs.component }}
-        run: cargo test --doc --workspace
+        env:
+          TEST_ARGS: ${{ inputs.test-args }}
+          COVERAGE_IGNORE: ${{ inputs.coverage-ignore }}
+          RESULTS_NAME: ${{ steps.profile.outputs.results-name }}
+          RUNNER: ${{ inputs.runner }}
+        run: |
+          ignore='(^|/)vendor/'
+          [ -n "$COVERAGE_IGNORE" ] && ignore="$ignore|$COVERAGE_IGNORE"
+          status=0
+          if [ "$RUNNER" = cargo-test ]; then
+            cargo llvm-cov --no-report ${TEST_ARGS} || status=$?
+          else
+            cargo llvm-cov nextest --profile ucw-ci --no-report ${TEST_ARGS} || status=$?
+          fi
+          mkdir -p "$RUNNER_TEMP/coverage"
+          cargo llvm-cov report --ignore-filename-regex "$ignore" \
+            --cobertura --output-path "$RUNNER_TEMP/coverage/cobertura.xml"
+          cargo llvm-cov report --ignore-filename-regex "$ignore" \
+            --json --summary-only --output-path "$RUNNER_TEMP/coverage/summary.json"
+          jq -r --arg name "$RESULTS_NAME" '.data[0].totals
+            | "### Coverage: \($name)\n\n| | covered | total | % |\n|---|---:|---:|---:|\n"
+              + ([["lines", .lines], ["functions", .functions], ["regions", .regions]]
+                 | map("| \(.[0]) | \(.[1].covered) | \(.[1].count) | \(.[1].percent * 100 | round / 100) |")
+                 | join("\n"))' \
+            "$RUNNER_TEMP/coverage/summary.json" | tee -a "$GITHUB_STEP_SUMMARY"
+          # The same totals in the shape every coverage job writes (coverage.yml
+          # collects them into one table).
+          jq --arg name "$RESULTS_NAME" '.data[0].totals.lines
+            | {name: $name, language: "rust", tool: "cargo-llvm-cov",
+               lines_covered: .covered, lines_total: .count, percent: .percent}' \
+            "$RUNNER_TEMP/coverage/summary.json" > "$RUNNER_TEMP/coverage/totals.json"
+          exit "$status"
+
+      - name: Upload coverage
+        if: ${{ always() && inputs.coverage && steps.coverage.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-${{ steps.profile.outputs.results-name }}
+          path: ${{ runner.temp }}/coverage/
+          if-no-files-found: warn
+          retention-days: 90
+
+      # Published whatever the suite's result: a red run is the one whose
+      # results matter most. Without a report (the build failed) it only warns.
+      - name: Publish test results
+        if: always()
+        uses: ./.github/actions/junit-to-omni-test-results
+        with:
+          # Not for coverage runs: their results duplicate the test run's.
+          junit: ${{ inputs.runner != 'cargo-test' && !inputs.coverage && format('{0}/target/nextest/ucw-ci/junit.xml', inputs.component) || '' }}
+          name: ${{ steps.profile.outputs.results-name }}
+          test-tool-id: cargo-nextest-${{ steps.nextest.outputs.version || 'unknown' }}
+          test-category: ${{ inputs.test-category }}
+          category-overrides: ${{ inputs.category-overrides }}
+          config: debug
+          summary-title: ${{ inputs.component }}

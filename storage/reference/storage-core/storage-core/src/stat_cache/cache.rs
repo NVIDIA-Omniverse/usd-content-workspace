@@ -209,6 +209,15 @@ impl<S> Layer<S> for StatCacheLayer {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CachedStatResponse {
     pub encoded_identity: String,
+    #[serde(default)]
+    pub resource_address: String,
+    /// The versioned address of the exact instance, where the backend has one. Cached alongside the
+    /// plain address: a stat served from cache must report the same pair as a stat that missed, or the
+    /// versioned form silently disappears for cached reads.
+    #[serde(default)]
+    pub versioned_resource_address: Option<String>,
+    #[serde(default)]
+    pub etag: String,
     pub data_object_size: Option<u64>,
     #[serde(with = "storage_core_util::serde_helpers::option_timestamp")]
     pub last_modified_timestamp: Option<Timestamp>,
@@ -223,6 +232,9 @@ impl CachedSize for CachedStatResponse {
     fn cached_size(&self) -> u32 {
         let native_metadata = storage_core_util::api_types::native_metadata_size(&self.native_metadata);
         let body = self.encoded_identity.len()
+            + self.resource_address.len()
+            + self.versioned_resource_address.as_ref().map_or(0, String::len)
+            + self.etag.len()
             + std::mem::size_of::<Option<u64>>()
             + std::mem::size_of::<Option<Timestamp>>()
             + native_metadata;
@@ -231,8 +243,8 @@ impl CachedSize for CachedStatResponse {
 }
 
 impl CachedValue for CachedStatResponse {
-    // v2: added native_metadata (postcard-safe, prost-encoded values) to the cached value.
-    const SCHEMA: u32 = 2;
+    // v3: added first-class address, versioned address, and etag fields.
+    const SCHEMA: u32 = 3;
 }
 
 pub struct StatCache<S> {
@@ -271,6 +283,7 @@ mod nocache_tests {
     }
 
     #[async_trait]
+    #[allow(deprecated)] // Reports the v1beta resource identity.
     impl FileObject for CountingStat {
         fn inner(&self) -> Option<&dyn FileObject> {
             None
@@ -338,6 +351,25 @@ mod nocache_tests {
         assert_eq!(count.load(Ordering::SeqCst), 3);
     }
 
+    #[tokio::test]
+    async fn etag_versioned_addresses_bypass_the_stat_cache() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let layer = StatCacheLayer::new(Config::default(), None, Some("stat_etag_versioned_bypass"))
+            .await
+            .expect("build")
+            .expect("enabled");
+        let service = layer.layer(CountingStat { count: count.clone() });
+
+        // Only the backend can tell whether the object still has the etag the address names.
+        for _ in 0..2 {
+            service
+                .stat(stat_request("https://example.com/a?etag=%22e1%22", false))
+                .await
+                .expect("stat");
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+    }
+
     /// End-to-end: a secrets hot-reload that changes the endpoint policy must
     /// repartition the stat cache, so a value cached under the previous policy
     /// is no longer served — exercised through the real `StatCache` layer.
@@ -379,6 +411,7 @@ mod nocache_tests {
     }
 
     #[tokio::test]
+    #[allow(deprecated)] // Reads the v1beta resource identity.
     async fn path_spelling_aliases_share_cache_and_cross_invalidate() {
         const LOOSE: &str = "https://example.com/!$%&'()*+,:;=@[]^|?version-id=v%2B1";
         const STRICT: &str =

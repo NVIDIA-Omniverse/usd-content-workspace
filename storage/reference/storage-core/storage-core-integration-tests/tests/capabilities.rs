@@ -6,7 +6,7 @@ use rstest::*;
 use storage_core::traits::capabilities::v1alpha::*;
 use storage_core::traits::filefolder::v1alpha::{FolderAddress, ListStatRequest};
 use storage_core_integration_tests::fixture::*;
-use storage_core_integration_tests::names::{test_names, TestNames};
+use storage_core_integration_tests::names::{test_names, TestNames, AZURE_CONTAINER};
 use storage_core_integration_tests::storage_fixture;
 use storage_core_test::service::{ApiVersion, Interface};
 use tracing::debug;
@@ -40,7 +40,9 @@ async fn capabilities(
     let expected_services: std::collections::HashMap<String, std::collections::HashSet<String>> = [
         (
             "fileobject".to_string(),
-            ["v1alpha".to_string(), "v1beta".to_string()].into_iter().collect(),
+            ["v1alpha".to_string(), "v1beta".to_string(), "v1beta2".to_string()]
+                .into_iter()
+                .collect(),
         ),
         (
             "capabilities".to_string(),
@@ -48,11 +50,15 @@ async fn capabilities(
         ),
         (
             "filefolder".to_string(),
-            ["v1alpha".to_string(), "v1beta".to_string()].into_iter().collect(),
+            ["v1alpha".to_string(), "v1beta".to_string(), "v1beta2".to_string()]
+                .into_iter()
+                .collect(),
         ),
         (
             "versioning".to_string(),
-            ["v1alpha".to_string(), "v1beta".to_string()].into_iter().collect(),
+            ["v1alpha".to_string(), "v1beta".to_string(), "v1beta2".to_string()]
+                .into_iter()
+                .collect(),
         ),
         ("metadata".to_string(), ["v1alpha".to_string()].into_iter().collect()),
     ]
@@ -194,11 +200,12 @@ async fn routes(
     storage_fixture: &StorageFixture,
     #[values(Backend::S3, Backend::Azure, Backend::Minio, Backend::GCPS3Compat)] backend: Backend,
     #[values(Interface::Grpc, Interface::Rest)] interface: Interface,
+    #[values(ApiVersion::V1Alpha, ApiVersion::V1Beta)] api_version: ApiVersion,
 ) {
     use storage_core::traits::capabilities::v1alpha::route::RouteType;
 
     let mut client = storage_fixture
-        .capabilities_client(backend, interface, ApiVersion::V1Alpha)
+        .capabilities_client(backend, interface, api_version)
         .await;
 
     let request = ListRoutesRequest {};
@@ -220,30 +227,6 @@ async fn routes(
         }],
     };
 
-    let minio_address = storage_fixture.minio_address.clone();
-    let names = test_names();
-    let expected_secret_routes: Vec<Route> = match backend {
-        Backend::S3 | Backend::Minio | Backend::GCPS3Compat => vec![
-            format!("{}/**", TestNames::s3_url(&names.s3_bucket)),
-            format!("{}/**", TestNames::s3_url(&names.s3_versioned_bucket)),
-            format!("http://{minio_address}/{}/**", names.s3_bucket),
-            format!("http://{minio_address}/{}/**", names.s3_public_bucket),
-            format!("http://{minio_address}/{}/**", names.s3_versioned_bucket),
-            format!("http://{minio_address}/{}/**", names.s3_empty_bucket),
-            format!("{}/**", TestNames::gcs_url(&names.s3_bucket)),
-            format!("{}/**", TestNames::gcs_url(&names.s3_empty_bucket)),
-        ],
-        Backend::Azure => vec![
-            format!("{}/**", TestNames::azure_url(&names.azure_private_account)),
-            format!("{}/**", TestNames::azure_url(&names.azure_versioned_account)),
-        ],
-    }
-    .into_iter()
-    .map(|s| Route {
-        route_type: Some(RouteType::WildcardPattern(s)),
-    })
-    .collect();
-
     let items = &list_routes_response.items;
     assert!(!items.is_empty(), "Expected at least one route, got none");
     for expected in &expected_wildcard_routes {
@@ -252,10 +235,56 @@ async fn routes(
             "Expected wildcard route {expected:?} not found in response: {items:?}"
         );
     }
-    for expected in &expected_secret_routes {
+
+    let minio_address = storage_fixture.minio_address.clone();
+    let names = test_names();
+    let to_route = |pattern: String| Route {
+        route_type: Some(RouteType::WildcardPattern(pattern)),
+    };
+    // The fixture configures every Azure storage account with container routes granularity, so
+    // Azure advertises a route per container of each account instead of a route for the account.
+    let (expected_secret_routes, unexpected_secret_routes): (Vec<String>, Vec<String>) = match backend {
+        Backend::S3 | Backend::Minio | Backend::GCPS3Compat => (
+            vec![
+                format!("{}/**", TestNames::s3_url(&names.s3_bucket)),
+                format!("{}/**", TestNames::s3_url(&names.s3_versioned_bucket)),
+                format!("http://{minio_address}/{}/**", names.s3_bucket),
+                format!("http://{minio_address}/{}/**", names.s3_public_bucket),
+                format!("http://{minio_address}/{}/**", names.s3_versioned_bucket),
+                format!("http://{minio_address}/{}/**", names.s3_empty_bucket),
+                format!("{}/**", TestNames::gcs_url(&names.s3_bucket)),
+                format!("{}/**", TestNames::gcs_url(&names.s3_empty_bucket)),
+            ],
+            vec![],
+        ),
+        Backend::Azure => (
+            vec![
+                format!(
+                    "{}/{AZURE_CONTAINER}/**",
+                    TestNames::azure_url(&names.azure_private_account)
+                ),
+                format!(
+                    "{}/{AZURE_CONTAINER}/**",
+                    TestNames::azure_url(&names.azure_versioned_account)
+                ),
+            ],
+            vec![
+                format!("{}/**", TestNames::azure_url(&names.azure_private_account)),
+                format!("{}/**", TestNames::azure_url(&names.azure_versioned_account)),
+            ],
+        ),
+    };
+
+    for expected in expected_secret_routes.into_iter().map(to_route) {
         assert!(
-            items.contains(expected),
+            items.contains(&expected),
             "Expected secret-derived route {expected:?} not found in response: {items:?}"
+        );
+    }
+    for unexpected in unexpected_secret_routes.into_iter().map(to_route) {
+        assert!(
+            !items.contains(&unexpected),
+            "Unexpected secret-derived route {unexpected:?} found in response: {items:?}"
         );
     }
 

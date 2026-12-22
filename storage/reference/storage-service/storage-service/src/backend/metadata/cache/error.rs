@@ -14,47 +14,21 @@
 // limitations under the License.
 
 use snafu::{Location, Snafu};
-use storage_core::traits::StorageErrorExt;
-
-#[derive(Debug, Snafu)]
-#[snafu(module, context(suffix(false)), visibility(pub))]
-pub enum Error {
-    #[snafu(display("resource location is missing"))]
-    ResourceLocationMissing {
-        #[snafu(provide, implicit)]
-        location: Location,
-    },
-}
 
 #[derive(Debug, Snafu)]
 #[snafu(module, context(suffix(false)), visibility(pub))]
 pub enum InitError {
+    #[snafu(display("failed to initialize the l2 cache"))]
+    L2Init {
+        source: crate::backend::metadata::cache::l2::error::InitError,
+        #[snafu(provide, implicit)]
+        location: Location,
+    },
+
     #[snafu(display("failed to subscribe to l2 events"))]
     Subscribe {
         source: Box<dyn std::error::Error + Send + Sync>,
         #[snafu(provide, implicit)]
         location: Location,
     },
-}
-
-impl StorageErrorExt for Error {
-    fn get_size(&self) -> usize {
-        std::mem::size_of::<Self>()
-    }
-
-    fn http_status(&self) -> axum::http::StatusCode {
-        use axum::http::StatusCode;
-
-        match self {
-            Self::ResourceLocationMissing { .. } => StatusCode::BAD_REQUEST,
-        }
-    }
-
-    fn tonic_status(&self) -> tonic::Status {
-        use tonic::Status;
-
-        match self {
-            Self::ResourceLocationMissing { .. } => Status::invalid_argument(self.to_string()),
-        }
-    }
 }

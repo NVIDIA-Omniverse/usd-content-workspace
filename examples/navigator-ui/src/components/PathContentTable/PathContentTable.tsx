@@ -26,7 +26,7 @@ import {
 } from "@tanstack/react-table";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { useNavigate } from "react-router-dom";
-import { Box, Checkbox, Table } from "@mantine/core";
+import { Box, Checkbox, Table, Tooltip } from "@mantine/core";
 import { UploadDropzone } from "@/components/UploadDropzone/UploadDropzone";
 import { VirtualContainer } from "@/components/VirtualContainer";
 import { usePathContextMenu } from "@/hooks/usePathContextMenu";
@@ -62,6 +62,8 @@ export function PathContentTable({ connection, data }: PathContentTableProps) {
       setRowSelection(initialSelection);
     }
   }, [selectedPaths, data]);
+
+  const navigate = useNavigate();
 
   const table = useReactTable({
     data,
@@ -121,7 +123,6 @@ export function PathContentTable({ connection, data }: PathContentTableProps) {
     [handlePathClick]
   );
 
-  const navigate = useNavigate();
   const handleRowDoubleClick = useCallback(
     (row: Row<Path>) => {
       if (row.original.isFolderLike) {
@@ -209,6 +210,26 @@ function TableHeader({ headerGroups }: { headerGroups: HeaderGroup<Path>[] }) {
   );
 }
 
+/**
+ * Renders a path with a `<wbr>` (word break opportunity) after every `/`, so a long path wraps
+ * cleanly at segment boundaries in a constrained-width container (e.g. the Name tooltip)
+ * instead of overflowing -- browsers only wrap at whitespace or explicit break points by default,
+ * and a path has no whitespace to break at.
+ */
+function withPathBreaks(path: string): React.ReactNode {
+  const segments = path.split("/");
+  return segments.map((segment, index) => (
+    <React.Fragment key={index}>
+      {segment}
+      {index < segments.length - 1 && (
+        <>
+          /<wbr />
+        </>
+      )}
+    </React.Fragment>
+  ));
+}
+
 const tableColumnsDef: ColumnDef<Path>[] = [
   {
     id: "isSelected",
@@ -267,7 +288,30 @@ const tableColumnsDef: ColumnDef<Path>[] = [
     header: "Name",
     size: 200,
     cell: ({ row }) => {
-      return <span className={styles.cellContent}>{row.original.name}</span>;
+      const name = <span className={styles.cellContent}>{row.original.name}</span>;
+      if (!("location" in row.original) || !row.original.location) {
+        return name;
+      }
+      // `location` (see createSearchResultListItem) always carries a trailing slash to mark it as
+      // a folder path. Keep the root sentinel visible, but trim the slash from other labels.
+      const location = row.original.location === "/" ? "/" : row.original.location.replace(/\/$/, "");
+      return (
+        // openDelay avoids flashing a tooltip for every row on a quick mouse pass; multiline+maw
+        // keeps the full path readable in the tooltip instead of forcing a single unwrapped line;
+        // withPathBreaks lets it actually wrap at `/` boundaries instead of overflowing maw (a
+        // path has no whitespace, so the browser has nowhere to break by default); the
+        // overflow-wrap fallback covers the rare single segment that's still too long on its own.
+        <Tooltip
+          label={withPathBreaks(location)}
+          openDelay={400}
+          multiline
+          maw={400}
+          withinPortal
+          styles={{ tooltip: { overflowWrap: "anywhere" } }}
+        >
+          {name}
+        </Tooltip>
+      );
     },
   },
   {

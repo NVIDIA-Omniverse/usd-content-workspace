@@ -99,7 +99,7 @@ Folder Operations:
 Versioning:
   - enumerate_versions()
 
-Metadata:
+Metadata (deprecated: superseded by the standalone metadata API in metadata-protos):
   - get_metadata()
   - update_metadata()
   - delete_metadata()
@@ -266,13 +266,21 @@ Map the OpenAPI specifications to HTTP routes:
 
 #### Resource Address vs Resource Identity
 
-- **Resource Address**: A URI pointing to a *mutable* location (like a file path)
+- **Resource Address**: An RFC 3986 URI pointing to a *mutable* location (like a file path)
   - Example: `s3-storage://my-bucket/path/to/file.usd`
   - Points to "latest version" at that location
 
-- **Resource Identity**: An opaque, *immutable* identifier for a specific version
+- **Resource Identity**: An opaque, *immutable* RFC 3986 URI identifying a specific version
   - Example: `s3-storage-id://my-bucket/base64encodedversioninfo`
   - Always refers to the exact same bytes
+
+- **Folder Address**: An RFC 3986 URI pointing to a folder, used by the FileFolder service
+
+#### URI Encoding
+
+- Clients encode resource addresses, resource identities, and folder addresses per RFC 3986.
+- Your service must parse them with a strict RFC 3986 parser, and must return them as valid RFC 3986 URIs.
+- Accepting WHATWG URLs, which allow more lenient encoding, is not part of the contract; clients must not rely on it.
 
 #### Version Model
 
@@ -389,8 +397,8 @@ Recommended order:
 ### Encoding Resource Identities
 
 Resource identities must be:
-- Opaque strings (clients should not parse them)
-- URL-safe (use base64url encoding)
+- Valid RFC 3986 URIs, opaque to clients (clients should not parse them)
+- URL-safe (use base64url encoding for the opaque part)
 - Contain enough info to locate the exact version
 
 Example pattern:

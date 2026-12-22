@@ -14,8 +14,9 @@
 // limitations under the License.
 
 import { describe, expect, it, vi } from "vitest";
+import { createTestHttpError } from "@/test-utils/msw";
 import type { ApiInstance } from "../api";
-import { fileFolderService, ListStatResult } from "./fileFolderService";
+import { describeFolderContentError, fileFolderService, ListStatResult } from "./fileFolderService";
 
 describe("fileFolderService", () => {
   const mockGet = vi.fn();
@@ -28,6 +29,36 @@ describe("fileFolderService", () => {
   beforeEach(() => {
     mockGet.mockReset();
     mockDelete.mockReset();
+  });
+
+  describe("error descriptions", () => {
+    it("describes a missing folder using its decoded name", () => {
+      const error = createTestHttpError({ status: 404 });
+
+      expect(describeFolderContentError(error, "https://storage/models/My%20Folder/")).toEqual({
+        reason: "not-found",
+        title: "Folder not found",
+        message: "My Folder no longer exists or has been removed.",
+      });
+    });
+
+    it.each([403, 500])("preserves HTTP %s details without treating the folder as missing", (status) => {
+      const error = createTestHttpError({ status });
+
+      expect(describeFolderContentError(error, "/models/")).toEqual({
+        reason: "failed",
+        title: "Failed to load models content",
+        message: `${error.name}: ${error.message}`,
+      });
+    });
+
+    it.each([new Error("Connection lost"), "Stream closed"])("describes non-HTTP failures: %s", (error) => {
+      expect(describeFolderContentError(error, "/models/")).toEqual({
+        reason: "failed",
+        title: "Failed to load models content",
+        message: String(error),
+      });
+    });
   });
 
   describe("list", () => {
@@ -43,9 +74,10 @@ describe("fileFolderService", () => {
       });
 
       const service = fileFolderService(mockApi);
-      const result = await service.list("test-folder", null);
+      const signal = new AbortController().signal;
+      const result = await service.list("test-folder", null, signal);
 
-      expect(mockGet).toHaveBeenCalledWith("filefolder/list/test-folder?max_page_size=1000");
+      expect(mockGet).toHaveBeenCalledWith("filefolder/list/test-folder?max_page_size=1000", { signal });
       expect(result).toEqual({
         folderAddress: "test-folder",
         isTopLevelAddress: false,
@@ -82,10 +114,13 @@ describe("fileFolderService", () => {
       const secondPage = await service.list("test-folder", firstPage.nextContinuationHandle);
 
       expect(mockGet).toHaveBeenCalledTimes(2);
-      expect(mockGet).toHaveBeenNthCalledWith(1, "filefolder/list/test-folder?max_page_size=1000");
+      expect(mockGet).toHaveBeenNthCalledWith(1, "filefolder/list/test-folder?max_page_size=1000", {
+        signal: undefined,
+      });
       expect(mockGet).toHaveBeenNthCalledWith(
         2,
-        "filefolder/list/test-folder?max_page_size=1000&continuation_handle=handle1"
+        "filefolder/list/test-folder?max_page_size=1000&continuation_handle=handle1",
+        { signal: undefined }
       );
 
       expect(firstPage).toEqual({
@@ -258,9 +293,10 @@ describe("fileFolderService", () => {
       });
 
       const service = fileFolderService(mockApi);
-      await service.deleteFolder("test-folder/subfolder");
+      const signal = new AbortController().signal;
+      await service.deleteFolder("test-folder/subfolder", signal);
 
-      expect(mockDelete).toHaveBeenCalledWith("filefolder/list/test-folder%2Fsubfolder");
+      expect(mockDelete).toHaveBeenCalledWith("filefolder/list/test-folder%2Fsubfolder", { signal });
     });
 
     it("should throw on unexpected status", async () => {

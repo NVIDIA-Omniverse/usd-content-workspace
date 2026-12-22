@@ -13,9 +13,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::create_database_pool;
 use crate::metrics::Metrics;
-use axum_test::{TestResponse, TestServer};
+use crate::{
+    create_config_file_policy_storage, create_database_pool, resolve_initial_password, serve_http,
+    start_service,
+};
+use async_trait::async_trait;
+use axum_test::{TestRequest, TestResponse, TestServer};
 use clap::Parser;
 use once_cell::sync::Lazy;
 use opentelemetry::metrics::MeterProvider;
@@ -23,14 +27,22 @@ use opentelemetry_sdk::metrics::SdkMeterProvider;
 use permission_auth::claim_rules::parse_claim_rules;
 use permission_auth::config::AuthType;
 use permission_auth::AuthCache;
-use permission_core::{Action, Principal, Resource};
+use permission_core::{process_policy, Action, Group, PolicyId, Principal, Resource};
 use permission_db::config_file::{ConfigFileMetadataStorage, ConfigFilePolicyStorage};
 use permission_db::postgres::{
     PostgresDatabaseOptions, PostgresMetadataStorage, PostgresPolicyStorage,
 };
-use permission_db::{ConnectionPool, EvaluationPriority, MetadataStorage, PolicyStorage};
+use permission_db::{
+    ConnectionPool, EvaluationPriority, MetadataStorage, PageResult, Policy, PolicyDbBatch,
+    PolicyQueryBatch, PolicyStorage, PolicyUpsertResult, StorageErr, StorageErrKind,
+};
 use permission_service::cache::Caches;
 use permission_service::config::ServiceConfig;
+use permission_service::events::publisher::{
+    publish_metadata_event, wait_for_pending_events, MetadataEntity, MetadataOperation,
+};
+use permission_service::grpc::interceptors::auth::AuthInterceptor;
+use permission_service::grpc::serve_grpc;
 use permission_service::http::configure_router;
 use permission_service::pool::InstrumentedPool;
 use permission_service::service::authorization::{
@@ -38,16 +50,26 @@ use permission_service::service::authorization::{
     AuthorizationBatchCondition, AuthorizationDecision, AuthorizationResponse,
     DiagnosticsAuthorizeBatchResponse, DiagnosticsAuthorizeResponse,
 };
-use permission_service::state::{AppState, MockEventPublisher};
+use permission_service::shutdown::Shutdown;
+use permission_service::state::{load_url_remapper, AppState, EventClient, MockEventPublisher};
+use permission_service::url_remapper::{UrlRemapper, UrlRemapperConfig};
 use permission_service_notification_proto::nvidia::omniverse::notifications::publisher::v1beta::PublishEventRequest;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::future::IntoFuture;
 use std::ops::{Add, Sub};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use time::OffsetDateTime;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Runtime;
-use tokio::time::sleep;
+use tokio::sync::Notify;
+use tokio::time::{sleep, timeout};
+use tonic::transport::Channel;
+use tonic_health::pb::health_check_response::ServingStatus as ReportedStatus;
+use tonic_health::pb::health_client::HealthClient;
+use tonic_health::pb::HealthCheckRequest;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockGuard, MockServer, ResponseTemplate};
 
@@ -76,13 +98,43 @@ fn setup_metrics(config: &ServiceConfig, auth_cache: Arc<AuthCache>) -> (Metrics
     (metrics, caches)
 }
 
-async fn setup_server(mut config: ServiceConfig, cache: Arc<AuthCache>) -> TestServer {
+async fn setup_server(config: ServiceConfig, cache: Arc<AuthCache>) -> TestServer {
+    setup_server_with_policy_storage(config, cache, |policies| policies).await
+}
+
+async fn setup_server_with_policy_storage(
+    config: ServiceConfig,
+    cache: Arc<AuthCache>,
+    wrap_policies: impl FnOnce(Arc<dyn PolicyStorage>) -> Arc<dyn PolicyStorage>,
+) -> TestServer {
+    setup_server_with_db_pool(config, cache, wrap_policies)
+        .await
+        .0
+}
+
+/// Like [`setup_server_with_policy_storage`], but also returns the database
+/// pool so tests can run raw SQL against the session-scoped temporary tables.
+async fn setup_server_with_db_pool(
+    config: ServiceConfig,
+    cache: Arc<AuthCache>,
+    wrap_policies: impl FnOnce(Arc<dyn PolicyStorage>) -> Arc<dyn PolicyStorage>,
+) -> (TestServer, Arc<dyn ConnectionPool>) {
+    let (state, db_pool) = setup_state(config, cache, wrap_policies).await;
+    let router = configure_router(state);
+    (TestServer::new(router).unwrap(), db_pool)
+}
+
+async fn setup_state(
+    mut config: ServiceConfig,
+    cache: Arc<AuthCache>,
+    wrap_policies: impl FnOnce(Arc<dyn PolicyStorage>) -> Arc<dyn PolicyStorage>,
+) -> (AppState, Arc<dyn ConnectionPool>) {
     let client = Arc::new(reqwest::Client::new());
     config.auth.load(&client).await.unwrap();
 
     let (metrics, caches) = setup_metrics(&config, cache);
     let db_pool: Arc<dyn ConnectionPool> = Arc::new(InstrumentedPool::new(
-        create_database_pool(&config).await,
+        create_database_pool(&config).await.unwrap(),
         &metrics.meter,
     ));
     let options = PostgresDatabaseOptions { temporary: true };
@@ -96,7 +148,13 @@ async fn setup_server(mut config: ServiceConfig, cache: Arc<AuthCache>) -> TestS
         options.clone(),
     );
     policies.initialize().await.unwrap();
-    set_system_policies(&mut policies, &config).await;
+    set_system_policies(
+        &mut policies,
+        &config,
+        load_url_remapper(&config).unwrap().as_deref(),
+    )
+    .await
+    .unwrap();
 
     let metadata = PostgresMetadataStorage::new(
         db_pool.clone(),
@@ -106,14 +164,25 @@ async fn setup_server(mut config: ServiceConfig, cache: Arc<AuthCache>) -> TestS
         config.auth.principal_id_claim.clone(),
     );
     metadata.initialize().await.unwrap();
-    set_system_metadata(&metadata, &config).await;
+    set_system_metadata(&metadata, &config).await.unwrap();
 
-    let policies: Arc<dyn PolicyStorage> = Arc::new(policies);
+    let policies = wrap_policies(Arc::new(policies));
     let metadata: Arc<dyn MetadataStorage> = Arc::new(metadata);
 
-    let state = AppState::new(caches, config, policies, metadata, metrics, client).await;
-    let router = configure_router(state);
-    TestServer::new(router).unwrap()
+    let access_log = config.access_log.config(config.tracing.structured).unwrap();
+    let url_remapper = load_url_remapper(&config).unwrap();
+    let state = AppState::new(
+        caches,
+        config,
+        access_log,
+        url_remapper,
+        policies,
+        metadata,
+        metrics,
+        client,
+    )
+    .await;
+    (state, db_pool)
 }
 
 async fn setup_config_file_server(policies_yaml: &str, metadata_yaml: &str) -> TestServer {
@@ -127,6 +196,24 @@ async fn setup_config_file_server_with_principal_id_claim(
 ) -> TestServer {
     let mut config = setup_config();
     config.auth.principal_id_claim = principal_id_claim.to_string();
+    setup_config_file_server_with_config(config, policies_yaml, metadata_yaml).await
+}
+
+async fn setup_config_file_server_with_config(
+    config: ServiceConfig,
+    policies_yaml: &str,
+    metadata_yaml: &str,
+) -> TestServer {
+    let state = setup_config_file_state(config, policies_yaml, metadata_yaml).await;
+    let router = configure_router(state);
+    TestServer::new(router).unwrap()
+}
+
+async fn setup_config_file_state(
+    mut config: ServiceConfig,
+    policies_yaml: &str,
+    metadata_yaml: &str,
+) -> AppState {
     let cache = setup_cache(&config);
 
     let client = Arc::new(reqwest::Client::new());
@@ -142,7 +229,9 @@ async fn setup_config_file_server_with_principal_id_claim(
         .await
         .unwrap();
 
-    let policies = ConfigFilePolicyStorage::new(policy_path);
+    config.database.init.policies_file = policy_path.to_string_lossy().into_owned();
+    let url_remapper = load_url_remapper(&config).unwrap();
+    let policies = create_config_file_policy_storage(&config, url_remapper.clone());
     policies.initialize().await.unwrap();
 
     let metadata =
@@ -153,9 +242,18 @@ async fn setup_config_file_server_with_principal_id_claim(
     let metadata: Arc<dyn MetadataStorage> = Arc::new(metadata);
 
     let (metrics, caches) = setup_metrics(&config, cache);
-    let state = AppState::new(caches, config, policies, metadata, metrics, client).await;
-    let router = configure_router(state);
-    TestServer::new(router).unwrap()
+    let access_log = config.access_log.config(config.tracing.structured).unwrap();
+    AppState::new(
+        caches,
+        config,
+        access_log,
+        url_remapper,
+        policies,
+        metadata,
+        metrics,
+        client,
+    )
+    .await
 }
 
 fn rand_suffix() -> u64 {
@@ -174,6 +272,123 @@ fn rand_suffix() -> u64 {
 fn setup_config() -> ServiceConfig {
     std::env::set_var("ENABLE_AUTH", "false");
     ServiceConfig::parse_from(Vec::<String>::new())
+}
+
+#[tokio::test]
+#[should_panic(
+    expected = "Invalid system metadata: service 'storage' has an invalid resource type 'my-type': "
+)]
+async fn test_startup_rejects_seeded_metadata_name_the_api_rejects() {
+    let mut config = setup_config();
+    config.database.init.metadata_file = write_init_policies_file(
+        r#"
+services:
+  - name: "storage"
+    resourceTypes:
+      - type: "my-type"
+"#,
+    );
+    let cache = setup_cache(&config);
+    setup_server(config, cache).await;
+}
+
+#[tokio::test]
+async fn test_startup_returns_invalid_access_log_configuration_as_error() {
+    let mut config = setup_config();
+    config.access_log.enabled = true;
+    config.access_log.include_operations = vec!["bogus".to_string()];
+
+    let err = start_service(config, &mut None)
+        .await
+        .expect_err("startup must fail");
+
+    assert!(
+        err.starts_with("Invalid access-log configuration:"),
+        "{err}"
+    );
+}
+
+#[test]
+fn test_unreadable_url_remapper_file_is_an_error() {
+    let mut config = setup_config();
+    config.url_remapper.enabled = true;
+    config.url_remapper.file = "/nonexistent/url-remapper.yaml".to_string();
+
+    let err = load_url_remapper(&config).expect_err("loading must fail");
+
+    assert!(
+        err.starts_with(
+            "Unable to read URL remapper config file '/nonexistent/url-remapper.yaml':"
+        ),
+        "{err}"
+    );
+}
+
+#[test]
+fn test_invalid_url_remapper_rule_is_an_error() {
+    let mut config = setup_config();
+    config.url_remapper.enabled = true;
+    config.url_remapper.file = write_init_policies_file(
+        r#"
+enabled: true
+rewriteRules:
+  "omniverse://content.example.com/": "https://example.com"
+"#,
+    );
+
+    let err = load_url_remapper(&config).expect_err("loading must fail");
+
+    assert!(
+        err.starts_with("Invalid URL remapper configuration:"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn test_missing_postgres_password_file_is_an_error() {
+    let mut config = setup_config();
+    config.postgres.password = None;
+    config.postgres.token_file = None;
+    config.postgres.password_file = Some("/nonexistent/postgres-password".into());
+    config.postgres.credential_wait_timeout = Duration::ZERO;
+
+    let err = resolve_initial_password(&config)
+        .await
+        .expect_err("resolving must fail");
+
+    assert!(
+        err.starts_with("Failed to resolve Postgres password:"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn test_system_policy_failures_are_errors() {
+    let mut config = setup_config();
+    let mut storage = create_config_file_policy_storage(&config, None);
+
+    config.database.init.policies_file = "/nonexistent/policies.yaml".to_string();
+    let err = set_system_policies(&mut storage, &config, None)
+        .await
+        .expect_err("reading must fail");
+    assert!(
+        err.starts_with("Unable to read init policies file '/nonexistent/policies.yaml':"),
+        "{err}"
+    );
+
+    config.database.init.policies_file = write_init_policies_file(
+        r#"
+policies:
+  - policy: 'permit(principal, action == Action::"permissions:edit", resource);'
+"#,
+    );
+    let err = set_system_policies(&mut storage, &config, None)
+        .await
+        .expect_err("assigning must fail");
+    assert!(
+        err.starts_with("Failed to assign system policies:"),
+        "{err}"
+    );
 }
 
 fn write_init_policies_file(content: &str) -> String {
@@ -570,6 +785,21 @@ policies:
             .mount_as_scoped(&self.idp)
             .await
     }
+
+    /// Makes the next JWKS fetch fail with `status`; later fetches are served
+    /// by the healthy JWKS mounted by `new_async`. Not scoped, because
+    /// wiremock reorders prioritized mocks and would then deactivate the
+    /// wrong mock when a scoped guard is dropped.
+    pub async fn fail_next_jwks_fetch(&self, status: u16) {
+        Mock::given(method("GET"))
+            .and(path("/.well-known/jwks.json"))
+            .respond_with(ResponseTemplate::new(status))
+            .with_priority(1)
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&self.idp)
+            .await;
+    }
 }
 
 #[tokio::test]
@@ -784,6 +1014,669 @@ policies:
     assert_eq!(response.status_code(), 204);
 }
 
+#[tokio::test]
+async fn test_put_policy_order_guard_create() {
+    let jwk = JsonWebKeyFixture::new_async().await;
+    let server = setup_order_guard_server(&jwk, 0).await;
+    let editor = token_for_group(&jwk, "editors");
+
+    let response = put_policy_as(&server, &editor, &order_guard_policy("below", Some(99))).await;
+    assert_eq!(response.status_code(), 403);
+
+    let response = put_policy_as(&server, &editor, &order_guard_policy("at", Some(100))).await;
+    assert_eq!(response.status_code(), 201);
+
+    let response = put_policy_as(&server, &editor, &order_guard_policy("above", Some(150))).await;
+    assert_eq!(response.status_code(), 201);
+}
+
+async fn setup_order_guard_server(
+    jwk: &JsonWebKeyFixture,
+    default_policy_order: i32,
+) -> TestServer {
+    let mut config = jwk.config();
+    config.database.init.policies_file = write_init_policies_file(ORDER_GUARD_POLICIES);
+    config.policies.default_policy_order = default_policy_order;
+    let cache = setup_cache(&config);
+    setup_server(config, cache).await
+}
+
+const ORDER_GUARD_POLICIES: &str = r#"
+policies:
+  - policy: 'permit(principal, action == Action::"permissions:edit", resource) when { principal.groups.contains("editors") || principal.groups.contains("administrators") };'
+  - policy: 'permit(principal, action == Action::"permissions:view", resource) when { principal.groups.contains("administrators") };'
+  - policy: 'forbid(principal, action == Action::"permissions:edit", resource) when { context.order < 100 } unless { principal.groups.contains("administrators") };'
+"#;
+
+fn token_for_group(jwk: &JsonWebKeyFixture, group: &str) -> String {
+    let mut claims = Claims::default();
+    claims.groups = vec![group.to_string()];
+    jwk.encode(&claims)
+}
+
+async fn put_policy_as(server: &TestServer, token: &str, body: &Value) -> TestResponse {
+    server
+        .put("/v1beta/policies/")
+        .add_header("Authorization", format!("Bearer {token}"))
+        .json(body)
+        .await
+}
+
+fn order_guard_policy(tag: &str, order: Option<i32>) -> Value {
+    json!({
+        "policy": format!(
+            r#"permit(principal, action == Action::"storage-service:write", resource) when {{ context.tag == "{tag}" }};"#
+        ),
+        "order": order,
+    })
+}
+
+#[tokio::test]
+async fn test_put_policy_order_guard_default_order_below_threshold() {
+    let jwk = JsonWebKeyFixture::new_async().await;
+    let server = setup_order_guard_server(&jwk, 0).await;
+    let editor = token_for_group(&jwk, "editors");
+
+    let response = put_policy_as(&server, &editor, &order_guard_policy("default", None)).await;
+    assert_eq!(response.status_code(), 403);
+}
+
+#[tokio::test]
+async fn test_put_policy_order_guard_default_order_above_threshold() {
+    let jwk = JsonWebKeyFixture::new_async().await;
+    let server = setup_order_guard_server(&jwk, 200).await;
+    let editor = token_for_group(&jwk, "editors");
+
+    let response = put_policy_as(&server, &editor, &order_guard_policy("default", None)).await;
+    assert_eq!(response.status_code(), 201);
+    assert_eq!(response.json::<Value>()["order"], json!(200));
+}
+
+#[tokio::test]
+async fn test_put_policy_batch_order_guard_create() {
+    let jwk = JsonWebKeyFixture::new_async().await;
+    let server = setup_order_guard_server(&jwk, 0).await;
+    let editor = token_for_group(&jwk, "editors");
+
+    let response = put_policy_batch_as(
+        &server,
+        &editor,
+        &json!([
+            order_guard_policy("above", Some(150)),
+            order_guard_policy("below", Some(50)),
+        ]),
+    )
+    .await;
+    assert_eq!(response.status_code(), 403);
+}
+
+async fn put_policy_batch_as(server: &TestServer, token: &str, body: &Value) -> TestResponse {
+    server
+        .put("/v1beta/policies/batch/")
+        .add_header("Authorization", format!("Bearer {token}"))
+        .json(body)
+        .await
+}
+
+#[tokio::test]
+async fn test_put_policy_batch_order_guard_checks_discarded_duplicate_order() {
+    let jwk = JsonWebKeyFixture::new_async().await;
+    let server = setup_order_guard_server(&jwk, 0).await;
+    let editor = token_for_group(&jwk, "editors");
+
+    let response = put_policy_batch_as(
+        &server,
+        &editor,
+        &json!([
+            order_guard_policy("duplicate", Some(150)),
+            order_guard_policy("duplicate", Some(50)),
+        ]),
+    )
+    .await;
+    assert_eq!(response.status_code(), 403);
+
+    let response = put_policy_as(
+        &server,
+        &editor,
+        &order_guard_policy("duplicate", Some(150)),
+    )
+    .await;
+    assert_eq!(
+        response.status_code(),
+        201,
+        "the rejected batch must write nothing"
+    );
+}
+
+#[tokio::test]
+async fn test_put_policy_order_guard_protects_existing_low_order_policy() {
+    let jwk = JsonWebKeyFixture::new_async().await;
+    let server = setup_order_guard_server(&jwk, 0).await;
+    let admin = token_for_group(&jwk, &jwk.admin_group());
+    let editor = token_for_group(&jwk, "editors");
+
+    let response = put_policy_as(&server, &admin, &order_guard_policy("low", Some(10))).await;
+    assert_eq!(response.status_code(), 201);
+    let id = response.json::<Value>()["id"].as_i64().unwrap();
+
+    let response = put_policy_as(&server, &editor, &order_guard_policy("low", Some(200))).await;
+    assert_eq!(response.status_code(), 403);
+
+    let mut same_order = order_guard_policy("low", Some(10));
+    same_order["comment"] = json!("new comment");
+    let response = put_policy_as(&server, &editor, &same_order).await;
+    assert_eq!(response.status_code(), 403);
+
+    let response = put_policy_batch_as(
+        &server,
+        &editor,
+        &json!([order_guard_policy("low", Some(200))]),
+    )
+    .await;
+    assert_eq!(response.status_code(), 403);
+
+    let stored = get_policy_as(&server, &admin, id).await;
+    assert_eq!(stored["order"], json!(10));
+    assert_eq!(stored["comment"], Value::Null);
+}
+
+async fn get_policy_as(server: &TestServer, token: &str, id: i64) -> Value {
+    let response = server
+        .get(&format!("/v1beta/policies/{id}"))
+        .add_header("Authorization", format!("Bearer {token}"))
+        .await;
+    assert_eq!(response.status_code(), 200);
+    response.json()
+}
+
+#[tokio::test]
+async fn test_put_policy_order_guard_updates_high_order_policy() {
+    let jwk = JsonWebKeyFixture::new_async().await;
+    let server = setup_order_guard_server(&jwk, 0).await;
+    let admin = token_for_group(&jwk, &jwk.admin_group());
+    let editor = token_for_group(&jwk, "editors");
+
+    let response = put_policy_as(&server, &editor, &order_guard_policy("high", Some(150))).await;
+    assert_eq!(response.status_code(), 201);
+    let id = response.json::<Value>()["id"].as_i64().unwrap();
+
+    let response = put_policy_as(&server, &editor, &order_guard_policy("high", Some(200))).await;
+    assert_eq!(response.status_code(), 200);
+
+    let response = put_policy_as(&server, &editor, &order_guard_policy("high", Some(50))).await;
+    assert_eq!(response.status_code(), 403);
+
+    let stored = get_policy_as(&server, &admin, id).await;
+    assert_eq!(stored["order"], json!(200));
+}
+
+#[tokio::test]
+async fn test_delete_policy_order_guard() {
+    let jwk = JsonWebKeyFixture::new_async().await;
+    let server = setup_order_guard_server(&jwk, 0).await;
+    let admin = token_for_group(&jwk, &jwk.admin_group());
+    let editor = token_for_group(&jwk, "editors");
+
+    let response = put_policy_as(&server, &admin, &order_guard_policy("low", Some(10))).await;
+    assert_eq!(response.status_code(), 201);
+    let low_id = response.json::<Value>()["id"].as_i64().unwrap();
+
+    let response = put_policy_as(&server, &admin, &order_guard_policy("high", Some(150))).await;
+    assert_eq!(response.status_code(), 201);
+    let high_id = response.json::<Value>()["id"].as_i64().unwrap();
+
+    let response = delete_policy_as(&server, &editor, low_id).await;
+    assert_eq!(response.status_code(), 403);
+    get_policy_as(&server, &admin, low_id).await;
+
+    let response = delete_policy_as(&server, &editor, high_id).await;
+    assert_eq!(response.status_code(), 204);
+}
+
+async fn delete_policy_as(server: &TestServer, token: &str, id: i64) -> TestResponse {
+    server
+        .delete(&format!("/v1beta/policies/{id}"))
+        .add_header("Authorization", format!("Bearer {token}"))
+        .await
+}
+
+#[tokio::test]
+async fn test_order_guard_exempts_admin() {
+    let jwk = JsonWebKeyFixture::new_async().await;
+    let server = setup_order_guard_server(&jwk, 0).await;
+    let admin = token_for_group(&jwk, &jwk.admin_group());
+
+    let response = put_policy_as(&server, &admin, &order_guard_policy("low", Some(10))).await;
+    assert_eq!(response.status_code(), 201);
+    let id = response.json::<Value>()["id"].as_i64().unwrap();
+
+    let response = put_policy_as(&server, &admin, &order_guard_policy("low", Some(20))).await;
+    assert_eq!(response.status_code(), 200);
+
+    let response = put_policy_batch_as(
+        &server,
+        &admin,
+        &json!([order_guard_policy("low", Some(30))]),
+    )
+    .await;
+    assert_eq!(response.status_code(), 200);
+
+    let response = delete_policy_as(&server, &admin, id).await;
+    assert_eq!(response.status_code(), 204);
+}
+
+#[tokio::test]
+async fn test_put_policy_stale_lookup_returns_conflict() {
+    let server = setup_stale_lookup_server().await;
+    let payload = get_default_policy_payload();
+
+    let response = server.put("/v1beta/policies/").json(&payload).await;
+    assert_eq!(response.status_code(), 201);
+
+    let response = server.put("/v1beta/policies/").json(&payload).await;
+    assert_eq!(response.status_code(), 409);
+}
+
+async fn setup_stale_lookup_server() -> TestServer {
+    let config = setup_config();
+    let cache = setup_cache(&config);
+    setup_server_with_policy_storage(config, cache, |inner| {
+        Arc::new(StaleLookupPolicyStorage { inner })
+    })
+    .await
+}
+
+struct StaleLookupPolicyStorage {
+    inner: Arc<dyn PolicyStorage>,
+}
+
+#[async_trait]
+impl PolicyStorage for StaleLookupPolicyStorage {
+    async fn initialize(&self) -> Result<(), StorageErr> {
+        self.inner.initialize().await
+    }
+
+    async fn destroy(&self) -> Result<(), StorageErr> {
+        self.inner.destroy().await
+    }
+
+    fn supports_writes(&self) -> bool {
+        self.inner.supports_writes()
+    }
+
+    async fn set_system_policies(
+        &self,
+        policies: Vec<PolicyDbBatch>,
+    ) -> Result<Vec<Policy>, StorageErr> {
+        self.inner.set_system_policies(policies).await
+    }
+
+    async fn add_policy(
+        &self,
+        policy: &str,
+        action: Option<&Action>,
+        principal: Option<&Principal>,
+        group: Option<&Group>,
+        resource: Option<&Resource>,
+        resource_prefix: Option<&Resource>,
+        order: i32,
+        expected_order: Option<i32>,
+        created_by: &str,
+        comment: Option<&str>,
+    ) -> Result<PolicyUpsertResult, StorageErr> {
+        self.inner
+            .add_policy(
+                policy,
+                action,
+                principal,
+                group,
+                resource,
+                resource_prefix,
+                order,
+                expected_order,
+                created_by,
+                comment,
+            )
+            .await
+    }
+
+    async fn add_policy_batch(
+        &self,
+        batches: Vec<PolicyDbBatch>,
+        expected_orders: &[Option<i32>],
+    ) -> Result<Vec<PolicyUpsertResult>, StorageErr> {
+        self.inner.add_policy_batch(batches, expected_orders).await
+    }
+
+    async fn update_policy(
+        &self,
+        policy_id: PolicyId,
+        policy: &str,
+        action: Option<&Action>,
+        principal: Option<&Principal>,
+        group: Option<&Group>,
+        resource: Option<&Resource>,
+        resource_prefix: Option<&Resource>,
+        order: i32,
+        created_by: &str,
+        comment: Option<&str>,
+    ) -> Result<Policy, StorageErr> {
+        self.inner
+            .update_policy(
+                policy_id,
+                policy,
+                action,
+                principal,
+                group,
+                resource,
+                resource_prefix,
+                order,
+                created_by,
+                comment,
+            )
+            .await
+    }
+
+    async fn get_policies(
+        &self,
+        action: Option<&Action>,
+        principal: Option<&Principal>,
+        groups: &[String],
+        resource: Option<&Resource>,
+        resource_prefixes: &[Resource],
+    ) -> Result<Vec<Policy>, StorageErr> {
+        self.inner
+            .get_policies(action, principal, groups, resource, resource_prefixes)
+            .await
+    }
+
+    async fn get_policies_batched(
+        &self,
+        principal: Option<&Principal>,
+        groups: &[String],
+        batches: &[PolicyQueryBatch],
+        resource_prefixes: &[Resource],
+    ) -> Result<Vec<Policy>, StorageErr> {
+        self.inner
+            .get_policies_batched(principal, groups, batches, resource_prefixes)
+            .await
+    }
+
+    async fn get_policies_paginated(
+        &self,
+        action: Option<&Action>,
+        principal: Option<&Principal>,
+        group: Option<&Group>,
+        resource: Option<&Resource>,
+        resource_prefixes: &[Resource],
+        order: Option<i32>,
+        created_by: Option<&str>,
+        page: i64,
+        limit: i64,
+    ) -> Result<PageResult<Policy>, StorageErr> {
+        self.inner
+            .get_policies_paginated(
+                action,
+                principal,
+                group,
+                resource,
+                resource_prefixes,
+                order,
+                created_by,
+                page,
+                limit,
+            )
+            .await
+    }
+
+    async fn get_policy_by_id(&self, policy_id: &PolicyId) -> Result<Policy, StorageErr> {
+        let mut policy = self.inner.get_policy_by_id(policy_id).await?;
+        policy.order += 1;
+        Ok(policy)
+    }
+
+    async fn get_policies_by_hashes(&self, _hashes: &[String]) -> Result<Vec<Policy>, StorageErr> {
+        Ok(vec![])
+    }
+
+    async fn remove_policy(
+        &self,
+        policy_id: &PolicyId,
+        expected_order: i32,
+    ) -> Result<(), StorageErr> {
+        self.inner.remove_policy(policy_id, expected_order).await
+    }
+}
+
+#[tokio::test]
+async fn test_put_policy_batch_stale_lookup_returns_conflict() {
+    let server = setup_stale_lookup_server().await;
+    let payload = json!([get_default_policy_payload()]);
+
+    let response = server.put("/v1beta/policies/batch/").json(&payload).await;
+    assert_eq!(response.status_code(), 200);
+
+    let response = server.put("/v1beta/policies/batch/").json(&payload).await;
+    assert_eq!(response.status_code(), 409);
+}
+
+#[tokio::test]
+async fn test_delete_policy_stale_lookup_returns_conflict() {
+    let server = setup_stale_lookup_server().await;
+    let response = server
+        .put("/v1beta/policies/")
+        .json(&get_default_policy_payload())
+        .await;
+    assert_eq!(response.status_code(), 201);
+    let id = response.json::<Value>()["id"].as_i64().unwrap();
+
+    let response = server.delete(&format!("/v1beta/policies/{id}")).await;
+    assert_eq!(response.status_code(), 409);
+}
+
+#[tokio::test]
+async fn test_policy_lookup_failure_returns_internal_error() {
+    let server = setup_failing_lookup_server().await;
+    let response = server
+        .put("/v1beta/policies/")
+        .json(&get_default_policy_payload())
+        .await;
+    assert_eq!(response.status_code(), 201);
+    let id = response.json::<Value>()["id"].as_i64().unwrap();
+
+    let response = server.get(&format!("/v1beta/policies/{id}")).await;
+    assert_eq!(response.status_code(), 500);
+    assert!(!response.text().contains("connection reset"));
+
+    let response = server.delete(&format!("/v1beta/policies/{id}")).await;
+    assert_eq!(response.status_code(), 500);
+    assert!(!response.text().contains("connection reset"));
+
+    let response = server
+        .get("/v1beta/policies/?principal=test-user&page=1&limit=50")
+        .await;
+    assert_eq!(response.status_code(), 200);
+    let items = response.json::<Value>()["items"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(items.iter().any(|item| item["id"].as_i64() == Some(id)));
+}
+
+async fn setup_failing_lookup_server() -> TestServer {
+    let config = setup_config();
+    let cache = setup_cache(&config);
+    setup_server_with_policy_storage(config, cache, |inner| {
+        Arc::new(FailingLookupPolicyStorage { inner })
+    })
+    .await
+}
+
+/// Policy storage whose `get_policy_by_id` always fails with an internal
+/// error, simulating a database failure while reading a single policy.
+struct FailingLookupPolicyStorage {
+    inner: Arc<dyn PolicyStorage>,
+}
+
+#[async_trait]
+impl PolicyStorage for FailingLookupPolicyStorage {
+    async fn initialize(&self) -> Result<(), StorageErr> {
+        self.inner.initialize().await
+    }
+
+    async fn destroy(&self) -> Result<(), StorageErr> {
+        self.inner.destroy().await
+    }
+
+    fn supports_writes(&self) -> bool {
+        self.inner.supports_writes()
+    }
+
+    async fn set_system_policies(
+        &self,
+        policies: Vec<PolicyDbBatch>,
+    ) -> Result<Vec<Policy>, StorageErr> {
+        self.inner.set_system_policies(policies).await
+    }
+
+    async fn add_policy(
+        &self,
+        policy: &str,
+        action: Option<&Action>,
+        principal: Option<&Principal>,
+        group: Option<&Group>,
+        resource: Option<&Resource>,
+        resource_prefix: Option<&Resource>,
+        order: i32,
+        expected_order: Option<i32>,
+        created_by: &str,
+        comment: Option<&str>,
+    ) -> Result<PolicyUpsertResult, StorageErr> {
+        self.inner
+            .add_policy(
+                policy,
+                action,
+                principal,
+                group,
+                resource,
+                resource_prefix,
+                order,
+                expected_order,
+                created_by,
+                comment,
+            )
+            .await
+    }
+
+    async fn add_policy_batch(
+        &self,
+        batches: Vec<PolicyDbBatch>,
+        expected_orders: &[Option<i32>],
+    ) -> Result<Vec<PolicyUpsertResult>, StorageErr> {
+        self.inner.add_policy_batch(batches, expected_orders).await
+    }
+
+    async fn update_policy(
+        &self,
+        policy_id: PolicyId,
+        policy: &str,
+        action: Option<&Action>,
+        principal: Option<&Principal>,
+        group: Option<&Group>,
+        resource: Option<&Resource>,
+        resource_prefix: Option<&Resource>,
+        order: i32,
+        created_by: &str,
+        comment: Option<&str>,
+    ) -> Result<Policy, StorageErr> {
+        self.inner
+            .update_policy(
+                policy_id,
+                policy,
+                action,
+                principal,
+                group,
+                resource,
+                resource_prefix,
+                order,
+                created_by,
+                comment,
+            )
+            .await
+    }
+
+    async fn get_policies(
+        &self,
+        action: Option<&Action>,
+        principal: Option<&Principal>,
+        groups: &[String],
+        resource: Option<&Resource>,
+        resource_prefixes: &[Resource],
+    ) -> Result<Vec<Policy>, StorageErr> {
+        self.inner
+            .get_policies(action, principal, groups, resource, resource_prefixes)
+            .await
+    }
+
+    async fn get_policies_batched(
+        &self,
+        principal: Option<&Principal>,
+        groups: &[String],
+        batches: &[PolicyQueryBatch],
+        resource_prefixes: &[Resource],
+    ) -> Result<Vec<Policy>, StorageErr> {
+        self.inner
+            .get_policies_batched(principal, groups, batches, resource_prefixes)
+            .await
+    }
+
+    async fn get_policies_paginated(
+        &self,
+        action: Option<&Action>,
+        principal: Option<&Principal>,
+        group: Option<&Group>,
+        resource: Option<&Resource>,
+        resource_prefixes: &[Resource],
+        order: Option<i32>,
+        created_by: Option<&str>,
+        page: i64,
+        limit: i64,
+    ) -> Result<PageResult<Policy>, StorageErr> {
+        self.inner
+            .get_policies_paginated(
+                action,
+                principal,
+                group,
+                resource,
+                resource_prefixes,
+                order,
+                created_by,
+                page,
+                limit,
+            )
+            .await
+    }
+
+    async fn get_policy_by_id(&self, _policy_id: &PolicyId) -> Result<Policy, StorageErr> {
+        Err(StorageErr {
+            msg: "connection reset".to_string(),
+            kind: StorageErrKind::Internal,
+        })
+    }
+
+    async fn get_policies_by_hashes(&self, hashes: &[String]) -> Result<Vec<Policy>, StorageErr> {
+        self.inner.get_policies_by_hashes(hashes).await
+    }
+
+    async fn remove_policy(
+        &self,
+        policy_id: &PolicyId,
+        expected_order: i32,
+    ) -> Result<(), StorageErr> {
+        self.inner.remove_policy(policy_id, expected_order).await
+    }
+}
+
 const HIERARCHY_EDIT_POLICIES: &str = r#"
 policies:
   - policy: 'permit(principal, action == Action::"permissions:edit", resource) when { principal.groups.contains("superadmins") };'
@@ -870,6 +1763,97 @@ async fn test_edit_permissions_hierarchy_scoped() {
         .add_header("Authorization", format!("Bearer {editor_token}"))
         .await;
     assert_eq!(delete_descendant.status_code(), 204);
+}
+
+/// Deleting a service removes its resource types, so a folder-scoped
+/// `permissions:edit` grant stops applying to them immediately: neither the
+/// cached hierarchy parent type nor the cached meta decision survives.
+#[tokio::test]
+async fn test_delete_service_clears_cached_edit_permissions_hierarchy() {
+    let jwk = JsonWebKeyFixture::new_async().await;
+    let server = setup_scoped_edit_server(&jwk, HIERARCHY_EDIT_POLICIES).await;
+
+    let mut superadmin = Claims::default();
+    superadmin.groups = vec!["superadmins".to_string()];
+    let superadmin_token = jwk.encode(&superadmin);
+
+    let mut editor = Claims::default();
+    editor.groups = vec!["docs-editors".to_string()];
+    let editor_token = jwk.encode(&editor);
+
+    let response = server
+        .put("/v1beta/services/storage/resource-types/object/")
+        .add_header("Authorization", format!("Bearer {superadmin_token}"))
+        .json(&json!({ "service": "storage", "type": "object", "evaluation_priority": "forbid", "parentType": "Folder" }))
+        .await;
+    assert_eq!(response.status_code(), 200);
+
+    let cached_policy = json!({
+        "policy": "permit(principal == Principal::\"carol\", action == Action::\"storage:read\", resource == object::\"https://main/docs/reports/q1.pdf\");"
+    });
+    let created = server
+        .put("/v1beta/policies/")
+        .add_header("Authorization", format!("Bearer {editor_token}"))
+        .json(&cached_policy)
+        .await;
+    assert_eq!(created.status_code(), 201, "{}", created.text());
+
+    let deleted = server
+        .delete("/v1beta/services/storage/")
+        .add_header("Authorization", format!("Bearer {superadmin_token}"))
+        .await;
+    assert_eq!(deleted.status_code(), 204);
+
+    let same_policy = server
+        .put("/v1beta/policies/")
+        .add_header("Authorization", format!("Bearer {editor_token}"))
+        .json(&cached_policy)
+        .await;
+    assert_eq!(same_policy.status_code(), 403, "{}", same_policy.text());
+
+    let new_policy = server
+        .put("/v1beta/policies/")
+        .add_header("Authorization", format!("Bearer {editor_token}"))
+        .json(&json!({
+            "policy": "permit(principal == Principal::\"carol\", action == Action::\"storage:read\", resource == object::\"https://main/docs/reports/q2.pdf\");"
+        }))
+        .await;
+    assert_eq!(new_policy.status_code(), 403, "{}", new_policy.text());
+}
+
+#[tokio::test]
+async fn test_edit_permissions_hierarchy_scoped_applies_to_is_in_policies() {
+    let jwk = JsonWebKeyFixture::new_async().await;
+    let server = setup_scoped_edit_server(&jwk, HIERARCHY_EDIT_POLICIES).await;
+
+    let mut editor = Claims::default();
+    editor.groups = vec!["docs-editors".to_string()];
+    let editor_token = jwk.encode(&editor);
+
+    let allowed = server
+        .put("/v1beta/policies/")
+        .add_header("Authorization", format!("Bearer {editor_token}"))
+        .json(&json!({
+            "policy": "permit(principal == Principal::\"carol\", action == Action::\"storage:read\", resource is object in Folder::\"https://main/docs/reports\");"
+        }))
+        .await;
+    assert_eq!(allowed.status_code(), 201);
+    let allowed_id = allowed.json::<Value>()["id"].as_i64().unwrap();
+
+    let denied = server
+        .put("/v1beta/policies/")
+        .add_header("Authorization", format!("Bearer {editor_token}"))
+        .json(&json!({
+            "policy": "permit(principal == Principal::\"carol\", action == Action::\"storage:read\", resource is object in Folder::\"https://main/other\");"
+        }))
+        .await;
+    assert_eq!(denied.status_code(), 403);
+
+    let deleted = server
+        .delete(&format!("/v1beta/policies/{allowed_id}"))
+        .add_header("Authorization", format!("Bearer {editor_token}"))
+        .await;
+    assert_eq!(deleted.status_code(), 204);
 }
 
 #[tokio::test]
@@ -1363,6 +2347,123 @@ async fn test_put_policy_batch_duplicate_with_different_order_updates_existing()
     }
 }
 
+#[tokio::test]
+async fn test_put_policy_rejects_negative_order() {
+    let server = setup().await;
+    let mut payload = get_policy_batch_payload().remove(0);
+
+    payload["order"] = json!(-1);
+    let response = server.put("/v1beta/policies/").json(&payload).await;
+    assert_eq!(response.status_code(), 422);
+    assert!(
+        response.text().contains("order"),
+        "expected body to mention `order`, got: {}",
+        response.text()
+    );
+
+    payload["order"] = json!(0);
+    let response = server.put("/v1beta/policies/").json(&payload).await;
+    assert_eq!(response.status_code(), 201);
+    assert_eq!(response.json::<Value>()["order"], json!(0));
+}
+
+#[tokio::test]
+async fn test_put_policy_rejects_update_to_negative_order() {
+    let server = setup().await;
+    let mut payload = get_policy_batch_payload().remove(0);
+    payload["order"] = json!(5);
+    let response = server.put("/v1beta/policies/").json(&payload).await;
+    assert_eq!(response.status_code(), 201);
+
+    payload["order"] = json!(-1);
+    let response = server.put("/v1beta/policies/").json(&payload).await;
+    assert_eq!(response.status_code(), 422);
+    let response = server
+        .put("/v1beta/policies/batch/")
+        .json(&json!([payload]))
+        .await;
+    assert_eq!(response.status_code(), 422);
+
+    let all = server.get("/v1beta/policies/?page=1&limit=50").await;
+    let all_body: Value = all.json();
+    let items = all_body["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["order"], json!(5));
+}
+
+#[tokio::test]
+async fn test_put_policy_batch_duplicates_keep_first_order_and_comment() {
+    let server = setup().await;
+
+    let response = server
+        .put("/v1beta/policies/batch/")
+        .json(&json!([
+            {
+                "policy": "permit(principal, action == Action::\"tags:get\", resource == ResourceAddress::\"dup.usd\");",
+                "order": 1,
+                "comment": "first"
+            },
+            {
+                "policy": "// same policy\npermit(\n    principal,\n    action == Action::\"tags:get\",\n    resource == ResourceAddress::\"dup.usd\"\n);",
+                "order": 5,
+                "comment": "second"
+            }
+        ]))
+        .await;
+    assert_eq!(response.status_code(), 200);
+
+    let body: Value = response.json();
+    let results = body["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    for result in results {
+        assert_eq!(result["id"], results[0]["id"]);
+        assert_eq!(result["order"], json!(1));
+        assert_eq!(result["comment"], json!("first"));
+        assert_eq!(result["created"], json!(true));
+    }
+
+    let all: Value = server.get("/v1beta/policies/?page=1&limit=50").await.json();
+    let items = all["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["order"], json!(1));
+    assert_eq!(items[0]["comment"], json!("first"));
+}
+
+#[tokio::test]
+async fn test_put_policy_batch_rejects_negative_order() {
+    let server = setup().await;
+    let mut batches = get_policy_batch_payload();
+    batches[1]["order"] = json!(-1);
+
+    let response = server
+        .put("/v1beta/policies/batch/")
+        .json(&json!(batches))
+        .await;
+    assert_eq!(response.status_code(), 422);
+    assert!(
+        response.text().contains("order"),
+        "expected body to mention `order`, got: {}",
+        response.text()
+    );
+
+    let all = server.get("/v1beta/policies/?page=1&limit=50").await;
+    let all_body: Value = all.json();
+    assert!(all_body["items"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn test_default_policy_order_rejects_negative() {
+    std::env::set_var("ENABLE_AUTH", "false");
+
+    let err = ServiceConfig::try_parse_from(["permission-service", "--default-policy-order=-1"])
+        .unwrap_err();
+    assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+
+    let config =
+        ServiceConfig::try_parse_from(["permission-service", "--default-policy-order=0"]).unwrap();
+    assert_eq!(config.policies.default_policy_order, 0);
+}
+
 /// Mixed batch: half the rows are already in the database from a previous
 /// PUT, half are brand new. The response must report `created` per item in
 /// the original request order so clients can tell which inputs ended up
@@ -1573,6 +2674,121 @@ async fn test_get_policies_filtered_by_order() {
 }
 
 #[tokio::test]
+async fn test_get_policies_filtered_by_created_by() {
+    let jwk = JsonWebKeyFixture::new_async().await;
+    let config = jwk.config();
+    let cache = setup_cache(&config);
+    let server = setup_server(config, cache).await;
+
+    let admin_token = |sub: &str| {
+        let mut claims = Claims::default();
+        claims.sub = sub.to_string();
+        claims.groups = vec![jwk.admin_group()];
+        jwk.encode(&claims)
+    };
+    let alice = admin_token("alice");
+    let bob = admin_token("bob");
+
+    for (i, token) in [&alice, &alice, &bob].into_iter().enumerate() {
+        let payload = json!({
+            "policy": format!("permit(principal == Principal::\"created-by-user-{}\", action == Action::\"tags:get\", resource == ResourceAddress::\"Astronaut.usd\");", i),
+        });
+        let response = server
+            .put("/v1beta/policies/")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .json(&payload)
+            .await;
+        assert_eq!(response.status_code(), 201);
+    }
+
+    let response = server
+        .get("/v1beta/policies/?created_by=alice&page=1&limit=50")
+        .add_header("Authorization", format!("Bearer {alice}"))
+        .await;
+    assert_eq!(response.status_code(), 200);
+    let result: Value = response.json();
+    let items = result["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert!(items
+        .iter()
+        .all(|item| item["created_by"] == json!("alice")));
+
+    let response = server
+        .get("/v1beta/policies/?created_by=bob&action=tags:get&page=1&limit=50")
+        .add_header("Authorization", format!("Bearer {alice}"))
+        .await;
+    assert_eq!(response.status_code(), 200);
+    let result: Value = response.json();
+    let items = result["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["created_by"], json!("bob"));
+
+    let response = server
+        .get("/v1beta/policies/?created_by=nobody&page=1&limit=50")
+        .add_header("Authorization", format!("Bearer {alice}"))
+        .await;
+    assert_eq!(response.status_code(), 200);
+    let result: Value = response.json();
+    assert_eq!(result["items"].as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn test_get_policies_filtered_by_null_created_by() {
+    let server = setup().await;
+
+    let payload = json!({
+        "policy": "permit(principal == Principal::\"no-creator\", action == Action::\"tags:get\", resource == ResourceAddress::\"Astronaut.usd\");",
+    });
+    let response = server.put("/v1beta/policies/").json(&payload).await;
+    assert_eq!(response.status_code(), 201);
+
+    let response = server
+        .get("/v1beta/policies/?created_by=NULL&page=1&limit=50")
+        .await;
+    assert_eq!(response.status_code(), 200);
+    let result: Value = response.json();
+    let items = result["items"].as_array().unwrap();
+    assert!(!items.is_empty());
+    assert!(items.iter().all(|item| item["created_by"] == json!("")));
+
+    let response = server
+        .get("/v1beta/policies/?created_by=SYSTEM&page=1&limit=50")
+        .await;
+    assert_eq!(response.status_code(), 200);
+    let result: Value = response.json();
+    let items = result["items"].as_array().unwrap();
+    assert!(items
+        .iter()
+        .all(|item| item["created_by"] == json!("SYSTEM")));
+}
+
+#[tokio::test]
+async fn test_get_policies_rejects_created_by_above_max_length() {
+    let server = setup().await;
+
+    let at_max = "a".repeat(255);
+    let response = server
+        .get(&format!(
+            "/v1beta/policies/?created_by={at_max}&page=1&limit=10"
+        ))
+        .await;
+    assert_eq!(response.status_code(), 200);
+
+    let above_max = "a".repeat(256);
+    let response = server
+        .get(&format!(
+            "/v1beta/policies/?created_by={above_max}&page=1&limit=10"
+        ))
+        .await;
+    assert_eq!(response.status_code(), 422);
+    assert!(
+        response.text().contains("created_by"),
+        "expected body to mention `created_by`, got: {}",
+        response.text()
+    );
+}
+
+#[tokio::test]
 async fn test_get_policies_paginated_rejects_limit_above_max() {
     let server = setup().await;
     let response = server.get("/v1beta/policies/?page=1&limit=999").await;
@@ -1746,6 +2962,14 @@ async fn test_delete_policy() {
 }
 
 #[tokio::test]
+async fn test_delete_missing_policy_returns_no_content() {
+    let server = setup().await;
+
+    let response = server.delete("/v1beta/policies/9999").await;
+    assert_eq!(response.status_code(), 204);
+}
+
+#[tokio::test]
 async fn test_delete_policy_authorization() {
     let jwk = JsonWebKeyFixture::new_async().await;
     let mut claims = Claims::default();
@@ -1856,6 +3080,57 @@ async fn test_delete_policy_cache_invalidation() {
             "action": "get"
         })
     );
+}
+
+#[tokio::test]
+async fn test_namespaced_resource_type_policy_lifecycle() {
+    let server = setup().await;
+    let authorization_request = json!({
+        "principal": { "sub": "test-user" },
+        "action": { "service": "tags", "name": "get" },
+        "resource": { "id": "x", "type": "Ns::T" }
+    });
+    let namespaced_resource = json!({ "id": "x", "type": "Ns::T", "data": null });
+
+    let response = server
+        .put("/v1beta/policies/")
+        .json(&json!({ "policy": "permit(principal, action, resource == Ns::T::\"x\");" }))
+        .await;
+    assert_eq!(response.status_code(), 201);
+    let policy_id = response.json::<Value>()["id"].as_i64().unwrap();
+
+    let response = server
+        .post("/v1beta/authorization/")
+        .json(&authorization_request)
+        .await;
+    assert_eq!(response.status_code(), 200);
+    assert_eq!(response.json::<Value>()["decision"], "allow");
+
+    let response = server.get(&format!("/v1beta/policies/{policy_id}")).await;
+    assert_eq!(response.status_code(), 200);
+    assert_eq!(response.json::<Value>()["resource"], namespaced_resource);
+
+    let response = server
+        .get("/v1beta/policies/")
+        .add_query_param("resource", "Ns::T::\"x\"")
+        .await;
+    assert_eq!(response.status_code(), 200);
+    let result: Value = response.json();
+    let items = result["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["resource"], namespaced_resource);
+
+    let response = server
+        .delete(&format!("/v1beta/policies/{policy_id}"))
+        .await;
+    assert_eq!(response.status_code(), 204);
+
+    let response = server
+        .post("/v1beta/authorization/")
+        .json(&authorization_request)
+        .await;
+    assert_eq!(response.status_code(), 200);
+    assert_eq!(response.json::<Value>()["decision"], "deny");
 }
 
 #[tokio::test]
@@ -2129,6 +3404,287 @@ async fn test_authorization_ignores_policy_that_fails_to_evaluate() {
     assert_eq!(decision, AuthorizationDecision::Allow);
 }
 
+/// Rows written before 0.0.51 have no `policy_hash`; they must still be
+/// returned by the policy API and applied during authorization.
+#[tokio::test]
+async fn test_authorization_applies_legacy_permit_without_hash() {
+    let config = setup_config();
+    let cache = setup_cache(&config);
+    let (server, pool) = setup_server_with_db_pool(config, cache, |policies| policies).await;
+
+    let principal = new_principal();
+    let action = new_action();
+    let resource = new_resource();
+    let text =
+        format!("permit(principal == {principal}, action == {action}, resource == {resource});");
+    let id = insert_legacy_policy(&pool, &text, &principal, &action, &resource).await;
+
+    let decision = verify(&server, &principal, &action, Some(&resource)).await;
+    assert_eq!(decision, AuthorizationDecision::Allow);
+
+    let response = server.get("/v1beta/policies/").await;
+    assert_eq!(response.status_code(), 200);
+    let result: Value = response.json();
+    let items = result["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["id"], json!(id));
+    assert_eq!(items[0]["policy"], json!(text));
+
+    let response = server.get(&format!("/v1beta/policies/{id}")).await;
+    assert_eq!(response.status_code(), 200);
+    let result: Value = response.json();
+    assert_eq!(result["policy"], json!(text));
+}
+
+/// A row without a hash whose text is not valid Cedar is still listed, but
+/// every authorization request that selects it fails with `400`.
+#[tokio::test]
+async fn test_authorization_fails_for_unparseable_legacy_policy() {
+    let config = setup_config();
+    let cache = setup_cache(&config);
+    let (server, pool) = setup_server_with_db_pool(config, cache, |policies| policies).await;
+    let request = |principal: Principal| {
+        json!({
+            "principal": principal,
+            "action": new_action(),
+            "resource": new_resource(),
+        })
+    };
+    let other_principal = Principal {
+        id: "other-user".to_string(),
+        info: None,
+    };
+
+    let response = server
+        .post("/v1beta/authorization/")
+        .json(&request(other_principal))
+        .await;
+    assert_eq!(response.status_code(), 200);
+
+    let id: PolicyId = pool
+        .get()
+        .await
+        .unwrap()
+        .query_one(
+            "INSERT INTO policies (policy) VALUES ('not a cedar policy') RETURNING id",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+
+    let response = server.get("/v1beta/policies/").await;
+    assert_eq!(response.status_code(), 200);
+    let result: Value = response.json();
+    assert_eq!(result["items"][0]["id"], json!(id));
+
+    let response = server
+        .post("/v1beta/authorization/")
+        .json(&request(new_principal()))
+        .await;
+    assert_eq!(response.status_code(), 400);
+}
+
+/// A row whose policy text is NULL, which only direct SQL can store, fails
+/// listing, lookup, and every authorization request that selects it with
+/// `500`, and the service keeps serving requests that do not select it.
+#[tokio::test]
+async fn test_policy_without_text_fails_requests_with_internal_error() {
+    let config = setup_config();
+    let cache = setup_cache(&config);
+    let (server, pool) = setup_server_with_db_pool(config, cache, |policies| policies).await;
+
+    let id: PolicyId = pool
+        .get()
+        .await
+        .unwrap()
+        .query_one(
+            "INSERT INTO policies (principal, policy) VALUES ('null-text-user', NULL) RETURNING id",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+
+    assert_eq!(server.get("/v1beta/policies/").await.status_code(), 500);
+    assert_eq!(
+        server
+            .get(&format!("/v1beta/policies/{id}"))
+            .await
+            .status_code(),
+        500
+    );
+
+    let request = |principal_id: &str| {
+        json!({
+            "principal": { "sub": principal_id },
+            "action": new_action(),
+            "resource": new_resource(),
+        })
+    };
+    let response = server
+        .post("/v1beta/authorization/")
+        .json(&request("null-text-user"))
+        .await;
+    assert_eq!(response.status_code(), 500);
+    assert!(
+        response
+            .text()
+            .contains(&format!("Policy {id} is stored without policy text.")),
+        "{}",
+        response.text()
+    );
+
+    let response = server
+        .post("/v1beta/authorization/batch/")
+        .json(&json!({
+            "batches": [{
+                "principal": { "sub": "null-text-user" },
+                "actions": [new_action()],
+                "resource": new_resource(),
+            }]
+        }))
+        .await;
+    assert_eq!(response.status_code(), 500);
+    assert!(
+        response
+            .text()
+            .contains(&format!("Policy {id} is stored without policy text.")),
+        "{}",
+        response.text()
+    );
+
+    assert_eq!(
+        server
+            .delete(&format!("/v1beta/policies/{id}"))
+            .await
+            .status_code(),
+        500
+    );
+    let remaining: i64 = pool
+        .get()
+        .await
+        .unwrap()
+        .query_one("SELECT count(*) FROM policies WHERE id = $1", &[&id])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(remaining, 1);
+
+    let response = server
+        .post("/v1beta/authorization/")
+        .json(&request("other-user"))
+        .await;
+    assert_eq!(response.status_code(), 200);
+}
+
+/// Inserts a row the way releases before 0.0.51 stored it: without a
+/// `policy_hash`.
+async fn insert_legacy_policy(
+    pool: &Arc<dyn ConnectionPool>,
+    text: &str,
+    principal: &Principal,
+    action: &Action,
+    resource: &Resource,
+) -> PolicyId {
+    let client = pool.get().await.unwrap();
+    let row = client
+        .query_one(
+            r#"INSERT INTO policies (action, principal, resource, policy) VALUES ($1, $2, $3, $4) RETURNING id"#,
+            &[
+                &action.entity_id(),
+                &principal.id,
+                &resource.to_string(),
+                &text,
+            ],
+        )
+        .await
+        .unwrap();
+    row.get(0)
+}
+
+/// A write never matches a row without a hash, so re-submitting its text
+/// creates a second policy; deleting the old row then leaves only the new one.
+#[tokio::test]
+async fn test_legacy_policy_without_hash_can_be_replaced() {
+    let config = setup_config();
+    let cache = setup_cache(&config);
+    let (server, pool) = setup_server_with_db_pool(config, cache, |policies| policies).await;
+
+    let principal = new_principal();
+    let action = new_action();
+    let resource = new_resource();
+    let text =
+        format!("permit(principal == {principal}, action == {action}, resource == {resource});");
+    let legacy_id = insert_legacy_policy(&pool, &text, &principal, &action, &resource).await;
+
+    let response = server
+        .put("/v1beta/policies/")
+        .json(&json!({ "policy": text, "order": 0 }))
+        .await;
+    assert_eq!(response.status_code(), 201);
+    let result: Value = response.json();
+    assert_eq!(result["created"], json!(true));
+    let new_id = result["id"].clone();
+    assert_ne!(new_id, json!(legacy_id));
+
+    let response = server
+        .delete(&format!("/v1beta/policies/{legacy_id}"))
+        .await;
+    assert_eq!(response.status_code(), 204);
+
+    let response = server.get(&format!("/v1beta/policies/{legacy_id}")).await;
+    assert_eq!(response.status_code(), 404);
+
+    let response = server.get("/v1beta/policies/").await;
+    assert_eq!(response.status_code(), 200);
+    let result: Value = response.json();
+    let ids: Vec<Value> = result["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["id"].clone())
+        .collect();
+    assert_eq!(ids, vec![new_id]);
+
+    let decision = verify(&server, &principal, &action, Some(&resource)).await;
+    assert_eq!(decision, AuthorizationDecision::Allow);
+}
+
+#[tokio::test]
+async fn test_authorization_batch_applies_legacy_forbid_without_hash() {
+    let config = setup_config();
+    let cache = setup_cache(&config);
+    let (server, pool) = setup_server_with_db_pool(config, cache, |policies| policies).await;
+    setup_policy(&server).await;
+
+    let principal = new_principal();
+    let action = new_action();
+    let resource = new_resource();
+    let text =
+        format!("forbid(principal == {principal}, action == {action}, resource == {resource});");
+    insert_legacy_policy(&pool, &text, &principal, &action, &resource).await;
+
+    let response = server
+        .post("/v1beta/authorization/batch/")
+        .json(&json!({
+            "batches": [
+                {
+                    "principal": {"sub": "test-user"},
+                    "actions": [{"name": "get", "service": "tags"}],
+                    "resource": {"id": "Astronaut.usd", "type": "ResourceAddress"}
+                }
+            ]
+        }))
+        .await;
+    assert_eq!(response.status_code(), 200);
+    let result: Value = response.json();
+    assert_eq!(
+        result["decisions"][0]["tags:get"]["decision"],
+        json!("deny")
+    );
+}
+
 #[tokio::test]
 async fn test_authorization_without_resource() {
     let server = setup().await;
@@ -2198,6 +3754,123 @@ async fn test_authorization_batch() {
             ]
         })
     );
+}
+
+#[tokio::test]
+async fn test_authorization_rejects_resource_types_outside_cedar_grammar() {
+    for policies_yaml in [PERMIT_ALL_POLICIES_YAML, NO_POLICIES_YAML] {
+        let server = setup_config_file_server(policies_yaml, TEST_METADATA_YAML).await;
+
+        for kind in [
+            "my-type", "1abc", "a.b", "a/b", "a:b", "Ns::", "if", "true", "__cedar", "Ns::if",
+        ] {
+            let resource = json!({ "id": "Astronaut.usd", "type": kind });
+            for (endpoint, status) in
+                authorization_endpoint_statuses(&server, &tags_get_action(), &resource).await
+            {
+                assert_eq!(
+                    status, 422,
+                    "{endpoint} with resource type {kind:?} and policies {policies_yaml}"
+                );
+            }
+        }
+    }
+}
+
+const PERMIT_ALL_POLICIES_YAML: &str = r#"
+policies:
+  - policy: 'permit(principal, action, resource);'
+"#;
+
+const NO_POLICIES_YAML: &str = "policies: []\n";
+
+/// Sends the same check to the single and batch authorization and diagnostics
+/// endpoints and returns the status code of each.
+async fn authorization_endpoint_statuses(
+    server: &TestServer,
+    action: &Value,
+    resource: &Value,
+) -> Vec<(&'static str, u16)> {
+    let single = json!({
+        "principal": { "sub": "test-user" },
+        "action": action,
+        "resource": resource,
+    });
+    let batch = json!({
+        "batches": [{
+            "principal": { "sub": "test-user" },
+            "actions": [action],
+            "resource": resource,
+        }]
+    });
+
+    let mut statuses = Vec::new();
+    for (endpoint, body) in [
+        ("/v1beta/authorization/", &single),
+        ("/v1beta/authorization/batch/", &batch),
+        ("/v1beta/diagnostics/authorize/", &single),
+        ("/v1beta/diagnostics/authorize/batch/", &batch),
+    ] {
+        let response = server.post(endpoint).json(body).await;
+        statuses.push((endpoint, response.status_code().as_u16()));
+    }
+    statuses
+}
+
+fn tags_get_action() -> Value {
+    json!({ "service": "tags", "name": "get" })
+}
+
+#[tokio::test]
+async fn test_authorization_accepts_cedar_resource_type_names() {
+    let server = setup_config_file_server(PERMIT_ALL_POLICIES_YAML, TEST_METADATA_YAML).await;
+
+    for kind in [
+        "object",
+        "Ns::T",
+        "_x",
+        "MetadataNamespace",
+        "ResourceAddress",
+    ] {
+        let resource = json!({ "id": "Astronaut.usd", "type": kind });
+        for (endpoint, status) in
+            authorization_endpoint_statuses(&server, &tags_get_action(), &resource).await
+        {
+            assert_eq!(status, 200, "{endpoint} with resource type {kind:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_authorization_rejects_colons_in_action_service() {
+    let resource = json!({ "id": "Astronaut.usd", "type": "object" });
+
+    for policies_yaml in [PERMIT_ALL_POLICIES_YAML, NO_POLICIES_YAML] {
+        let server = setup_config_file_server(policies_yaml, TEST_METADATA_YAML).await;
+
+        for service in ["tags:admin", ":tags", "tags:"] {
+            let action = json!({ "service": service, "name": "get" });
+            for (endpoint, status) in
+                authorization_endpoint_statuses(&server, &action, &resource).await
+            {
+                assert_eq!(
+                    status, 422,
+                    "{endpoint} with service {service:?} and policies {policies_yaml}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_authorization_accepts_colons_in_action_name() {
+    let server = setup_config_file_server(PERMIT_ALL_POLICIES_YAML, TEST_METADATA_YAML).await;
+    let resource = json!({ "id": "Astronaut.usd", "type": "object" });
+    let action = json!({ "service": "storage-service", "name": "meta:read" });
+
+    for (endpoint, status) in authorization_endpoint_statuses(&server, &action, &resource).await {
+        assert_eq!(status, 200, "{endpoint} with action name meta:read");
+    }
 }
 
 #[tokio::test]
@@ -2435,6 +4108,112 @@ async fn test_authorization_batch_multiple_principals() {
             ]
         })
     );
+}
+
+/// Verifies that an `and` batch evaluates principals in request order, so a
+/// denied later batch whose principal sorts first does not skip earlier batches.
+#[tokio::test]
+async fn test_authorization_batch_and_condition_evaluates_in_request_order() {
+    let server = setup().await;
+    permit_principal_on_resource(&server, "zed", &new_resource()).await;
+
+    let response = server
+        .post("/v1beta/authorization/batch/")
+        .json(&json!({
+            "condition": "and",
+            "batches": [
+                principal_batch("zed", &new_resource()),
+                principal_batch("amy", &new_resource()),
+            ]
+        }))
+        .await;
+    assert_eq!(response.status_code(), 200);
+
+    let result: Value = response.json();
+    assert_eq!(result["summary"]["decision"], json!("deny"));
+    assert_eq!(batch_decisions(&result), vec!["allow", "deny"]);
+}
+
+async fn permit_principal_on_resource(server: &TestServer, sub: &str, resource: &Resource) {
+    let principal = Principal {
+        id: sub.to_string(),
+        info: None,
+    };
+    let payload = new_policy_payload(
+        "permit",
+        Some(&new_action()),
+        Some(&principal),
+        Some(resource),
+        "",
+    );
+    let response = server.put("/v1beta/policies/").json(&payload).await;
+    assert_eq!(response.status_code(), 201);
+}
+
+fn principal_batch(sub: &str, resource: &Resource) -> Value {
+    json!({
+        "principal": {"sub": sub},
+        "actions": [{"name": "get", "service": "tags"}],
+        "resource": {"id": resource.id, "type": resource.kind}
+    })
+}
+
+fn batch_decisions(result: &Value) -> Vec<&str> {
+    result["decisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|batch| batch["tags:get"]["decision"].as_str().unwrap())
+        .collect()
+}
+
+/// Verifies that an `or` batch evaluates principals in request order, so an
+/// allowed later batch whose principal sorts first does not skip earlier batches.
+#[tokio::test]
+async fn test_authorization_batch_or_condition_evaluates_in_request_order() {
+    let server = setup().await;
+    permit_principal_on_resource(&server, "amy", &new_resource()).await;
+
+    let response = server
+        .post("/v1beta/authorization/batch/")
+        .json(&json!({
+            "condition": "or",
+            "batches": [
+                principal_batch("zed", &new_resource()),
+                principal_batch("amy", &new_resource()),
+            ]
+        }))
+        .await;
+    assert_eq!(response.status_code(), 200);
+
+    let result: Value = response.json();
+    assert_eq!(result["summary"]["decision"], json!("allow"));
+    assert_eq!(batch_decisions(&result), vec!["deny", "allow"]);
+}
+
+/// Verifies that an `and` batch with interleaved principals stops at the first
+/// denied batch in request order rather than finishing one principal's batches first.
+#[tokio::test]
+async fn test_authorization_batch_and_condition_interleaved_principals() {
+    let server = setup().await;
+    permit_principal_on_resource(&server, "amy", &new_resource()).await;
+
+    let response = server
+        .post("/v1beta/authorization/batch/")
+        .json(&json!({
+            "condition": "and",
+            "batches": [
+                principal_batch("amy", &new_resource()),
+                principal_batch("zed", &new_resource()),
+                principal_batch("amy", &other_resource()),
+            ]
+        }))
+        .await;
+    assert_eq!(response.status_code(), 200);
+
+    let result: Value = response.json();
+    assert_eq!(result["summary"]["decision"], json!("deny"));
+    assert_eq!(batch_decisions(&result), vec!["allow", "deny", "skip"]);
 }
 
 /// Verifies that /authorization/batch/ returns "deny" summary
@@ -3126,6 +4905,105 @@ async fn test_authentication() {
 }
 
 #[tokio::test]
+async fn test_authentication_with_cookie() {
+    let jwk = JsonWebKeyFixture::new_async().await;
+    let token = jwk.encode(&Claims::default());
+
+    let mut config = jwk.config();
+    config.auth.cookies.enabled = true;
+    config.auth.cookies.names = vec!["primary".to_string(), "fallback".to_string()];
+    let cache = setup_cache(&config);
+    let server = setup_server(config, cache).await;
+
+    let response = server
+        .post("/v1beta/authorization/")
+        .add_header("Cookie", format!("theme=dark; fallback={token}"))
+        .json(&tags_get_body())
+        .await;
+    assert_eq!(response.status_code(), 200);
+}
+
+fn tags_get_body() -> Value {
+    json!({
+        "action": {
+            "service": "tags",
+            "name": "get"
+        }
+    })
+}
+
+#[tokio::test]
+async fn test_authentication_cookie_ignored_when_disabled() {
+    let jwk = JsonWebKeyFixture::new_async().await;
+    let token = jwk.encode(&Claims::default());
+
+    let mut config = jwk.config();
+    config.auth.cookies.names = vec!["primary".to_string()];
+    let cache = setup_cache(&config);
+    let server = setup_server(config, cache).await;
+
+    let response = server
+        .post("/v1beta/authorization/")
+        .add_header("Cookie", format!("primary={token}"))
+        .json(&tags_get_body())
+        .await;
+    assert_eq!(response.status_code(), 401);
+}
+
+#[tokio::test]
+async fn test_authentication_invalid_bearer_not_retried_with_cookie() {
+    let jwk = JsonWebKeyFixture::new_async().await;
+    let token = jwk.encode(&Claims::default());
+
+    let mut config = jwk.config();
+    config.auth.cookies.enabled = true;
+    config.auth.cookies.names = vec!["primary".to_string()];
+    let cache = setup_cache(&config);
+    let server = setup_server(config, cache).await;
+
+    let response = server
+        .post("/v1beta/authorization/")
+        .add_header("Authorization", "Bearer invalid-token")
+        .add_header("Cookie", format!("primary={token}"))
+        .json(&tags_get_body())
+        .await;
+    assert_eq!(response.status_code(), 401);
+
+    let response = server
+        .post("/v1beta/authorization/")
+        .add_header("Authorization", format!("Basic {token}"))
+        .add_header("Cookie", format!("primary={token}"))
+        .json(&tags_get_body())
+        .await;
+    assert_eq!(response.status_code(), 401);
+}
+
+#[tokio::test]
+async fn test_authentication_invalid_cookie_token() {
+    let jwk = JsonWebKeyFixture::new_async().await;
+    let claims = Claims::new(
+        OffsetDateTime::now_utc()
+            .sub(Duration::from_secs(10))
+            .unix_timestamp(),
+    );
+    let token = jwk.encode(&claims);
+
+    let mut config = jwk.config();
+    config.auth.jwt_leeway = 0;
+    config.auth.cookies.enabled = true;
+    config.auth.cookies.names = vec!["primary".to_string()];
+    let cache = setup_cache(&config);
+    let server = setup_server(config, cache).await;
+
+    let response = server
+        .post("/v1beta/authorization/")
+        .add_header("Cookie", format!("primary={token}"))
+        .json(&tags_get_body())
+        .await;
+    assert_eq!(response.status_code(), 401);
+}
+
+#[tokio::test]
 async fn test_authentication_jwks_cache() {
     let jwk = JsonWebKeyFixture::new_async().await;
     let claims = Claims::default();
@@ -3423,6 +5301,149 @@ async fn test_valid_jwt_cache_lifetime_capped_at_token_ttl() {
     assert_eq!(response.status_code(), 401);
 }
 
+/// In `jwtuserinfo` mode, `userinfo` claims replace JWT claims of the same
+/// name, including a `sub` that differs from the JWT's, while the caller's
+/// principal id stays the JWT `sub`.
+#[tokio::test]
+async fn test_jwtuserinfo_userinfo_claims_override_jwt_claims() {
+    let jwk = JsonWebKeyFixture::new_async().await;
+    let claims = Claims::default();
+    let token = jwk.encode(&claims);
+
+    let mut config = jwk.config();
+    config.auth.authentication_type = AuthType::JwtWithUserInfo;
+    config.database.init.policies_file = write_init_policies_file(USERINFO_OVERRIDE_POLICIES);
+    let cache = setup_cache(&config);
+    let server = setup_server(config, cache).await;
+
+    let _userinfo = jwk
+        .userinfo_mock(
+            200,
+            json!({ "sub": "userinfo-subject", "email": "userinfo-subject@test.test" }),
+            1,
+        )
+        .await;
+
+    let check = |body: Value| {
+        server
+            .post("/v1beta/authorization/")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .json(&body)
+    };
+
+    let pinned_to_userinfo_sub =
+        check(json!({ "action": { "service": "tags", "name": "get" } })).await;
+    assert_eq!(pinned_to_userinfo_sub.status_code(), 200);
+    assert_eq!(pinned_to_userinfo_sub.json::<Value>()["decision"], "allow");
+
+    let userinfo_email = check(json!({ "action": { "service": "tags", "name": "set" } })).await;
+    assert_eq!(userinfo_email.status_code(), 200);
+    assert_eq!(userinfo_email.json::<Value>()["decision"], "allow");
+
+    let userinfo_sub = check(json!({
+        "principal": { "sub": "userinfo-subject" },
+        "action": { "service": "tags", "name": "get" }
+    }))
+    .await;
+    assert_eq!(userinfo_sub.status_code(), 200);
+    assert_eq!(userinfo_sub.json::<Value>()["decision"], "allow");
+
+    let jwt_sub = check(json!({
+        "principal": { "sub": claims.sub },
+        "action": { "service": "tags", "name": "get" }
+    }))
+    .await;
+    assert_eq!(jwt_sub.status_code(), 403);
+}
+
+const USERINFO_OVERRIDE_POLICIES: &str = r#"
+policies:
+  - policy: 'permit(principal == Principal::"userinfo-subject", action == Action::"tags:get", resource);'
+  - policy: 'permit(principal, action == Action::"tags:set", resource) when { principal.email == "userinfo-subject@test.test" };'
+"#;
+
+/// In `jwtuserinfo` mode, policies the caller writes record the JWT `sub` as
+/// `created_by`, even when `userinfo` returns a different `sub` and the
+/// groups that grant `permissions:edit`.
+#[tokio::test]
+async fn test_jwtuserinfo_caller_principal_id_stays_jwt_sub() {
+    let jwk = JsonWebKeyFixture::new_async().await;
+    let claims = Claims::default();
+    let token = jwk.encode(&claims);
+
+    let mut config = jwk.config();
+    config.auth.authentication_type = AuthType::JwtWithUserInfo;
+    let cache = setup_cache(&config);
+    let server = setup_server(config, cache).await;
+
+    let _userinfo = jwk
+        .userinfo_mock(
+            200,
+            json!({ "sub": "userinfo-subject", "groups": [jwk.admin_group()] }),
+            1,
+        )
+        .await;
+
+    let response = server
+        .put("/v1beta/policies/")
+        .add_header("Authorization", format!("Bearer {token}"))
+        .json(&json!({
+            "policy": "permit(principal, action == Action::\"tags:get\", resource);"
+        }))
+        .await;
+    assert_eq!(response.status_code(), 201);
+    assert_eq!(response.json::<Value>()["created_by"], json!(claims.sub));
+}
+
+/// In `jwtuserinfo` mode, a JWT without `principalIdClaim` keeps its `sub` as
+/// the caller's principal id, while authorization checks read the
+/// `principalIdClaim` value that `userinfo` adds.
+#[tokio::test]
+async fn test_jwtuserinfo_principal_id_claim_missing_from_jwt_is_read_from_userinfo() {
+    let jwk = JsonWebKeyFixture::new_async().await;
+    let mut claims = Claims::default();
+    claims.email = String::new();
+    let token = jwk.encode(&claims);
+
+    let mut config = jwk.config();
+    config.auth.authentication_type = AuthType::JwtWithUserInfo;
+    config.auth.principal_id_claim = "email".to_string();
+    config.database.init.policies_file = write_init_policies_file(
+        r#"
+policies:
+  - policy: 'permit(principal == Principal::"alice@example.com", action == Action::"tags:get", resource);'
+"#,
+    );
+    let cache = setup_cache(&config);
+    let server = setup_server(config, cache).await;
+
+    let _userinfo = jwk
+        .userinfo_mock(
+            200,
+            json!({ "sub": claims.sub, "email": "alice@example.com" }),
+            1,
+        )
+        .await;
+
+    let check = |body: Value| {
+        server
+            .post("/v1beta/authorization/")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .json(&body)
+    };
+
+    let own = check(json!({ "action": { "service": "tags", "name": "get" } })).await;
+    assert_eq!(own.status_code(), 200);
+    assert_eq!(own.json::<Value>()["decision"], "allow");
+
+    let jwt_sub = check(json!({
+        "principal": { "sub": claims.sub },
+        "action": { "service": "tags", "name": "get" }
+    }))
+    .await;
+    assert_eq!(jwt_sub.status_code(), 403);
+}
+
 /// Negative-cache TTL is independent of `token_ttl`: a token rejected by
 /// the IdP must be re-checked once the (much shorter) negative TTL elapses,
 /// even when the positive `token_ttl` is still valid for hours.
@@ -3529,6 +5550,124 @@ async fn test_jwt_with_empty_configured_claim_and_empty_sub_is_rejected() {
         .json(&body)
         .await;
     assert_eq!(response.status_code(), 401);
+}
+
+#[tokio::test]
+async fn test_jwtuserinfo_takes_principal_id_from_userinfo_when_jwt_has_none() {
+    let jwk = JsonWebKeyFixture::new_async().await;
+    let mut claims = Claims::default();
+    claims.sub = String::new();
+    let token = jwk.encode(&claims);
+
+    let mut config = jwk.config();
+    config.auth.authentication_type = AuthType::JwtWithUserInfo;
+    config.database.init.policies_file =
+        write_init_policies_file(&permit_principal_policies("alice"));
+    let cache = setup_cache(&config);
+    let server = setup_server(config, cache).await;
+
+    let _userinfo = jwk.userinfo_mock(200, json!({"sub": "alice"}), 1).await;
+    let response = server
+        .post("/v1beta/authorization/")
+        .add_header("Authorization", format!("Bearer {token}"))
+        .json(&tags_get_astronaut_body())
+        .await;
+    assert_eq!(response.status_code(), 200);
+    assert_eq!(response.json::<Value>()["decision"], json!("allow"));
+}
+
+#[tokio::test]
+async fn test_jwtuserinfo_takes_configured_principal_id_claim_from_userinfo() {
+    let jwk = JsonWebKeyFixture::new_async().await;
+    let mut claims = Claims::default();
+    claims.sub = String::new();
+    claims.email = String::new();
+    let token = jwk.encode(&claims);
+
+    let mut config = jwk.config();
+    config.auth.authentication_type = AuthType::JwtWithUserInfo;
+    config.auth.principal_id_claim = "email".to_string();
+    config.database.init.policies_file =
+        write_init_policies_file(&permit_principal_policies("alice@example.com"));
+    let cache = setup_cache(&config);
+    let server = setup_server(config, cache).await;
+
+    let _userinfo = jwk
+        .userinfo_mock(
+            200,
+            json!({"sub": "user-1", "email": "alice@example.com"}),
+            1,
+        )
+        .await;
+    let response = server
+        .post("/v1beta/authorization/")
+        .add_header("Authorization", format!("Bearer {token}"))
+        .json(&tags_get_astronaut_body())
+        .await;
+    assert_eq!(response.status_code(), 200);
+    assert_eq!(response.json::<Value>()["decision"], json!("allow"));
+}
+
+#[tokio::test]
+async fn test_jwtuserinfo_without_principal_id_is_rejected_and_negative_cached() {
+    let jwk = JsonWebKeyFixture::new_async().await;
+    let mut claims = Claims::default();
+    claims.sub = String::new();
+    let token = jwk.encode(&claims);
+
+    let mut config = jwk.config();
+    config.auth.authentication_type = AuthType::JwtWithUserInfo;
+    let cache = setup_cache(&config);
+    let server = setup_server(config, cache).await;
+
+    let _userinfo = jwk
+        .userinfo_mock(200, json!({"sub": "", "name": "Alice"}), 1)
+        .await;
+    for _ in 0..2 {
+        let response = server
+            .post("/v1beta/authorization/")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .json(&tags_get_body())
+            .await;
+        assert_eq!(response.status_code(), 401);
+    }
+}
+
+#[tokio::test]
+async fn test_opaque_token_without_principal_id_is_rejected() {
+    let jwk = JsonWebKeyFixture::new_async().await;
+    let mut config = jwk.config();
+    config.auth.authentication_type = AuthType::Opaque;
+    let cache = setup_cache(&config);
+    let server = setup_server(config, cache).await;
+
+    let _userinfo = jwk
+        .userinfo_mock(200, json!({"sub": "", "name": "Alice"}), 2)
+        .await;
+    for _ in 0..2 {
+        let response = server
+            .post("/v1beta/authorization/")
+            .add_header("Authorization", "Bearer opaque-token-without-id")
+            .json(&tags_get_body())
+            .await;
+        assert_eq!(response.status_code(), 401);
+    }
+}
+
+fn permit_principal_policies(principal_id: &str) -> String {
+    format!(
+        r#"
+policies:
+  - policy: 'permit(principal == Principal::"{principal_id}", action, resource);'
+"#
+    )
+}
+
+fn tags_get_astronaut_body() -> Value {
+    json!({
+        "action": {"service": "tags", "name": "get"},
+        "resource": {"id": "Astronaut.usd", "type": "ResourceAddress"}
+    })
 }
 
 #[tokio::test]
@@ -3711,6 +5850,152 @@ async fn test_authorization_invalid_opaque_token_cache() {
         .json(&body)
         .await;
     assert_eq!(response.status_code(), 401);
+}
+
+/// A `userinfo` outage is reported as `503` and never negative-cached, so the
+/// same token is accepted as soon as the identity provider recovers.
+#[tokio::test]
+async fn test_opaque_token_is_not_negative_cached_while_idp_is_unavailable() {
+    let jwk = JsonWebKeyFixture::new_async().await;
+    let mut config = jwk.config();
+    config.auth.authentication_type = AuthType::Opaque;
+    let cache = setup_cache(&config);
+    let server = setup_server(config, cache).await;
+
+    for status in [429, 500, 502, 503] {
+        let _userinfo_unavailable = jwk.userinfo_mock(status, json!({}), 1).await;
+        let response = server
+            .post("/v1beta/authorization/")
+            .add_header("Authorization", "Bearer opaque-token")
+            .json(&tags_get_body())
+            .await;
+        assert_eq!(response.status_code(), 503, "IdP status {status}");
+        assert_eq!(
+            response.text(),
+            "Service Unavailable",
+            "IdP status {status}"
+        );
+    }
+
+    let _userinfo_ok = jwk.userinfo_mock(200, json!({"sub": "test-user"}), 1).await;
+    let response = server
+        .post("/v1beta/authorization/")
+        .add_header("Authorization", "Bearer opaque-token")
+        .json(&tags_get_body())
+        .await;
+    assert_eq!(response.status_code(), 200);
+}
+
+/// Only an identity-provider `401` marks a token as invalid. Other rejections
+/// reach the caller but are checked with the identity provider again on the
+/// next request.
+#[tokio::test]
+async fn test_opaque_token_rejected_with_other_idp_status_is_not_negative_cached() {
+    let jwk = JsonWebKeyFixture::new_async().await;
+    let mut config = jwk.config();
+    config.auth.authentication_type = AuthType::Opaque;
+    let cache = setup_cache(&config);
+    let server = setup_server(config, cache).await;
+
+    for (idp_status, expected_status) in [(400, 401), (404, 401), (403, 403)] {
+        let _userinfo_rejected = jwk.userinfo_mock(idp_status, json!({}), 2).await;
+        for _ in 0..2 {
+            let response = server
+                .post("/v1beta/authorization/")
+                .add_header("Authorization", "Bearer opaque-token")
+                .json(&tags_get_body())
+                .await;
+            assert_eq!(
+                response.status_code(),
+                expected_status,
+                "IdP status {idp_status}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_jwtuserinfo_token_rejected_by_userinfo_is_negative_cached() {
+    let jwk = JsonWebKeyFixture::new_async().await;
+    let token = jwk.encode(&Claims::default());
+    let mut config = jwk.config();
+    config.auth.authentication_type = AuthType::JwtWithUserInfo;
+    let cache = setup_cache(&config);
+    let server = setup_server(config, cache).await;
+
+    let _userinfo_unauth = jwk.userinfo_mock(401, json!({}), 1).await;
+    for _ in 0..2 {
+        let response = server
+            .post("/v1beta/authorization/")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .json(&tags_get_body())
+            .await;
+        assert_eq!(response.status_code(), 401);
+    }
+}
+
+/// A JWKS outage in `jwt` mode is reported as `503`, and the token is
+/// accepted once the JWKS can be fetched again.
+#[tokio::test]
+async fn test_jwt_token_is_rejected_with_503_while_jwks_is_unavailable() {
+    let jwk = JsonWebKeyFixture::new_async().await;
+    let token = jwk.encode(&Claims::default());
+    let mut config = jwk.config();
+    config.auth.jwks_failure_backoff = Duration::ZERO;
+    let cache = setup_cache(&config);
+    let server = setup_server(config, cache).await;
+
+    jwk.fail_next_jwks_fetch(500).await;
+    let response = server
+        .post("/v1beta/authorization/")
+        .add_header("Authorization", format!("Bearer {token}"))
+        .json(&tags_get_body())
+        .await;
+    assert_eq!(response.status_code(), 503);
+    assert_eq!(response.text(), "Service Unavailable");
+
+    let response = server
+        .post("/v1beta/authorization/")
+        .add_header("Authorization", format!("Bearer {token}"))
+        .json(&tags_get_body())
+        .await;
+    assert_eq!(response.status_code(), 200);
+}
+
+#[tokio::test]
+async fn test_grpc_authentication_reports_unavailable_idp() {
+    let jwk = JsonWebKeyFixture::new_async().await;
+    let mut config = jwk.config();
+    config.auth.authentication_type = AuthType::Opaque;
+    let cache = setup_cache(&config);
+    let interceptor = AuthInterceptor::new(setup_state(config, cache, |policies| policies).await.0);
+
+    {
+        let _userinfo_unavailable = jwk.userinfo_mock(503, json!({}), 1).await;
+        let status = interceptor
+            .authenticate(bearer_request("opaque-token"))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert_eq!(status.message(), "Service Unavailable");
+    }
+
+    let _userinfo_unauth = jwk.userinfo_mock(401, json!({}), 1).await;
+    for _ in 0..2 {
+        let status = interceptor
+            .authenticate(bearer_request("opaque-token"))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::Unauthenticated);
+    }
+}
+
+fn bearer_request(token: &str) -> tonic::Request<()> {
+    let mut request = tonic::Request::new(());
+    request
+        .metadata_mut()
+        .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    request
 }
 
 #[tokio::test]
@@ -4436,6 +6721,657 @@ policies:
     );
 }
 
+/// Batches whose principals differ in form but resolve to the same id must not
+/// share a fetched policy set: each fetch covers only its own actions and
+/// principal groups, so a reused set misses the other batch's `forbid`.
+#[tokio::test]
+async fn test_authorization_batch_principal_groups_do_not_share_policies() {
+    let jwk = JsonWebKeyFixture::new_async().await;
+    let token = token_for_group(&jwk, "editors");
+
+    let mut config = jwk.config();
+    config.database.init.policies_file = write_init_policies_file(
+        r#"
+policies:
+  - policy: 'permit(principal, action == Action::"permissions:meta:write", resource);'
+  - policy: 'permit(principal == Principal::"test-user@test.test", action, resource);'
+  - policy: 'forbid(principal == Principal::"test-user@test.test", action == Action::"tags:get", resource);'
+  - policy: 'forbid(principal in Group::"editors", action == Action::"tags:set", resource);'
+"#,
+    );
+    let cache = setup_cache(&config);
+    let server = setup_server(config, cache).await;
+
+    let response = server
+        .put("/v1beta/services/tags/")
+        .add_header("Authorization", format!("Bearer {token}"))
+        .json(&json!({ "service": "tags", "id_claim": "email" }))
+        .await;
+    assert_eq!(response.status_code(), 200);
+
+    let requester = |action: &str, resource: &str| tags_batch(None, action, resource);
+    let by_email = |action: &str, resource: &str| {
+        tags_batch(
+            Some(json!({ "sub": "test-user@test.test" })),
+            action,
+            resource,
+        )
+    };
+    let scenarios = [
+        (
+            "none",
+            vec![requester("set", "s1.usd"), by_email("get", "s1.usd")],
+            vec!["deny", "deny"],
+        ),
+        (
+            "and",
+            vec![requester("list", "s2.usd"), by_email("get", "s2.usd")],
+            vec!["allow", "deny"],
+        ),
+        (
+            "and",
+            vec![by_email("list", "s3.usd"), requester("set", "s3.usd")],
+            vec!["allow", "deny"],
+        ),
+    ];
+
+    for (condition, batches, expected) in scenarios {
+        let response = server
+            .post("/v1beta/authorization/batch/")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .json(&json!({ "condition": condition, "batches": batches }))
+            .await;
+        assert_eq!(response.status_code(), 200);
+        assert_eq!(
+            single_action_decisions(&response.json()),
+            expected,
+            "`{condition}` batch decisions must match single requests"
+        );
+
+        for (batch, decision) in batches.iter().zip(expected) {
+            assert_eq!(
+                single_decision(&server, &token, batch).await,
+                decision,
+                "a single request after the `{condition}` batch must not see a wrong cached decision"
+            );
+        }
+    }
+}
+
+fn tags_batch(principal: Option<Value>, action: &str, resource_id: &str) -> Value {
+    let mut batch = json!({
+        "actions": [{ "service": "tags", "name": action }],
+        "resource": { "id": resource_id, "type": "ResourceAddress" }
+    });
+    if let Some(principal) = principal {
+        batch["principal"] = principal;
+    }
+    batch
+}
+
+/// Returns the decision of the only action of every batch in a batch response.
+fn single_action_decisions(result: &Value) -> Vec<String> {
+    result["decisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|batch| {
+            let actions = batch.as_object().unwrap();
+            assert_eq!(actions.len(), 1);
+            let decision = actions.values().next().unwrap()["decision"].as_str();
+            decision.unwrap().to_string()
+        })
+        .collect()
+}
+
+/// Sends the single action of `batch` to the single authorization endpoint and
+/// returns its decision.
+async fn single_decision(server: &TestServer, token: &str, batch: &Value) -> String {
+    let mut body = json!({ "action": batch["actions"][0], "resource": batch["resource"] });
+    if let Some(principal) = batch.get("principal") {
+        body["principal"] = principal.clone();
+    }
+    let response = server
+        .post("/v1beta/authorization/")
+        .add_header("Authorization", format!("Bearer {token}"))
+        .json(&body)
+        .await;
+    assert_eq!(response.status_code(), 200);
+    response.json::<Value>()["decision"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// A batch whose principal has the requester's `sub` but its own `info` must
+/// be evaluated with that `info`, in either order, like a single request.
+#[tokio::test]
+async fn test_authorization_batch_same_sub_with_different_info() {
+    let jwk = JsonWebKeyFixture::new_async().await;
+    let token = jwk.encode(&Claims::default());
+
+    let mut config = jwk.config();
+    config.database.init.policies_file = write_init_policies_file(
+        r#"
+policies:
+  - policy: 'permit(principal in Group::"editors", action == Action::"tags:get", resource);'
+"#,
+    );
+    let cache = setup_cache(&config);
+    let server = setup_server(config, cache).await;
+
+    let requester = |resource: &str| tags_batch(None, "get", resource);
+    let editor = |resource: &str| {
+        tags_batch(
+            Some(json!({ "sub": "test-user", "info": { "groups": ["editors"] } })),
+            "get",
+            resource,
+        )
+    };
+    let scenarios = [
+        (
+            vec![requester("s1.usd"), editor("s1.usd")],
+            vec!["deny", "allow"],
+        ),
+        (
+            vec![editor("s2.usd"), requester("s2.usd")],
+            vec!["allow", "deny"],
+        ),
+    ];
+
+    for (batches, expected) in scenarios {
+        let response = server
+            .post("/v1beta/authorization/batch/")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .json(&json!({ "batches": batches }))
+            .await;
+        assert_eq!(response.status_code(), 200);
+        assert_eq!(single_action_decisions(&response.json()), expected);
+
+        for (batch, decision) in batches.iter().zip(expected) {
+            assert_eq!(single_decision(&server, &token, batch).await, decision);
+        }
+    }
+}
+
+/// A batch whose principal is the requester's `sub` without `info` must not
+/// change how a requester-default batch is resolved: the requester-default
+/// batch stays a self lookup under the service's `idClaim`.
+#[tokio::test]
+async fn test_authorization_batch_same_sub_without_info_keeps_requester_claims() {
+    let jwk = JsonWebKeyFixture::new_async().await;
+    let token = jwk.encode(&Claims::default());
+
+    let mut config = jwk.config();
+    config.database.init.policies_file = write_init_policies_file(
+        r#"
+policies:
+  - policy: 'permit(principal, action == Action::"permissions:meta:write", resource);'
+  - policy: 'permit(principal == Principal::"test-user@test.test", action == Action::"tags:get", resource);'
+"#,
+    );
+    let cache = setup_cache(&config);
+    let server = setup_server(config, cache).await;
+
+    let response = server
+        .put("/v1beta/services/tags/")
+        .add_header("Authorization", format!("Bearer {token}"))
+        .json(&json!({ "service": "tags", "id_claim": "email" }))
+        .await;
+    assert_eq!(response.status_code(), 200);
+
+    let requester = tags_batch(None, "get", "Astronaut.usd");
+    let response = server
+        .post("/v1beta/authorization/batch/")
+        .add_header("Authorization", format!("Bearer {token}"))
+        .json(&json!({
+            "batches": [
+                tags_batch(Some(json!({ "sub": "test-user" })), "get", "Astronaut.usd"),
+                requester,
+            ]
+        }))
+        .await;
+    assert_eq!(response.status_code(), 200);
+    assert_eq!(
+        single_action_decisions(&response.json()),
+        vec!["deny", "allow"],
+        "only the requester-default batch resolves to the requester's email"
+    );
+    assert_eq!(single_decision(&server, &token, &requester).await, "allow");
+}
+
+/// Principal `info` objects that differ only in key order describe the same
+/// principal and must give the same decisions.
+#[tokio::test]
+async fn test_authorization_batch_principal_info_key_order() {
+    let jwk = JsonWebKeyFixture::new_async().await;
+    let token = jwk.encode(&Claims::default());
+
+    let mut config = jwk.config();
+    config.database.init.policies_file = write_init_policies_file(
+        r#"
+policies:
+  - policy: 'permit(principal in Group::"editors", action == Action::"tags:get", resource) when { principal.team == "assets" };'
+"#,
+    );
+    let cache = setup_cache(&config);
+    let server = setup_server(config, cache).await;
+
+    let body = r#"{
+        "batches": [
+            {
+                "principal": { "sub": "test-user", "info": { "groups": ["editors"], "team": "assets" } },
+                "actions": [{ "service": "tags", "name": "get" }],
+                "resource": { "id": "Astronaut.usd", "type": "ResourceAddress" }
+            },
+            {
+                "principal": { "sub": "test-user", "info": { "team": "assets", "groups": ["editors"] } },
+                "actions": [{ "service": "tags", "name": "get" }],
+                "resource": { "id": "Astronaut.usd", "type": "ResourceAddress" }
+            }
+        ]
+    }"#;
+    let response = server
+        .post("/v1beta/authorization/batch/")
+        .add_header("Authorization", format!("Bearer {token}"))
+        .content_type("application/json")
+        .bytes(body.into())
+        .await;
+    assert_eq!(response.status_code(), 200);
+    assert_eq!(
+        single_action_decisions(&response.json()),
+        vec!["allow", "allow"]
+    );
+}
+
+/// A cached `allow` must not stop a cross-principal `or` batch from fetching
+/// policies: `permissions:view` can still deny that action, and the remaining
+/// actions must then be evaluated, and cached, with their policies.
+#[tokio::test]
+async fn test_authorization_batch_or_cross_principal_cached_allow_denied_by_view() {
+    let jwk = JsonWebKeyFixture::new_async().await;
+    let viewer_token = jwk.encode(&Claims::default());
+    let mut admin_claims = Claims::default();
+    admin_claims.sub = "admin".to_string();
+    let admin_token = jwk.encode(&admin_claims);
+
+    let mut config = jwk.config();
+    config.database.init.policies_file = write_init_policies_file(
+        r#"
+policies:
+  - policy: 'permit(principal == Principal::"admin", action == Action::"permissions:view", resource);'
+  - policy: 'permit(principal == Principal::"test-user", action == Action::"permissions:view", resource) when { context.action.name == "get" };'
+  - policy: 'permit(principal == Principal::"bob", action == Action::"tags:set", resource);'
+  - policy: 'permit(principal == Principal::"bob", action == Action::"tags:get", resource);'
+"#,
+    );
+    let (server, policy_fetches) = setup_counting_server(config).await;
+
+    let bob = || Some(json!({ "sub": "bob" }));
+    let set = tags_batch(bob(), "set", "Astronaut.usd");
+    let get = tags_batch(bob(), "get", "Astronaut.usd");
+    assert_eq!(single_decision(&server, &admin_token, &set).await, "allow");
+
+    let (result, fetches) = batch_with_policy_fetches(
+        &server,
+        &policy_fetches,
+        &viewer_token,
+        &json!({ "condition": "or", "batches": [set, get] }),
+    )
+    .await;
+    assert_eq!(single_action_decisions(&result), vec!["deny", "allow"]);
+    assert_eq!(result["summary"]["decision"], "allow");
+    assert_eq!(
+        fetches, 1,
+        "the action evaluated after the gate-denied cached decision needs one policy query"
+    );
+
+    assert_eq!(
+        single_decision(&server, &admin_token, &get).await,
+        "allow",
+        "the batch must not cache a deny computed without policies"
+    );
+}
+
+/// Starts a server whose policy storage counts `get_policies_batched` calls.
+async fn setup_counting_server(config: ServiceConfig) -> (TestServer, Arc<AtomicUsize>) {
+    let cache = setup_cache(&config);
+    let policy_fetches = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&policy_fetches);
+    let server = setup_server_with_policy_storage(config, cache, |inner| {
+        Arc::new(CountingPolicyStorage { inner, counter })
+    })
+    .await;
+    (server, policy_fetches)
+}
+
+/// Policy storage that counts the batched policy queries of batch authorization.
+struct CountingPolicyStorage {
+    inner: Arc<dyn PolicyStorage>,
+    counter: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl PolicyStorage for CountingPolicyStorage {
+    async fn initialize(&self) -> Result<(), StorageErr> {
+        self.inner.initialize().await
+    }
+
+    async fn destroy(&self) -> Result<(), StorageErr> {
+        self.inner.destroy().await
+    }
+
+    fn supports_writes(&self) -> bool {
+        self.inner.supports_writes()
+    }
+
+    async fn set_system_policies(
+        &self,
+        policies: Vec<PolicyDbBatch>,
+    ) -> Result<Vec<Policy>, StorageErr> {
+        self.inner.set_system_policies(policies).await
+    }
+
+    async fn add_policy(
+        &self,
+        policy: &str,
+        action: Option<&Action>,
+        principal: Option<&Principal>,
+        group: Option<&Group>,
+        resource: Option<&Resource>,
+        resource_prefix: Option<&Resource>,
+        order: i32,
+        expected_order: Option<i32>,
+        created_by: &str,
+        comment: Option<&str>,
+    ) -> Result<PolicyUpsertResult, StorageErr> {
+        self.inner
+            .add_policy(
+                policy,
+                action,
+                principal,
+                group,
+                resource,
+                resource_prefix,
+                order,
+                expected_order,
+                created_by,
+                comment,
+            )
+            .await
+    }
+
+    async fn add_policy_batch(
+        &self,
+        batches: Vec<PolicyDbBatch>,
+        expected_orders: &[Option<i32>],
+    ) -> Result<Vec<PolicyUpsertResult>, StorageErr> {
+        self.inner.add_policy_batch(batches, expected_orders).await
+    }
+
+    async fn update_policy(
+        &self,
+        policy_id: PolicyId,
+        policy: &str,
+        action: Option<&Action>,
+        principal: Option<&Principal>,
+        group: Option<&Group>,
+        resource: Option<&Resource>,
+        resource_prefix: Option<&Resource>,
+        order: i32,
+        created_by: &str,
+        comment: Option<&str>,
+    ) -> Result<Policy, StorageErr> {
+        self.inner
+            .update_policy(
+                policy_id,
+                policy,
+                action,
+                principal,
+                group,
+                resource,
+                resource_prefix,
+                order,
+                created_by,
+                comment,
+            )
+            .await
+    }
+
+    async fn get_policies(
+        &self,
+        action: Option<&Action>,
+        principal: Option<&Principal>,
+        groups: &[String],
+        resource: Option<&Resource>,
+        resource_prefixes: &[Resource],
+    ) -> Result<Vec<Policy>, StorageErr> {
+        self.inner
+            .get_policies(action, principal, groups, resource, resource_prefixes)
+            .await
+    }
+
+    async fn get_policies_batched(
+        &self,
+        principal: Option<&Principal>,
+        groups: &[String],
+        batches: &[PolicyQueryBatch],
+        resource_prefixes: &[Resource],
+    ) -> Result<Vec<Policy>, StorageErr> {
+        self.counter.fetch_add(1, Ordering::SeqCst);
+        self.inner
+            .get_policies_batched(principal, groups, batches, resource_prefixes)
+            .await
+    }
+
+    async fn get_policies_paginated(
+        &self,
+        action: Option<&Action>,
+        principal: Option<&Principal>,
+        group: Option<&Group>,
+        resource: Option<&Resource>,
+        resource_prefixes: &[Resource],
+        order: Option<i32>,
+        created_by: Option<&str>,
+        page: i64,
+        limit: i64,
+    ) -> Result<PageResult<Policy>, StorageErr> {
+        self.inner
+            .get_policies_paginated(
+                action,
+                principal,
+                group,
+                resource,
+                resource_prefixes,
+                order,
+                created_by,
+                page,
+                limit,
+            )
+            .await
+    }
+
+    async fn get_policy_by_id(&self, policy_id: &PolicyId) -> Result<Policy, StorageErr> {
+        self.inner.get_policy_by_id(policy_id).await
+    }
+
+    async fn get_policies_by_hashes(&self, hashes: &[String]) -> Result<Vec<Policy>, StorageErr> {
+        self.inner.get_policies_by_hashes(hashes).await
+    }
+
+    async fn remove_policy(
+        &self,
+        policy_id: &PolicyId,
+        expected_order: i32,
+    ) -> Result<(), StorageErr> {
+        self.inner.remove_policy(policy_id, expected_order).await
+    }
+}
+
+/// Sends a batch request and returns its response with the number of
+/// `get_policies_batched` calls it made.
+async fn batch_with_policy_fetches(
+    server: &TestServer,
+    policy_fetches: &AtomicUsize,
+    token: &str,
+    body: &Value,
+) -> (Value, usize) {
+    let before = policy_fetches.load(Ordering::SeqCst);
+    let response = server
+        .post("/v1beta/authorization/batch/")
+        .add_header("Authorization", format!("Bearer {token}"))
+        .json(body)
+        .await;
+    assert_eq!(response.status_code(), 200);
+    (
+        response.json(),
+        policy_fetches.load(Ordering::SeqCst) - before,
+    )
+}
+
+/// A repeated cross-principal `or` batch ends on the cached `allow` of its
+/// first action without querying policies for the action it skips.
+#[tokio::test]
+async fn test_authorization_batch_or_cross_principal_cached_allow_skips_policy_fetch() {
+    let (server, policy_fetches, token) = setup_tags_set_server(true).await;
+    let bob = || Some(json!({ "sub": "bob" }));
+    let body = json!({
+        "condition": "or",
+        "batches": [
+            tags_batch(bob(), "set", "Astronaut.usd"),
+            tags_batch(bob(), "get", "Astronaut.usd"),
+        ]
+    });
+
+    assert_repeated_batch_fetches_no_policies(
+        &server,
+        &policy_fetches,
+        &token,
+        &body,
+        &["allow", "skip"],
+    )
+    .await;
+}
+
+/// Starts a counting server where `bob` and `test-user` may `tags:set` only,
+/// and `test-user` may view other principals' permissions when `can_view` is
+/// set. Returns a token for `test-user`.
+async fn setup_tags_set_server(can_view: bool) -> (TestServer, Arc<AtomicUsize>, String) {
+    let jwk = JsonWebKeyFixture::new_async().await;
+    let token = jwk.encode(&Claims::default());
+
+    let view_policy = if can_view {
+        r#"  - policy: 'permit(principal == Principal::"test-user", action == Action::"permissions:view", resource);'"#
+    } else {
+        ""
+    };
+    let mut config = jwk.config();
+    config.database.init.policies_file = write_init_policies_file(&format!(
+        r#"
+policies:
+{view_policy}
+  - policy: 'permit(principal == Principal::"bob", action == Action::"tags:set", resource);'
+  - policy: 'permit(principal == Principal::"test-user", action == Action::"tags:set", resource);'
+"#
+    ));
+    let (server, policy_fetches) = setup_counting_server(config).await;
+    (server, policy_fetches, token)
+}
+
+/// Sends `body` twice: the first request runs one policy query, and the
+/// repeated request returns the same decisions from the evaluation cache
+/// without any policy query.
+async fn assert_repeated_batch_fetches_no_policies(
+    server: &TestServer,
+    policy_fetches: &AtomicUsize,
+    token: &str,
+    body: &Value,
+    expected: &[&str],
+) {
+    let (first, fetches) = batch_with_policy_fetches(server, policy_fetches, token, body).await;
+    assert_eq!(single_action_decisions(&first), expected);
+    assert_eq!(fetches, 1, "the first request runs one policy query");
+
+    let (repeated, fetches) = batch_with_policy_fetches(server, policy_fetches, token, body).await;
+    assert_eq!(single_action_decisions(&repeated), expected);
+    assert_eq!(
+        fetches, 0,
+        "the repeated request must not query policies for skipped actions"
+    );
+}
+
+/// A repeated cross-principal `and` batch ends on the cached `deny` of its
+/// first action without querying policies for the action it skips.
+#[tokio::test]
+async fn test_authorization_batch_and_cross_principal_cached_deny_skips_policy_fetch() {
+    let (server, policy_fetches, token) = setup_tags_set_server(true).await;
+    let bob = || Some(json!({ "sub": "bob" }));
+    let body = json!({
+        "condition": "and",
+        "batches": [
+            tags_batch(bob(), "get", "Astronaut.usd"),
+            tags_batch(bob(), "set", "Astronaut.usd"),
+        ]
+    });
+
+    assert_repeated_batch_fetches_no_policies(
+        &server,
+        &policy_fetches,
+        &token,
+        &body,
+        &["deny", "skip"],
+    )
+    .await;
+}
+
+/// A repeated `or` batch for the caller's own permissions ends on the cached
+/// `allow` of its first action without querying policies.
+#[tokio::test]
+async fn test_authorization_batch_or_self_cached_allow_skips_policy_fetch() {
+    let (server, policy_fetches, token) = setup_tags_set_server(false).await;
+    let body = json!({
+        "condition": "or",
+        "batches": [
+            tags_batch(None, "set", "Astronaut.usd"),
+            tags_batch(None, "get", "Astronaut.usd"),
+        ]
+    });
+
+    assert_repeated_batch_fetches_no_policies(
+        &server,
+        &policy_fetches,
+        &token,
+        &body,
+        &["allow", "skip"],
+    )
+    .await;
+}
+
+/// An `or` batch that is decided by its first service never queries the
+/// policies of a later service.
+#[tokio::test]
+async fn test_authorization_batch_or_fetches_policies_only_for_evaluated_services() {
+    let (server, policy_fetches, token) = setup_tags_set_server(false).await;
+    let body = json!({
+        "condition": "or",
+        "batches": [
+            tags_batch(None, "set", "Astronaut.usd"),
+            {
+                "actions": [{ "service": "storage", "name": "read" }],
+                "resource": { "id": "Astronaut.usd", "type": "ResourceAddress" }
+            },
+        ]
+    });
+
+    let (result, fetches) =
+        batch_with_policy_fetches(&server, &policy_fetches, &token, &body).await;
+    assert_eq!(single_action_decisions(&result), vec!["allow", "skip"]);
+    assert_eq!(
+        fetches, 1,
+        "only the service of the deciding action runs a policy query"
+    );
+}
+
 /// Cross-principal lookups remain gated by `permissions:view`.
 #[tokio::test]
 async fn test_authorization_cross_principal_lookup_still_requires_view_permission() {
@@ -4471,6 +7407,89 @@ policies:
         403,
         "cross-principal lookup without permissions:view must be rejected"
     );
+}
+
+/// A target whose wire id equals the caller's deployment-claim id but resolves
+/// to a different principal under the service's `id_claim` is a
+/// cross-principal lookup and must pass the `permissions:view` gate.
+#[tokio::test]
+async fn test_authorization_raw_requester_id_target_under_service_id_claim_requires_view_permission(
+) {
+    let jwk = JsonWebKeyFixture::new_async().await;
+    let claims = Claims::default();
+    let token = jwk.encode(&claims);
+
+    let target_policy = r#"
+  - policy: 'permit(principal, action == Action::"permissions:meta:write", resource);'
+  - policy: 'permit(principal == Principal::"test-user", action == Action::"tags:get", resource);'
+"#;
+    let view_policy = r#"
+  - policy: 'permit(principal == Principal::"test-user", action == Action::"permissions:view", resource);'
+"#;
+
+    let body = json!({
+        "principal": { "sub": claims.sub },
+        "action": { "service": "tags", "name": "get" },
+        "resource": { "id": "Astronaut.usd", "type": "ResourceAddress" }
+    });
+    let batch_payload = |condition: &str| {
+        json!({
+            "condition": condition,
+            "batches": [{
+                "principal": { "sub": claims.sub },
+                "actions": [{ "name": "get", "service": "tags" }],
+                "resource": { "id": "Astronaut.usd", "type": "ResourceAddress" }
+            }]
+        })
+    };
+
+    for (granted, policies) in [
+        (false, format!("policies:{target_policy}")),
+        (true, format!("policies:{target_policy}{view_policy}")),
+    ] {
+        let mut config = jwk.config();
+        config.database.init.policies_file = write_init_policies_file(&policies);
+        let cache = setup_cache(&config);
+        let server = setup_server(config, cache).await;
+
+        let response = server
+            .put("/v1beta/services/tags/")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .json(&json!({ "service": "tags", "id_claim": "email" }))
+            .await;
+        assert_eq!(response.status_code(), 200);
+
+        let response = server
+            .post("/v1beta/authorization/")
+            .add_header("Authorization", format!("Bearer {token}"))
+            .json(&body)
+            .await;
+        if granted {
+            assert_eq!(response.status_code(), 200);
+            assert_eq!(response.json::<Value>()["decision"], "allow");
+        } else {
+            assert_eq!(
+                response.status_code(),
+                403,
+                "raw requester id must not skip the permissions:view gate"
+            );
+        }
+
+        let expected = if granted { "allow" } else { "deny" };
+        for condition in ["none", "and", "or"] {
+            let response = server
+                .post("/v1beta/authorization/batch/")
+                .add_header("Authorization", format!("Bearer {token}"))
+                .json(&batch_payload(condition))
+                .await;
+            assert_eq!(response.status_code(), 200);
+            assert_eq!(
+                response.json::<Value>()["decisions"][0]["tags:get"]["decision"],
+                expected,
+                "batch condition `{condition}` with view permission granted: {granted}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -5566,6 +8585,56 @@ async fn test_get_policies_with_null_parameters_mixed_with_regular_filters() {
 }
 
 #[tokio::test]
+async fn test_put_policy_rejects_principal_above_stored_length() {
+    let server = setup().await;
+    let principal = "p".repeat(300);
+    let response = server
+        .put("/v1beta/policies/")
+        .json(&json!({
+            "policy": format!(r#"permit(principal == Principal::"{principal}", action, resource);"#)
+        }))
+        .await;
+    assert_eq!(response.status_code(), 400);
+    let text = response.text();
+    assert!(text.contains("`principal`"), "{text}");
+    assert!(text.contains("255"), "{text}");
+}
+
+#[tokio::test]
+async fn test_put_policy_batch_rejects_principal_above_stored_length() {
+    let server = setup().await;
+    let principal = "p".repeat(300);
+    let response = server
+        .put("/v1beta/policies/batch/")
+        .json(&json!([
+            { "policy": "permit(principal, action, resource);" },
+            { "policy": format!(r#"permit(principal == Principal::"{principal}", action, resource);"#) }
+        ]))
+        .await;
+    assert_eq!(response.status_code(), 400);
+    let text = response.text();
+    assert!(text.starts_with("batches.1: "), "{text}");
+    assert!(text.contains("`principal`"), "{text}");
+}
+
+#[tokio::test]
+async fn test_put_policy_rejects_action_above_stored_length() {
+    let server = setup().await;
+    let action = format!("{}:{}", "s".repeat(255), "n".repeat(255));
+    let response = server
+        .put("/v1beta/policies/")
+        .json(&json!({
+            "policy": format!(r#"permit(principal, action == Action::"{action}", resource);"#)
+        }))
+        .await;
+    assert_eq!(response.status_code(), 400);
+    let text = response.text();
+    assert!(text.contains("`action`"), "{text}");
+    assert!(text.contains("511"), "{text}");
+    assert!(text.contains("255"), "{text}");
+}
+
+#[tokio::test]
 async fn test_put_policy_rejects_principal_with_invalid_characters() {
     let server = setup().await;
     let response = server
@@ -5945,6 +9014,85 @@ async fn test_config_file_authorization_global_policy() {
     assert_eq!(result["decision"], "allow");
 }
 
+#[tokio::test]
+async fn test_authorization_rejects_invalid_requests() {
+    let server = setup_config_file_server(TEST_POLICIES_YAML, TEST_METADATA_YAML).await;
+    let action = json!({ "service": "tags", "name": "get" });
+    let resource = json!({ "id": "Astronaut.usd", "type": "ResourceAddress" });
+    let invalid_resource = json!({ "id": "Astronaut.usd", "type": "Resource Address" });
+
+    assert_invalid_requests_rejected(
+        &server,
+        "/v1beta/authorization/",
+        &[
+            (json!({ "resource": resource }), "missing field `action`"),
+            (
+                json!({ "action": "tags:get", "resource": resource }),
+                "invalid type",
+            ),
+            (
+                json!({ "action": action, "resource": invalid_resource }),
+                "resource",
+            ),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_authorization_batch_rejects_invalid_requests() {
+    let server = setup_config_file_server(TEST_POLICIES_YAML, TEST_METADATA_YAML).await;
+    let action = json!({ "service": "tags", "name": "get" });
+    let resource = json!({ "id": "Astronaut.usd", "type": "ResourceAddress" });
+    let invalid_resource = json!({ "id": "Astronaut.usd", "type": "Resource Address" });
+
+    assert_invalid_requests_rejected(
+        &server,
+        "/v1beta/authorization/batch/",
+        &[
+            (
+                json!({ "batches": [{ "resource": resource }] }),
+                "missing field `actions`",
+            ),
+            (
+                json!({ "condition": "xor", "batches": [{ "actions": [action] }] }),
+                "unknown variant `xor`",
+            ),
+            (
+                json!({ "batches": [{ "actions": [action], "resource": invalid_resource }] }),
+                "batches[0].resource",
+            ),
+        ],
+    )
+    .await;
+}
+
+/// Asserts that `path` rejects each body with `422` and a message containing
+/// its fragment, a body that is not valid JSON with `400`, and a request
+/// without a JSON content type with `415`.
+async fn assert_invalid_requests_rejected(
+    server: &TestServer,
+    path: &str,
+    invalid_bodies: &[(Value, &str)],
+) {
+    for (body, fragment) in invalid_bodies {
+        let response = server.post(path).json(body).await;
+        assert_eq!(response.status_code(), 422, "{path} {body}");
+        let text = response.text();
+        assert!(text.contains(fragment), "{path} {body}: {text}");
+    }
+
+    let response = server
+        .post(path)
+        .text("{")
+        .content_type("application/json")
+        .await;
+    assert_eq!(response.status_code(), 400, "{path}");
+
+    let response = server.post(path).text("{}").await;
+    assert_eq!(response.status_code(), 415, "{path}");
+}
+
 const HIERARCHY_POLICIES_YAML: &str = r#"
 policies:
   - policy: 'permit(principal == Principal::"alice", action == Action::"storage:read", resource in Folder::"https://main/docs/");'
@@ -6049,6 +9197,121 @@ async fn test_authorization_in_scope_cross_type_file_in_folder() {
 }
 
 #[tokio::test]
+async fn test_authorization_config_file_in_scope_forbid_ignores_trailing_slash() {
+    for forbidden_folder in ["https://main/secret", "https://main/secret/"] {
+        let policies_yaml = format!(
+            r#"
+policies:
+  - policy: 'permit(principal, action == Action::"storage:read", resource in Folder::"https://main/");'
+  - policy: 'forbid(principal, action == Action::"storage:read", resource in Folder::"{forbidden_folder}");'
+"#
+        );
+        let server = setup_config_file_server(&policies_yaml, HIERARCHY_METADATA_YAML).await;
+
+        let response = server
+            .post("/v1beta/authorization/")
+            .json(&json!({
+                "principal": { "sub": "alice" },
+                "action": { "service": "storage", "name": "read" },
+                "resource": { "id": "https://main/secret/plan.usd", "type": "object" }
+            }))
+            .await;
+        assert_eq!(response.status_code(), 200);
+        let result: Value = response.json();
+        assert_eq!(
+            result["decision"], "deny",
+            "forbid on {forbidden_folder} must apply to its descendants: {result}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_authorization_config_file_is_in_scope_forbid_applies_to_descendants() {
+    for forbidden_folder in ["https://main/secret", "https://main/secret/"] {
+        let policies_yaml = format!(
+            r#"
+policies:
+  - policy: 'permit(principal, action == Action::"storage:read", resource in Folder::"https://main/");'
+  - policy: 'forbid(principal, action == Action::"storage:read", resource is object in Folder::"{forbidden_folder}");'
+"#
+        );
+        let server = setup_config_file_server(&policies_yaml, HIERARCHY_METADATA_YAML).await;
+
+        let response = server
+            .post("/v1beta/authorization/batch/")
+            .json(&hierarchy_batch_payload(
+                "none",
+                &[
+                    "https://main/secret/plan.usd",
+                    "https://main/public/plan.usd",
+                ],
+            ))
+            .await;
+        assert_eq!(response.status_code(), 200);
+        let result: Value = response.json();
+        assert_eq!(
+            result["decisions"][0]["storage:read"]["decision"], "deny",
+            "forbid on {forbidden_folder} must apply to its descendants: {result}"
+        );
+        assert_eq!(
+            result["decisions"][1]["storage:read"]["decision"], "allow",
+            "forbid on {forbidden_folder} must not apply outside it: {result}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_authorization_is_in_scope_matches_descendants_of_its_type() {
+    let server = setup().await;
+
+    let response = server
+        .put("/v1beta/services/storage/resource-types/object/")
+        .json(&json!({ "service": "storage", "type": "object", "evaluation_priority": "forbid", "parentType": "Folder" }))
+        .await;
+    assert_eq!(response.status_code(), 200);
+
+    let response = server
+        .put("/v1beta/policies/")
+        .json(&json!({
+            "policy": "permit(principal, action == Action::\"storage:read\", resource is object in Folder::\"https://main/docs\");"
+        }))
+        .await;
+    assert_eq!(response.status_code(), 201);
+    let result: Value = response.json();
+    assert_eq!(
+        result["policy"],
+        "permit(principal, action == Action::\"storage:read\", resource is object in Folder::\"https://main/docs/\");"
+    );
+    assert_eq!(result["resource"], Value::Null);
+    assert_eq!(
+        result["resource_prefix"],
+        json!({ "id": "https://main/docs/", "type": "Folder", "data": null })
+    );
+
+    for (resource_id, resource_type, expected) in [
+        ("https://main/docs/a.usd", "object", "allow"),
+        ("https://main/docs/reports/q1.usd", "object", "allow"),
+        ("https://main/docs-archive/a.usd", "object", "deny"),
+        ("https://main/docs/reports/", "Folder", "deny"),
+    ] {
+        let response = server
+            .post("/v1beta/authorization/")
+            .json(&json!({
+                "principal": { "sub": "alice" },
+                "action": { "service": "storage", "name": "read" },
+                "resource": { "id": resource_id, "type": resource_type }
+            }))
+            .await;
+        assert_eq!(response.status_code(), 200);
+        let result: Value = response.json();
+        assert_eq!(
+            result["decision"], expected,
+            "{resource_type}::\"{resource_id}\": {result}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn test_get_policies_scope_inherited_returns_hierarchy_policy_for_descendant() {
     let server = setup_config_file_server(HIERARCHY_POLICIES_YAML, HIERARCHY_METADATA_YAML).await;
 
@@ -6090,6 +9353,155 @@ async fn test_get_policies_scope_inherited_returns_hierarchy_policy_without_acti
     assert_eq!(
         items[0]["resource_prefix"],
         json!({ "id": "https://main/docs/", "type": "Folder", "data": null })
+    );
+}
+
+const CROSS_SERVICE_HIERARCHY_POLICIES_YAML: &str = r#"
+policies:
+  - policy: 'permit(principal == Principal::"alice", action == Action::"storage:read", resource in Folder::"https://main/docs/");'
+  - policy: 'permit(principal == Principal::"alice", action == Action::"tags:get", resource in Folder::"https://main/docs/");'
+  - policy: 'permit(principal == Principal::"alice", action == Action::"tags:get", resource in object::"https://main/docs/");'
+"#;
+
+const CROSS_SERVICE_HIERARCHY_METADATA_YAML: &str = r#"
+services:
+  - name: "storage"
+    principal:
+      idClaim: "sub"
+    actions:
+      - "read"
+      - "write"
+    resource_types:
+      - type: "object"
+        evaluation_priority: "forbid"
+        parentType: "Folder"
+      - type: "Folder"
+        evaluation_priority: "forbid"
+  - name: "tags"
+    principal:
+      idClaim: "sub"
+    actions:
+      - "get"
+    resource_types:
+      - type: "ResourceAddress"
+        evaluation_priority: "forbid"
+"#;
+
+async fn list_inherited_policy_texts(server: &TestServer, action: Option<&str>) -> Vec<String> {
+    let mut request = server
+        .get("/v1beta/policies/")
+        .add_query_param("resource", "object::https://main/docs/reports/q1.pdf")
+        .add_query_param("scope", "inherited")
+        .add_query_param("limit", "50");
+    if let Some(action) = action {
+        request = request.add_query_param("action", action);
+    }
+    let response = request.await;
+    assert_eq!(response.status_code(), 200, "{}", response.text());
+
+    let result: Value = response.json();
+    let mut texts: Vec<String> = result["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["policy"].as_str().unwrap().to_string())
+        .collect();
+    texts.sort();
+    texts
+}
+
+#[tokio::test]
+async fn test_get_policies_scope_inherited_resolves_parent_type_per_action_service() {
+    let server = setup_config_file_server(
+        CROSS_SERVICE_HIERARCHY_POLICIES_YAML,
+        CROSS_SERVICE_HIERARCHY_METADATA_YAML,
+    )
+    .await;
+    let tags_object_policy = r#"permit(principal == Principal::"alice", action == Action::"tags:get", resource in object::"https://main/docs/");"#;
+
+    for action in ["tags:get", "tags:*"] {
+        assert_eq!(
+            list_inherited_policy_texts(&server, Some(action)).await,
+            vec![tags_object_policy.to_string()],
+            "action={action} must resolve the parent type through the tags service, which does not register object"
+        );
+    }
+
+    assert_eq!(
+        list_inherited_policy_texts(&server, Some("storage:read")).await,
+        vec![
+            r#"permit(principal == Principal::"alice", action == Action::"storage:read", resource in Folder::"https://main/docs/");"#
+                .to_string()
+        ]
+    );
+}
+
+#[tokio::test]
+async fn test_get_policies_scope_inherited_matches_diagnostics_for_cross_service_action() {
+    let server = setup_config_file_server(
+        CROSS_SERVICE_HIERARCHY_POLICIES_YAML,
+        CROSS_SERVICE_HIERARCHY_METADATA_YAML,
+    )
+    .await;
+
+    let response = server
+        .post("/v1beta/diagnostics/authorize/")
+        .json(&json!({
+            "principal": { "sub": "alice" },
+            "action": { "service": "tags", "name": "get" },
+            "resource": { "id": "https://main/docs/reports/q1.pdf", "type": "object" }
+        }))
+        .await;
+    assert_eq!(response.status_code(), 200);
+    let diagnostics: DiagnosticsAuthorizeResponse = response.json();
+    let diagnostics_texts: Vec<String> = diagnostics
+        .policies
+        .into_iter()
+        .map(|policy| policy.policy)
+        .collect();
+
+    assert_eq!(
+        list_inherited_policy_texts(&server, Some("tags:get")).await,
+        diagnostics_texts
+    );
+}
+
+#[tokio::test]
+async fn test_get_policies_scope_inherited_resolves_parent_type_globally_without_action() {
+    let server = setup_config_file_server(
+        CROSS_SERVICE_HIERARCHY_POLICIES_YAML,
+        CROSS_SERVICE_HIERARCHY_METADATA_YAML,
+    )
+    .await;
+    let folder_policies = vec![
+        r#"permit(principal == Principal::"alice", action == Action::"storage:read", resource in Folder::"https://main/docs/");"#
+            .to_string(),
+        r#"permit(principal == Principal::"alice", action == Action::"tags:get", resource in Folder::"https://main/docs/");"#
+            .to_string(),
+    ];
+
+    assert_eq!(
+        list_inherited_policy_texts(&server, None).await,
+        folder_policies
+    );
+}
+
+#[tokio::test]
+async fn test_get_policies_scope_inherited_resolves_parent_type_globally_for_null_action() {
+    let policies_yaml = r#"
+policies:
+  - policy: 'permit(principal == Principal::"alice", action, resource in Folder::"https://main/docs/");'
+  - policy: 'permit(principal == Principal::"alice", action, resource in object::"https://main/docs/");'
+"#;
+    let server =
+        setup_config_file_server(policies_yaml, CROSS_SERVICE_HIERARCHY_METADATA_YAML).await;
+
+    assert_eq!(
+        list_inherited_policy_texts(&server, Some("NULL")).await,
+        vec![
+            r#"permit(principal == Principal::"alice", action, resource in Folder::"https://main/docs/");"#
+                .to_string()
+        ]
     );
 }
 
@@ -6140,6 +9552,235 @@ async fn test_put_policy_rejects_invalid_hierarchy_url() {
         }))
         .await;
     assert_eq!(response.status_code(), 400);
+}
+
+#[tokio::test]
+async fn test_put_policy_without_validation_normalizes_hierarchy_forbid() {
+    let server = setup_without_policy_validation().await;
+
+    let response = server
+        .put("/v1beta/policies/")
+        .json(&json!({
+            "policy": "permit(principal, action == Action::\"storage:read\", resource in Folder::\"https://main/\");"
+        }))
+        .await;
+    assert_eq!(response.status_code(), 201);
+
+    let forbid = "forbid(principal, action == Action::\"storage:read\", resource in Folder::\"https://main/secret\");";
+    let response = server
+        .put("/v1beta/policies/")
+        .json(&json!({ "policy": forbid }))
+        .await;
+    assert_eq!(response.status_code(), 201);
+    let stored: Value = response.json();
+    assert!(
+        stored["policy"]
+            .as_str()
+            .unwrap()
+            .contains(r#"Folder::"https://main/secret/""#),
+        "stored text must carry the normalized folder id: {stored}"
+    );
+    assert_eq!(
+        stored["resource_prefix"],
+        json!({ "id": "https://main/secret/", "type": "Folder", "data": null })
+    );
+
+    let response = server
+        .post("/v1beta/authorization/")
+        .json(&json!({
+            "principal": { "sub": "alice" },
+            "action": { "service": "storage", "name": "read" },
+            "resource": { "id": "https://main/secret/plan.usd", "type": "object" }
+        }))
+        .await;
+    assert_eq!(response.status_code(), 200);
+    let result: Value = response.json();
+    assert_eq!(result["decision"], "deny", "{result}");
+
+    let response = server
+        .put("/v1beta/policies/batch/")
+        .json(&json!([{ "policy": forbid }]))
+        .await;
+    assert_eq!(response.status_code(), 200);
+    let batch: Value = response.json();
+    assert_eq!(batch["results"][0]["created"], json!(false));
+    assert_eq!(batch["results"][0]["id"], stored["id"]);
+}
+
+async fn setup_without_policy_validation() -> TestServer {
+    let mut config = setup_config();
+    config.policies.policy_validation = false;
+    let cache = setup_cache(&config);
+    let server = setup_server(config, cache).await;
+
+    let response = server
+        .put("/v1beta/services/storage/resource-types/object/")
+        .json(&json!({ "service": "storage", "type": "object", "evaluation_priority": "forbid", "parentType": "Folder" }))
+        .await;
+    assert_eq!(response.status_code(), 200);
+    server
+}
+
+#[tokio::test]
+async fn test_put_policy_without_validation_encodes_exact_resource() {
+    let server = setup_without_policy_validation().await;
+
+    let policy = "permit(principal == Principal::\"bob\", action == Action::\"storage:read\", resource == object::\"https://main/docs/file name.usd\");";
+    let response = server
+        .put("/v1beta/policies/")
+        .json(&json!({ "policy": policy }))
+        .await;
+    assert_eq!(response.status_code(), 201);
+    let stored: Value = response.json();
+    assert!(
+        stored["policy"]
+            .as_str()
+            .unwrap()
+            .contains("https://main/docs/file%20name.usd"),
+        "stored text must carry the encoded resource id: {stored}"
+    );
+
+    let response = server
+        .post("/v1beta/authorization/")
+        .json(&json!({
+            "principal": { "sub": "bob" },
+            "action": { "service": "storage", "name": "read" },
+            "resource": { "id": "https://main/docs/file name.usd", "type": "object" }
+        }))
+        .await;
+    assert_eq!(response.status_code(), 200);
+    let result: Value = response.json();
+    assert_eq!(result["decision"], "allow", "{result}");
+
+    let response = server
+        .put("/v1beta/policies/batch/")
+        .json(&json!([{ "policy": policy }]))
+        .await;
+    assert_eq!(response.status_code(), 200);
+    let batch: Value = response.json();
+    assert_eq!(batch["results"][0]["created"], json!(false));
+    assert_eq!(batch["results"][0]["id"], stored["id"]);
+}
+
+#[tokio::test]
+async fn test_put_policy_without_validation_reput_updates_same_record() {
+    let server = setup_without_policy_validation().await;
+
+    let response = server
+        .put("/v1beta/policies/")
+        .json(&json!({
+            "policy": "permit(principal, action == Action::\"storage:read\", resource in Folder::\"https://main/docs\");",
+            "order": 10
+        }))
+        .await;
+    assert_eq!(response.status_code(), 201);
+    let created: Value = response.json();
+
+    let response = server
+        .put("/v1beta/policies/")
+        .json(&json!({
+            "policy": "permit(\n  principal,\n  action == Action::\"storage:read\",\n  resource in Folder::\"https://main/docs/\"\n);",
+            "order": 20
+        }))
+        .await;
+    assert_eq!(response.status_code(), 200);
+    let updated: Value = response.json();
+    assert_eq!(updated["created"], json!(false));
+    assert_eq!(updated["id"], created["id"]);
+    assert_eq!(updated["order"], json!(20));
+}
+
+#[tokio::test]
+async fn test_put_policy_without_validation_order_guard_checks_stored_order() {
+    let jwk = JsonWebKeyFixture::new_async().await;
+    let mut config = jwk.config();
+    config.database.init.policies_file = write_init_policies_file(ORDER_GUARD_POLICIES);
+    config.policies.policy_validation = false;
+    let cache = setup_cache(&config);
+    let server = setup_server(config, cache).await;
+    let editor = token_for_group(&jwk, "editors");
+    let policy = |text: &str, order: i32| json!({ "policy": text, "order": order });
+
+    let response = put_policy_as(
+        &server,
+        &editor,
+        &policy(
+            r#"permit(principal, action == Action::"storage-service:write", resource) when { context.tag == "moved" };"#,
+            150,
+        ),
+    )
+    .await;
+    assert_eq!(response.status_code(), 201);
+    let created: Value = response.json();
+
+    let reformatted = r#"permit(principal, action == Action::"storage-service:write", resource)
+        when { context.tag == "moved" };"#;
+    let response = put_policy_as(&server, &editor, &policy(reformatted, 120)).await;
+    assert_eq!(response.status_code(), 200);
+    let updated: Value = response.json();
+    assert_eq!(updated["id"], created["id"]);
+
+    let response = put_policy_as(&server, &editor, &policy(reformatted, 50)).await;
+    assert_eq!(response.status_code(), 403);
+}
+
+#[tokio::test]
+async fn test_put_policy_without_validation_normalizes_is_in_forbid() {
+    let server = setup_without_policy_validation().await;
+
+    let response = server
+        .put("/v1beta/policies/")
+        .json(&json!({
+            "policy": "permit(principal, action == Action::\"storage:read\", resource in Folder::\"https://main/\");"
+        }))
+        .await;
+    assert_eq!(response.status_code(), 201);
+
+    let response = server
+        .put("/v1beta/policies/")
+        .json(&json!({
+            "policy": "forbid(principal, action == Action::\"storage:read\", resource is object in Folder::\"https://main/secret\");"
+        }))
+        .await;
+    assert_eq!(response.status_code(), 201);
+    let stored: Value = response.json();
+    assert!(
+        stored["policy"]
+            .as_str()
+            .unwrap()
+            .contains(r#"Folder::"https://main/secret/""#),
+        "stored text must carry the normalized folder id: {stored}"
+    );
+
+    let decision = |id: &'static str| {
+        server.post("/v1beta/authorization/").json(&json!({
+            "principal": { "sub": "alice" },
+            "action": { "service": "storage", "name": "read" },
+            "resource": { "id": id, "type": "object" }
+        }))
+    };
+    let result: Value = decision("https://main/public/plan.usd").await.json();
+    assert_eq!(result["decision"], "allow", "{result}");
+    let result: Value = decision("https://main/secret/plan.usd").await.json();
+    assert_eq!(result["decision"], "deny", "{result}");
+}
+
+#[tokio::test]
+async fn test_put_policy_without_validation_returns_normalized_text() {
+    let server = setup_without_policy_validation().await;
+    let submitted = "// grants reads\npermit(  principal ,\n\n  action == Action::\"storage:read\",   resource );";
+
+    let response = server
+        .put("/v1beta/policies/")
+        .json(&json!({ "policy": submitted }))
+        .await;
+    assert_eq!(response.status_code(), 201);
+    let stored: Value = response.json();
+    assert_eq!(
+        stored["policy"],
+        json!(process_policy(submitted, false).unwrap().text)
+    );
+    assert!(!stored["policy"].as_str().unwrap().contains("grants reads"));
 }
 
 const OMNIVERSE_POLICIES_YAML: &str = r#"
@@ -6314,6 +9955,15 @@ async fn test_config_file_delete_policy_rejected() {
     let server = setup_config_file_server(TEST_POLICIES_YAML, TEST_METADATA_YAML).await;
 
     let response = server.delete("/v1beta/policies/1").await;
+    assert_eq!(response.status_code(), 501);
+    assert!(response.text().contains("not supported"));
+}
+
+#[tokio::test]
+async fn test_config_file_delete_missing_policy_rejected() {
+    let server = setup_config_file_server(TEST_POLICIES_YAML, TEST_METADATA_YAML).await;
+
+    let response = server.delete("/v1beta/policies/9999").await;
     assert_eq!(response.status_code(), 501);
     assert!(response.text().contains("not supported"));
 }
@@ -6522,6 +10172,38 @@ async fn test_config_file_get_resource_types() {
     assert_eq!(items[0]["type"], "ResourceAddress");
 }
 
+/// In config-file mode, single-record metadata reads also return the default
+/// record, not 404, for a service or resource type that is not registered.
+#[tokio::test]
+async fn test_config_file_get_unregistered_metadata_returns_default_record() {
+    let server = setup_config_file_server_with_principal_id_claim(
+        TEST_POLICIES_YAML,
+        TEST_METADATA_YAML,
+        "email",
+    )
+    .await;
+
+    let service = server.get("/v1beta/services/does-not-exist/").await;
+    assert_eq!(service.status_code(), 200, "{}", service.text());
+    assert_eq!(
+        service.json::<Value>(),
+        json!({ "service": "does-not-exist", "id_claim": "email" })
+    );
+
+    let resource_type = server
+        .get("/v1beta/services/tags/resource-types/does-not-exist/")
+        .await;
+    assert_eq!(resource_type.status_code(), 200, "{}", resource_type.text());
+    assert_eq!(
+        resource_type.json::<Value>(),
+        json!({
+            "service": "tags",
+            "type": "does-not-exist",
+            "evaluation_priority": "forbid"
+        })
+    );
+}
+
 #[tokio::test]
 async fn test_config_file_set_metadata_rejected() {
     let server = setup_config_file_server(TEST_POLICIES_YAML, TEST_METADATA_YAML).await;
@@ -6565,6 +10247,78 @@ async fn test_config_file_authorization_batch() {
     assert_eq!(decisions.len(), 2);
     assert_eq!(decisions[0]["tags:get"]["decision"], "allow");
     assert_eq!(decisions[1]["tags:get"]["decision"], "deny");
+}
+
+#[tokio::test]
+async fn test_authorization_batch_duplicate_actions_keep_real_decision() {
+    let server = setup_config_file_server(TEST_POLICIES_NO_GLOBAL_YAML, TEST_METADATA_YAML).await;
+
+    for (condition, actions, summary, expected) in [
+        (
+            "none",
+            ["get", "set", "get", "set", "list"],
+            None,
+            [("get", "allow"), ("set", "deny"), ("list", "allow")],
+        ),
+        (
+            "and",
+            ["get", "set", "set", "get", "list"],
+            Some("deny"),
+            [("get", "allow"), ("set", "deny"), ("list", "skip")],
+        ),
+        (
+            "or",
+            ["set", "get", "get", "set", "list"],
+            Some("allow"),
+            [("set", "deny"), ("get", "allow"), ("list", "skip")],
+        ),
+    ] {
+        let actions: Vec<Value> = actions
+            .iter()
+            .map(|name| json!({ "name": name, "service": "tags" }))
+            .collect();
+        let response = server
+            .post("/v1beta/authorization/batch/")
+            .json(&json!({
+                "condition": condition,
+                "batches": [
+                    {
+                        "principal": {"sub": "test-user"},
+                        "actions": actions,
+                        "resource": { "id": "Astronaut.usd", "type": "ResourceAddress" }
+                    },
+                    {
+                        "principal": {"sub": "test-user"},
+                        "actions": [{"name": "get", "service": "tags"}],
+                        "resource": { "id": "Astronaut.usd", "type": "ResourceAddress" }
+                    }
+                ]
+            }))
+            .await;
+        assert_eq!(response.status_code(), 200, "condition {condition}");
+
+        let result: Value = response.json();
+        assert_eq!(
+            result["summary"]["decision"].as_str(),
+            summary,
+            "condition {condition}"
+        );
+        let decisions = result["decisions"].as_array().unwrap();
+        let first = decisions[0].as_object().unwrap();
+        assert_eq!(first.len(), expected.len(), "condition {condition}");
+        for (name, decision) in expected {
+            assert_eq!(
+                first[&format!("tags:{name}")]["decision"],
+                decision,
+                "condition {condition}, action {name}"
+            );
+        }
+        let later = if summary.is_some() { "skip" } else { "allow" };
+        assert_eq!(
+            decisions[1]["tags:get"]["decision"], later,
+            "condition {condition}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -6996,7 +10750,19 @@ async fn setup_config_file_server_with_groups_claim(
     let metadata: Arc<dyn MetadataStorage> = Arc::new(metadata);
 
     let (metrics, caches) = setup_metrics(&config, cache);
-    let state = AppState::new(caches, config, policies, metadata, metrics, client).await;
+    let access_log = config.access_log.config(config.tracing.structured).unwrap();
+    let url_remapper = load_url_remapper(&config).unwrap();
+    let state = AppState::new(
+        caches,
+        config,
+        access_log,
+        url_remapper,
+        policies,
+        metadata,
+        metrics,
+        client,
+    )
+    .await;
     let router = configure_router(state);
     TestServer::new(router).unwrap()
 }
@@ -7035,7 +10801,19 @@ async fn setup_config_file_server_with_auth(
     let metadata: Arc<dyn MetadataStorage> = Arc::new(metadata);
 
     let (metrics, caches) = setup_metrics(&config, cache);
-    let state = AppState::new(caches, config, policies, metadata, metrics, client).await;
+    let access_log = config.access_log.config(config.tracing.structured).unwrap();
+    let url_remapper = load_url_remapper(&config).unwrap();
+    let state = AppState::new(
+        caches,
+        config,
+        access_log,
+        url_remapper,
+        policies,
+        metadata,
+        metrics,
+        client,
+    )
+    .await;
     let router = configure_router(state);
     TestServer::new(router).unwrap()
 }
@@ -7404,6 +11182,10 @@ policies:
         result.results[0].evaluation_priority,
         EvaluationPriority::Permit
     );
+    assert_eq!(
+        result.results[0].actions[0].evaluation_priority,
+        EvaluationPriority::Permit
+    );
 
     let server_forbid = setup_config_file_server(policies_yaml, TEST_METADATA_YAML).await;
 
@@ -7423,6 +11205,210 @@ policies:
     assert_eq!(
         result.results[0].evaluation_priority,
         EvaluationPriority::Forbid
+    );
+    assert_eq!(
+        result.results[0].actions[0].evaluation_priority,
+        EvaluationPriority::Forbid
+    );
+}
+
+const DIAGNOSTICS_MIXED_PRIORITY_METADATA_YAML: &str = r#"
+services:
+  - name: "storage"
+    principal:
+      idClaim: "sub"
+    actions:
+      - "read"
+    resource_types:
+      - type: "object"
+        evaluation_priority: "permit"
+        parentType: "Folder"
+      - type: "Folder"
+        evaluation_priority: "forbid"
+  - name: "tags"
+    principal:
+      idClaim: "sub"
+    actions:
+      - "get"
+    resource_types:
+      - type: "ResourceAddress"
+        evaluation_priority: "forbid"
+"#;
+
+#[tokio::test]
+async fn test_diagnostics_authorize_batch_reports_evaluation_priority_per_action() {
+    let policies_yaml = r#"
+policies:
+  - policy: 'permit(principal, action == Action::"storage:read", resource);'
+"#;
+    let server =
+        setup_config_file_server(policies_yaml, DIAGNOSTICS_MIXED_PRIORITY_METADATA_YAML).await;
+
+    let response = server
+        .post("/v1beta/diagnostics/authorize/batch/")
+        .json(&json!({
+            "batches": [
+                {
+                    "principal": { "sub": "alice" },
+                    "actions": [
+                        { "service": "storage", "name": "read" },
+                        { "service": "tags", "name": "get" }
+                    ],
+                    "resource": { "id": "https://main/docs/report.usd", "type": "object" }
+                },
+                {
+                    "principal": { "sub": "alice" },
+                    "actions": [
+                        { "service": "tags", "name": "get" },
+                        { "service": "storage", "name": "read" }
+                    ],
+                    "resource": { "id": "https://main/docs/report.usd", "type": "object" }
+                }
+            ]
+        }))
+        .await;
+    assert_eq!(response.status_code(), 200);
+
+    let result: DiagnosticsAuthorizeBatchResponse = response.json();
+    assert_eq!(result.results.len(), 2);
+
+    let first = &result.results[0];
+    assert_eq!(first.actions[0].service, "storage");
+    assert_eq!(
+        first.actions[0].evaluation_priority,
+        EvaluationPriority::Permit
+    );
+    assert_eq!(first.actions[1].service, "tags");
+    assert_eq!(
+        first.actions[1].evaluation_priority,
+        EvaluationPriority::Forbid
+    );
+    assert_eq!(first.evaluation_priority, EvaluationPriority::Forbid);
+
+    let second = &result.results[1];
+    assert_eq!(
+        second.actions[0].evaluation_priority,
+        EvaluationPriority::Forbid
+    );
+    assert_eq!(
+        second.actions[1].evaluation_priority,
+        EvaluationPriority::Permit
+    );
+    assert_eq!(second.evaluation_priority, EvaluationPriority::Permit);
+}
+
+#[tokio::test]
+async fn test_diagnostics_authorize_batch_without_actions_keeps_default_evaluation_priority() {
+    let server =
+        setup_config_file_server("policies: []", DIAGNOSTICS_MIXED_PRIORITY_METADATA_YAML).await;
+
+    let response = server
+        .post("/v1beta/diagnostics/authorize/batch/")
+        .json(&json!({
+            "batches": [{
+                "principal": { "sub": "alice" },
+                "actions": [],
+                "resource": { "id": "https://main/docs/report.usd", "type": "object" }
+            }]
+        }))
+        .await;
+    assert_eq!(response.status_code(), 200);
+
+    let result: Value = response.json();
+    assert_eq!(result["results"][0]["evaluation_priority"], "forbid");
+    assert_eq!(result["results"][0]["actions"], json!([]));
+}
+
+#[tokio::test]
+async fn test_diagnostics_authorize_reports_resource_prefix_of_hierarchy_policy() {
+    let server = setup_config_file_server(HIERARCHY_POLICIES_YAML, HIERARCHY_METADATA_YAML).await;
+
+    let response = server
+        .post("/v1beta/diagnostics/authorize/")
+        .json(&json!({
+            "principal": { "sub": "alice" },
+            "action": { "service": "storage", "name": "read" },
+            "resource": { "id": "https://main/docs/reports/q1.pdf", "type": "object" }
+        }))
+        .await;
+    assert_eq!(response.status_code(), 200);
+
+    let result: Value = response.json();
+    let policies = result["policies"].as_array().unwrap();
+    assert_eq!(policies.len(), 1, "{result}");
+    assert_eq!(
+        policies[0]["resource_prefix"],
+        json!({ "id": "https://main/docs/", "type": "Folder", "data": null })
+    );
+    assert!(policies[0].get("resource").is_none(), "{result}");
+}
+
+#[tokio::test]
+async fn test_diagnostics_authorize_batch_reports_resource_prefix_of_hierarchy_policy() {
+    let server = setup_config_file_server(HIERARCHY_POLICIES_YAML, HIERARCHY_METADATA_YAML).await;
+
+    let response = server
+        .post("/v1beta/diagnostics/authorize/batch/")
+        .json(&hierarchy_batch_payload(
+            "and",
+            &["https://main/docs/reports/q1.pdf"],
+        ))
+        .await;
+    assert_eq!(response.status_code(), 200);
+
+    let result: Value = response.json();
+    let policies = result["results"][0]["actions"][0]["policies"]
+        .as_array()
+        .unwrap();
+    assert_eq!(policies.len(), 1, "{result}");
+    assert_eq!(
+        policies[0]["resource_prefix"],
+        json!({ "id": "https://main/docs/", "type": "Folder", "data": null })
+    );
+}
+
+#[tokio::test]
+async fn test_diagnostics_authorize_omits_resource_prefix_for_exact_resource_policy() {
+    let policies_yaml = r#"
+policies:
+  - policy: 'permit(principal, action == Action::"tags:get", resource == ResourceAddress::"Astronaut.usd");'
+"#;
+    let server = setup_config_file_server(policies_yaml, TEST_METADATA_YAML).await;
+
+    let response = server
+        .post("/v1beta/diagnostics/authorize/")
+        .json(&json!({
+            "principal": { "sub": "test-user" },
+            "action": { "service": "tags", "name": "get" },
+            "resource": { "id": "Astronaut.usd", "type": "ResourceAddress" }
+        }))
+        .await;
+    assert_eq!(response.status_code(), 200);
+
+    let result: Value = response.json();
+    let policies = result["policies"].as_array().unwrap();
+    assert_eq!(policies.len(), 1, "{result}");
+    assert!(policies[0].get("resource_prefix").is_none(), "{result}");
+    assert_eq!(policies[0]["resource"]["id"], "Astronaut.usd");
+}
+
+#[tokio::test]
+async fn test_diagnostics_authorize_batch_reports_canonical_resource() {
+    let server = setup_config_file_server(HIERARCHY_POLICIES_YAML, HIERARCHY_METADATA_YAML).await;
+
+    let response = server
+        .post("/v1beta/diagnostics/authorize/batch/")
+        .json(&hierarchy_batch_payload(
+            "and",
+            &["https://main/docs/My Report.pdf"],
+        ))
+        .await;
+    assert_eq!(response.status_code(), 200);
+
+    let result: Value = response.json();
+    assert_eq!(
+        result["results"][0]["resource"]["id"],
+        "https://main/docs/My%20Report.pdf"
     );
 }
 
@@ -7524,6 +11510,51 @@ policies:
         }))
         .await;
     assert_eq!(response.status_code(), 401);
+}
+
+#[tokio::test]
+async fn test_config_file_authorization_with_auth_matches_scoped_policies() {
+    let jwk = JsonWebKeyFixture::new_async().await;
+    let token = jwk.encode(&Claims::default());
+    let policies_yaml = r#"
+policies:
+  - policy: 'permit(principal == Principal::"test-user", action == Action::"tags:get", resource == ResourceAddress::"Astronaut.usd");'
+"#;
+    let server = setup_config_file_server_with_auth(&jwk, policies_yaml, TEST_METADATA_YAML).await;
+    let resource = json!({
+        "id": "Astronaut.usd",
+        "type": "ResourceAddress",
+        "data": { "owner": "test-user" }
+    });
+
+    let response = server
+        .post("/v1beta/authorization/")
+        .add_header("Authorization", format!("Bearer {token}"))
+        .json(&json!({
+            "action": { "service": "tags", "name": "get" },
+            "resource": resource
+        }))
+        .await;
+    assert_eq!(response.status_code(), 200, "{}", response.text());
+    let result: Value = response.json();
+    assert_eq!(result["decision"], "allow", "{result}");
+
+    let response = server
+        .post("/v1beta/authorization/batch/")
+        .add_header("Authorization", format!("Bearer {token}"))
+        .json(&json!({
+            "batches": [{
+                "actions": [{ "service": "tags", "name": "get" }],
+                "resource": resource
+            }]
+        }))
+        .await;
+    assert_eq!(response.status_code(), 200, "{}", response.text());
+    let result: Value = response.json();
+    assert_eq!(
+        result["decisions"][0]["tags:get"]["decision"], "allow",
+        "{result}"
+    );
 }
 
 #[tokio::test]
@@ -7685,7 +11716,7 @@ async fn setup_server_with_mock_events(
 
     let (metrics, caches) = setup_metrics(&config, cache);
     let db_pool: Arc<dyn ConnectionPool> = Arc::new(InstrumentedPool::new(
-        create_database_pool(&config).await,
+        create_database_pool(&config).await.unwrap(),
         &metrics.meter,
     ));
     let options = PostgresDatabaseOptions { temporary: true };
@@ -7698,7 +11729,13 @@ async fn setup_server_with_mock_events(
         options.clone(),
     );
     policies.initialize().await.unwrap();
-    set_system_policies(&mut policies, &config).await;
+    set_system_policies(
+        &mut policies,
+        &config,
+        load_url_remapper(&config).unwrap().as_deref(),
+    )
+    .await
+    .unwrap();
 
     let metadata = PostgresMetadataStorage::new(
         db_pool.clone(),
@@ -7708,12 +11745,24 @@ async fn setup_server_with_mock_events(
         config.auth.principal_id_claim.clone(),
     );
     metadata.initialize().await.unwrap();
-    set_system_metadata(&metadata, &config).await;
+    set_system_metadata(&metadata, &config).await.unwrap();
 
     let policies: Arc<dyn PolicyStorage> = Arc::new(policies);
     let metadata: Arc<dyn MetadataStorage> = Arc::new(metadata);
 
-    let mut state = AppState::new(caches, config, policies, metadata, metrics, client).await;
+    let access_log = config.access_log.config(config.tracing.structured).unwrap();
+    let url_remapper = load_url_remapper(&config).unwrap();
+    let mut state = AppState::new(
+        caches,
+        config,
+        access_log,
+        url_remapper,
+        policies,
+        metadata,
+        metrics,
+        client,
+    )
+    .await;
 
     let (event_client, mock_publisher) = permission_service::state::EventClient::mock();
     state.event_client = Some(event_client);
@@ -7871,6 +11920,230 @@ async fn test_replace_service_actions_publishes_event() {
     let requests = mock_publisher.published_requests();
     assert_eq!(requests.len(), 1, "expected exactly one metadata event");
     assert_meta_event(&requests[0], "tags", "action", "updated", "");
+}
+
+#[tokio::test]
+async fn test_replace_service_actions_rejects_duplicate_names() {
+    let server = setup().await;
+
+    let response = server
+        .put("/v1beta/services/tags/actions/")
+        .json(&json!([{ "name": "read", "service": "tags" }]))
+        .await;
+    assert_eq!(response.status_code(), 200);
+
+    let response = server
+        .put("/v1beta/services/tags/actions/")
+        .json(&json!([
+            { "name": "get", "service": "tags" },
+            { "name": "get", "service": "tags" }
+        ]))
+        .await;
+    assert_eq!(response.status_code(), 422);
+
+    let response = server.get("/v1beta/services/tags/actions/").await;
+    assert_eq!(response.status_code(), 200);
+    assert_eq!(
+        response.json::<Value>(),
+        json!([{ "name": "read", "service": "tags" }])
+    );
+}
+
+#[tokio::test]
+async fn test_replace_service_resource_types_rejects_duplicate_types() {
+    let server = setup().await;
+
+    let response = server
+        .put("/v1beta/services/tags/resource-types/")
+        .json(&json!([{ "service": "tags", "type": "folder" }]))
+        .await;
+    assert_eq!(response.status_code(), 200);
+
+    let response = server
+        .put("/v1beta/services/tags/resource-types/")
+        .json(&json!([
+            { "service": "tags", "type": "object" },
+            { "service": "tags", "type": "object", "evaluation_priority": "permit" }
+        ]))
+        .await;
+    assert_eq!(response.status_code(), 422);
+
+    let response = server.get("/v1beta/services/tags/resource-types/").await;
+    assert_eq!(response.status_code(), 200);
+    let kinds: Vec<Value> = response
+        .json::<Vec<Value>>()
+        .into_iter()
+        .map(|resource_type| resource_type["type"].clone())
+        .collect();
+    assert_eq!(kinds, vec![json!("folder")]);
+}
+
+#[tokio::test]
+async fn test_put_service_metadata_validates_names() {
+    let server = setup().await;
+    let service = "s".repeat(255);
+    let id_claim = "c".repeat(255);
+
+    let response = server
+        .put(&format!("/v1beta/services/{service}/"))
+        .json(&json!({ "service": service, "id_claim": id_claim }))
+        .await;
+    assert_eq!(response.status_code(), 200);
+
+    let response = server.get(&format!("/v1beta/services/{service}/")).await;
+    assert_eq!(
+        response.json::<Value>(),
+        json!({ "service": service, "id_claim": id_claim })
+    );
+
+    let too_long = "s".repeat(256);
+    let response = server
+        .put(&format!("/v1beta/services/{too_long}/"))
+        .json(&json!({ "service": too_long, "id_claim": "sub" }))
+        .await;
+    assert_eq!(response.status_code(), 422);
+
+    let response = server
+        .put("/v1beta/services/tags/")
+        .json(&json!({ "service": "tags", "id_claim": "c".repeat(256) }))
+        .await;
+    assert_eq!(response.status_code(), 422);
+
+    let response = server
+        .put("/v1beta/services/bad%20name/")
+        .json(&json!({ "service": "bad name", "id_claim": "sub" }))
+        .await;
+    assert_eq!(response.status_code(), 422);
+}
+
+#[tokio::test]
+async fn test_action_writes_validate_names() {
+    let server = setup().await;
+    let at_limit = "a".repeat(255);
+    let too_long = "a".repeat(256);
+
+    let response = server
+        .put(&format!("/v1beta/services/tags/actions/{at_limit}/"))
+        .await;
+    assert_eq!(response.status_code(), 200);
+
+    let response = server
+        .put(&format!("/v1beta/services/tags/actions/{too_long}/"))
+        .await;
+    assert_eq!(response.status_code(), 422);
+
+    let response = server
+        .put("/v1beta/services/tags/actions/bad%20name/")
+        .await;
+    assert_eq!(response.status_code(), 422);
+
+    let response = server
+        .put("/v1beta/services/tags/actions/")
+        .json(&json!([
+            { "name": "read", "service": "tags" },
+            { "name": too_long, "service": "tags" }
+        ]))
+        .await;
+    assert_eq!(response.status_code(), 422);
+
+    let response = server.get("/v1beta/services/tags/actions/").await;
+    assert_eq!(
+        response.json::<Value>(),
+        json!([{ "name": at_limit, "service": "tags" }])
+    );
+}
+
+#[tokio::test]
+async fn test_resource_type_writes_validate_names() {
+    let server = setup().await;
+    let at_limit = "t".repeat(255);
+    let too_long = "t".repeat(256);
+
+    let response = server
+        .put(&format!("/v1beta/services/tags/resource-types/{at_limit}/"))
+        .json(&json!({ "service": "tags", "type": at_limit, "parent_type": "folder" }))
+        .await;
+    assert_eq!(response.status_code(), 200);
+
+    let response = server
+        .put(&format!("/v1beta/services/tags/resource-types/{too_long}/"))
+        .json(&json!({ "service": "tags", "type": too_long }))
+        .await;
+    assert_eq!(response.status_code(), 422);
+
+    let response = server
+        .put("/v1beta/services/tags/resource-types/folder/")
+        .json(&json!({ "service": "tags", "type": "folder", "parent_type": "bad name" }))
+        .await;
+    assert_eq!(response.status_code(), 422);
+
+    let response = server
+        .put("/v1beta/services/tags/resource-types/")
+        .json(&json!([
+            { "service": "tags", "type": "folder" },
+            { "service": "tags", "type": "object", "parent_type": too_long }
+        ]))
+        .await;
+    assert_eq!(response.status_code(), 422);
+
+    let response = server.get("/v1beta/services/tags/resource-types/").await;
+    let kinds: Vec<Value> = response
+        .json::<Vec<Value>>()
+        .into_iter()
+        .map(|resource_type| resource_type["type"].clone())
+        .collect();
+    assert_eq!(kinds, vec![json!(at_limit)]);
+}
+
+#[tokio::test]
+async fn test_metadata_writes_reject_names_that_authorization_requests_reject() {
+    let server = setup().await;
+
+    let response = server
+        .put("/v1beta/services/a:b/")
+        .json(&json!({ "service": "a:b", "id_claim": "sub" }))
+        .await;
+    assert_eq!(response.status_code(), 422);
+
+    let response = server
+        .put("/v1beta/services/a:b/resource-types/object/")
+        .json(&json!({ "service": "a:b", "type": "object" }))
+        .await;
+    assert_eq!(response.status_code(), 422);
+
+    for kind in ["my-type", "a.b", "if", "Ns::if"] {
+        let response = server
+            .put(&format!("/v1beta/services/tags/resource-types/{kind}/"))
+            .json(&json!({ "service": "tags", "type": kind }))
+            .await;
+        assert_eq!(response.status_code(), 422, "type {kind:?}");
+
+        let response = server
+            .put("/v1beta/services/tags/resource-types/object/")
+            .json(&json!({ "service": "tags", "type": "object", "parent_type": kind }))
+            .await;
+        assert_eq!(response.status_code(), 422, "parent_type {kind:?}");
+
+        let response = server
+            .put("/v1beta/services/tags/resource-types/")
+            .json(&json!([{ "service": "tags", "type": kind }]))
+            .await;
+        assert_eq!(response.status_code(), 422, "replace-all type {kind:?}");
+    }
+
+    let response = server
+        .put("/v1beta/services/tags/resource-types/Ns::Item/")
+        .json(&json!({ "service": "tags", "type": "Ns::Item", "parent_type": "Ns::Folder" }))
+        .await;
+    assert_eq!(response.status_code(), 200);
+
+    let response = server.get("/v1beta/services/tags/resource-types/").await;
+    let kinds: Vec<Value> = response
+        .json::<Vec<Value>>()
+        .into_iter()
+        .map(|resource_type| resource_type["type"].clone())
+        .collect();
+    assert_eq!(kinds, vec![json!("Ns::Item")]);
 }
 
 #[tokio::test]
@@ -8063,6 +12336,251 @@ async fn test_resource_type_kind_move_between_services_requires_delete() {
     assert_eq!(moved.status_code(), 200, "{}", moved.text());
 }
 
+/// The request bodies shown in the metadata API documentation are accepted.
+#[tokio::test]
+async fn test_metadata_put_documented_examples() {
+    let server = setup().await;
+
+    let service = server
+        .put("/v1beta/services/storage-service/")
+        .json(&json!({ "service": "storage-service", "id_claim": "email" }))
+        .await;
+    assert_eq!(service.status_code(), 200, "{}", service.text());
+    assert_eq!(
+        service.json::<Value>(),
+        json!({ "service": "storage-service", "id_claim": "email" })
+    );
+
+    let actions = server
+        .put("/v1beta/services/storage-service/actions/")
+        .json(&json!([
+            { "name": "read", "service": "storage-service" },
+            { "name": "write", "service": "storage-service" }
+        ]))
+        .await;
+    assert_eq!(actions.status_code(), 200, "{}", actions.text());
+
+    let resource_types = server
+        .put("/v1beta/services/storage-service/resource-types/")
+        .json(&json!([
+            { "service": "storage-service", "type": "object", "evaluation_priority": "forbid", "parent_type": "folder" },
+            { "service": "storage-service", "type": "folder", "evaluation_priority": "permit" }
+        ]))
+        .await;
+    assert_eq!(
+        resource_types.status_code(),
+        200,
+        "{}",
+        resource_types.text()
+    );
+
+    let resource_type = server
+        .put("/v1beta/services/storage-service/resource-types/object/")
+        .json(&json!({
+            "service": "storage-service",
+            "type": "object",
+            "evaluation_priority": "forbid",
+            "parent_type": "folder"
+        }))
+        .await;
+    assert_eq!(resource_type.status_code(), 200, "{}", resource_type.text());
+    assert_eq!(
+        resource_type.json::<Value>(),
+        json!({
+            "service": "storage-service",
+            "type": "object",
+            "evaluation_priority": "forbid",
+            "parent_type": "folder"
+        })
+    );
+}
+
+/// The URL path wins over `service` and `type` in metadata `PUT` bodies: a
+/// differing body value is ignored and nothing is stored under it.
+#[tokio::test]
+async fn test_metadata_put_path_overrides_body() {
+    let server = setup().await;
+
+    let service = server
+        .put("/v1beta/services/qa-service/")
+        .json(&json!({ "service": "wrong-service", "id_claim": "email" }))
+        .await;
+    assert_eq!(service.status_code(), 200, "{}", service.text());
+    assert_eq!(
+        service.json::<Value>(),
+        json!({ "service": "qa-service", "id_claim": "email" })
+    );
+
+    let actions = server
+        .put("/v1beta/services/qa-service/actions/")
+        .json(&json!([{ "name": "read", "service": "wrong-service" }]))
+        .await;
+    assert_eq!(actions.status_code(), 200, "{}", actions.text());
+
+    let resource_types = server
+        .put("/v1beta/services/qa-service/resource-types/")
+        .json(&json!([
+            { "service": "wrong-service", "type": "qabulk", "evaluation_priority": "forbid" }
+        ]))
+        .await;
+    assert_eq!(
+        resource_types.status_code(),
+        200,
+        "{}",
+        resource_types.text()
+    );
+
+    let resource_type = server
+        .put("/v1beta/services/qa-service/resource-types/qaobject/")
+        .json(&json!({ "service": "wrong-service", "type": "qaother", "evaluation_priority": "permit" }))
+        .await;
+    assert_eq!(resource_type.status_code(), 200, "{}", resource_type.text());
+    assert_eq!(
+        resource_type.json::<Value>(),
+        json!({ "service": "qa-service", "type": "qaobject", "evaluation_priority": "permit" })
+    );
+
+    let services = server.get("/v1beta/services/").await.json::<Value>();
+    let names: Vec<&str> = services
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|service| service["service"].as_str())
+        .collect();
+    assert!(names.contains(&"qa-service"), "{names:?}");
+    assert!(!names.contains(&"wrong-service"), "{names:?}");
+
+    let actions = server
+        .get("/v1beta/services/qa-service/actions/")
+        .await
+        .json::<Value>();
+    assert_eq!(
+        actions,
+        json!([{ "name": "read", "service": "qa-service" }])
+    );
+
+    let mut types: Vec<(String, String)> = server
+        .get("/v1beta/services/qa-service/resource-types/")
+        .await
+        .json::<Vec<Value>>()
+        .iter()
+        .map(|item| {
+            (
+                item["service"].as_str().unwrap().to_string(),
+                item["type"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    types.sort();
+    assert_eq!(
+        types,
+        vec![
+            ("qa-service".to_string(), "qabulk".to_string()),
+            ("qa-service".to_string(), "qaobject".to_string()),
+        ]
+    );
+
+    for path in [
+        "/v1beta/services/wrong-service/actions/",
+        "/v1beta/services/wrong-service/resource-types/",
+    ] {
+        assert_eq!(server.get(path).await.json::<Value>(), json!([]), "{path}");
+    }
+}
+
+/// Metadata `PUT` bodies without the required `service` or `type` field are
+/// rejected with 422 and store nothing.
+#[tokio::test]
+async fn test_metadata_put_without_required_fields_is_rejected() {
+    let server = setup().await;
+
+    for (path, body) in [
+        (
+            "/v1beta/services/qa-service/",
+            json!({ "id_claim": "email" }),
+        ),
+        (
+            "/v1beta/services/qa-service/actions/",
+            json!([{ "name": "read" }]),
+        ),
+        (
+            "/v1beta/services/qa-service/resource-types/",
+            json!([{ "service": "qa-service", "evaluation_priority": "forbid" }]),
+        ),
+        (
+            "/v1beta/services/qa-service/resource-types/qaobject/",
+            json!({ "evaluation_priority": "forbid" }),
+        ),
+    ] {
+        let response = server.put(path).json(&body).await;
+        assert_eq!(response.status_code(), 422, "{path}: {}", response.text());
+    }
+
+    let services = server.get("/v1beta/services/").await.json::<Value>();
+    assert!(
+        !services
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|service| service["service"] == "qa-service"),
+        "{services}"
+    );
+}
+
+/// Single-record metadata reads return the default record used at
+/// authorization time, not 404, for a service or resource type that is not
+/// registered, and a service without `id_claim` reports the deployment claim.
+#[tokio::test]
+async fn test_metadata_get_unregistered_returns_default_record() {
+    let mut config = setup_config();
+    config.auth.principal_id_claim = "email".to_string();
+    let cache = setup_cache(&config);
+    let server = setup_server(config, cache).await;
+
+    let service = server.get("/v1beta/services/does-not-exist/").await;
+    assert_eq!(service.status_code(), 200, "{}", service.text());
+    assert_eq!(
+        service.json::<Value>(),
+        json!({ "service": "does-not-exist", "id_claim": "email" })
+    );
+
+    let resource_type = server
+        .get("/v1beta/services/does-not-exist/resource-types/does-not-exist/")
+        .await;
+    assert_eq!(resource_type.status_code(), 200, "{}", resource_type.text());
+    assert_eq!(
+        resource_type.json::<Value>(),
+        json!({
+            "service": "does-not-exist",
+            "type": "does-not-exist",
+            "evaluation_priority": "forbid"
+        })
+    );
+
+    let registered = server
+        .put("/v1beta/services/qa-service/")
+        .json(&json!({ "service": "qa-service" }))
+        .await;
+    assert_eq!(registered.status_code(), 200, "{}", registered.text());
+
+    let service = server.get("/v1beta/services/qa-service/").await;
+    assert_eq!(service.status_code(), 200, "{}", service.text());
+    assert_eq!(
+        service.json::<Value>(),
+        json!({ "service": "qa-service", "id_claim": "email" })
+    );
+
+    let services = server.get("/v1beta/services/").await.json::<Value>();
+    let names: Vec<&str> = services
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|service| service["service"].as_str())
+        .collect();
+    assert!(names.contains(&"qa-service"), "{names:?}");
+    assert!(!names.contains(&"does-not-exist"), "{names:?}");
+}
+
 #[tokio::test]
 async fn test_delete_resource_metadata_publishes_event() {
     let config = setup_config();
@@ -8205,6 +12723,48 @@ async fn test_url_remapper_put_policy_rewrites_text_and_scope() {
         result["resource"]["id"],
         json!("https://nvidia-bucket.s3.us-west2.aws.com/Astronaut.usd"),
         "resource scope id must reflect the rewritten URL"
+    );
+}
+
+#[tokio::test]
+async fn test_url_remapper_put_policy_keeps_principal_id_matching_a_rule() {
+    let server = setup_remapper_server(Some(REMAPPER_TEST_RULES_YAML)).await;
+
+    let response = server
+        .put("/v1beta/policies/")
+        .json(&json!({
+            "policy": "permit(principal == Principal::\"omniverse://content.example.com/NVIDIA/admin\", action == Action::\"tags:get\", resource == ResourceAddress::\"omniverse://content.example.com/NVIDIA/Astronaut.usd\");"
+        }))
+        .await;
+    assert_eq!(response.status_code(), 201, "{}", response.text());
+    let result: Value = response.json();
+    assert_eq!(
+        result["policy"],
+        json!(
+            "permit(principal == Principal::\"omniverse://content.example.com/NVIDIA/admin\", action == Action::\"tags:get\", resource == ResourceAddress::\"https://nvidia-bucket.s3.us-west2.aws.com/Astronaut.usd\");"
+        )
+    );
+    assert_eq!(
+        result["principal"]["sub"],
+        json!("omniverse://content.example.com/NVIDIA/admin")
+    );
+
+    let principal = Principal {
+        id: "omniverse://content.example.com/NVIDIA/admin".to_string(),
+        info: None,
+    };
+    let action = Action {
+        service: "tags".to_string(),
+        name: "get".to_string(),
+    };
+    let resource = Resource {
+        id: "omniverse://content.example.com/NVIDIA/Astronaut.usd".into(),
+        kind: "ResourceAddress".into(),
+        data: None,
+    };
+    assert_eq!(
+        verify(&server, &principal, &action, Some(&resource)).await,
+        AuthorizationDecision::Allow
     );
 }
 
@@ -8417,6 +12977,30 @@ async fn test_url_remapper_diagnostics_returns_policy_for_rewritten_resource() {
 }
 
 #[tokio::test]
+async fn test_url_remapper_diagnostics_batch_reports_rewritten_resource() {
+    let server = setup_remapper_server(Some(REMAPPER_TEST_RULES_YAML)).await;
+
+    let response = server
+        .post("/v1beta/diagnostics/authorize/batch/")
+        .json(&json!({
+            "batches": [{
+                "principal": { "sub": "test-user" },
+                "actions": [{ "service": "tags", "name": "get" }],
+                "resource": omniverse_resource("omniverse://content.example.com/NVIDIA/Astronaut.usd"),
+            }]
+        }))
+        .await;
+    assert_eq!(response.status_code(), 200, "{}", response.text());
+
+    let result: DiagnosticsAuthorizeBatchResponse = response.json();
+    assert_eq!(
+        result.results[0].resource.as_ref().map(|r| r.id.as_str()),
+        Some("https://nvidia-bucket.s3.us-west2.aws.com/Astronaut.usd"),
+        "diagnostics batch must report the canonical resource"
+    );
+}
+
+#[tokio::test]
 async fn test_url_remapper_disabled_leaves_resources_unchanged() {
     let server = setup_remapper_server(None).await;
 
@@ -8458,6 +13042,188 @@ async fn test_url_remapper_non_matching_url_passes_through() {
         result["resource"]["id"],
         json!("https://other.example.com/path"),
         "URLs that do not match any rule must pass through unchanged"
+    );
+}
+
+#[tokio::test]
+async fn test_url_remapper_config_file_permit_with_alias_url_allows() {
+    let policies_yaml = r#"
+policies:
+  - policy: 'permit(principal == Principal::"alice", action == Action::"storage:read", resource in Folder::"omniverse://content.example.com/Projects/");'
+"#;
+    let server = setup_config_file_remapper_server(policies_yaml).await;
+
+    assert_eq!(
+        authorize_storage_read(&server, "omniverse://content.example.com/Projects/a.usd").await,
+        json!("allow"),
+        "a config-file policy written with the alias URL must match the remapped request"
+    );
+    assert_eq!(
+        authorize_storage_read(
+            &server,
+            "https://exampleaccount.blob.core.windows.net/examplecontainer/Projects/a.usd"
+        )
+        .await,
+        json!("allow"),
+        "the canonical URL must match the same policy"
+    );
+    assert_eq!(
+        authorize_storage_read(&server, "omniverse://content.example.com/Other/a.usd").await,
+        json!("deny")
+    );
+}
+
+async fn setup_config_file_remapper_server(policies_yaml: &str) -> TestServer {
+    let mut config = setup_config();
+    config.url_remapper.enabled = true;
+    config.url_remapper.file = write_url_remapper_file(REMAPPER_TEST_RULES_YAML);
+    setup_config_file_server_with_config(config, policies_yaml, HIERARCHY_METADATA_YAML).await
+}
+
+async fn authorize_storage_read(server: &TestServer, object_id: &str) -> Value {
+    authorize_storage_read_as(server, "alice", "object", object_id).await
+}
+
+async fn authorize_storage_read_as(
+    server: &TestServer,
+    principal_id: &str,
+    resource_type: &str,
+    resource_id: &str,
+) -> Value {
+    let response = server
+        .post("/v1beta/authorization/")
+        .json(&json!({
+            "principal": { "sub": principal_id },
+            "action": { "service": "storage", "name": "read" },
+            "resource": { "id": resource_id, "type": resource_type }
+        }))
+        .await;
+    assert_eq!(response.status_code(), 200, "{}", response.text());
+    response.json::<Value>()["decision"].clone()
+}
+
+#[tokio::test]
+async fn test_url_remapper_config_file_forbid_on_principal_matching_a_rule_applies() {
+    let policies_yaml = r#"
+policies:
+  - policy: 'permit(principal, action == Action::"storage:read", resource in Folder::"omniverse://content.example.com/Projects/");'
+  - policy: 'forbid(principal == Principal::"omniverse://content.example.com/NVIDIA/admin", action == Action::"storage:read", resource);'
+"#;
+    let server = setup_config_file_remapper_server(policies_yaml).await;
+    let object = "omniverse://content.example.com/Projects/a.usd";
+
+    assert_eq!(
+        authorize_storage_read_as(&server, "alice", "object", object).await,
+        json!("allow")
+    );
+    assert_eq!(
+        authorize_storage_read_as(
+            &server,
+            "omniverse://content.example.com/NVIDIA/admin",
+            "object",
+            object
+        )
+        .await,
+        json!("deny")
+    );
+}
+
+#[tokio::test]
+async fn test_url_remapper_config_file_resource_with_group_type_is_not_remapped() {
+    let policies_yaml = r#"
+policies:
+  - policy: 'permit(principal, action == Action::"storage:read", resource == Group::"omniverse://content.example.com/NVIDIA/team");'
+"#;
+    let server = setup_config_file_remapper_server(policies_yaml).await;
+
+    assert_eq!(
+        authorize_storage_read_as(
+            &server,
+            "alice",
+            "Group",
+            "omniverse://content.example.com/NVIDIA/team"
+        )
+        .await,
+        json!("allow")
+    );
+}
+
+/// The query in *Deployment → URL remapper* finds API policies that earlier
+/// releases stored with a remapped principal, group, or action id.
+#[tokio::test]
+async fn test_url_remapper_repair_query_finds_remapped_principal_ids() {
+    let mut config = setup_config();
+    config.url_remapper.enabled = true;
+    config.url_remapper.file = write_url_remapper_file(REMAPPER_TEST_RULES_YAML);
+    let cache = setup_cache(&config);
+    let (server, pool) = setup_server_with_db_pool(config, cache, |policies| policies).await;
+
+    let target = "https://nvidia-bucket.s3.us-west2.aws.com/";
+    let mut affected = Vec::new();
+    for policy in [
+        format!(r#"permit(principal == Principal::"{target}admin", action, resource);"#),
+        format!(r#"permit(principal in Group::"{target}editors", action, resource);"#),
+        format!(
+            r#"permit(principal, action, resource) when {{ principal == Principal::"{target}owner" }};"#
+        ),
+    ] {
+        let response = server
+            .put("/v1beta/policies/")
+            .json(&json!({ "policy": policy }))
+            .await;
+        assert_eq!(response.status_code(), 201, "{}", response.text());
+        affected.push(response.json::<Value>()["id"].as_i64().unwrap());
+    }
+    let response = server
+        .put("/v1beta/policies/")
+        .json(&json!({ "policy": r#"permit(principal == Principal::"alice", action, resource == ResourceAddress::"omniverse://content.example.com/NVIDIA/a.usd");"# }))
+        .await;
+    assert_eq!(response.status_code(), 201, "{}", response.text());
+
+    let rows = pool
+        .get()
+        .await
+        .unwrap()
+        .query(
+            r#"SELECT id, "order", comment, policy FROM policies
+            WHERE system = FALSE
+              AND (policy LIKE '%Principal::"' || $1 || '%'
+                OR policy LIKE '%Group::"' || $1 || '%'
+                OR policy LIKE '%Action::"' || $1 || '%')
+            ORDER BY id"#,
+            &[&target],
+        )
+        .await
+        .unwrap();
+    let found: Vec<i64> = rows.iter().map(|row| row.get(0)).collect();
+    assert_eq!(found, affected);
+}
+
+#[tokio::test]
+async fn test_url_remapper_config_file_forbid_with_alias_url_overrides_broad_permit() {
+    let policies_yaml = r#"
+policies:
+  - policy: 'permit(principal, action == Action::"storage:read", resource);'
+  - policy: 'forbid(principal, action == Action::"storage:read", resource in Folder::"omniverse://content.example.com/Projects/secret/");'
+"#;
+    let server = setup_config_file_remapper_server(policies_yaml).await;
+
+    assert_eq!(
+        authorize_storage_read(
+            &server,
+            "omniverse://content.example.com/Projects/secret/a.usd"
+        )
+        .await,
+        json!("deny"),
+        "a config-file forbid written with the alias URL must apply to the remapped request"
+    );
+    assert_eq!(
+        authorize_storage_read(
+            &server,
+            "omniverse://content.example.com/Projects/public.usd"
+        )
+        .await,
+        json!("allow")
     );
 }
 
@@ -8726,6 +13492,117 @@ async fn test_forbidden_response_body_is_uniform_across_routes() {
     }
 }
 
+/// REST error bodies are plain-text messages, not JSON, whichever layer
+/// produces them: the auth middleware, a handler, or an axum `Json` rejection.
+#[tokio::test]
+async fn test_error_responses_are_plain_text() {
+    let jwk = JsonWebKeyFixture::new_async().await;
+    let token = jwk.encode(&Claims::default());
+    let auth_header = format!("Bearer {token}");
+
+    let server =
+        setup_config_file_server_with_auth(&jwk, FORBIDDEN_TEST_POLICIES_YAML, TEST_METADATA_YAML)
+            .await;
+
+    let unauthenticated = server
+        .post("/v1beta/authorization/")
+        .json(&json!({ "action": { "service": "tags", "name": "get" } }))
+        .await;
+    let forbidden = server
+        .post("/v1beta/authorization/")
+        .add_header("Authorization", auth_header.clone())
+        .json(&json!({
+            "principal": { "sub": "other-user" },
+            "action": { "service": "tags", "name": "get" },
+            "resource": { "id": "Astronaut.usd", "type": "ResourceAddress" }
+        }))
+        .await;
+    let invalid_payload = server
+        .post("/v1beta/authorization/")
+        .add_header("Authorization", auth_header.clone())
+        .json(&json!({ "action": { "service": "tags", "name": "not a valid name" } }))
+        .await;
+    let malformed_json = server
+        .post("/v1beta/authorization/")
+        .add_header("Authorization", auth_header.clone())
+        .content_type("application/json")
+        .bytes("{".into())
+        .await;
+    let missing_field = server
+        .post("/v1beta/authorization/")
+        .add_header("Authorization", auth_header.clone())
+        .json(&json!({}))
+        .await;
+    let oversized_body = server
+        .post("/v1beta/authorization/")
+        .add_header("Authorization", auth_header.clone())
+        .content_type("application/json")
+        .bytes(
+            format!(
+                r#"{{"action":{{"service":"tags","name":"get"}},"context":{{"padding":"{}"}}}}"#,
+                "a".repeat(2 * 1024 * 1024)
+            )
+            .into(),
+        )
+        .await;
+    let missing_content_type = server
+        .post("/v1beta/authorization/")
+        .add_header("Authorization", auth_header)
+        .bytes(r#"{"action":{"service":"tags","name":"get"}}"#.into())
+        .await;
+
+    for (label, response, status, body_prefix) in [
+        (
+            "auth middleware",
+            &unauthenticated,
+            401,
+            "No Authorization header",
+        ),
+        ("handler fail_err", &forbidden, 403, FORBIDDEN_RESPONSE_BODY),
+        ("handler fail", &invalid_payload, 422, "action.name"),
+        (
+            "JsonSyntaxError",
+            &malformed_json,
+            400,
+            "Failed to parse the request body as JSON",
+        ),
+        (
+            "JsonDataError",
+            &missing_field,
+            422,
+            "Failed to deserialize the JSON body into the target type",
+        ),
+        (
+            "LengthLimitError",
+            &oversized_body,
+            413,
+            "Failed to buffer the request body",
+        ),
+        (
+            "MissingJsonContentType",
+            &missing_content_type,
+            415,
+            "Expected request with `Content-Type: application/json`",
+        ),
+    ] {
+        assert_eq!(response.status_code(), status, "{label}: unexpected status");
+        assert_eq!(
+            response.content_type(),
+            "text/plain; charset=utf-8",
+            "{label}: error body must be sent as plain text"
+        );
+        let body = response.text();
+        assert!(
+            body.starts_with(body_prefix),
+            "{label}: unexpected body {body:?}"
+        );
+        assert!(
+            serde_json::from_str::<Value>(&body).is_err(),
+            "{label}: error body must not be a JSON value: {body:?}"
+        );
+    }
+}
+
 /// The verbose deny reason produced by `ensure_permissions_can_be_viewed`
 /// still surfaces inside the batch authorization payload's `reason` field
 /// (gated by `enable_deny_reason`). Locking this in alongside the uniform
@@ -8767,4 +13644,615 @@ async fn test_forbidden_batch_reason_still_includes_internal_message() {
         result["decisions"][0]["tags:get"]["reason"],
         json!("Permission denied for evaluating Action::\"permissions:view\" for Principal::\"test-user\"")
     );
+}
+
+/// A single request that read the `permit` before a concurrent delete may
+/// return its old `allow`, but must not cache it: the next request is denied.
+#[tokio::test]
+async fn test_authorization_does_not_cache_decision_read_before_policy_delete() {
+    let race = PolicyDeleteRace::start().await;
+    let permit = race.create_policy(&get_default_policy_payload()).await;
+    let body = json!({ "action": new_action(), "resource": new_resource() });
+
+    let response = race
+        .delete_during(PolicyRead::Single, permit, race.authorize(&body))
+        .await;
+    assert_eq!(response.status_code(), 200);
+    assert_eq!(
+        response.json::<Value>()["decision"],
+        "allow",
+        "the in-flight request read the permit before it was deleted"
+    );
+
+    let response = race.authorize(&body).await;
+    assert_eq!(response.status_code(), 200);
+    assert_eq!(response.json::<Value>()["decision"], "deny");
+}
+
+/// Server whose policy storage can hold one policy read while a test deletes a
+/// policy, with tokens for the `test-user` requester and an administrator.
+struct PolicyDeleteRace {
+    server: TestServer,
+    reads: Arc<PolicyReadGate>,
+    requester_token: String,
+    admin_token: String,
+    _jwk: JsonWebKeyFixture,
+}
+
+impl PolicyDeleteRace {
+    async fn start() -> Self {
+        let jwk = JsonWebKeyFixture::new_async().await;
+        let config = jwk.config();
+        let cache = setup_cache(&config);
+        let reads = Arc::new(PolicyReadGate::default());
+        let gate = Arc::clone(&reads);
+        let server = setup_server_with_policy_storage(config, cache, |inner| {
+            Arc::new(BlockingPolicyStorage { inner, gate })
+        })
+        .await;
+
+        let mut admin = Claims::default();
+        admin.sub = "admin".to_string();
+        admin.groups = vec![jwk.admin_group()];
+        Self {
+            server,
+            reads,
+            requester_token: jwk.encode(&Claims::default()),
+            admin_token: jwk.encode(&admin),
+            _jwk: jwk,
+        }
+    }
+
+    /// Creates a policy as the administrator and returns its id.
+    async fn create_policy(&self, payload: &Value) -> i64 {
+        let response = put_policy_as(&self.server, &self.admin_token, payload).await;
+        assert_eq!(response.status_code(), 201);
+        response.json::<Value>()["id"].as_i64().unwrap()
+    }
+
+    /// Sends `request`, deletes `policy_id` while the request holds its first
+    /// `read`, then lets the request finish and returns its response.
+    async fn delete_during(
+        &self,
+        read: PolicyRead,
+        policy_id: i64,
+        request: TestRequest,
+    ) -> TestResponse {
+        self.reads.arm(read);
+        let delete = async {
+            self.reads.wait_until_held().await;
+            let response = delete_policy_as(&self.server, &self.admin_token, policy_id).await;
+            assert_eq!(response.status_code(), 204);
+            self.reads.release();
+        };
+        let (response, ()) = timeout(RACE_TIMEOUT, async {
+            tokio::join!(request.into_future(), delete)
+        })
+        .await
+        .expect("the request did not finish after the policy delete");
+        response
+    }
+
+    fn authorize(&self, body: &Value) -> TestRequest {
+        self.server
+            .post("/v1beta/authorization/")
+            .add_header("Authorization", format!("Bearer {}", self.requester_token))
+            .json(body)
+    }
+
+    fn authorize_batch(&self, body: &Value) -> TestRequest {
+        self.server
+            .post("/v1beta/authorization/batch/")
+            .add_header("Authorization", format!("Bearer {}", self.requester_token))
+            .json(body)
+    }
+}
+
+const RACE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Policy read that [`PolicyReadGate`] holds once armed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PolicyRead {
+    Single,
+    Batched,
+}
+
+/// Holds the first armed policy read after it has read the store, so the
+/// request continues with policies that a concurrent delete has replaced.
+#[derive(Default)]
+struct PolicyReadGate {
+    armed: Mutex<Option<PolicyRead>>,
+    held: Notify,
+    released: Notify,
+}
+
+impl PolicyReadGate {
+    fn arm(&self, read: PolicyRead) {
+        *self.armed.lock().unwrap() = Some(read);
+    }
+
+    async fn wait_until_held(&self) {
+        timeout(RACE_TIMEOUT, self.held.notified())
+            .await
+            .expect("the request never reached the armed policy read");
+    }
+
+    fn release(&self) {
+        self.released.notify_one();
+    }
+
+    async fn hold(&self, read: PolicyRead) {
+        let armed = self
+            .armed
+            .lock()
+            .unwrap()
+            .take_if(|armed| *armed == read)
+            .is_some();
+        if armed {
+            self.held.notify_one();
+            self.released.notified().await;
+        }
+    }
+}
+
+/// Policy storage that passes every policy read through [`PolicyReadGate`].
+struct BlockingPolicyStorage {
+    inner: Arc<dyn PolicyStorage>,
+    gate: Arc<PolicyReadGate>,
+}
+
+#[async_trait]
+impl PolicyStorage for BlockingPolicyStorage {
+    async fn initialize(&self) -> Result<(), StorageErr> {
+        self.inner.initialize().await
+    }
+
+    async fn destroy(&self) -> Result<(), StorageErr> {
+        self.inner.destroy().await
+    }
+
+    fn supports_writes(&self) -> bool {
+        self.inner.supports_writes()
+    }
+
+    async fn set_system_policies(
+        &self,
+        policies: Vec<PolicyDbBatch>,
+    ) -> Result<Vec<Policy>, StorageErr> {
+        self.inner.set_system_policies(policies).await
+    }
+
+    async fn add_policy(
+        &self,
+        policy: &str,
+        action: Option<&Action>,
+        principal: Option<&Principal>,
+        group: Option<&Group>,
+        resource: Option<&Resource>,
+        resource_prefix: Option<&Resource>,
+        order: i32,
+        expected_order: Option<i32>,
+        created_by: &str,
+        comment: Option<&str>,
+    ) -> Result<PolicyUpsertResult, StorageErr> {
+        self.inner
+            .add_policy(
+                policy,
+                action,
+                principal,
+                group,
+                resource,
+                resource_prefix,
+                order,
+                expected_order,
+                created_by,
+                comment,
+            )
+            .await
+    }
+
+    async fn add_policy_batch(
+        &self,
+        batches: Vec<PolicyDbBatch>,
+        expected_orders: &[Option<i32>],
+    ) -> Result<Vec<PolicyUpsertResult>, StorageErr> {
+        self.inner.add_policy_batch(batches, expected_orders).await
+    }
+
+    async fn update_policy(
+        &self,
+        policy_id: PolicyId,
+        policy: &str,
+        action: Option<&Action>,
+        principal: Option<&Principal>,
+        group: Option<&Group>,
+        resource: Option<&Resource>,
+        resource_prefix: Option<&Resource>,
+        order: i32,
+        created_by: &str,
+        comment: Option<&str>,
+    ) -> Result<Policy, StorageErr> {
+        self.inner
+            .update_policy(
+                policy_id,
+                policy,
+                action,
+                principal,
+                group,
+                resource,
+                resource_prefix,
+                order,
+                created_by,
+                comment,
+            )
+            .await
+    }
+
+    async fn get_policies(
+        &self,
+        action: Option<&Action>,
+        principal: Option<&Principal>,
+        groups: &[String],
+        resource: Option<&Resource>,
+        resource_prefixes: &[Resource],
+    ) -> Result<Vec<Policy>, StorageErr> {
+        let policies = self
+            .inner
+            .get_policies(action, principal, groups, resource, resource_prefixes)
+            .await;
+        self.gate.hold(PolicyRead::Single).await;
+        policies
+    }
+
+    async fn get_policies_batched(
+        &self,
+        principal: Option<&Principal>,
+        groups: &[String],
+        batches: &[PolicyQueryBatch],
+        resource_prefixes: &[Resource],
+    ) -> Result<Vec<Policy>, StorageErr> {
+        let policies = self
+            .inner
+            .get_policies_batched(principal, groups, batches, resource_prefixes)
+            .await;
+        self.gate.hold(PolicyRead::Batched).await;
+        policies
+    }
+
+    async fn get_policies_paginated(
+        &self,
+        action: Option<&Action>,
+        principal: Option<&Principal>,
+        group: Option<&Group>,
+        resource: Option<&Resource>,
+        resource_prefixes: &[Resource],
+        order: Option<i32>,
+        created_by: Option<&str>,
+        page: i64,
+        limit: i64,
+    ) -> Result<PageResult<Policy>, StorageErr> {
+        self.inner
+            .get_policies_paginated(
+                action,
+                principal,
+                group,
+                resource,
+                resource_prefixes,
+                order,
+                created_by,
+                page,
+                limit,
+            )
+            .await
+    }
+
+    async fn get_policy_by_id(&self, policy_id: &PolicyId) -> Result<Policy, StorageErr> {
+        self.inner.get_policy_by_id(policy_id).await
+    }
+
+    async fn get_policies_by_hashes(&self, hashes: &[String]) -> Result<Vec<Policy>, StorageErr> {
+        self.inner.get_policies_by_hashes(hashes).await
+    }
+
+    async fn remove_policy(
+        &self,
+        policy_id: &PolicyId,
+        expected_order: i32,
+    ) -> Result<(), StorageErr> {
+        self.inner.remove_policy(policy_id, expected_order).await
+    }
+}
+
+/// A `condition: none` batch that read the `permit` before a concurrent delete
+/// must not cache its decision: the next batch is denied.
+#[tokio::test]
+async fn test_authorization_batch_none_does_not_cache_decision_read_before_policy_delete() {
+    assert_batch_does_not_cache_decision_read_before_policy_delete(
+        AuthorizationBatchCondition::None,
+    )
+    .await;
+}
+
+/// Runs a one-tuple `condition` batch while its `permit` is deleted and
+/// asserts that the repeated batch is denied.
+async fn assert_batch_does_not_cache_decision_read_before_policy_delete(
+    condition: AuthorizationBatchCondition,
+) {
+    let race = PolicyDeleteRace::start().await;
+    let permit = race.create_policy(&get_default_policy_payload()).await;
+    let body = json!({
+        "condition": condition,
+        "batches": [tags_batch(None, "get", "Astronaut.usd")],
+    });
+
+    let response = race
+        .delete_during(PolicyRead::Batched, permit, race.authorize_batch(&body))
+        .await;
+    assert_eq!(response.status_code(), 200);
+    assert_eq!(
+        single_action_decisions(&response.json()),
+        vec!["allow"],
+        "the in-flight batch read the permit before it was deleted"
+    );
+
+    let response = race.authorize_batch(&body).await;
+    assert_eq!(response.status_code(), 200);
+    assert_eq!(single_action_decisions(&response.json()), vec!["deny"]);
+}
+
+/// An `and` batch that read the `permit` before a concurrent delete must not
+/// cache its decision: the next batch is denied.
+#[tokio::test]
+async fn test_authorization_batch_and_does_not_cache_decision_read_before_policy_delete() {
+    assert_batch_does_not_cache_decision_read_before_policy_delete(
+        AuthorizationBatchCondition::And,
+    )
+    .await;
+}
+
+/// An `or` batch that read the `permit` before a concurrent delete must not
+/// cache its decision: the next batch is denied.
+#[tokio::test]
+async fn test_authorization_batch_or_does_not_cache_decision_read_before_policy_delete() {
+    assert_batch_does_not_cache_decision_read_before_policy_delete(AuthorizationBatchCondition::Or)
+        .await;
+}
+
+/// A cross-principal request whose `permissions:view` gate read the grant
+/// before a concurrent delete may still pass the gate, but must not cache that
+/// decision: the next request is rejected.
+#[tokio::test]
+async fn test_authorization_view_gate_does_not_cache_decision_read_before_grant_delete() {
+    let race = PolicyDeleteRace::start().await;
+    let target = Principal {
+        id: "bob".to_string(),
+        info: None,
+    };
+    let view = Action {
+        service: "permissions".to_string(),
+        name: "view".to_string(),
+    };
+    race.create_policy(&new_policy_payload(
+        "permit",
+        Some(&new_action()),
+        Some(&target),
+        None,
+        "",
+    ))
+    .await;
+    let grant = race
+        .create_policy(&new_policy_payload(
+            "permit",
+            Some(&view),
+            Some(&new_principal()),
+            None,
+            "",
+        ))
+        .await;
+    let body = json!({
+        "principal": { "sub": target.id },
+        "action": new_action(),
+        "resource": new_resource(),
+    });
+
+    let response = race
+        .delete_during(PolicyRead::Single, grant, race.authorize(&body))
+        .await;
+    assert_eq!(response.status_code(), 200);
+    assert_eq!(
+        response.json::<Value>()["decision"],
+        "allow",
+        "the in-flight gate read the grant before it was deleted"
+    );
+
+    let response = race.authorize(&body).await;
+    assert_eq!(response.status_code(), 403);
+}
+
+#[tokio::test]
+async fn test_set_system_policies_does_not_log_url_remapper_rules() {
+    let mut config = setup_config();
+    config.database.init.policies_file = write_init_policies_file(
+        "policies:\n  - policy: 'permit(principal == Principal::\"admin\", action, resource);'\n",
+    );
+    let remapper = UrlRemapper::from_config(UrlRemapperConfig {
+        enabled: true,
+        rewrite_rules: std::collections::HashMap::from([(
+            "https://internal-secret-host/".to_string(),
+            "https://main/".to_string(),
+        )]),
+    })
+    .unwrap()
+    .unwrap();
+
+    let (metrics, _) = setup_metrics(&config, setup_cache(&config));
+    let db_pool: Arc<dyn ConnectionPool> = Arc::new(InstrumentedPool::new(
+        create_database_pool(&config).await.unwrap(),
+        &metrics.meter,
+    ));
+    let mut policies = PostgresPolicyStorage::new(
+        db_pool,
+        POSTGRES_RUNTIME.clone(),
+        config.postgres.dbname.as_deref().unwrap(),
+        PostgresDatabaseOptions { temporary: true },
+    );
+    policies.initialize().await.unwrap();
+
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer({
+            let logs = logs.clone();
+            move || LogCapture(logs.clone())
+        })
+        .finish();
+    {
+        let _guard = tracing::subscriber::set_default(subscriber);
+        set_system_policies(&mut policies, &config, Some(&remapper))
+            .await
+            .unwrap();
+    }
+
+    let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+    assert!(logs.contains("Assigning system policies"), "{logs}");
+    assert!(!logs.contains("internal-secret-host"), "{logs}");
+}
+
+/// Appends everything written to it to a shared buffer.
+struct LogCapture(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogCapture {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn test_http_server_refuses_connections_and_stops_once_draining() {
+    let state =
+        setup_config_file_state(setup_config(), PERMIT_ALL_POLICIES_YAML, TEST_METADATA_YAML).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let shutdown = Shutdown::default();
+    let server = tokio::spawn(serve_http(listener, state, shutdown.clone()));
+
+    let response = reqwest::get(format!("http://{address}/health"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+
+    shutdown.terminate();
+    let response = reqwest::get(format!("http://{address}/health"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+
+    shutdown.drain();
+
+    timeout(SERVER_SHUTDOWN_TIMEOUT, server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    wait_until_connections_are_refused(address).await;
+}
+
+const SERVER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+
+async fn wait_until_connections_are_refused(address: std::net::SocketAddr) {
+    let refused = async {
+        loop {
+            match TcpStream::connect(address).await {
+                Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => return,
+                Ok(_) => sleep(Duration::from_millis(10)).await,
+                Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => {
+                    sleep(Duration::from_millis(10)).await
+                }
+                Err(err) => panic!("unexpected connection error: {err}"),
+            }
+        }
+    };
+    timeout(SERVER_SHUTDOWN_TIMEOUT, refused)
+        .await
+        .expect("the server kept accepting connections while draining");
+}
+
+#[tokio::test]
+async fn test_grpc_server_refuses_connections_while_open_streams_drain() {
+    let state =
+        setup_config_file_state(setup_config(), PERMIT_ALL_POLICIES_YAML, TEST_METADATA_YAML).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let shutdown = Shutdown::default();
+    let server = tokio::spawn(serve_grpc(listener, state, shutdown.clone()));
+
+    let channel = Channel::from_shared(format!("http://{address}"))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut health = HealthClient::new(channel);
+    let watch = health.watch(HealthCheckRequest {
+        service: String::new(),
+    });
+    let mut statuses = timeout(SERVER_SHUTDOWN_TIMEOUT, watch)
+        .await
+        .unwrap()
+        .unwrap()
+        .into_inner();
+    let status = timeout(SERVER_SHUTDOWN_TIMEOUT, statuses.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .status();
+    assert_eq!(status, ReportedStatus::Serving);
+
+    shutdown.terminate();
+    let status = timeout(SERVER_SHUTDOWN_TIMEOUT, statuses.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .status();
+    assert_eq!(status, ReportedStatus::NotServing);
+
+    shutdown.drain();
+    wait_until_connections_are_refused(address).await;
+    assert!(
+        !server.is_finished(),
+        "the open stream should keep the server draining"
+    );
+
+    drop(statuses);
+    drop(health);
+    timeout(SERVER_SHUTDOWN_TIMEOUT, server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn test_pending_change_events_are_published_before_exit() {
+    let mut state =
+        setup_config_file_state(setup_config(), PERMIT_ALL_POLICIES_YAML, TEST_METADATA_YAML).await;
+    let (event_client, mock_publisher) = EventClient::mock();
+    state.event_client = Some(event_client);
+
+    publish_metadata_event(
+        &state,
+        "test-service",
+        MetadataEntity::Service,
+        MetadataOperation::Updated,
+        None,
+    );
+    wait_for_pending_events(&state.event_tasks, SERVER_SHUTDOWN_TIMEOUT).await;
+
+    assert_eq!(mock_publisher.published_requests().len(), 1);
 }

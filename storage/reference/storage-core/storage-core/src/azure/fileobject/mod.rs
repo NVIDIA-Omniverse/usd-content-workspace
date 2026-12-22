@@ -1,8 +1,13 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+// v1alpha keeps serving the resource identity surface, deprecated in favour of v1beta2.
+#[allow(deprecated)]
 pub mod v1alpha;
+// v1beta keeps serving the resource identity surface, deprecated in favour of v1beta2.
+#[allow(deprecated)]
 pub mod v1beta;
+pub mod v1beta2;
 
 use std::fmt::{Debug, Display};
 use std::time::Duration;
@@ -21,37 +26,6 @@ use bytes::Buf;
 use futures::{StreamExt, TryStreamExt};
 use storage_core_protos::google;
 
-/// Convert FileObject-native metadata into an Azure blob `Metadata` map. Azure
-/// metadata values are strings, so non-string protobuf values are rejected with
-/// INVALID_ARGUMENT (the proto contract for values a backend cannot represent).
-fn azure_metadata_from_native(
-    native: &std::collections::HashMap<String, google::protobuf::Value>,
-) -> Result<azure_core::request_options::Metadata> {
-    let mut md = azure_core::request_options::Metadata::new();
-    for (key, value) in native {
-        // Native metadata keys are stored raw (not through the MetadataService key encoding), so
-        // reject keys Azure cannot represent (it requires C-identifier names) up front rather than
-        // surfacing an opaque SDK error later.
-        if !crate::azure::metadata::is_valid_azure_metadata_key(key) {
-            return Err(Error::invalid_argument(format!(
-                "native metadata key '{key}' is not a valid Azure metadata key"
-            ))
-            .into());
-        }
-        match &value.kind {
-            Some(google::protobuf::value::Kind::StringValue(s)) => {
-                md.insert(key.clone(), s.clone());
-            },
-            _ => {
-                return Err(Error::invalid_argument(format!(
-                    "native metadata value for key '{key}' must be a string for this backend"
-                ))
-                .into());
-            },
-        }
-    }
-    Ok(md)
-}
 use storage_core_util::additional_headers::{AdditionalHeaders, RequestType};
 use storage_core_util::api_types::{
     CompletedUploadPart, DownloadPreference, Header, MultipartUpload, ReadPart, Redirect, ResourceInfo, UploadMethod,
@@ -433,6 +407,44 @@ impl Storage {
         }
     }
 
+    /// The upload method a write of `data_object_size` bytes takes, given the caller's
+    /// `upload_preference`: a body upload above the configured maximum becomes multipart, and an
+    /// unset preference is chosen by size.
+    pub(crate) fn resolve_upload_preference(
+        &self,
+        upload_preference: Option<i32>,
+        data_object_size: u64,
+    ) -> std::result::Result<UploadPreference, Error> {
+        Ok(match upload_preference {
+            Some(pref) => match pref {
+                pref if (pref == UploadPreference::Body as i32 || pref == UploadPreference::Unspecified as i32) => {
+                    // Don't let direct uploads over the maximum configured size
+                    if data_object_size <= self.config.write_body_max_size.as_u64() {
+                        UploadPreference::Body
+                    } else {
+                        UploadPreference::Multipart
+                    }
+                },
+                pref if pref == UploadPreference::Redirect as i32 => UploadPreference::Redirect,
+                pref if pref == UploadPreference::Multipart as i32 => UploadPreference::Multipart,
+                _ => {
+                    return Err(Error::invalid_argument(format!(
+                        "Unknown upload preference specified: {pref}"
+                    )));
+                },
+            },
+            None => match data_object_size {
+                size if size < self.config.write_body_max_size.as_u64() => UploadPreference::Body,
+                size if size >= self.config.write_body_max_size.as_u64()
+                    && size < self.config.write_redirect_max_size.as_u64() =>
+                {
+                    UploadPreference::Redirect
+                },
+                _ => UploadPreference::Multipart,
+            },
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[instrument(name = "azure::write_interal", skip_all)]
     pub async fn write_internal<F, T>(
@@ -451,32 +463,7 @@ impl Storage {
         F: Fn(WritePart) -> T + std::marker::Send + 'static,
         T: std::marker::Send + 'static,
     {
-        let upload_preference = match upload_preference {
-            Some(pref) => match pref {
-                pref if (pref == UploadPreference::Body as i32 || pref == UploadPreference::Unspecified as i32) => {
-                    // Don't let direct uploads over the maximum configured size
-                    if data_object_size <= self.config.write_body_max_size.as_u64() {
-                        UploadPreference::Body
-                    } else {
-                        UploadPreference::Multipart
-                    }
-                },
-                pref if pref == UploadPreference::Redirect as i32 => UploadPreference::Redirect,
-                pref if pref == UploadPreference::Multipart as i32 => UploadPreference::Multipart,
-                _ => {
-                    return Err(Error::invalid_argument(format!("Unknown upload preference specified: {pref}")).into());
-                },
-            },
-            None => match data_object_size {
-                size if size < self.config.write_body_max_size.as_u64() => UploadPreference::Body,
-                size if size >= self.config.write_body_max_size.as_u64()
-                    && size < self.config.write_redirect_max_size.as_u64() =>
-                {
-                    UploadPreference::Redirect
-                },
-                _ => UploadPreference::Multipart,
-            },
-        };
+        let upload_preference = self.resolve_upload_preference(upload_preference, data_object_size)?;
 
         debug_limited!(?upload_preference);
 
@@ -495,15 +482,18 @@ impl Storage {
         }
 
         // Native metadata writes are not supported while GetNativeMetadataSupport reports false. Validate
-        // the map first so a malformed one still yields INVALID_ARGUMENT (the address is already parsed),
-        // then reject any non-empty map with UNIMPLEMENTED regardless of native_metadata_enabled or upload
-        // preference. This keeps the write path coherent with the advertised capability; read-side surfacing
-        // of native metadata stays behind native_metadata_enabled.
+        // the map first so malformed metadata (a non-finite number, a value without kind) still yields
+        // INVALID_ARGUMENT, then reject any other non-empty map with UNIMPLEMENTED regardless of
+        // native_metadata_enabled or upload preference. Backend key and value constraints are not checked:
+        // nothing is stored, so a valid map is unsupported rather than unrepresentable. This keeps the
+        // write path coherent with the advertised capability; read-side surfacing of native metadata
+        // stays behind native_metadata_enabled.
         let backend_metadata: Option<azure_core::request_options::Metadata> = if native_metadata.is_empty() {
             None
         } else {
-            azure_metadata_from_native(&native_metadata)?;
-            return Err(crate::traits::error::UnimplementedError::with_message(
+            storage_core_util::api_types::validate_native_metadata(&native_metadata)
+                .map_err(|error| Error::invalid_argument(error.to_string()))?;
+            return Err(crate::traits::error::UnimplementedError::unsupported(
                 "native metadata writes are not supported by this backend (GetNativeMetadataSupport reports false)",
             )
             .into());
@@ -513,6 +503,34 @@ impl Storage {
         let blob_client = azure_client
             .container_client(address.container()?)
             .blob_client(address.blob());
+
+        // Redirect and multipart uploads only enforce fail_if_exists when the client uploads (If-None-Match on
+        // the PUT, or on the final PutBlockList). Answer ALREADY_EXISTS on the Write itself when the blob is
+        // already there; the conditional upload still guards against a blob created after this check.
+        if fail_if_exists
+            && matches!(
+                upload_preference,
+                UploadPreference::Redirect | UploadPreference::Multipart
+            )
+        {
+            let mut builder = blob_client.get_properties();
+            if let Some(additional_headers) = additional_headers.clone() {
+                builder = builder.context(Self::create_custom_context(additional_headers, RequestType::Api)?);
+            }
+            match builder
+                .into_future()
+                .instrument(info_span!("Get Properties (fail_if_exists)"))
+                .await
+                .inspect_err(|e| self.rate_limit_counters.get_properties.check_error(e))
+                .map_err(Error::from)
+            {
+                Ok(_) => return Err(Error::conflict("Resource already exists").into()),
+                Err(e) if e.is_not_found() => {},
+                // The check is best effort: a principal without read access, or (on S3) without ListBucket, gets
+                // 403 instead of 404 for a missing key. Leave those to the conditional upload.
+                Err(e) => debug_limited!(error = ?e, "fail_if_exists existence check inconclusive"),
+            }
+        }
 
         match upload_preference {
             UploadPreference::Body => {
@@ -1138,6 +1156,19 @@ impl Storage {
         previous_version: Option<impl AsRef<str> + Debug>,
         additional_headers: Option<AdditionalHeaders>,
     ) -> std::result::Result<(), Error> {
+        self.delete_internal_with(resource_address, previous_version, additional_headers, false)
+            .await
+    }
+
+    /// [`delete_internal`](Self::delete_internal), where `missing_fails_precondition` turns a
+    /// missing blob into FAILED_PRECONDITION instead of an idempotent success.
+    pub(crate) async fn delete_internal_with(
+        &self,
+        resource_address: impl AsRef<str> + Debug,
+        previous_version: Option<impl AsRef<str> + Debug>,
+        additional_headers: Option<AdditionalHeaders>,
+        missing_fails_precondition: bool,
+    ) -> std::result::Result<(), Error> {
         let url = Url::parse(resource_address.as_ref()).map_err(Error::from)?;
         let address = Address::parse_blob(url)?;
 
@@ -1181,6 +1212,9 @@ impl Storage {
                 debug_limited!(?delete_response);
                 Ok(())
             },
+            Err(SdkError::NotFound { .. }) if missing_fails_precondition => Err(Error::precondition_failed(
+                "the delete was conditional on an etag but no resource exists at the address",
+            )),
             Err(SdkError::NotFound { .. }) => {
                 debug_limited!("Not Found returned for delete request. Returning Ok");
                 Ok(())
@@ -1239,9 +1273,15 @@ impl Storage {
             })
             .transpose()?;
 
+        let address_url: Url = address.into();
         Ok(ResourceInfo {
+            resource_address: address_url.to_string(),
+            versioned_resource_address: version_id
+                .as_ref()
+                .map(|_| Identity::create_url(address_url.clone(), None, version_id.clone())),
+            etag: etag.clone().unwrap_or_default(),
             native_metadata: Default::default(),
-            encoded_identity: Identity::create_url(address.into(), etag, version_id),
+            encoded_identity: Identity::create_url(address_url, etag, version_id),
             data_object_size: None,
             last_modified_timestamp,
         })
@@ -1436,6 +1476,12 @@ impl Storage {
         };
         blob_client.generate_signed_blob_url(&sas).map_err(Error::from)
     }
+}
+
+/// The error a Read, Stat or Copy of an etag-versioned address (`<address>?etag=<etag>`) fails with
+/// once the blob no longer has that etag: the address names no instance any more.
+pub(crate) fn pinned_instance_gone() -> crate::traits::StorageError {
+    Error::not_found("the blob no longer has the etag its versioned address names").into()
 }
 
 #[cfg(test)]

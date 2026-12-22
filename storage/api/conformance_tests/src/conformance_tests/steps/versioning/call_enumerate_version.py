@@ -78,12 +78,15 @@ def _get_address_at_index(response, index):
     if index >= len(response):
         pytest.fail(f"No item at index {index}; only {len(response)} item(s) returned")
     last_item = response[index]
-    if hasattr(last_item, "resource_address"):
-        return last_item.resource_address
-    elif isinstance(last_item, dict) and "resource_address" in last_item:
-        return last_item["resource_address"]
+    if isinstance(last_item, dict):
+        address = last_item.get("resource_address")
     else:
+        address = getattr(last_item, "resource_address", None)
+    if not address:
+        # Optional in v1alpha, added to v1beta later, and empty on storage without versions: services that predate
+        # the field or keep no versions leave it unset.
         pytest.skip("Storage service does not provide resource address for EnumerateVersions")
+    return address
 
 
 def _calling_enumerate_versions_returns_status_code(

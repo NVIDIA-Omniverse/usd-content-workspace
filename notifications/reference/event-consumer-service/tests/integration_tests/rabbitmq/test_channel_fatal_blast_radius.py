@@ -26,10 +26,11 @@ CHARACTERIZATION, not an invented contract
 There is NO documented intended channel-fatal co-tenant behavior to assert
 against, so this file does NOT assert a "must reconnect / must terminate"
 contract. It RECORDS the measured behavior on the shipped stack (aio-pika
-``RobustChannel`` / ``RobustQueue`` over a live ``rabbitmq:4.1.3`` broker) and
-pins that measured answer so a regression -- or a library/version change that
-alters it -- surfaces here. If a future measurement differs, correct these
-assertions to the new measured answer rather than weakening them.
+``RobustChannel`` / ``RobustQueue`` over a live broker) and pins that measured
+answer on every broker it runs against, so a regression -- or a library or
+broker version change that alters it -- surfaces here. If a future
+measurement differs, correct these assertions to the new measured answer
+rather than weakening them.
 
 Measured behavior (host.docker.internal, rabbitmq:4.1.3, aio-pika RobustChannel;
 b.y7y test-writer session, 2026-08-19)
@@ -66,9 +67,9 @@ resume, with a small message-continuity gap during the reopen. The residual
 risk (the delivery gap; and whether every channel-fatal class auto-restores) is
 recorded here for the deferred follow-up decision, not silently asserted away.
 
-Runs in CI's ``integration:`` job (``.gitlab-ci.yml``) against a
-``rabbitmq:4.1.3`` service with ``OMNI_EVENTS_REQUIRE_LIVE_BROKER=1`` so a
-missing broker HARD-fails; skips cleanly in the dev sandbox with no broker.
+Runs in CI's ``integration:`` job (``.gitlab-ci.yml``) against each broker in
+the job's matrix, with ``OMNI_EVENTS_REQUIRE_LIVE_BROKER=1`` so a missing
+broker HARD-fails; skips cleanly in the dev sandbox with no broker.
 """
 
 import asyncio
@@ -84,6 +85,7 @@ from notification_common.rabbitmq.channel_pool import ChannelPool, ChannelPoolCo
 from notification_common.rabbitmq.rabbitmq_connector import RabbitMQConnector
 
 from app.lib.rabbitmq.rabbitmq_base import RabbitMQBase
+from tests.integration_tests.rabbitmq.rig_queue_shape import rig_queue_kwargs
 
 # Reuse the AC-6 packing rig's shared constants/helpers rather than restating
 # them: the density under test is identical (the shipped ``client_limit`` of 8
@@ -162,9 +164,10 @@ async def channel_fatal_characterization(live_broker_connection):
        ``SIBLING_COUNT`` checkouts land on the SAME channel; ``client_limit`` is
        the shipped default (8). Declare a NON-``auto_delete`` topic exchange
        (persistent so post-fault publishes still route) and, per stream, an
-       ``auto_delete`` queue bound to a distinct routing key, consumed via the
-       PRODUCTION helper ``RabbitMQBase._start_consuming_from_queue`` (exercising
-       its real setup).
+       ``auto_delete`` rig queue (``rig_queue_shape``; the robust restore
+       re-declares it in the same shape) bound to a distinct routing key,
+       consumed via the PRODUCTION helper
+       ``RabbitMQBase._start_consuming_from_queue`` (exercising its real setup).
     2. Baseline: publish one message per routing key; record how many buffers
        receive their own message (non-vacuity control).
     3. Force the channel-fatal fault: ``queue_delete(if_unused=True)`` on the
@@ -208,9 +211,7 @@ async def channel_fatal_characterization(live_broker_connection):
 
             routing_key = _routing_key(index)
             queue_name = f"chfatal-q-{index}-{uuid.uuid4()}"
-            queue = await channel.declare_queue(
-                queue_name, durable=False, auto_delete=True
-            )
+            queue = await channel.declare_queue(queue_name, **rig_queue_kwargs())
             await queue.bind(exchange_name, routing_key)
 
             buffer, _tag = await RabbitMQBase._start_consuming_from_queue(queue)

@@ -17,7 +17,7 @@ openapi: 3.0.0
 info:
   description: NVIDIA Omniverse Storage API Capabilities service.
   title: nvidia.omniverse.storage.capabilities.v1alpha
-  version: 1.0.0-beta.6.dev26+gfa7f6fe
+  version: 1.0.0-beta.11
 security:
   - bearerAuth: []
 paths:
@@ -72,6 +72,7 @@ components:
       properties:
         services:
           title: List of services with details implemented by this Storage API server
+          description: The services this Storage API server implements, each with the versions of it that the server supports.
           type: array
           maxItems: 65536
           items:
@@ -86,10 +87,12 @@ components:
       properties:
         service_name:
           title: The name of the service, e.g. fileobject
+          description: The name of the service API, for example fileobject, filefolder, versioning or capabilities.
           type: string
           maxLength: 4096
         service_versions:
           title: List of versions supported for this service, e.g. v1, v2alpha1, v2beta
+          description: The versions of this service API that the server supports, for example v1alpha or v1beta.
           type: array
           maxItems: 256
           items:
@@ -99,6 +102,7 @@ components:
       properties:
         items:
           title: The list of top level resource addresses served by this service instance.
+          description: 'The top-level resource addresses served by this service instance, for clients that browse its data. The list need not be complete: the service may also serve addresses outside it, such as public buckets it does not list.'
           type: array
           maxItems: 65536
           items:
@@ -112,6 +116,7 @@ components:
       properties:
         top_level_address:
           title: The root of a namespace. All resource addresses that start with this prefix are considered to be within this namespace
+          description: 'The root of a namespace: every resource address that starts with this prefix is within that namespace.'
           type: string
           maxLength: 4096
       type: object
@@ -123,6 +128,7 @@ components:
       properties:
         items:
           title: The ListRoots method returns a list of patterns the client can use to match resource addresses and identities against.
+          description: The route patterns this service instance serves. Clients match resource addresses and identities against them to pick the deployment to send a request to; when several match, the most specific one wins as described for ListRoutesResult.
           type: array
           maxItems: 65536
           items:

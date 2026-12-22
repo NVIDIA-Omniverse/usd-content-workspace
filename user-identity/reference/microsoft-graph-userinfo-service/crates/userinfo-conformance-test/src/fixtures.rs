@@ -146,7 +146,7 @@ pub async fn sample_via_rest(
         .ok_or_else(|| {
             TestError::new(
                 format!(
-                    "Fixture sampling (REST): no user in the first {page_limit} returned by GET /api/v1alpha/users had a non-empty email",
+                    "Fixture sampling (REST): no user in the first {page_limit} returned by GET /api/v1beta/users had a non-empty email",
                 ),
                 format!(
                     "{HINT}   * The conformance test needs at least one user with an email to verify the email filter\n\
@@ -200,17 +200,17 @@ async fn rest_list_users(
     auth_header: Option<&str>,
     page_limit: u32,
 ) -> Result<Vec<Value>, TestError> {
-    let path = format!("/api/v1alpha/users?limit={page_limit}");
+    let path = format!("/api/v1beta/users?limit={page_limit}");
     let (_, body, request_str) = rest_get_json(client, rest_url, &path, auth_header)
         .await
-        .map_err(|e| e.with_request("Fixture sampling (REST): GET /api/v1alpha/users"))?;
+        .map_err(|e| e.with_request("Fixture sampling (REST): GET /api/v1beta/users"))?;
     let items = body
         .get("items")
         .and_then(|v| v.as_array())
         .cloned()
         .ok_or_else(|| {
             TestError::new(
-                "Fixture sampling (REST): GET /api/v1alpha/users response is missing 'items' array",
+                "Fixture sampling (REST): GET /api/v1beta/users response is missing 'items' array",
                 format!(
                     "{HINT}   * The API contract requires a paginated `{{ items, next_cursor }}` envelope"
                 ),
@@ -219,7 +219,7 @@ async fn rest_list_users(
         })?;
     if items.is_empty() {
         return Err(TestError::new(
-            "Fixture sampling (REST): GET /api/v1alpha/users returned an empty page",
+            "Fixture sampling (REST): GET /api/v1beta/users returned an empty page",
             format!(
                 "{HINT}   * The conformance test needs at least one user to exist in the directory\n\
                  {HINT}   * Verify that the upstream identity provider has users and that the directory sync has completed"
@@ -236,17 +236,17 @@ async fn rest_list_groups(
     auth_header: Option<&str>,
     page_limit: u32,
 ) -> Result<Vec<Value>, TestError> {
-    let path = format!("/api/v1alpha/groups?limit={page_limit}");
+    let path = format!("/api/v1beta/groups?limit={page_limit}");
     let (_, body, request_str) = rest_get_json(client, rest_url, &path, auth_header)
         .await
-        .map_err(|e| e.with_request("Fixture sampling (REST): GET /api/v1alpha/groups"))?;
+        .map_err(|e| e.with_request("Fixture sampling (REST): GET /api/v1beta/groups"))?;
     let items = body
         .get("items")
         .and_then(|v| v.as_array())
         .cloned()
         .ok_or_else(|| {
             TestError::new(
-                "Fixture sampling (REST): GET /api/v1alpha/groups response is missing 'items' array",
+                "Fixture sampling (REST): GET /api/v1beta/groups response is missing 'items' array",
                 format!(
                     "{HINT}   * The API contract requires a paginated `{{ items, next_cursor }}` envelope"
                 ),
@@ -255,7 +255,7 @@ async fn rest_list_groups(
         })?;
     if items.is_empty() {
         return Err(TestError::new(
-            "Fixture sampling (REST): GET /api/v1alpha/groups returned an empty page",
+            "Fixture sampling (REST): GET /api/v1beta/groups returned an empty page",
             format!(
                 "{HINT}   * The conformance test needs at least one group to exist in the directory\n\
                  {HINT}   * Verify that the upstream identity provider has groups and that the directory sync has completed"
@@ -339,10 +339,7 @@ async fn rest_find_membership(
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_string();
-        let path = format!(
-            "/api/v1alpha/groups/{}/users?limit=1",
-            urlencoding(group_id)
-        );
+        let path = format!("/api/v1beta/groups/{}/users?limit=1", urlencoding(group_id));
         probed += 1;
         match rest_get_json(client, rest_url, &path, auth_header).await {
             Err(e) => {
@@ -378,7 +375,7 @@ async fn rest_find_membership(
     }
     Err(membership_sample_error(
         "REST",
-        "GET /api/v1alpha/groups/{groupId}/users?limit=1",
+        "GET /api/v1beta/groups/{groupId}/users?limit=1",
         page_limit,
         probed,
         empty,

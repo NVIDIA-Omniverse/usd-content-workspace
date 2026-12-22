@@ -23,7 +23,7 @@
 
 use cedar_policy::PolicySet;
 use permission_core::util::encoding::encode_resource_url;
-use permission_core::{PolicyErr, PolicyErrKind, Resource};
+use permission_core::{is_resource_entity_type, PolicyErr, PolicyErrKind, Resource};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -175,8 +175,12 @@ impl UrlRemapper {
     }
 
     /// Rewrite a [`Resource`] in place. No-op when the resource id does not
-    /// match any rule.
+    /// match any rule, or when its type is a principal, group, or action type,
+    /// which [`Self::rewrite_policy_text`] does not remap either.
     pub fn rewrite_in_place(&self, resource: &mut Resource) {
+        if !is_resource_entity_type(&resource.kind) {
+            return;
+        }
         if let Some(new_id) = self.rewrite(&resource.id) {
             resource.id = new_id;
         }
@@ -190,18 +194,19 @@ impl UrlRemapper {
         resource
     }
 
-    /// Rewrite every entity id embedded in Cedar policy text whose value
-    /// matches a configured prefix.
+    /// Rewrite every resource entity id embedded in Cedar policy text whose
+    /// value matches a configured prefix.
     ///
     /// Operates by round-tripping through Cedar's JSON form and walking the
     /// policy AST recursively, applying [`Self::rewrite`] to the `id` of any
-    /// entity reference (object containing both string `type` and `id` fields).
-    /// This covers every shape Cedar exposes -- equality constraints
-    /// (`resource == X::"..."`), `in`/`is in` constraints (single entity or
-    /// entity sets in the resource/principal scope), and entity literals that
-    /// appear inside `when`/`unless` condition expressions. Non-entity `id`
-    /// fields (record literals, etc.) are left untouched because the rewrite
-    /// is gated on the sibling `type` string.
+    /// entity reference (object containing both string `type` and `id` fields)
+    /// whose type is not a principal, group, or action type. This covers every
+    /// shape Cedar exposes -- equality constraints (`resource == X::"..."`),
+    /// `in`/`is in` constraints (single entity or entity sets), and entity
+    /// literals that appear inside `when`/`unless` condition expressions.
+    /// Requests remap only their resource, so principal, group, and action ids
+    /// are kept as written. Non-entity `id` fields (record literals, etc.) are
+    /// left untouched because the rewrite is gated on the sibling `type` string.
     pub fn rewrite_policy_text(&self, policy: &str) -> Result<String, PolicyErr> {
         let policy_set: PolicySet = policy.parse().map_err(|err| PolicyErr {
             msg: format!("Failed to parse the Cedar policy: {}", err),
@@ -226,14 +231,19 @@ impl UrlRemapper {
 
     /// Recursively walks `value`, applying [`Self::rewrite`] to the `id` field
     /// of every JSON object that also has a sibling string `type` field
-    /// (Cedar's entity-reference shape). Returns whether any id was changed.
+    /// (Cedar's entity-reference shape) naming a resource type. Returns whether
+    /// any id was changed.
     fn rewrite_entity_ids_in_value(&self, value: &mut Value) -> bool {
         match value {
             Value::Object(map) => {
                 let mut changed = false;
-                let is_entity_ref = matches!(map.get("type"), Some(Value::String(_)))
-                    && matches!(map.get("id"), Some(Value::String(_)));
-                if is_entity_ref {
+                let is_resource_ref = match (map.get("type"), map.get("id")) {
+                    (Some(Value::String(kind)), Some(Value::String(_))) => {
+                        is_resource_entity_type(kind)
+                    }
+                    _ => false,
+                };
+                if is_resource_ref {
                     if let Some(Value::String(id)) = map.get_mut("id") {
                         if let Some(new_id) = self.rewrite(id) {
                             *id = new_id;
@@ -280,14 +290,14 @@ impl Debug for UrlRemapper {
 
 /// Read and parse a remapper YAML file from disk.
 ///
-/// Panics on read or parse errors, matching the behavior of other startup-time
+/// Returns a read or parse error as its message, matching the other startup-time
 /// config-file loaders in this crate (see
 /// `service::authorization::set_system_policies`).
-pub fn load_url_remapper_config(path: &str) -> UrlRemapperConfig {
+pub fn load_url_remapper_config(path: &str) -> Result<UrlRemapperConfig, String> {
     let content = std::fs::read_to_string(path)
-        .unwrap_or_else(|e| panic!("Unable to read URL remapper config file '{}': {}", path, e));
+        .map_err(|e| format!("Unable to read URL remapper config file '{path}': {e}"))?;
     serde_norway::from_str(&content)
-        .unwrap_or_else(|e| panic!("Unable to parse URL remapper config file '{}': {}", path, e))
+        .map_err(|e| format!("Unable to parse URL remapper config file '{path}': {e}"))
 }
 
 #[cfg(test)]
@@ -379,6 +389,24 @@ mod tests {
             "https://nvidia-bucket.s3.us-west2.aws.com/Astronaut/"
         );
         assert_eq!(res.kind, "ResourceAddress");
+    }
+
+    #[test]
+    fn rewrite_resource_opt_keeps_resource_with_principal_group_or_action_type() {
+        let remapper = UrlRemapper::from_config(sample_config())
+            .expect("config is valid")
+            .expect("remapper is enabled");
+        for kind in ["Principal", "Group", "Action"] {
+            let resource = Resource {
+                id: "omniverse://content.example.com/NVIDIA/team".into(),
+                kind: kind.into(),
+                data: None,
+            };
+            assert_eq!(
+                remapper.rewrite_resource_opt(Some(resource.clone())),
+                Some(resource)
+            );
+        }
     }
 
     #[test]
@@ -752,20 +780,34 @@ when {
     }
 
     #[test]
-    fn rewrite_policy_text_does_not_rewrite_action_or_principal_entities() {
+    fn rewrite_policy_text_does_not_rewrite_principal_group_or_action_entities() {
         let remapper = UrlRemapper::from_config(sample_config())
             .expect("config is valid")
             .expect("remapper is enabled");
-        let policy = r#"permit(principal == Principal::"omniverse://content.example.com/NVIDIA/admin", action == Action::"omniverse://content.example.com/NVIDIA/read", resource);"#;
+        for policy in [
+            r#"permit(principal == Principal::"omniverse://content.example.com/NVIDIA/admin", action == Action::"omniverse://content.example.com/NVIDIA/read", resource);"#,
+            r#"permit(principal in Group::"omniverse://content.example.com/NVIDIA/editors", action in [Action::"omniverse://content.example.com/NVIDIA/read"], resource);"#,
+            r#"permit(principal, action, resource) when { principal == Principal::"omniverse://content.example.com/NVIDIA/admin" || principal in Group::"omniverse://content.example.com/NVIDIA/editors" };"#,
+        ] {
+            let rewritten = remapper
+                .rewrite_policy_text(policy)
+                .expect("rewriting must succeed");
+            assert_eq!(rewritten, policy);
+        }
+    }
+
+    #[test]
+    fn rewrite_policy_text_rewrites_resource_next_to_principal_with_matching_id() {
+        let remapper = UrlRemapper::from_config(sample_config())
+            .expect("config is valid")
+            .expect("remapper is enabled");
+        let policy = r#"permit(principal == Principal::"omniverse://content.example.com/NVIDIA/admin", action, resource) when { resource in Folder::"omniverse://content.example.com/NVIDIA/Astronaut/" || principal in Group::"omniverse://content.example.com/NVIDIA/editors" };"#;
         let rewritten = remapper
             .rewrite_policy_text(policy)
             .expect("rewriting must succeed");
-        // Both principal and action ids match the rewrite prefix and the
-        // remapper rewrites them on principle (no type-based filtering); the
-        // test exists to lock in that behavior so future changes are explicit.
         assert_eq!(
             rewritten,
-            r#"permit(principal == Principal::"https://nvidia-bucket.s3.us-west2.aws.com/admin", action == Action::"https://nvidia-bucket.s3.us-west2.aws.com/read", resource);"#
+            r#"permit(principal == Principal::"omniverse://content.example.com/NVIDIA/admin", action, resource) when { (resource in Folder::"https://nvidia-bucket.s3.us-west2.aws.com/Astronaut/") || (principal in Group::"omniverse://content.example.com/NVIDIA/editors") };"#
         );
     }
 

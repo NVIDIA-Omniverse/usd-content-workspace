@@ -13,10 +13,10 @@ Thumbnail Service has been deployed.
   gRPC: {{ include "service.servicename" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.grpcPort }}
 {{- end }}
 
-3. Thumbnail is an event-driven service. It does not require inbound user-facing
-   authentication: it consumes storage events from the event-consumer-service,
-   dispatches generation tasks to the thumbnail-task-queue, and publishes
-   thumbnail-associated events to the event-aggregation-service.
+3. REST endpoints under /v1alpha and ThumbnailService RPCs require a bearer token.
+   The service checks token presence and forwards caller credentials for
+   caller-authorized Storage operations; Storage enforces authorization.
+   Generated thumbnail writes and associations use the configured service identity.
 
 {{- if and .Values.serviceIdentity.clientCredentials.enabled (not .Values.serviceIdentity.clientCredentials.clientId) }}
 
@@ -24,9 +24,12 @@ WARNING: serviceIdentity.clientCredentials.enabled is true but clientId is empty
 The service will fail to obtain access tokens for outbound calls.
 {{- end }}
 
-{{- if .Values.thumbnailWorker.enabled }}
+{{- if and (not .Values.synchronousMode) .Values.thumbnailWorker.enabled }}
 
 4. {{ include "worker.fullname" . }} (task-worker) is deploying alongside the service.
+
+   Asynchronous generation publishes work through Notifications. Successful
+   CreateThumbnails outputs have been dispatched; query until they are available.
 
    The worker consumes WorkerEventQueue (id derived at startup from
    notifications.eventConsumer.resourcePrefixes) for omni.thumbnail.generate work. It
@@ -44,7 +47,22 @@ The service will fail to obtain access tokens for outbound calls.
    started. A worker that never becomes Ready is usually missing its durable queue
    or its consume permission — see helm/thumbnail-service/README.md.
 
+{{- else if .Values.synchronousMode }}
+
+4. synchronousMode is true — image generation runs in the API service.
+   Successful CreateThumbnails outputs have been uploaded and associated before
+   the response returns and can be queried immediately.
+
+   The service memory limit covers the larger decode or transform budget for every
+   conversion slot plus 200Mi idle. Measure peak memory with the intended workload.
+
+   This release installs no task-worker and uses no Notification clients, queues,
+   or events. Automatic storage-event generation and source-deletion cleanup are
+   disabled.
+
 {{- else }}
 
 4. thumbnailWorker.enabled is false — this release installs the orchestrator only.
+   Generation remains asynchronous and needs a separately deployed task-worker
+   consuming the same WorkerEventQueue.
 {{- end }}

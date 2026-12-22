@@ -404,7 +404,8 @@ mod tests {
 
         tracing::subscriber::with_default(subscriber, || {
             let access = serde_json::json!({
-                "operation": "list-users",
+                "operation": "listUsers",
+                "endpoint": "GET /api/v1beta/users",
                 "request": { "params": { "limit": "20" } },
                 "response": { "status": 200 },
             });
@@ -422,7 +423,8 @@ mod tests {
             parsed["access"].is_object(),
             "access must be a nested object"
         );
-        assert_eq!(parsed["access"]["operation"], "list-users");
+        assert_eq!(parsed["access"]["operation"], "listUsers");
+        assert_eq!(parsed["access"]["endpoint"], "GET /api/v1beta/users");
         assert_eq!(parsed["access"]["request"]["params"]["limit"], "20");
         assert_eq!(parsed["access"]["response"]["status"], 200);
     }
@@ -440,7 +442,8 @@ mod tests {
         tracing::subscriber::with_default(subscriber, || {
             let access = serde_json::json!({
                 "transport": "REST",
-                "operation": "GET /v1beta/policies/",
+                "operation": "listPolicies",
+                "endpoint": "GET /v1beta/policies/",
                 "request": { "params": { "scope": "exact", "page": 1, "limit": 25 } },
                 "response": { "status": 200, "detail": { "item_count": 3 } },
             });
@@ -454,7 +457,8 @@ mod tests {
 
         let fields = output.split("access:").nth(1).expect("field section");
         let expected = "\n    transport: REST\
-             \n    operation: GET /v1beta/policies/\
+             \n    operation: listPolicies\
+             \n    endpoint: GET /v1beta/policies/\
              \n    request.params.scope: exact\
              \n    request.params.page: 1\
              \n    request.params.limit: 25\

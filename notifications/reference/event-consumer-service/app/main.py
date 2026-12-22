@@ -14,6 +14,13 @@ async def run():
     from notification_common.servers import start_servers
 
     from app.config import settings
+
+    # Before anything starts: with the management API switch on,
+    # UpdateDurableQueue needs the management API credential, and a deployment
+    # without it must fail here, by name, rather than on every update at
+    # runtime. The method itself returns at once while the switch is off.
+    settings.settings.require_rabbitmq_management_settings()
+
     from app.grpc.grpc_server import GrpcServer
     from app.lib.rabbitmq import rabbitmq_connector
     from app.rest.rest_server import RestServer
@@ -24,9 +31,24 @@ async def run():
     # explicitly at service startup, on the service path only (not the scaler).
     import app.lib.observability.channel_pool_metrics  # noqa: F401
 
+    from app.lib.rabbitmq import management_api
+
     rest_server_class = RestServer if settings.settings.rest_api_enabled else None
 
-    await start_servers.start_servers(rabbitmq_connector, GrpcServer, rest_server_class)
+    # start_servers closes the shared clients (the connector and the
+    # process-wide HTTP session) in its own finally, once both servers have
+    # stopped. While the management API switch is on, UpdateDurableQueue reads
+    # the management API through that shared session, and the durable
+    # connect-time checks and the dead-letter browse session's delivery-limit
+    # check read it through a session of their own, which this finally closes
+    # right after them, on every way the servers end. With the switch off that
+    # session is never opened, and the close does nothing.
+    try:
+        await start_servers.start_servers(
+            rabbitmq_connector, GrpcServer, rest_server_class
+        )
+    finally:
+        await management_api.close_session()
 
 
 async def run_scaler():

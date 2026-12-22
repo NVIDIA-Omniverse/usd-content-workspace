@@ -1,0 +1,28 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+thumbnailPathTemplate: "https://workspace-demo.s3.us-west-2.amazonaws.com/previews/{resource_address_md5}/{width}x{height}/{resource_filename}.{output_encoding}"
+thumbnailSizes: "256x256"
+storage:
+  endpoint: storage-service:8011
+notifications:
+  eventConsumer:
+    endpoint: event-consumer-service:50051
+    resourcePrefixes: ["https://workspace-demo.s3.us-west-2.amazonaws.com/Projects/"]
+    storageEventQueue: {enabled: false}
+  eventAggregation:
+    endpoint: event-aggregation-service:50051
+serviceIdentity:
+  clientCredentials:
+    enabled: true
+    clientId: 88888888-8888-4888-8888-888888888888
+    clientScope: 22222222-2222-4222-8222-222222222222/.default
+    openIdConfigurationUri: https://login.microsoftonline.com/11111111-1111-4111-8111-111111111111/v2.0/.well-known/openid-configuration
+    clientSecretRef: {name: thumbnails-client, key: CLIENT_SECRET}
+httpProxy:
+  enabled: true
+  fqdn: {host: thumbnails, domain: example.com}
+  tls: {enabled: true, secretName: thumbnails-tls}
+  authExtension:
+    enabled: true
+    extensionRef: {name: auth-extension, namespace: storage-apis}

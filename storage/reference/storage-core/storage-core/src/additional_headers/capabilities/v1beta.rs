@@ -4,7 +4,10 @@
 use async_trait::async_trait;
 
 use crate::traits::{
-    capabilities::v1beta::{Capabilities, ListTopLevelAddressesRequest, ListTopLevelAddressesResponse},
+    capabilities::v1beta::{
+        Capabilities, ListRoutesRequest, ListRoutesResponse, ListTopLevelAddressesRequest,
+        ListTopLevelAddressesResponse,
+    },
     error::Result,
     Request,
 };
@@ -28,5 +31,12 @@ where
         request.extensions_mut().insert(additional_headers);
 
         self.inner.list_top_level_addresses(request).await
+    }
+
+    async fn list_routes(&self, mut request: Request<ListRoutesRequest>) -> Result<ListRoutesResponse> {
+        let additional_headers = self.parse(&request)?;
+        request.extensions_mut().insert(additional_headers);
+
+        self.inner.list_routes(request).await
     }
 }

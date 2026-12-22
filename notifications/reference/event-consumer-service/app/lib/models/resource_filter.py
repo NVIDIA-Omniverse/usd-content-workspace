@@ -69,8 +69,9 @@ class ResourceFilter(SchemaModel):
         ),
     )
 
-    # make model hashable so we can compare them to each other
-    # in the FilterGroup._groups_in_first_list_but_not_second function
+    # Make the model hashable so init_cache_for_user (storage permissions
+    # cache) can de-duplicate the filters used in a request with set().
+    # A frozen FilterGroup's hash also covers its tuple of ResourceFilters.
     model_config = ConfigDict(frozen=True)
 
     @model_validator(mode="after")

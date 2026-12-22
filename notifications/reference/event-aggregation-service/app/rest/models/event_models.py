@@ -5,15 +5,22 @@
 
 from typing import Optional
 
+from notification_common.storage.event_types import STORAGE_EVENTS
 from pydantic import BaseModel, Field, field_validator
 
 from app.lib.limits import (
+    EVENT_TYPE_PATTERN,
     MAX_EVENT_MESSAGE_BYTES,
     MAX_EVENT_TYPE_LENGTH,
     MAX_OCCURRED_AT_LENGTH,
     MAX_RESOURCE_ID_LENGTH,
     message_size_violation,
 )
+
+# The storage event types that notification-common's OmniEvent refuses without
+# a non-empty resource_id, listed as API text in STORAGE_EVENTS's order, so the
+# published wording follows the library when it adds one.
+STORAGE_EVENT_TYPES_TEXT = f"{', '.join(STORAGE_EVENTS[:-1])} or {STORAGE_EVENTS[-1]}"
 
 
 class EventResource(BaseModel):
@@ -44,7 +51,7 @@ class Event(BaseModel):
 
     event_type: str = Field(
         max_length=MAX_EVENT_TYPE_LENGTH,
-        pattern=r"^[a-zA-Z0-9._-]+$",
+        pattern=EVENT_TYPE_PATTERN,
         description=(
             "A string that defines the event type. Services that use "
             "the notification aggregation service will typically define "
@@ -58,6 +65,8 @@ class Event(BaseModel):
         description=(
             "JSON event message containing the event payload. "
             "The structure of this message is determined by the event type. "
+            "An empty object ({}) is refused with a 400 and nothing is "
+            "published; in a batch, one such event refuses the whole batch. "
             f"Encoded as JSON, it must be at most {MAX_EVENT_MESSAGE_BYTES} bytes, "
             "measured as Python's json.dumps encodes it with its defaults: "
             "', ' and ': ' separators, every non-ASCII character escaped as "
@@ -82,10 +91,14 @@ class Event(BaseModel):
     resource: Optional[EventResource] = Field(
         default=None,
         description=(
-            "Optional resource identifier that the event is concerned with. "
-            "Used by consumer clients for filtering messages beyond just "
-            "filtering by event_type. If omitted, it is equivalent to "
-            "passing a resource with resource_id=''."
+            "Optional resource identifier that the event is concerned with, "
+            "except for the storage event types below. Used by consumer clients "
+            "for filtering messages beyond just filtering by event_type. If "
+            "omitted, it is equivalent to passing a resource with "
+            "resource_id=''. Required when event_type is "
+            f"{STORAGE_EVENT_TYPES_TEXT}: for those, an event with no resource "
+            "or an empty resource_id is refused with a 400 and nothing is "
+            "published; in a batch, one such event refuses the whole batch."
         ),
     )
 

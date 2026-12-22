@@ -44,6 +44,12 @@ From this directory:
 docker build -t storage-service .
 ```
 
+If a dependency comes from a Cargo registry that requires authentication, pass your Cargo credentials file to the build as the optional `cargo_credentials` secret:
+
+```shell
+docker build --secret id=cargo_credentials,src=$HOME/.cargo/credentials.toml -t storage-service .
+```
+
 In the consolidated repository [NVIDIA-Omniverse/usd-content-workspace](https://github.com/NVIDIA-Omniverse/usd-content-workspace), the workspace has path dependencies outside its own directory (`storage/reference/storage-core`, `storage/reference/externals/azure-sdk` and `common/url-normalizer`), so the image is built with the repository root as the build context. From the root of that repository:
 
 ```shell

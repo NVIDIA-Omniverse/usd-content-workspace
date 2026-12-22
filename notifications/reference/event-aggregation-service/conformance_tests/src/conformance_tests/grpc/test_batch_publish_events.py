@@ -12,7 +12,8 @@ Expected behaviour:
     PublishingResult per input event, all with success == True.
   - The results array length must equal the input events count.
   - An empty events list must return gRPC status INVALID_ARGUMENT.
-  - More than 1000 events, or any event over a per-event limit, must return
+  - More than 1000 events, or any event over a per-event limit or with an
+    event_type that does not match ^[a-zA-Z0-9._-]+$, must return
     INVALID_ARGUMENT for the whole batch.
 """
 
@@ -192,4 +193,23 @@ class TestBatchPublishEvents:
             ),
             what="an oversize message in the batch",
             field="message",
+        )
+
+    def test_batch_with_event_type_with_spaces_returns_invalid_argument(
+        self, publisher_stub, grpc_metadata, pb2
+    ):
+        """
+        BatchPublishEvents where one event's event_type contains spaces, which
+        violates the pattern ^[a-zA-Z0-9._-]+$, must return gRPC status
+        INVALID_ARGUMENT for the whole batch, naming event_type.
+        """
+        invalid = make_event_proto(pb2)
+        invalid.event_type = "invalid event type"
+        events = [make_event_proto(pb2), invalid]
+        expect_invalid_argument(
+            lambda: publisher_stub.BatchPublishEvents(
+                pb2.BatchPublishEventsRequest(events=events), metadata=grpc_metadata
+            ),
+            what="an event_type with spaces in the batch",
+            field="event_type",
         )

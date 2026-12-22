@@ -126,9 +126,11 @@ impl AssociationRejection {
 /// Acceptance can start real work; the black-box suite cannot observe publication.
 pub fn over_bound_acceptance_consequence(over_bound: usize) -> String {
     format!(
-        "The accepted request may generate {over_bound} thumbnails and leave {over_bound} \
-         associations on the source. That metadata can exceed storage response limits and break \
-         later reads and disassociation for this address. Check what reached the generate queue."
+        "The accepted request may enqueue {over_bound} thumbnail generation tasks and leave \
+         generated blobs and associations. Repeated work and large metadata collections can add \
+         load and slow reads or disassociation. Current streaming enumeration avoids the former \
+         unary entry limit; older deployments may still hit it. Check what reached the generate \
+         queue and clean up only owned artifacts."
     )
 }
 

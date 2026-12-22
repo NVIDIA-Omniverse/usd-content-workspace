@@ -37,15 +37,16 @@ use tracing::{debug, info, warn};
 use crate::{
     api::{discovery, metadata, metadata_api},
     backend::{
+        access_log::AccessLogLayer,
         az_blob_name_rejecter::AzureBlobNameRejecter,
         builder::Skip,
-        created_timestamp::CreatedTimestampLayer,
         metadata::{
             any::AnyMetadata, cache::MetadataCache, canonicalization::UriCanonicalization,
             metrics::MetadataMetricsLayer,
         },
-        permissions::{filter::PermissionRequestFilter, PermissionsLayer},
+        permissions::{filter::PermissionRequestFilter, namespace::NamespacePermissionFilter, PermissionsLayer},
         request_limits::RequestLimitsLayer,
+        resource_attribution::ResourceAttributionLayer,
         router::{
             self,
             selector::{RegexSelector, RegexSelectorRoute},
@@ -163,6 +164,7 @@ struct Context {
     manifest_layer: Slot<Option<ManifestLayer>>,
     egress_throttle_layer: Slot<Option<LayerArc<EgressThrottleLayer>>>,
     additional_headers_layer: Slot<Option<LayerArc<AdditionalHeadersLayer>>>,
+    access_log_layer: Slot<Option<AccessLogLayer>>,
     operation_metrics_layer: Slot<LayerArc<OperationMetricsLayer>>,
     sdk_metrics_layer: Slot<LayerArc<SdkMetricsLayer>>,
     permissions_layer: Slot<Option<PermissionsLayer>>,
@@ -170,7 +172,7 @@ struct Context {
     metadata_cache_layer: Slot<Option<LayerArc<MetadataCache>>>,
     url_remapper_layer: Slot<Option<UrlRemapperLayer<AnyMetadata>>>,
     url_normalizer_layer: Slot<Option<UrlNormalizerLayer>>,
-    created_timestamp_layer: Slot<Option<LayerArc<CreatedTimestampLayer>>>,
+    resource_attribution_layer: Slot<Option<LayerArc<ResourceAttributionLayer>>>,
 }
 
 impl Context {
@@ -203,7 +205,7 @@ impl Context {
 
     async fn build_server_future(&mut self) -> Result<BoxFuture<'static, Result<(), Error>>, Error> {
         let maybe_ingress_throttle = if self.config.ingress_throttle.enabled {
-            let layer = tower::limit::GlobalConcurrencyLimitLayer::new(self.config.ingress_throttle.concurrency_limit);
+            let layer = tower::limit::GlobalConcurrencyLimitLayer::new(self.config.ingress_throttle.max_concurrency);
             tower::util::option_layer(Some(layer))
         } else {
             tower::util::option_layer(None)
@@ -216,11 +218,44 @@ impl Context {
             tower::util::option_layer(None)
         };
 
-        let service_builder = StorageService::builder().customize_grpc_server(|service| {
-            service
-                .load_shed(self.config.ingress_load_shed.enabled)
-                .layer(maybe_ingress_throttle.clone())
+        let access_log_config = Arc::new(self.config.access_log.clone());
+        let access_log_enabled = access_log_config.enabled;
+        let emit_access_log_entry: fn(&crate::access_log::types::AccessLogEntry<'_>) = if access_log_config.structured {
+            crate::access_log::format::emit_structured_access_log_entry
+        } else {
+            crate::access_log::format::emit_plaintext_access_log_entry
+        };
+        let access_log_filter = crate::access_log::filter::OperationFilter::new(&access_log_config.operations);
+        let access_log_emitter: crate::access_log::types::AccessLogEmitter = Arc::new(move |entry| {
+            if access_log_filter.logs(entry.operation) {
+                emit_access_log_entry(entry);
+            }
         });
+
+        let service_builder = StorageService::builder().customize_grpc_server(|service| {
+            // Tonic's built-in load shedding runs outside server layers. Put it inside access logging.
+            service
+                .load_shed(self.config.ingress_load_shed.enabled && !access_log_enabled)
+                .layer(
+                    tower::ServiceBuilder::new()
+                        .option_layer(access_log_enabled.then(|| {
+                            crate::access_log::transport::grpc::GrpcLayer(
+                                access_log_config.clone(),
+                                Arc::clone(&access_log_emitter),
+                            )
+                        }))
+                        .option_layer(
+                            (access_log_enabled && self.config.ingress_load_shed.enabled)
+                                .then(tower::load_shed::LoadShedLayer::new),
+                        )
+                        .map_err(Into::<tower::BoxError>::into)
+                        .layer(maybe_ingress_throttle.clone()),
+                )
+        });
+        // Continue the caller's trace, so request spans and the trace context sent to the permission service descend
+        // from it. Added after the gRPC layers above, so it wraps the routes: it needs an inner error type that
+        // implements `Error`, which their `BoxError` does not.
+        let service_builder = service_builder.with_trace_propagation();
 
         let service_builder = if self.config.rest.serve_openapi {
             service_builder
@@ -241,14 +276,41 @@ impl Context {
             .await
             .map_err(|source| Error::new_with_source("failed to register v1beta endpoints", source))?;
         let service_builder = self
+            .register_v1beta2_endpoints(service_builder)
+            .await
+            .map_err(|source| Error::new_with_source("failed to register v1beta2 endpoints", source))?;
+        let service_builder = self
             .register_metadata_endpoints(service_builder)
             .await
             .map_err(|source| Error::new_with_source("failed to register metadata endpoints", source))?;
 
         let service_builder = service_builder.customize_rest_server(|service| {
-            service
-                .layer(maybe_ingress_throttle)
-                .layer(maybe_ingress_load_shed_rest)
+            let service = if access_log_enabled {
+                // Preserve the instrumented fallback when storage-core merges Swagger routes later.
+                service.fallback(|| async { axum::http::StatusCode::NOT_FOUND })
+            } else {
+                service
+            };
+
+            // Keep readiness checks in one stack so load shedding can observe the concurrency limit.
+            let service = service.layer(
+                tower::ServiceBuilder::new()
+                    .layer(maybe_ingress_load_shed_rest)
+                    .layer(maybe_ingress_throttle),
+            );
+
+            if access_log_enabled {
+                service.layer(axum::middleware::from_fn(move |request, next| {
+                    crate::access_log::transport::rest::rest(
+                        access_log_config.clone(),
+                        Arc::clone(&access_log_emitter),
+                        request,
+                        next,
+                    )
+                }))
+            } else {
+                service
+            }
         });
 
         let grpc_listen_addr = self
@@ -534,6 +596,17 @@ impl Context {
         layer
     }
 
+    fn get_or_create_access_log_layer(&mut self) -> Option<AccessLogLayer> {
+        if let Slot::Initialized(layer) = &self.access_log_layer {
+            return *layer;
+        }
+
+        let layer = self.config.access_log.enabled.then_some(AccessLogLayer);
+        self.access_log_layer = Slot::Initialized(layer);
+
+        layer
+    }
+
     fn get_or_create_operation_metrics_layer(&mut self) -> LayerArc<OperationMetricsLayer> {
         if let Slot::Initialized(layer) = &self.operation_metrics_layer {
             return layer.clone();
@@ -573,6 +646,18 @@ impl Context {
         }
 
         if !self.config.permissions.enabled {
+            if let Some((backend_id, _)) = self
+                .config
+                .metadata
+                .iter()
+                .flatten()
+                .find(|(_, config)| config.namespace_permissions_enabled)
+            {
+                return Err(Error::new(format!(
+                    "metadata backend {backend_id:?} enables namespace permissions, but permissions are disabled"
+                )));
+            }
+
             self.permissions_layer = Slot::Initialized(None);
             return Ok(None);
         }
@@ -595,12 +680,54 @@ impl Context {
         )
         .map_err(|source| Error::new_with_source("failed to build the permission request filter", source))?;
 
-        let layer = PermissionsLayer::try_from_config(self.config.permissions.clone(), filter)
+        let namespace_filter = self.create_namespace_permission_filter()?;
+        let layer = PermissionsLayer::try_from_config(self.config.permissions.clone(), filter, namespace_filter)
             .await
             .map_err(|source| Error::new_with_source("failed to initialize the permissions layer", source))?;
         self.permissions_layer = Slot::Initialized(layer.clone());
 
         Ok(layer)
+    }
+
+    fn create_namespace_permission_filter(&self) -> Result<Option<NamespacePermissionFilter>, Error> {
+        let exempt_namespaces_by_backend = self
+            .config
+            .metadata
+            .iter()
+            .flatten()
+            .filter(|(_, config)| config.namespace_permissions_enabled)
+            .map(|(backend_id, config)| {
+                (
+                    backend_id.as_str(),
+                    Arc::new(config.namespace_permissions_exempt_namespaces.clone()),
+                )
+            })
+            .collect::<HashMap<_, _>>();
+        if exempt_namespaces_by_backend.is_empty() {
+            return Ok(None);
+        }
+
+        // Every metadata route is included, in the order `get_or_create_metadata_backend` builds the
+        // metadata router from, so that the filter selects the same route as the router.
+        let get_route = |endpoint, backend_id: Option<&String>| {
+            backend_id.map(|backend_id| (endpoint, exempt_namespaces_by_backend.get(backend_id.as_str()).cloned()))
+        };
+
+        NamespacePermissionFilter::try_from_routes(
+            self.config
+                .storage
+                .azure_blob
+                .endpoints
+                .iter()
+                .filter_map(|(endpoint, config)| get_route(&endpoint.0, config.metadata_backend.as_ref())),
+            self.config
+                .storage
+                .s3
+                .endpoints
+                .iter()
+                .filter_map(|(endpoint, config)| get_route(&endpoint.0, config.metadata_backend.as_ref())),
+        )
+        .map_err(|source| Error::new_with_source("failed to build the metadata namespace permission filter", source))
     }
 
     async fn get_or_create_metadata_cache_layer(&mut self) -> Result<Option<LayerArc<MetadataCache>>, Error> {
@@ -676,16 +803,19 @@ impl Context {
         layer
     }
 
-    fn get_or_create_created_timestamp_layer(
+    fn get_or_create_resource_attribution_layer(
         &mut self,
         metadata: Option<AnyMetadata>,
-    ) -> Option<LayerArc<CreatedTimestampLayer>> {
-        if let Slot::Initialized(layer) = &self.created_timestamp_layer {
+    ) -> Option<LayerArc<ResourceAttributionLayer>> {
+        if let Slot::Initialized(layer) = &self.resource_attribution_layer {
             return layer.clone();
         }
 
-        let layer = metadata.map(|metadata| layer_arc(CreatedTimestampLayer::new(metadata)));
-        self.created_timestamp_layer = Slot::Initialized(layer.clone());
+        let config = &self.config.resource_attribution;
+        let layer = metadata
+            .filter(|_| config.enabled)
+            .map(|metadata| layer_arc(ResourceAttributionLayer::new(metadata, config.user_id_header.clone())));
+        self.resource_attribution_layer = Slot::Initialized(layer.clone());
 
         layer
     }
@@ -721,11 +851,12 @@ impl Context {
         let azure_blob_name_rejecter_layer = self.get_or_create_azure_blob_name_rejecter_layer()?;
         let url_remapper_layer = self.get_or_create_url_remapper_layer().await?;
         let url_normalizer_layer = self.get_or_create_url_normalizer_layer();
-        let created_timestamp_layer = self.get_or_create_created_timestamp_layer(metadata_backend);
+        let resource_attribution_layer = self.get_or_create_resource_attribution_layer(metadata_backend);
         let stat_cache_layer = self.get_or_create_stat_cache_layer().await?;
         let list_cache_layer = self.get_or_create_list_cache_layer().await?;
         let small_object_cache_layer = self.get_or_create_small_object_cache_layer().await?;
         let manifest_layer = self.get_or_create_manifest_layer().await?;
+        let access_log_layer = self.get_or_create_access_log_layer();
 
         let base = AnyServiceSet {
             fileobject: AnyFileObject::new(storage_backend.clone()),
@@ -766,7 +897,7 @@ impl Context {
                 &azure_blob_name_rejecter_layer,
                 &Skip,
             )
-            .decorate_each(&created_timestamp_layer, &created_timestamp_layer, &Skip, &Skip)
+            .decorate_each(&resource_attribution_layer, &resource_attribution_layer, &Skip, &Skip)
             .decorate(&url_remapper_layer)
             .decorate_each(
                 &url_normalizer_layer,
@@ -777,7 +908,8 @@ impl Context {
             .decorate(&self.get_or_create_additional_headers_layer())
             .decorate_each(&RequestLimitsLayer, &RequestLimitsLayer, &RequestLimitsLayer, &Skip)
             .decorate(&self.get_or_create_operation_metrics_layer())
-            .decorate(&TraceErrorLayer);
+            .decorate(&TraceErrorLayer)
+            .decorate(&access_log_layer);
 
         Ok(service_builder
             .add_service(FileObject::new(service_set.fileobject))
@@ -806,11 +938,12 @@ impl Context {
         let azure_blob_name_rejecter_layer = self.get_or_create_azure_blob_name_rejecter_layer()?;
         let url_remapper_layer = self.get_or_create_url_remapper_layer().await?;
         let url_normalizer_layer = self.get_or_create_url_normalizer_layer();
-        let created_timestamp_layer = self.get_or_create_created_timestamp_layer(metadata_backend);
+        let resource_attribution_layer = self.get_or_create_resource_attribution_layer(metadata_backend);
         let stat_cache_layer = self.get_or_create_stat_cache_layer().await?;
         let list_cache_layer = self.get_or_create_list_cache_layer().await?;
         let small_object_cache_layer = self.get_or_create_small_object_cache_layer().await?;
         let manifest_layer = self.get_or_create_manifest_layer().await?;
+        let access_log_layer = self.get_or_create_access_log_layer();
 
         let base = AnyServiceSet {
             fileobject: AnyFileObject::new(storage_backend.clone()),
@@ -851,7 +984,7 @@ impl Context {
                 &azure_blob_name_rejecter_layer,
                 &Skip,
             )
-            .decorate_each(&created_timestamp_layer, &created_timestamp_layer, &Skip, &Skip)
+            .decorate_each(&resource_attribution_layer, &resource_attribution_layer, &Skip, &Skip)
             .decorate(&url_remapper_layer)
             .decorate_each(
                 &url_normalizer_layer,
@@ -861,12 +994,78 @@ impl Context {
             )
             .decorate(&self.get_or_create_additional_headers_layer())
             .decorate(&self.get_or_create_operation_metrics_layer())
-            .decorate(&TraceErrorLayer);
+            .decorate(&TraceErrorLayer)
+            .decorate(&access_log_layer);
 
         Ok(service_builder
             .add_service(FileObject::new(service_set.fileobject))
             .add_service(FileFolder::new(service_set.filefolder))
             .add_service(Capabilities::new(service_set.capabilities))
+            .add_service(Versioning::new(service_set.versioning)))
+    }
+
+    async fn register_v1beta2_endpoints<L: Clone>(
+        &mut self,
+        service_builder: StorageServiceServer<L>,
+    ) -> Result<StorageServiceServer<L>, Error> {
+        use storage_core::api_services::{
+            filefolder::v1beta2::FileFolder, fileobject::v1beta2::FileObject, versioning::v1beta2::Versioning,
+        };
+
+        use crate::backend::builder::{
+            filefolder::v1beta2::AnyFileFolder, fileobject::v1beta2::AnyFileObject, v1beta2::AnyServiceSet,
+            versioning::v1beta2::AnyVersioning,
+        };
+
+        let storage_backend = self.get_or_create_storage_router().await?;
+        let metadata_backend = self.get_or_create_metadata_backend().await?;
+        let permissions_layer = self.get_or_create_permissions_layer().await?;
+        let azure_blob_name_rejecter_layer = self.get_or_create_azure_blob_name_rejecter_layer()?;
+        let url_remapper_layer = self.get_or_create_url_remapper_layer().await?;
+        let url_normalizer_layer = self.get_or_create_url_normalizer_layer();
+        let resource_attribution_layer = self.get_or_create_resource_attribution_layer(metadata_backend);
+        let stat_cache_layer = self.get_or_create_stat_cache_layer().await?;
+        let list_cache_layer = self.get_or_create_list_cache_layer().await?;
+        let small_object_cache_layer = self.get_or_create_small_object_cache_layer().await?;
+        let manifest_layer = self.get_or_create_manifest_layer().await?;
+        let access_log_layer = self.get_or_create_access_log_layer();
+
+        // v1beta2 has no Capabilities service; the v1alpha and v1beta ones serve the capability RPCs.
+        let base = AnyServiceSet {
+            fileobject: AnyFileObject::new(storage_backend.clone()),
+            filefolder: AnyFileFolder::new(storage_backend.clone()),
+            versioning: AnyVersioning::new(storage_backend),
+        }
+        .decorate(&self.get_or_create_sdk_metrics_layer())
+        .decorate(&self.get_or_create_egress_throttle_layer())
+        .decorate_each(&small_object_cache_layer, &Skip, &Skip)
+        .decorate_each(&stat_cache_layer, &Skip, &Skip)
+        .decorate_each(&list_cache_layer, &list_cache_layer, &Skip);
+
+        let resolver = base
+            .clone()
+            .decorate(&permissions_layer)
+            .decorate(&azure_blob_name_rejecter_layer)
+            .decorate(&url_remapper_layer)
+            .decorate(&url_normalizer_layer);
+        let manifest = manifest_layer.map(|layer| layer.with_resolver(resolver));
+
+        let service_set = base
+            .decorate(&manifest)
+            .decorate(&permissions_layer)
+            .decorate(&azure_blob_name_rejecter_layer)
+            .decorate_each(&resource_attribution_layer, &resource_attribution_layer, &Skip)
+            .decorate(&url_remapper_layer)
+            .decorate(&url_normalizer_layer)
+            .decorate(&self.get_or_create_additional_headers_layer())
+            .decorate(&RequestLimitsLayer)
+            .decorate(&self.get_or_create_operation_metrics_layer())
+            .decorate(&TraceErrorLayer)
+            .decorate(&access_log_layer);
+
+        Ok(service_builder
+            .add_service(FileObject::new(service_set.fileobject))
+            .add_service(FileFolder::new(service_set.filefolder))
             .add_service(Versioning::new(service_set.versioning)))
     }
 
@@ -882,6 +1081,7 @@ impl Context {
         let azure_blob_name_rejecter_layer = self.get_or_create_azure_blob_name_rejecter_layer()?;
         let url_remapper_layer = self.get_or_create_url_remapper_layer().await?;
         let url_normalizer_layer = self.get_or_create_url_normalizer_layer();
+        let access_log_layer = self.get_or_create_access_log_layer();
         let metadata_metrics = MetadataMetricsLayer::new();
 
         let metadata_backend = metadata_backend
@@ -891,11 +1091,13 @@ impl Context {
             .decorate(&url_normalizer_layer)
             .decorate(&RequestLimitsLayer)
             .decorate(&metadata_metrics)
-            .decorate(&TraceErrorLayer);
+            .decorate(&TraceErrorLayer)
+            .decorate(&access_log_layer);
 
         Ok(service_builder
             .add_service(metadata::v1alpha::Metadata::new(metadata_backend.clone()))
-            .add_service(metadata_api::v1beta::Metadata::new(metadata_backend)))
+            .add_service(metadata_api::v1beta::Metadata::new(metadata_backend.clone()))
+            .add_service(metadata_api::v1beta2::Metadata::new(metadata_backend)))
     }
 
     async fn get_or_create_azure_backend(&mut self) -> Result<AzureBackend, Error> {
@@ -955,6 +1157,7 @@ impl Context {
                         tenant_id: None,
                         versioning_enabled: config.versioning_enabled,
                         read_only: anonymous_credentials.then_some(true).or(config.read_only),
+                        routes_granularity: config.routes_granularity,
                     },
                 );
             }

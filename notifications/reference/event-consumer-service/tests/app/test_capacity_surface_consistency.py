@@ -42,9 +42,9 @@ re-run of those tables: idle baselines, ``initialized``/``closed`` lifecycle,
 missing entries, missing fields, negative-count clamping and durable-side
 admission all live in the per-surface files and are not duplicated here:
 
-- ``tests/app/lib/rabbitmq/test_capacity_guard.py``
+- ``tests/app/lib/rabbitmq/capacity_guard/``
 - ``tests/app/grpc/test_channel_pool_health_servicer.py``
-- ``tests/app/rest/test_routes.py``
+- ``tests/app/rest/routes/``
 
 Its third standing value is structural: a fourth capacity surface added later
 with no test of its own shows up as a surface this table does not drive.
@@ -151,7 +151,7 @@ from app.grpc.channel_pool_health_servicer import ChannelPoolHealthServicer
 from app.lib.rabbitmq.capacity_guard import CapacityGuard
 from app.lib.rabbitmq.rabbitmq_base import rabbitmq_connector
 from app.rest.rest_server import rest_server
-from tests.app.rest.test_routes import METRICS_PATH, METRICS_RESPONSE_KEYS
+from tests.app.rest.routes.rest_calls import METRICS_PATH, METRICS_RESPONSE_KEYS
 
 SERVING = health_pb2.HealthCheckResponse.SERVING
 NOT_SERVING = health_pb2.HealthCheckResponse.NOT_SERVING
@@ -563,9 +563,10 @@ class TestAutoscalerProtocol:
 
     Renaming a key or adding a fourth breaks the scaler's parsing, so the key
     set is pinned in the Epic's acceptance test as well as in the endpoint's
-    own file. The overlap with ``tests/app/rest/test_routes.py`` is intended,
-    and cannot drift, because the key set is imported from there rather than
-    re-declared here.
+    own file. The overlap with
+    ``tests/app/rest/routes/test_channel_pool_metrics.py`` is intended, and
+    cannot drift, because the key set is imported from
+    ``tests/app/rest/routes/rest_calls.py`` rather than re-declared here.
 
     The names stay wrong-by-noun on purpose: the values are stream slots, not
     channels, and renaming them would break a running autoscaler across a

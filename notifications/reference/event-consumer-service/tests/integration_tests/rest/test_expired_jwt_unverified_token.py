@@ -222,7 +222,7 @@ class TestNonDurableAttachUnderAnExpiredJwtUnverifiedToken:
         # get_instance call. This pins only "no side effect before any
         # refusal" (no channel taken, no queue left behind), not the
         # consumer-side ordering. For that ordering see
-        # tests/app/lib/rabbitmq/test_non_durable_queue_consumer.py's
+        # tests/app/lib/rabbitmq/non_durable_queue_consumer/test_get_instance.py's
         # TestGetInstanceResolvesThePrincipalFirst.
         client.get(NON_DURABLE_STREAM_PATH, headers=attach_headers)
 

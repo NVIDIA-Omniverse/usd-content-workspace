@@ -122,6 +122,16 @@ impl Error {
         Sdk {}.into_error(SdkError::not_found(message))
     }
 
+    pub fn is_not_found(&self) -> bool {
+        matches!(
+            self,
+            Self::Sdk {
+                source,
+                ..
+            } if matches!(source.as_ref(), SdkError::NotFound { .. })
+        )
+    }
+
     pub fn is_precondition_failed(&self) -> bool {
         matches!(
             self,

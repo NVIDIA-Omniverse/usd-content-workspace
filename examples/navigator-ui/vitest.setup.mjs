@@ -48,7 +48,10 @@ window.ResizeObserver = ResizeObserver;
 if (typeof navigator !== "undefined" && !navigator.locks) {
   Object.defineProperty(navigator, "locks", {
     value: {
-      request: async (_name, callback) => callback(),
+      // Defer the callback until after request() returns, matching browser lock scheduling.
+      // A synchronous callback hides Batch bugs that browsers expose; see the empty-queue test in
+      // src/util/batch.test.ts.
+      request: (_name, callback) => Promise.resolve().then(callback),
     },
     configurable: true,
     writable: true,

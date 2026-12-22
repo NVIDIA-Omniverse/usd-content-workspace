@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use storage_core::traits::capabilities::v1alpha::{
-    ListServicesRequest, ListServicesResponse, ListTopLevelAddressesRequest, ListTopLevelAddressesResponse,
-    ServiceEntry, TopLevelAddressEntry,
+    route::RouteType, ListRoutesRequest, ListRoutesResponse, ListServicesRequest, ListServicesResponse,
+    ListTopLevelAddressesRequest, ListTopLevelAddressesResponse, Route, ServiceEntry, TopLevelAddressEntry,
 };
 use storage_core::traits::capabilities::v1beta;
 use tonic::Status;
@@ -59,5 +59,26 @@ impl Capabilities for CapabilitiesClient {
                 })
                 .collect(),
         })
+    }
+
+    async fn list_routes(&mut self, _request: ListRoutesRequest) -> Result<ListRoutesResponse, Status> {
+        let body = self.client.list_routes("v1beta/capabilities/routes").await?;
+        let v1beta_response: v1beta::ListRoutesResponse = serde_json::from_slice(&body).unwrap();
+        Ok(into_v1alpha_routes(v1beta_response))
+    }
+}
+
+/// Converts a v1beta ListRoutes response into the v1alpha shape the client trait returns.
+fn into_v1alpha_routes(response: v1beta::ListRoutesResponse) -> ListRoutesResponse {
+    ListRoutesResponse {
+        items: response
+            .items
+            .into_iter()
+            .map(|route| Route {
+                route_type: route
+                    .route_type
+                    .map(|v1beta::route::RouteType::WildcardPattern(pattern)| RouteType::WildcardPattern(pattern)),
+            })
+            .collect(),
     }
 }

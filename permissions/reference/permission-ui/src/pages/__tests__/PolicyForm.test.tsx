@@ -1,20 +1,19 @@
-/*
- * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
- * SPDX-License-Identifier: Apache-2.0
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-import { screen, waitFor } from "@testing-library/react";
+// SPDX-FileCopyrightText: Copyright 2026 NVIDIA CORPORATION & AFFILIATES
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+import { fireEvent, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { describe, expect, it } from "vitest";
@@ -151,14 +150,14 @@ describe("PolicyForm", () => {
     });
 
     const serviceInput = screen.getByRole("combobox", { name: "Service" });
-    await user.type(serviceInput, "invalid_service");
+    await user.type(serviceInput, "invalid:service");
 
     const submitButton = screen.getByRole("button", { name: "Submit" });
     await user.click(submitButton);
 
     expect(
       await screen.findByText(
-        "Service name must only contain alphanumeric characters and dashes.",
+        "Service name must only contain alphanumeric characters, underscores, dots, slashes, and dashes.",
       ),
     ).toBeVisible();
   });
@@ -171,7 +170,7 @@ describe("PolicyForm", () => {
     });
 
     const actionInput = screen.getByRole("combobox", { name: "Action" });
-    await user.type(actionInput, "invalid_action");
+    await user.type(actionInput, "invalid@action");
 
     // Trigger validation by blurring the field
     await user.click(actionInput);
@@ -182,7 +181,30 @@ describe("PolicyForm", () => {
 
     expect(
       await screen.findByText(
-        "Action must only contain alphanumeric characters and dashes.",
+        "Action name must only contain alphanumeric characters, underscores, dots, colons, slashes, and dashes.",
+      ),
+    ).toBeVisible();
+  });
+
+  it("validates the combined length of service and action", async () => {
+    const user = userEvent.setup();
+    render({
+      initialEntries: ["/policies/new"],
+      children: <PolicyForm />,
+    });
+
+    fireEvent.change(screen.getByRole("combobox", { name: "Service" }), {
+      target: { value: "s".repeat(200) },
+    });
+    fireEvent.change(screen.getByRole("combobox", { name: "Action" }), {
+      target: { value: "a".repeat(55) },
+    });
+
+    await user.click(screen.getByRole("button", { name: "Submit" }));
+
+    expect(
+      await screen.findByText(
+        "Service and action must be at most 255 characters together, including the colon.",
       ),
     ).toBeVisible();
   });
@@ -197,7 +219,7 @@ describe("PolicyForm", () => {
     const resourceTypeInput = screen.getByRole("combobox", {
       name: "Resource type",
     });
-    await user.type(resourceTypeInput, "invalid_resource_type");
+    await user.type(resourceTypeInput, "invalid-resource-type");
 
     // Trigger validation by blurring the field
     await user.click(resourceTypeInput);
@@ -208,7 +230,31 @@ describe("PolicyForm", () => {
 
     expect(
       await screen.findByText(
-        "Resource type must only contain alphanumeric characters and dashes.",
+        /^Resource type must be a Cedar entity type name/,
+      ),
+    ).toBeVisible();
+  });
+
+  it("validates the combined length of resource type and encoded resource ID", async () => {
+    const user = userEvent.setup();
+    render({
+      initialEntries: ["/policies/new"],
+      children: <PolicyForm />,
+    });
+
+    await user.type(
+      screen.getByRole("combobox", { name: "Resource type" }),
+      "Document",
+    );
+    fireEvent.change(screen.getByLabelText("Resource ID"), {
+      target: { value: `https://example.com/${"a b".repeat(1000)}` },
+    });
+
+    await user.click(screen.getByRole("button", { name: "Submit" }));
+
+    expect(
+      await screen.findByText(
+        "Resource type and URL-encoded resource ID must be at most 4096 characters together.",
       ),
     ).toBeVisible();
   });
@@ -1200,9 +1246,7 @@ describe("PolicyForm", () => {
       children: <PolicyForm />,
     });
 
-    expect(
-      screen.getByLabelText("Resource operator: =="),
-    ).toBeInTheDocument();
+    expect(screen.getByLabelText("Resource operator: ==")).toBeInTheDocument();
   });
 
   it("compiles a prefix-scoped Cedar head when the in operator is selected", async () => {
@@ -1227,7 +1271,7 @@ describe("PolicyForm", () => {
 
     const preview = screen.getByLabelText("Preview");
     expect(preview).toHaveTextContent('resource in Document::"doc-123"');
-    expect(preview).not.toHaveTextContent('resource == Document::');
+    expect(preview).not.toHaveTextContent("resource == Document::");
   });
 
   it("submits resource_prefix instead of resource for prefix-scoped policies", async () => {
@@ -1324,9 +1368,9 @@ describe("PolicyForm", () => {
     });
 
     expect(screen.getByLabelText("Resource operator: in")).toBeInTheDocument();
-    expect(
-      screen.getByRole("combobox", { name: "Resource type" }),
-    ).toHaveValue("Document");
+    expect(screen.getByRole("combobox", { name: "Resource type" })).toHaveValue(
+      "Document",
+    );
     expect(screen.getByRole("textbox", { name: "Resource ID" })).toHaveValue(
       "doc-123",
     );

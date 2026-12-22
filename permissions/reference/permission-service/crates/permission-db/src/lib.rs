@@ -14,7 +14,8 @@
 // limitations under the License.
 
 use async_trait::async_trait;
-use permission_core::{Action, Group, PolicyId, Principal, Resource};
+use garde::Validate;
+use permission_core::{validate_entity_type_name, Action, Group, PolicyId, Principal, Resource};
 use serde::{Deserialize, Serialize};
 use std::fmt::{Display, Formatter};
 use tokio::task::JoinError;
@@ -25,9 +26,9 @@ pub struct Policy {
     pub id: PolicyId,
     pub order: i32,
     pub text: String,
-    /// MD5 hex digest of the canonical policy form (`policies.policy_hash`).
-    /// Used as the Hash accelerator for the in-process PolicySet cache; not
-    /// an API field.
+    /// MD5 hex digest of the canonical policy form; computed from `text` for
+    /// rows stored without one, and empty when `text` cannot be canonicalized.
+    /// Used only as the PolicySet cache fingerprint; not an API field.
     pub policy_hash: String,
     pub resource: Option<Resource>,
     /// Hierarchy scope inferred from a `resource in <Type>::"<url>/"` policy
@@ -53,6 +54,8 @@ impl Display for Policy {
         write!(f, "{}", self.text)
     }
 }
+
+pub const MIN_POLICY_ORDER: i32 = 0;
 
 #[derive(Clone, Debug)]
 pub struct PolicyQueryBatch {
@@ -105,6 +108,10 @@ pub trait PolicyStorage: Sync + Send {
     /// (e.g. drop tables).
     async fn destroy(&self) -> Result<(), StorageErr>;
 
+    /// Reports whether the storage accepts policy writes. Read-only storages
+    /// answer every write with [`StorageErrKind::NotSupported`].
+    fn supports_writes(&self) -> bool;
+
     /// Replaces the system policies with the specified list.
     async fn set_system_policies(
         &self,
@@ -117,6 +124,11 @@ pub trait PolicyStorage: Sync + Send {
     /// On `policy_hash` conflict the existing row is updated in place; the
     /// returned [`PolicyUpsertResult::created`] is `false` in that case and
     /// `true` for a brand-new insert.
+    ///
+    /// `expected_order` is the order the policy with the same canonical text
+    /// had when the write was authorized: `None` if it did not exist. If an
+    /// existing policy no longer matches it, nothing is written and an error
+    /// with [`StorageErrKind::Conflict`] is returned.
     async fn add_policy(
         &self,
         policy: &str,
@@ -126,16 +138,20 @@ pub trait PolicyStorage: Sync + Send {
         resource: Option<&Resource>,
         resource_prefix: Option<&Resource>,
         order: i32,
+        expected_order: Option<i32>,
         created_by: &str,
         comment: Option<&str>,
     ) -> Result<PolicyUpsertResult, StorageErr>;
 
     /// Adds multiple policies in one single transaction. The `created` flag on
     /// each [`PolicyUpsertResult`] follows the same semantics as
-    /// [`Self::add_policy`].
+    /// [`Self::add_policy`]. `expected_orders[i]` is the expected order of
+    /// `batches[i]` with the same semantics as in [`Self::add_policy`]; a
+    /// mismatch on any item rejects the whole batch.
     async fn add_policy_batch(
         &self,
         batches: Vec<PolicyDbBatch>,
+        expected_orders: &[Option<i32>],
     ) -> Result<Vec<PolicyUpsertResult>, StorageErr>;
 
     /// Updates or inserts policy with the specified ID.
@@ -189,7 +205,9 @@ pub trait PolicyStorage: Sync + Send {
     /// Returns policies from the storage using offset pagination. `group` is an
     /// exact-match administrative filter (list every policy scoped to one
     /// specific group), distinct from the membership-based `groups` filter used
-    /// during authorization.
+    /// during authorization. `created_by` is an exact-match filter on the
+    /// principal id that last wrote the policy; an empty string matches
+    /// policies with no recorded creator.
     async fn get_policies_paginated(
         &self,
         action: Option<&Action>,
@@ -198,6 +216,7 @@ pub trait PolicyStorage: Sync + Send {
         resource: Option<&Resource>,
         resource_prefixes: &[Resource],
         order: Option<i32>,
+        created_by: Option<&str>,
         page: i64,
         limit: i64,
     ) -> Result<PageResult<Policy>, StorageErr>;
@@ -206,9 +225,18 @@ pub trait PolicyStorage: Sync + Send {
     /// If the policy does not exist, returns an error with PolicyStorageErrKind::DoesNotExist.
     async fn get_policy_by_id(&self, policy_id: &PolicyId) -> Result<Policy, StorageErr>;
 
+    /// Returns the policies whose canonical hash is one of `hashes`.
+    async fn get_policies_by_hashes(&self, hashes: &[String]) -> Result<Vec<Policy>, StorageErr>;
+
     /// Removes policy with the specified ID from the storage.
-    /// If the policy does not exist, returns Ok.
-    async fn remove_policy(&self, policy_id: &PolicyId) -> Result<(), StorageErr>;
+    /// If the policy does not exist, returns Ok. If the policy no longer has
+    /// `expected_order`, nothing is removed and an error with
+    /// [`StorageErrKind::Conflict`] is returned.
+    async fn remove_policy(
+        &self,
+        policy_id: &PolicyId,
+        expected_order: i32,
+    ) -> Result<(), StorageErr>;
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
@@ -289,7 +317,8 @@ pub enum StorageErrKind {
     /// and cannot be modified or removed through the API.
     Forbidden,
     /// The write conflicts with an existing entry, such as registering a
-    /// resource type whose kind is already owned by another service.
+    /// resource type whose kind is already owned by another service, or a
+    /// policy that changed after the write was authorized.
     Conflict,
 }
 
@@ -445,10 +474,61 @@ impl MetadataConfig {
         self.services.iter().find(|s| s.name == service)
     }
 
+    /// Validates a metadata file before it is loaded: every name must pass the
+    /// rules the metadata API applies, and every resource type `kind` must be
+    /// registered under a single service.
+    pub fn validate(&self) -> Result<(), String> {
+        self.validate_names()?;
+        self.validate_unique_resource_types()
+    }
+
+    /// Checks each service, `idClaim`, action, resource type, and `parentType`
+    /// against the same rules as the metadata API, so a name that no
+    /// authorization request could refer to is rejected instead of loaded.
+    /// Returns an error naming the service and the offending entry.
+    fn validate_names(&self) -> Result<(), String> {
+        for service in &self.services {
+            let invalid = |entry: String, report: garde::Report| {
+                format!(
+                    "service '{}' has an invalid {entry}: {}",
+                    service.name,
+                    report.to_string().trim_end()
+                )
+            };
+            ServiceMeta {
+                service: service.name.clone(),
+                id_claim: service.principal.id_claim.clone(),
+            }
+            .validate()
+            .map_err(|report| invalid("name or idClaim".to_string(), report))?;
+            for action in &service.actions {
+                Action {
+                    name: action.clone(),
+                    service: service.name.clone(),
+                }
+                .validate()
+                .map_err(|report| invalid(format!("action '{action}'"), report))?;
+            }
+            for resource_type in &service.resource_types {
+                ResourceTypeMeta {
+                    service: service.name.clone(),
+                    kind: resource_type.kind.clone(),
+                    evaluation_priority: resource_type.evaluation_priority.clone(),
+                    parent_type: resource_type.parent_type.clone(),
+                }
+                .validate()
+                .map_err(|report| {
+                    invalid(format!("resource type '{}'", resource_type.kind), report)
+                })?;
+            }
+        }
+        Ok(())
+    }
+
     /// Ensures every resource type `kind` is registered under a single service.
     /// Returns an error naming the kinds that appear under more than one
     /// service, so global `kind -> service` resolution stays deterministic.
-    pub fn validate_unique_resource_types(&self) -> Result<(), String> {
+    fn validate_unique_resource_types(&self) -> Result<(), String> {
         let mut owners: std::collections::HashMap<&str, Vec<&str>> =
             std::collections::HashMap::new();
         for service in &self.services {
@@ -509,12 +589,16 @@ pub struct Meta {
     pub resource: ResourceTypeMeta,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize, ToSchema)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize, ToSchema, Validate)]
 pub struct ServiceMeta {
+    #[schema(max_length = 255, pattern = "^[a-zA-Z0-9_./-]+$")]
+    #[garde(length(max = 255), pattern("^[a-zA-Z0-9_./-]+$"))]
     pub service: String,
 
     #[serde(default)]
     #[serde(alias = "idClaim")]
+    #[schema(max_length = 255)]
+    #[garde(length(chars, max = 255))]
     pub id_claim: String,
 }
 
@@ -527,15 +611,27 @@ impl ServiceMeta {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize, ToSchema)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize, ToSchema, Validate)]
 pub struct ResourceTypeMeta {
+    #[schema(max_length = 255, pattern = "^[a-zA-Z0-9_./-]+$")]
+    #[garde(length(max = 255), pattern("^[a-zA-Z0-9_./-]+$"))]
     pub service: String,
 
     #[serde(rename = "type")]
+    #[schema(
+        max_length = 255,
+        pattern = "^[A-Za-z_][A-Za-z0-9_]*(::[A-Za-z_][A-Za-z0-9_]*)*$"
+    )]
+    #[garde(
+        length(max = 255),
+        pattern("^[A-Za-z_][A-Za-z0-9_]*(::[A-Za-z_][A-Za-z0-9_]*)*$"),
+        custom(validate_entity_type_name)
+    )]
     pub kind: String,
 
     #[serde(default)]
     #[serde(alias = "evaluationPriority")]
+    #[garde(skip)]
     pub evaluation_priority: EvaluationPriority,
 
     /// Type of this resource's hierarchy parent used to resolve
@@ -544,7 +640,22 @@ pub struct ResourceTypeMeta {
     #[serde(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(alias = "parentType")]
+    #[schema(
+        max_length = 255,
+        pattern = "^[A-Za-z_][A-Za-z0-9_]*(::[A-Za-z_][A-Za-z0-9_]*)*$"
+    )]
+    #[garde(
+        length(max = 255),
+        pattern("^[A-Za-z_][A-Za-z0-9_]*(::[A-Za-z_][A-Za-z0-9_]*)*$"),
+        custom(validate_parent_type)
+    )]
     pub parent_type: Option<String>,
+}
+
+fn validate_parent_type(value: &Option<String>, context: &()) -> garde::Result {
+    value
+        .as_deref()
+        .map_or(Ok(()), |kind| validate_entity_type_name(kind, context))
 }
 
 impl ResourceTypeMeta {

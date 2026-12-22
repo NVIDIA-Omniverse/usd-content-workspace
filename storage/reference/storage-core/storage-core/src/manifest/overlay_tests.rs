@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+// The overlay is exercised through v1alpha and v1beta, which keep the deprecated identity surface.
+#![allow(deprecated)]
+
 use std::{
     collections::HashMap,
     fmt,
@@ -841,6 +844,7 @@ impl ver::Versioning for MockInner {
                             .map(|identity| ver::VersionInfo {
                                 resource_info: Some(resource_info(&identity, 1)),
                                 sorting_key: None,
+                                resource_address: identity,
                             })
                             .collect(),
                         versions_order: ver::VersionsOrder::NewestFirst as i32,
@@ -3623,4 +3627,392 @@ fn workspace_constants_drive_parsing() {
             .expect("parse")
             .expect("workspace key");
     assert!(manifest_key.is_manifest_file());
+}
+
+// ---- v1beta2 ----
+
+mod v1beta2 {
+    use super::*;
+    use crate::small_object_cache::{Config as SmallObjectCacheConfig, SmallObjectCacheLayer};
+    use crate::stat_cache::{Config as StatCacheConfig, StatCache, StatCacheLayer};
+    use crate::traits::fileobject::v1beta2 as fo2;
+    use storage_core_builder::layer::Layer;
+
+    /// The parts of the v1beta2 FileObject the manifest copy path reaches: the `.manifest` body
+    /// read, the authorizing stat and the copy itself.
+    #[async_trait]
+    impl fo2::FileObject for MockInner {
+        fn inner(&self) -> Option<&dyn fo2::FileObject> {
+            None
+        }
+
+        async fn stat(&self, request: Request<fo2::StatRequest>) -> Result<fo2::StatResponse> {
+            let address = request.get_ref().resource_address.clone();
+            self.record("v1beta2_stat", address.clone());
+            self.record_context("v1beta2_stat", &address, &request);
+            let result = self.with_state(|state| state.stat.get(&address).cloned());
+            if let Some(result) = result {
+                result.into_result()?;
+            }
+            Ok(fo2::StatResponse {
+                resource_info: Some(fo2::ResourceInfo {
+                    resource_address: address,
+                    etag: "\"e1\"".to_string(),
+                    ..Default::default()
+                }),
+            })
+        }
+
+        async fn read(&self, request: Request<fo2::ReadRequest>) -> Result<BoxStream<fo2::ReadResponse>> {
+            let address = request.get_ref().resource_address.clone();
+            if !address.ends_with(&format!("/{MANIFEST_FILENAME}")) {
+                // A backing object, read by the manifest layer's conditional Read.
+                self.record(
+                    "v1beta2_read",
+                    format!("{address}|{:?}", request.get_ref().if_match_etag),
+                );
+                let bytes = self
+                    .with_state(|state| state.read_from_address.get(&address).cloned())
+                    .unwrap_or_else(|| MockResult::Ok(Bytes::from(format!("backend:{address}"))))
+                    .into_result()?;
+                return Ok(Box::pin(stream::iter([
+                    Ok(fo2::ReadResponse {
+                        reply_type: Some(fo2::read_response::ReplyType::ResourceInfo(fo2::ResourceInfo {
+                            resource_address: address,
+                            etag: "\"e1\"".to_string(),
+                            ..Default::default()
+                        })),
+                    }),
+                    Ok(fo2::ReadResponse {
+                        reply_type: Some(fo2::read_response::ReplyType::Chunk(fo2::Chunk { chunk: bytes })),
+                    }),
+                ])));
+            }
+            self.record("read", address.clone());
+            let bytes = self.manifest_result_for(&address).into_result()?;
+            Ok(Box::pin(stream::iter([
+                Ok(fo2::ReadResponse {
+                    reply_type: Some(fo2::read_response::ReplyType::ResourceInfo(fo2::ResourceInfo::default())),
+                }),
+                Ok(fo2::ReadResponse {
+                    reply_type: Some(fo2::read_response::ReplyType::Chunk(fo2::Chunk { chunk: bytes })),
+                }),
+            ])))
+        }
+
+        async fn copy(&self, request: Request<fo2::CopyRequest>) -> Result<fo2::CopyResponse> {
+            let copy = request.get_ref();
+            self.record(
+                "copy",
+                format!(
+                    "{}|{:?}|{}",
+                    copy.source_resource_address, copy.if_match_source_etag, copy.destination_resource_address
+                ),
+            );
+            self.record_context("copy", &copy.source_resource_address, &request);
+            Ok(fo2::CopyResponse::default())
+        }
+    }
+
+    const BACKING: &str = "https://objects.example/backing?etag=%22e1%22&version-id=v1";
+    const DESTINATION: &str = "https://objects.example/copied";
+
+    fn copy(source: String) -> Request<fo2::CopyRequest> {
+        with_caller_context(
+            Request::new(fo2::CopyRequest {
+                source_resource_address: source,
+                destination_resource_address: DESTINATION.to_string(),
+                ..Default::default()
+            }),
+            "caller",
+        )
+    }
+
+    #[tokio::test]
+    async fn manifest_entry_copy_is_authorized_by_resolver_and_mutates_through_inner() {
+        let inner = MockInner::default();
+        let resolver = MockInner::default();
+        resolver.set_valid_manifest(&[("pkg/file.usd", BACKING)]);
+        let service = create_service_with_resolver(inner.clone(), resolver.clone()).await;
+
+        fo2::FileObject::copy(&service, copy(format!("{WORKSPACE}/pkg/file.usd")))
+            .await
+            .expect("manifest entry copy");
+
+        // The caller's read of the backing object is checked through the resolver chain...
+        let stats = resolver.contexts("v1beta2_stat");
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].target, "https://objects.example/backing?version-id=v1");
+        assert_eq!(stats[0].authorization(), Some("Bearer caller"));
+        assert_eq!(stats[0].additional_headers, caller_headers("caller"));
+        // ...and the copy, pinned to the entry's instance, goes through inner.
+        assert_eq!(
+            inner.calls("copy"),
+            vec![format!(
+                "https://objects.example/backing?version-id=v1|Some(\"\\\"e1\\\"\")|{DESTINATION}"
+            )]
+        );
+        assert_eq!(resolver.call_count("copy"), 0);
+    }
+
+    #[tokio::test]
+    async fn manifest_entry_copy_refused_by_resolver_copies_nothing() {
+        let inner = MockInner::default();
+        let resolver = MockInner::default();
+        resolver.set_valid_manifest(&[("pkg/file.usd", BACKING)]);
+        resolver.set_stat(
+            "https://objects.example/backing?version-id=v1",
+            MockResult::Err(MockFailure::AccessDenied),
+        );
+        let service = create_service_with_resolver(inner.clone(), resolver).await;
+
+        assert_code(
+            fo2::FileObject::copy(&service, copy(format!("{WORKSPACE}/pkg/file.usd"))).await,
+            tonic::Code::PermissionDenied,
+        );
+        assert_eq!(inner.call_count("copy"), 0);
+    }
+
+    #[tokio::test]
+    async fn manifest_entry_copy_invalidates_the_cached_destination() {
+        let backend = MockInner::default();
+        let resolver = MockInner::default();
+        resolver.set_valid_manifest(&[("pkg/file.usd", BACKING)]);
+        let stat_cache: StatCache<MockInner> = StatCacheLayer::new(
+            StatCacheConfig {
+                invalidate_on_update: true,
+                ..StatCacheConfig::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .expect("build")
+        .expect("enabled")
+        .layer(backend.clone());
+        let config = Config::default();
+        let args: LayerCacheArgs = config.clone().into();
+        let namespace = format!(
+            "manifest_overlay_tests_{}",
+            CACHE_COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
+        let cache = LayerCache::new(&args, &namespace, &namespace, None, None)
+            .await
+            .expect("manifest cache");
+        let page_size_limit = config.page_size_limit;
+        let service = ManifestService::new(stat_cache, resolver, config, Arc::new(cache), page_size_limit);
+        let stat_destination = || {
+            fo2::FileObject::stat(
+                &service,
+                Request::new(fo2::StatRequest {
+                    resource_address: DESTINATION.to_string(),
+                }),
+            )
+        };
+
+        stat_destination().await.expect("warm the destination stat");
+        stat_destination().await.expect("cached destination stat");
+        assert_eq!(backend.call_count("v1beta2_stat"), 1);
+
+        fo2::FileObject::copy(&service, copy(format!("{WORKSPACE}/pkg/file.usd")))
+            .await
+            .expect("manifest entry copy");
+        stat_destination().await.expect("destination stat after the copy");
+        assert_eq!(
+            backend.call_count("v1beta2_stat"),
+            2,
+            "the copy must invalidate the destination cached below the manifest layer"
+        );
+    }
+
+    fn read_entry(if_match_etag: Option<&str>) -> Request<fo2::ReadRequest> {
+        Request::new(fo2::ReadRequest {
+            resource_address: format!("{WORKSPACE}/pkg/file.usd"),
+            download_preference: Some(fo2::DownloadPreference::Body as i32),
+            if_match_etag: if_match_etag.map(str::to_string),
+        })
+    }
+
+    /// Drains a Read stream into its first ResourceInfo and the body.
+    async fn drain(stream: Result<BoxStream<fo2::ReadResponse>>) -> Result<(Option<fo2::ResourceInfo>, Vec<u8>)> {
+        let mut stream = stream?;
+        let (mut info, mut body) = (None, Vec::new());
+        while let Some(response) = stream.next().await {
+            match response?.reply_type {
+                Some(fo2::read_response::ReplyType::ResourceInfo(resource_info)) => {
+                    info.get_or_insert(resource_info);
+                },
+                Some(fo2::read_response::ReplyType::Chunk(chunk)) => body.extend_from_slice(&chunk.chunk),
+                _ => {},
+            }
+        }
+        Ok((info, body))
+    }
+
+    #[tokio::test]
+    async fn conditional_entry_read_validates_the_backing_object_through_the_resolver() {
+        let backend = MockInner::default();
+        backend.set_valid_manifest(&[("pkg/file.usd", BACKING)]);
+        let small_object_cache = SmallObjectCacheLayer::new(SmallObjectCacheConfig::default(), None, None)
+            .await
+            .expect("build")
+            .expect("enabled")
+            .layer(backend.clone());
+        let config = Config::default();
+        let args: LayerCacheArgs = config.clone().into();
+        let namespace = format!(
+            "manifest_overlay_tests_{}",
+            CACHE_COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
+        let cache = LayerCache::new(&args, &namespace, &namespace, None, None)
+            .await
+            .expect("manifest cache");
+        let page_size_limit = config.page_size_limit;
+        let service = ManifestService::new(
+            MockInner::default(),
+            small_object_cache,
+            config,
+            Arc::new(cache),
+            page_size_limit,
+        );
+
+        // An unconditional read of a versioned entry reads the pinned version, with no condition.
+        let pinned = "https://objects.example/backing?version-id=v1";
+        let (_, body) = drain(fo2::FileObject::read(&service, read_entry(None)).await)
+            .await
+            .expect("unconditional entry read");
+        assert_eq!(body, format!("backend:{pinned}").into_bytes());
+        assert_eq!(backend.calls("v1beta2_read"), vec![format!("{pinned}|None")]);
+
+        // A conditional read reaches the backing object afresh, pinned to the entry's instance, and
+        // reports the overlay address.
+        let (info, body) = drain(fo2::FileObject::read(&service, read_entry(Some("\"e1\""))).await)
+            .await
+            .expect("conditional entry read");
+        assert_eq!(
+            backend.calls("v1beta2_read"),
+            vec![format!("{pinned}|None"), format!("{pinned}|Some(\"\\\"e1\\\"\")")]
+        );
+        assert_eq!(body, format!("backend:{pinned}").into_bytes());
+        let info = info.expect("resource info");
+        assert_eq!(info.resource_address, format!("{WORKSPACE}/pkg/file.usd"));
+        assert_eq!(info.etag, "\"e1\"");
+
+        // Once the backing object is gone, the warmed cache must not answer the conditional read.
+        backend.with_state(|state| {
+            state
+                .read_from_address
+                .insert(pinned.to_string(), MockResult::Err(MockFailure::NotFound));
+        });
+        assert_code(
+            drain(fo2::FileObject::read(&service, read_entry(Some("\"e1\""))).await).await,
+            tonic::Code::NotFound,
+        );
+        assert_eq!(backend.call_count("v1beta2_read"), 3);
+    }
+
+    #[tokio::test]
+    async fn unversioned_entry_read_is_pinned_by_the_entry_etag() {
+        let backend = MockInner::default();
+        backend.set_valid_manifest(&[("pkg/file.usd", "https://objects.example/backing?etag=%22e1%22")]);
+        let service = create_service_with_resolver(MockInner::default(), backend.clone()).await;
+
+        // Without a version the address alone could read a replaced object, so the entry's etag
+        // guards the read.
+        let (info, body) = drain(fo2::FileObject::read(&service, read_entry(None)).await)
+            .await
+            .expect("unversioned entry read");
+        let backing = "https://objects.example/backing";
+        assert_eq!(
+            backend.calls("v1beta2_read"),
+            vec![format!("{backing}|Some(\"\\\"e1\\\"\")")]
+        );
+        assert_eq!(body, format!("backend:{backing}").into_bytes());
+        assert_eq!(
+            info.expect("resource info").resource_address,
+            format!("{WORKSPACE}/pkg/file.usd")
+        );
+    }
+
+    /// A manifest entry may carry a bare etag. Stat reports it quoted, and that is the value the
+    /// conditional operations compare and forward, so a client can pass back what Stat returned.
+    #[tokio::test]
+    async fn bare_entry_etag_is_reported_compared_and_forwarded_quoted() {
+        let entry = [("pkg/file.usd", "https://objects.example/backing?etag=e1")];
+        let inner = MockInner::default();
+        inner.set_valid_manifest(&entry);
+        let resolver = MockInner::default();
+        resolver.set_valid_manifest(&entry);
+        let service = create_service_with_resolver(inner.clone(), resolver.clone()).await;
+        let backing = "https://objects.example/backing";
+
+        let etag = fo2::FileObject::stat(
+            &service,
+            Request::new(fo2::StatRequest {
+                resource_address: format!("{WORKSPACE}/pkg/file.usd"),
+            }),
+        )
+        .await
+        .expect("entry stat")
+        .resource_info
+        .expect("resource info")
+        .etag;
+        assert_eq!(etag, "\"e1\"");
+
+        drain(fo2::FileObject::read(&service, read_entry(Some(&etag))).await)
+            .await
+            .expect("a read conditioned on the etag Stat returned");
+        drain(fo2::FileObject::read(&service, read_entry(None)).await)
+            .await
+            .expect("unconditional entry read");
+        let forwarded = format!("{backing}|Some(\"\\\"e1\\\"\")");
+        assert_eq!(resolver.calls("v1beta2_read"), vec![forwarded.clone(), forwarded]);
+
+        let mut request = copy(format!("{WORKSPACE}/pkg/file.usd"));
+        request.get_mut().if_match_source_etag = Some(etag);
+        fo2::FileObject::copy(&service, request)
+            .await
+            .expect("a copy conditioned on the etag Stat returned");
+        assert_eq!(
+            inner.calls("copy"),
+            vec![format!("{backing}|Some(\"\\\"e1\\\"\")|{DESTINATION}")]
+        );
+    }
+
+    /// v1beta2 always reports an ETag, so an entry without one is invalid for Read and Copy as it
+    /// is for Stat, rather than read or copied from whatever the backing address holds now.
+    #[tokio::test]
+    async fn entry_without_an_etag_is_neither_read_nor_copied() {
+        let entry = [("pkg/file.usd", "https://objects.example/backing")];
+        let inner = MockInner::default();
+        inner.set_valid_manifest(&entry);
+        let resolver = MockInner::default();
+        resolver.set_valid_manifest(&entry);
+        let service = create_service_with_resolver(inner.clone(), resolver.clone()).await;
+
+        assert_code(
+            drain(fo2::FileObject::read(&service, read_entry(None)).await).await,
+            tonic::Code::InvalidArgument,
+        );
+        assert_code(
+            fo2::FileObject::copy(&service, copy(format!("{WORKSPACE}/pkg/file.usd"))).await,
+            tonic::Code::InvalidArgument,
+        );
+        assert_eq!(resolver.call_count("v1beta2_read"), 0);
+        assert_eq!(resolver.call_count("v1beta2_stat"), 0);
+        assert_eq!(inner.call_count("copy"), 0);
+    }
+
+    #[tokio::test]
+    async fn conditional_entry_read_with_another_etag_reads_nothing() {
+        let backend = MockInner::default();
+        backend.set_valid_manifest(&[("pkg/file.usd", BACKING)]);
+        let service = create_service_with_resolver(MockInner::default(), backend.clone()).await;
+
+        assert_code(
+            drain(fo2::FileObject::read(&service, read_entry(Some("\"other\""))).await).await,
+            tonic::Code::FailedPrecondition,
+        );
+        assert_eq!(backend.call_count("v1beta2_read"), 0);
+    }
 }

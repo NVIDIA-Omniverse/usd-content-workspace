@@ -121,8 +121,8 @@ class TestRedactPrincipalId:
     What it buys is a namespace separator, not a protection: it has to be
     stable and recomputable across pods so a reconnect elsewhere hydrates
     the state its own principal left behind, and it has to keep the raw
-    identity out of the four internal sinks the key reaches (Redis keys,
-    the writer registry, the ContextVar, the metrics depth baseline).
+    identity out of the three internal sinks the key reaches (Redis keys,
+    the writer registry, the ContextVar).
     """
 
     def test_renders_the_documented_shape(self):

@@ -50,8 +50,9 @@ export function fileObjectService(api: ApiInstance) {
       return MoveResponseSchema.parse(await response.json());
     },
 
-    async delete(resourceAddress: string) {
+    async delete(resourceAddress: string, signal?: AbortSignal) {
       const response = await api.delete(`fileobject/by-address/${encodeURIComponent(resourceAddress)}`, {
+        signal,
         throwHttpErrors: false,
       });
 

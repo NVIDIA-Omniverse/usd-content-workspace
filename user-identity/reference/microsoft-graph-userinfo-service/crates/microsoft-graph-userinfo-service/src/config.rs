@@ -18,6 +18,8 @@ use std::time::Duration;
 
 use clap::Parser;
 
+use crate::access::{Operation, OperationFilter};
+
 #[derive(Parser, Debug, Clone)]
 #[command(name = "microsoft-graph-userinfo-service")]
 pub struct Config {
@@ -77,7 +79,9 @@ impl Config {
     /// Enterprise-application scoping filters groups/memberships at sync time and
     /// serves them from the snapshot, so it depends on caching being enabled for
     /// all three resource kinds. A contradictory setting is rejected outright
-    /// rather than silently overridden.
+    /// rather than silently overridden. An invalid access-log operation filter
+    /// is rejected too, so the service never logs with a filter that differs
+    /// from the configured one.
     pub fn validate(&self) -> Result<(), String> {
         if self.app_role_assignments.enabled {
             if !self.cache.enabled {
@@ -95,6 +99,7 @@ impl Config {
                 );
             }
         }
+        self.access_log.operation_filter()?;
         Ok(())
     }
 }
@@ -313,7 +318,8 @@ pub struct OtelConfig {
 }
 
 /// API access logging. Disabled by default; when enabled, one structured
-/// record is emitted per business REST/gRPC call.
+/// record is emitted per business REST/gRPC call, optionally narrowed to
+/// selected operations by an include or an exclude list.
 #[derive(clap::Args, Debug, Clone)]
 pub struct AccessLogConfig {
     #[arg(
@@ -328,7 +334,7 @@ pub struct AccessLogConfig {
     /// object (e.g. `{"ip":"x-forwarded-for","ua":"user-agent"}`). Each present
     /// header is copied as a top-level field on the record. Credential headers
     /// (`authorization`, `cookie`) and the reserved field names `transport`,
-    /// `operation`, `request`, and `response` are dropped at load. Header names
+    /// `operation`, `endpoint`, `request`, and `response` are dropped at load. Header names
     /// are matched case-insensitively and stored lowercased.
     #[arg(
         id = "access-log-headers",
@@ -337,6 +343,57 @@ pub struct AccessLogConfig {
         default_value = "{}"
     )]
     pub headers: AccessLogHeaders,
+
+    /// Operation names to log, comma-separated (e.g. `getUser,listUsers`).
+    /// When non-empty, only these operations, and requests that resolve to no
+    /// operation, are logged. Must be empty when the exclude list is set.
+    #[arg(
+        id = "access-log-include-operations",
+        long = "access-log-include-operations",
+        env = "ACCESS_LOG_INCLUDE_OPERATIONS",
+        default_value = ""
+    )]
+    pub include_operations: AccessLogOperations,
+
+    /// Operation names never logged, comma-separated. Must be empty when the
+    /// include list is set.
+    #[arg(
+        id = "access-log-exclude-operations",
+        long = "access-log-exclude-operations",
+        env = "ACCESS_LOG_EXCLUDE_OPERATIONS",
+        default_value = ""
+    )]
+    pub exclude_operations: AccessLogOperations,
+}
+
+impl AccessLogConfig {
+    /// Resolves the include and exclude lists into the operation filter. The
+    /// lists are ignored while access logging is disabled. Fails when both
+    /// lists are set or a list names an unknown operation.
+    pub fn operation_filter(&self) -> Result<OperationFilter, String> {
+        if !self.enabled {
+            return Ok(OperationFilter::All);
+        }
+        if !self.include_operations.0.is_empty() && !self.exclude_operations.0.is_empty() {
+            return Err(
+                "ACCESS_LOG_INCLUDE_OPERATIONS and ACCESS_LOG_EXCLUDE_OPERATIONS must not both be set"
+                    .to_string(),
+            );
+        }
+        let include = self
+            .include_operations
+            .resolve("ACCESS_LOG_INCLUDE_OPERATIONS")?;
+        let exclude = self
+            .exclude_operations
+            .resolve("ACCESS_LOG_EXCLUDE_OPERATIONS")?;
+        Ok(if !include.is_empty() {
+            OperationFilter::Include(include)
+        } else if !exclude.is_empty() {
+            OperationFilter::Exclude(exclude)
+        } else {
+            OperationFilter::All
+        })
+    }
 }
 
 /// Parsed `ACCESS_LOG_HEADERS` map of access-record field name to lowercased
@@ -370,9 +427,50 @@ impl std::str::FromStr for AccessLogHeaders {
     }
 }
 
-const RESERVED_ACCESS_FIELDS: [&str; 4] = ["transport", "operation", "request", "response"];
+const RESERVED_ACCESS_FIELDS: [&str; 5] =
+    ["transport", "operation", "endpoint", "request", "response"];
 
 const CREDENTIAL_HEADERS: [&str; 2] = ["authorization", "cookie"];
+
+/// Parsed comma-separated list of access-log operation names. Entries are
+/// trimmed and empty entries dropped; letter case is kept because names match
+/// operations exactly.
+#[derive(Debug, Clone)]
+pub struct AccessLogOperations(pub Vec<String>);
+
+impl AccessLogOperations {
+    /// Resolves every name to a published operation. `variable` names the
+    /// setting in the error for an unknown name.
+    fn resolve(&self, variable: &str) -> Result<Vec<Operation>, String> {
+        self.0
+            .iter()
+            .map(|name| {
+                Operation::from_name(name).ok_or_else(|| {
+                    format!(
+                        "{variable} names unknown operation \"{name}\"; known operations: {}",
+                        Operation::ALL.map(Operation::as_str).join(", ")
+                    )
+                })
+            })
+            .collect()
+    }
+}
+
+impl std::str::FromStr for AccessLogOperations {
+    type Err = std::convert::Infallible;
+
+    /// Parses a comma-separated list of operation names, trimming each and
+    /// dropping empty entries.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let operations = s
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .collect();
+        Ok(AccessLogOperations(operations))
+    }
+}
 
 /// Parsed `FORWARD_HEADERS` list of lowercased header names to forward to other
 /// Omniverse services.
@@ -627,7 +725,7 @@ mod tests {
     #[test]
     fn access_log_headers_drops_credentials_and_reserved_fields() {
         let headers: AccessLogHeaders =
-            r#"{"ip":"x-forwarded-for","secret":"Authorization","session":"Cookie","transport":"x-transport","empty":""}"#
+            r#"{"ip":"x-forwarded-for","secret":"Authorization","session":"Cookie","transport":"x-transport","operation":"x-operation","endpoint":"x-endpoint","empty":""}"#
                 .parse()
                 .unwrap();
         assert_eq!(
@@ -639,6 +737,115 @@ mod tests {
     #[test]
     fn access_log_headers_rejects_invalid_json() {
         assert!("not json".parse::<AccessLogHeaders>().is_err());
+    }
+
+    #[test]
+    fn access_log_operations_default_is_empty() {
+        let config = base();
+        assert!(config.access_log.include_operations.0.is_empty());
+        assert!(config.access_log.exclude_operations.0.is_empty());
+        assert_eq!(
+            config.access_log.operation_filter(),
+            Ok(OperationFilter::All)
+        );
+    }
+
+    #[test]
+    fn access_log_operations_trims_and_drops_empty_entries_keeping_case() {
+        let operations: AccessLogOperations =
+            " getUser , listUsers ,, GetGroup , ".parse().unwrap();
+        assert_eq!(operations.0, vec!["getUser", "listUsers", "GetGroup"]);
+        assert!("".parse::<AccessLogOperations>().unwrap().0.is_empty());
+        assert!(" , ,".parse::<AccessLogOperations>().unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn access_log_operations_are_read_from_the_command_line() {
+        let config = Config::parse_from([
+            "bin",
+            "--azure-tenant-id=t",
+            "--azure-client-id=c",
+            "--access-log-enabled",
+            "--access-log-include-operations=getUser, listUsers",
+        ]);
+        assert_eq!(
+            config.access_log.operation_filter(),
+            Ok(OperationFilter::Include(vec![
+                Operation::GetUser,
+                Operation::ListUsers
+            ]))
+        );
+    }
+
+    #[test]
+    fn operation_filter_includes_listed_operations() {
+        let mut config = base();
+        config.access_log.enabled = true;
+        config.access_log.include_operations = "getUser,listGroups".parse().unwrap();
+        assert!(config.validate().is_ok());
+        assert_eq!(
+            config.access_log.operation_filter(),
+            Ok(OperationFilter::Include(vec![
+                Operation::GetUser,
+                Operation::ListGroups
+            ]))
+        );
+    }
+
+    #[test]
+    fn operation_filter_excludes_listed_operations() {
+        let mut config = base();
+        config.access_log.enabled = true;
+        config.access_log.exclude_operations = "getCurrentUser".parse().unwrap();
+        assert!(config.validate().is_ok());
+        assert_eq!(
+            config.access_log.operation_filter(),
+            Ok(OperationFilter::Exclude(vec![Operation::GetCurrentUser]))
+        );
+    }
+
+    #[test]
+    fn validate_rejects_unknown_access_log_operation_naming_it() {
+        let mut config = base();
+        config.access_log.enabled = true;
+        config.access_log.include_operations = "getUser,getUsers".parse().unwrap();
+        let err = config.validate().unwrap_err();
+        assert!(err.contains("ACCESS_LOG_INCLUDE_OPERATIONS"), "{err}");
+        assert!(err.contains("\"getUsers\""), "{err}");
+    }
+
+    #[test]
+    fn validate_rejects_access_log_operation_in_wrong_case() {
+        let mut config = base();
+        config.access_log.enabled = true;
+        config.access_log.exclude_operations = "GetUser".parse().unwrap();
+        let err = config.validate().unwrap_err();
+        assert!(err.contains("ACCESS_LOG_EXCLUDE_OPERATIONS"), "{err}");
+        assert!(err.contains("\"GetUser\""), "{err}");
+    }
+
+    #[test]
+    fn validate_rejects_both_access_log_operation_lists() {
+        let mut config = base();
+        config.access_log.enabled = true;
+        config.access_log.include_operations = "getUser".parse().unwrap();
+        config.access_log.exclude_operations = "listUsers".parse().unwrap();
+        let err = config.validate().unwrap_err();
+        assert!(err.contains("ACCESS_LOG_INCLUDE_OPERATIONS"), "{err}");
+        assert!(err.contains("ACCESS_LOG_EXCLUDE_OPERATIONS"), "{err}");
+    }
+
+    #[test]
+    fn validate_ignores_access_log_operations_when_disabled() {
+        let mut config = base();
+        config.access_log.enabled = false;
+        config.access_log.include_operations = "noSuchOperation".parse().unwrap();
+        config.access_log.exclude_operations = "getUser".parse().unwrap();
+        assert!(config.validate().is_ok());
+        assert_eq!(
+            config.access_log.operation_filter(),
+            Ok(OperationFilter::All)
+        );
     }
 
     #[test]

@@ -53,7 +53,12 @@ Your resource identity should encode everything needed to retrieve a specific ve
 - Storage-specific location info
 - Version identifier
 
-Make it opaque (base64) so clients don't try to parse it.
+Make it a valid RFC 3986 URI with an opaque, base64url-encoded part (e.g. `my-storage-id://authority/<base64url>`) so clients don't try to parse it.
+
+### URI Encoding
+Resource addresses, resource identities, and folder addresses are RFC 3986 URIs:
+- Parse them with a strict RFC 3986 parser (e.g. in `is_address_valid()`); `urllib.parse` is not strict
+- Return only valid RFC 3986 URIs
 
 ### Error Handling
 The conformance tests check specific error conditions. Make sure to:

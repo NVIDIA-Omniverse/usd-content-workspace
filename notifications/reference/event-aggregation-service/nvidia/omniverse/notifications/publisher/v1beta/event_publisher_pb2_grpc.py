@@ -62,18 +62,53 @@ class EventPublishingServiceServicer(object):
         PublishingResult carries success = false and a failure_reason. The RPC
         itself completes with OK in that case, so clients must inspect the result
         rather than rely on the status code alone.
+
+        A request that breaks one of the limits documented on Event and
+        EventResource is refused before anything is published: the RPC fails
+        with INVALID_ARGUMENT, and the error message names the field (for example
+        "event.message"), except for an empty message or a storage event type
+        without a resource_id (see Event), whose error message names the field
+        ("message" or "resource_id") without the "event." prefix.
+
+        The request is also bounded by the server's gRPC inbound message size,
+        4 MiB by default. A larger request is refused by the transport with
+        RESOURCE_EXHAUSTED before it is processed, and the error names no field.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
     def BatchPublishEvents(self, request, context):
-        """A simple RPC for publishing one or more arbitrary events in parallel.
+        """A simple RPC for publishing one or more arbitrary events.
+
+        Once the batch has passed the checks described below, its events are
+        published one after another, not in parallel. Each event succeeds or fails
+        on its own: a failed event does not stop the rest from being published.
 
         Per-event publish failures are reported in the response, not as an RPC
         error: each PublishingResult in the batch carries its own success flag and
         failure_reason, and the RPC itself completes with OK even when some or all
-        events failed to publish. Clients must inspect every result.
+        events failed to publish. The results are in the order of the request's
+        events. Clients must inspect every result.
+
+        A batch that breaks a limit is refused as a whole before anything is
+        published: the RPC fails with INVALID_ARGUMENT. The limits are the batch
+        size on BatchPublishEventsRequest and the per-event limits on Event and
+        EventResource; for a per-event limit, the error message names the event
+        and field (for example "events[1].message"), except for an empty message
+        or a storage event type without a resource_id (see Event), whose error
+        message names the field ("message" or "resource_id") but not the event.
+
+        Where the deployment enforces publish permissions, a batch holding an
+        event type the caller may not publish is also refused as a whole before
+        anything is published: the RPC fails with PERMISSION_DENIED, and the error
+        message names such an event type.
+
+        The request as a whole is also bounded by the server's gRPC inbound
+        message size, 4 MiB by default. A larger request is refused by the
+        transport with RESOURCE_EXHAUSTED before it is processed, and the error
+        names no field. For events averaging more than about 4 KiB, this bound is
+        reached before the 1000-event limit.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')

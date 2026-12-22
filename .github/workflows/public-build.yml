@@ -14,9 +14,12 @@
 # network.
 #
 # That is the one question this workflow answers. A hosted runner sits on the
-# public internet with no NVIDIA access, and the jobs below use no secrets and
-# no NVIDIA-internal endpoint. A component that still needs a private registry,
-# an internal host or a file the publish leaves out fails here.
+# public internet with no NVIDIA access, and the jobs below use no
+# NVIDIA-internal endpoint. A component that still needs a private registry,
+# an internal host or a file the publish leaves out fails here. The one secret
+# is NGC_PULL_API_KEY in the docker job: nvcr.io/nvidia/omniverse/simple-nginx,
+# the default serve base of the two UI images, has needed an NGC login since
+# 2026-12-09, and the key pulls it until guest pull is restored.
 #
 # Every matrix is fail-fast: false so one blocked component does not hide the
 # state of the others.
@@ -37,6 +40,7 @@ on:
       - '.github/workflows/public-build.yml'
       - '.github/workflows/rust-check.yml'
       - '.github/workflows/rust-test.yml'
+      - '.github/health/**'
       - 'common/url-normalizer/**'
       - 'discovery/**'
       - 'examples/**'
@@ -85,6 +89,8 @@ jobs:
     with:
       component: discovery/reference/discovery-service/operator
       test-args: '--lib --bins --test rest_api'
+      doctest-args: ''
+      results-name: auto-discovery-service
 
   # -------------------------------------------------------------- Python
   python:
@@ -94,37 +100,63 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # `python` is the interpreter each package's Dockerfile builds on. The
-        # services' requires-python is an open floor (>=3.14) and they publish
-        # no .python-version, so uv would otherwise pick the newest interpreter
-        # it can download -- one that some locked dependencies have no wheels
-        # or build support for yet.
+        # The interpreter is the one each package's Dockerfile builds on. The
+        # services' requires-python is an open floor and they publish no
+        # .python-version, so uv would otherwise pick the newest interpreter it
+        # can download -- one that some locked dependencies have no wheels or
+        # build support for yet.
+        #
+        # `python-from` names the Dockerfile whose `python:<X.Y.Z>-slim` base
+        # sets it, so the interpreter moves with the component snapshot: a
+        # release tree that still ships a 3.14 package is tested on 3.14, and
+        # the next release's 3.15 Dockerfile moves its row to 3.15 in the same
+        # pull request. The exact patch matters: a bare minor version can
+        # match an older system interpreter on the runner first (a bare '3.14'
+        # picked Ubuntu's 3.14.4, and notification-common's tests crashed in it
+        # with a segfault in a grpc object's deallocation). An exact patch
+        # makes uv use its own CPython build of that release. Rows without a
+        # Dockerfile set `python` instead.
         include:
           # No uv.lock is published for the library; the services lock it as a
-          # path dependency.
+          # path dependency. A plain `uv sync` here resolves the newest releases
+          # its open ranges allow (`fastapi[standard]>=0.132,<1`, for one), which
+          # are not what the library is tested and shipped with. So it is
+          # installed against event-consumer-service's uv.lock instead, used as
+          # a constraints file: the exact versions that service ships this copy
+          # of the library with. grpcio-tools is left out, because the service
+          # overrides it below the library's own floor (its
+          # override-dependencies); the dev group the service does not share
+          # resolves freely.
           - name: notification-common
             dir: notifications/reference/common
-            python: '3.14'
-            sync: uv sync
-            check: uv run pytest -q tests
+            python-from: notifications/reference/event-consumer-service/Dockerfile
+            sync: >-
+              uv export --quiet --locked --project ../event-consumer-service
+              --all-groups --no-hashes --no-emit-project
+              --no-emit-package notification-common
+              --no-emit-package grpcio-tools
+              --format requirements.txt > "$RUNNER_TEMP/constraints.txt"
+              && uv venv
+              && uv pip install -c "$RUNNER_TEMP/constraints.txt" -e . --group dev
+            check: uv run --no-sync pytest -q tests --junitxml="$RUNNER_TEMP/junit/pytest.xml"
           - name: event-consumer-service
             dir: notifications/reference/event-consumer-service
-            python: '3.14'
+            python-from: notifications/reference/event-consumer-service/Dockerfile
             sync: uv sync --locked
-            check: uv run pytest -q tests
+            check: uv run pytest -q tests --junitxml="$RUNNER_TEMP/junit/pytest.xml"
           - name: event-aggregation-service
             dir: notifications/reference/event-aggregation-service
-            python: '3.14'
+            python-from: notifications/reference/event-aggregation-service/Dockerfile
             sync: uv sync --locked
-            check: uv run pytest -q tests
+            check: uv run pytest -q tests --junitxml="$RUNNER_TEMP/junit/pytest.xml"
           - name: event-consumer-conformance-tests
             dir: notifications/reference/event-consumer-service/conformance_tests
-            python: '3.14'
+            python-from: notifications/reference/event-consumer-service/conformance_tests/Dockerfile
             sync: uv sync --locked
             check: uv build --wheel --out-dir dist
           - name: event-aggregation-conformance-tests
             dir: notifications/reference/event-aggregation-service/conformance_tests
-            python: '3.14'
+            python-from: notifications/reference/event-aggregation-service/conformance_tests/Dockerfile
             sync: uv sync --locked
             check: uv build --wheel --out-dir dist
           - name: discovery-conformance-tests
@@ -136,24 +168,47 @@ jobs:
             dir: discovery/reference/discovery-service/operator/conformance
             python: '3.12'
             sync: uv sync --locked --extra test
-            check: uv run pytest -q tests
+            check: uv run pytest -q tests --junitxml="$RUNNER_TEMP/junit/pytest.xml"
     steps:
       - uses: actions/checkout@v4
 
       - name: Install uv
         uses: astral-sh/setup-uv@v4
 
+      - name: Pick the interpreter
+        env:
+          PYTHON: ${{ matrix.python }}
+          PYTHON_FROM: ${{ matrix.python-from }}
+        run: echo "UV_PYTHON=$(.github/scripts/pick_python.sh "$PYTHON" "$PYTHON_FROM")" >> "$GITHUB_ENV"
+
       - name: Install dependencies
         working-directory: ${{ matrix.dir }}
-        env:
-          UV_PYTHON: ${{ matrix.python }}
         run: ${{ matrix.sync }}
 
+      # The packages' tests run in python images, under the 8 MiB stack
+      # limit containers get by default, and some of them depend on it: on
+      # Python 3.14 the interpreter's C recursion guard is sized from the stack
+      # limit, so event-consumer-service's tests that feed the JSON parser
+      # 100,000 nested brackets expect a RecursionError, and get a
+      # JSONDecodeError instead under the hosted runner's larger limit. Run
+      # the checks under the containers' limit.
       - name: Build / test
         working-directory: ${{ matrix.dir }}
-        env:
-          UV_PYTHON: ${{ matrix.python }}
-        run: ${{ matrix.check }}
+        run: |
+          echo "Runner stack limit: $(ulimit -s); running under 8192 KiB"
+          ulimit -s 8192
+          ${{ matrix.check }}
+
+      # The rows that run pytest write JUnit (--junitxml in `check`); the
+      # build-only rows have nothing to publish.
+      - name: Publish test results
+        if: always() && contains(matrix.check, 'pytest')
+        uses: ./.github/actions/junit-to-omni-test-results
+        with:
+          junit: ${{ runner.temp }}/junit/pytest.xml
+          name: ${{ matrix.name }}
+          test-tool-id: pytest
+          summary-title: ${{ matrix.name }}
 
   # Storage API: the Poetry-managed filesystem example service and the
   # conformance suite, run against each other exactly as storage/api/README.md
@@ -183,11 +238,26 @@ jobs:
         working-directory: storage/api/conformance_tests
         run: poetry install
 
+      # run_tests.sh drives pytest through the suite's own entry point, which
+      # still reads PYTEST_ADDOPTS.
       - name: Run the conformance suite against the filesystem example
         working-directory: storage/api
+        env:
+          PYTEST_ADDOPTS: --junitxml=${{ runner.temp }}/junit/conformance.xml
         run: |
           source filesystem_example/.venv/bin/activate
           ./run_tests.sh --force
+
+      # The suite drives a running service over gRPC and HTTP: integration.
+      - name: Publish test results
+        if: always()
+        uses: ./.github/actions/junit-to-omni-test-results
+        with:
+          junit: ${{ runner.temp }}/junit/conformance.xml
+          name: storage-api-conformance
+          test-tool-id: pytest
+          test-category: integration
+          summary-title: storage-api conformance (filesystem example)
 
       # Independent of the suite's result: the image only needs the wheel.
       - name: Build the filesystem example wheel and image
@@ -210,7 +280,8 @@ jobs:
             dir: examples/navigator-cli
             node: '22'
             pre: ''
-            check: npm run typecheck && npm run build && npm test
+            check: npm run typecheck && npm run build && npm test -- --reporter=default --reporter=junit --outputFile.junit="$RUNNER_TEMP/junit/vitest.xml"
+            results-name: storage-navigator-cli
           - name: storage-navigator (navigator-ui)
             dir: examples/navigator-ui
             # Not the v20.17.0 in the app's .nvmrc: the sources and tests use
@@ -220,17 +291,20 @@ jobs:
             # The app installs the in-repo storage-permission-ui as a file:
             # dependency (copied, see .npmrc install-links), which ships dist/.
             pre: cd ../../permissions/reference/storage-permission-ui && npm ci && npm run build:lib
-            check: npm run build && npm run vitest
+            results-name: storage-navigator
+            check: npm run build && npm run vitest -- --reporter=default --reporter=junit --outputFile.junit="$RUNNER_TEMP/junit/vitest.xml"
           - name: permission-ui
             dir: permissions/reference/permission-ui
             node: '22'
+            results-name: permission-ui
             pre: ''
-            check: npm run build && npm run vitest
+            check: npm run build && npm run vitest -- --reporter=default --reporter=junit --outputFile.junit="$RUNNER_TEMP/junit/vitest.xml"
           - name: storage-permission-ui
             dir: permissions/reference/storage-permission-ui
             node: '22'
             pre: ''
-            check: npm run build:lib && npm run build:example && npm run vitest
+            check: npm run build:lib && npm run build:example && npm run vitest -- --reporter=default --reporter=junit --outputFile.junit="$RUNNER_TEMP/junit/vitest.xml"
+            results-name: storage-permission-ui
     steps:
       - uses: actions/checkout@v4
 
@@ -247,9 +321,19 @@ jobs:
         working-directory: ${{ matrix.dir }}
         run: npm ci
 
+      # `check` ends in vitest with its built-in junit reporter added.
       - name: Build / test
         working-directory: ${{ matrix.dir }}
         run: ${{ matrix.check }}
+
+      - name: Publish test results
+        if: always()
+        uses: ./.github/actions/junit-to-omni-test-results
+        with:
+          junit: ${{ runner.temp }}/junit/vitest.xml
+          name: ${{ matrix.results-name }}
+          test-tool-id: vitest
+          summary-title: ${{ matrix.name }}
 
   # ----------------------------------------------------------------- Helm
   helm:
@@ -322,7 +406,7 @@ jobs:
 
   # --------------------------------------------------------------- Docker
   # The Dockerfiles no per-component workflow builds. Build only; nothing is
-  # pushed and no registry is logged in to.
+  # pushed. The only registry login is the pull-only nvcr.io one below.
   docker:
     name: docker build ${{ matrix.name }}
     runs-on: ubuntu-latest
@@ -334,6 +418,7 @@ jobs:
           - name: auto-discovery-service
             context: discovery/reference/discovery-service/operator
             dockerfile: discovery/reference/discovery-service/operator/Dockerfile
+            health-check: .github/health/auto-discovery-service.sh
           - name: auto-discovery-mock-capabilities
             context: discovery/reference/discovery-service/operator
             dockerfile: discovery/reference/discovery-service/operator/Dockerfile.mock
@@ -355,35 +440,35 @@ jobs:
             context: notifications/reference/event-consumer-service
             dockerfile: notifications/reference/event-consumer-service/Dockerfile
             build-contexts: common=notifications/reference/common
+            health-check: .github/health/event-consumer-service.sh
           - name: event-aggregation-service
             context: notifications/reference/event-aggregation-service
             dockerfile: notifications/reference/event-aggregation-service/Dockerfile
             build-contexts: common=notifications/reference/common
+            health-check: .github/health/event-aggregation-service.sh
           - name: event-consumer-conformance-tests
-            context: notifications/reference/event-consumer-service/conformance_tests
+            context: notifications/reference/event-consumer-service
             dockerfile: notifications/reference/event-consumer-service/conformance_tests/Dockerfile
           - name: event-aggregation-conformance-tests
-            context: notifications/reference/event-aggregation-service/conformance_tests
+            context: notifications/reference/event-aggregation-service
             dockerfile: notifications/reference/event-aggregation-service/conformance_tests/Dockerfile
           - name: storage-navigator
             context: examples/navigator-ui
             dockerfile: examples/navigator-ui/Dockerfile
+            health-check: .github/health/storage-navigator.sh
           - name: permission-ui
             context: permissions/reference/permission-ui
             dockerfile: permissions/reference/permission-ui/Dockerfile
-          # The two UI Dockerfiles default SERVE_IMAGE to an NVIDIA nginx base
-          # and document overriding it. The default builds above show whether
-          # that base is pullable; these show the app itself still builds into
-          # an image on a public nginx.
+            health-check: .github/health/permission-ui.sh
+          # The navigator Dockerfile defaults SERVE_IMAGE to an NVIDIA nginx
+          # base and documents overriding it. The default build above shows
+          # whether that base is pullable; this one shows the app itself still
+          # builds into an image on a public nginx. permission-ui has no such
+          # row: since 0.0.24 its Dockerfile serves from simple-nginx only, with
+          # no SERVE_IMAGE argument to override.
           - name: storage-navigator (public nginx)
             context: examples/navigator-ui
             dockerfile: examples/navigator-ui/Dockerfile
-            build-args: |
-              SERVE_IMAGE=nginxinc/nginx-unprivileged:stable-alpine
-              SERVE_USER=nginx
-          - name: permission-ui (public nginx)
-            context: permissions/reference/permission-ui
-            dockerfile: permissions/reference/permission-ui/Dockerfile
             build-args: |
               SERVE_IMAGE=nginxinc/nginx-unprivileged:stable-alpine
               SERVE_USER=nginx
@@ -402,6 +487,7 @@ jobs:
           - name: microsoft-graph-userinfo-service
             context: user-identity/reference/microsoft-graph-userinfo-service
             dockerfile: user-identity/reference/microsoft-graph-userinfo-service/Dockerfile
+            health-check: .github/health/microsoft-graph-userinfo-service.sh
           - name: microsoft-graph-userinfo-smoke-test
             context: user-identity/reference/microsoft-graph-userinfo-service
             dockerfile: user-identity/reference/microsoft-graph-userinfo-service/Dockerfile.smoke-test
@@ -421,6 +507,20 @@ jobs:
 
       - uses: actions/checkout@v4
 
+      # nvcr.io/nvidia/omniverse/simple-nginx, the serve base of the permission-ui
+      # and storage-navigator images, has needed an NGC login since its catalog
+      # entry changed on 2026-12-09. NGC_PULL_API_KEY is a pull-only stopgap until
+      # guest pull is restored; without it the build pulls anonymously as before.
+      - name: Log in to nvcr.io
+        env:
+          NGC_PULL_API_KEY: ${{ secrets.NGC_PULL_API_KEY }}
+        run: |
+          if [ -z "$NGC_PULL_API_KEY" ]; then
+            echo "::notice title=nvcr.io::NGC_PULL_API_KEY is not set; pulling nvcr.io anonymously."
+            exit 0
+          fi
+          printf '%s' "$NGC_PULL_API_KEY" | docker login nvcr.io --username '$oauthtoken' --password-stdin
+
       - name: Set up Buildx
         uses: docker/setup-buildx-action@v3
 
@@ -432,4 +532,16 @@ jobs:
           build-contexts: ${{ matrix.build-contexts }}
           build-args: ${{ matrix.build-args }}
           push: false
-          load: false
+          # Loaded into the docker daemon, and tagged, only for the images the
+          # next step runs. Some matrix names are not valid tags.
+          load: ${{ matrix.health-check != '' }}
+          tags: ${{ matrix.health-check && format('health-check/{0}:ci', matrix.name) || '' }}
+
+      # Start the service images and probe the endpoints their Helm charts
+      # probe; see the scripts under .github/health/.
+      - name: Health check
+        if: matrix.health-check != ''
+        env:
+          IMAGE: health-check/${{ matrix.name }}:ci
+          HEALTH_CHECK: ${{ matrix.health-check }}
+        run: bash "$HEALTH_CHECK"

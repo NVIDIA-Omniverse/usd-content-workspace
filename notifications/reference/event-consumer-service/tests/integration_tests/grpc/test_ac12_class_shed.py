@@ -57,14 +57,15 @@ Two facts complete AC-12's claim and live elsewhere, on purpose:
   ``tests/integration_tests/grpc/test_capacity_refusal_is_trailers_only.py``.
 - The chart-side ``retryPolicy`` render (``retryOn`` including
   resource-exhausted) is pinned by Task 4 in
-  ``tests/helm/test_http_proxy_streaming_template.py``.
+  ``tests/helm/http_proxy_streaming_template/test_streaming_retry_policy.py``.
 
 Deliberately not here (Task 2's, at unit level)
 -----------------------------------------------
 - The shed INFO log line ("shedding re-routable stream") --
-  ``tests/app/lib/rabbitmq/test_capacity_guard.py``.
+  ``tests/app/lib/rabbitmq/capacity_guard/test_shed_threshold.py``.
 - The threshold RESOLVER: the unset-means-midpoint default, the clamp into
-  ``[soft, hard]``, and the degenerate / inverted-band cases -- same file.
+  ``[soft, hard]``, and the degenerate / inverted-band cases --
+  ``tests/app/lib/rabbitmq/capacity_guard/test_re_routable_shed_threshold.py``.
   This file pins its band explicitly rather than relying on the midpoint,
   so a change to the default cannot silently move what these rows mean.
 - The incomputable-cap fallback. There the pool bound IS the soft
@@ -137,8 +138,9 @@ class AdmissionBand:
     :param shed_threshold: The stream count at which re-routable streams
         are shed, driven through ``max_re_routable_streams_per_pod``. Set
         explicitly and strictly inside the band, so no row here rides on
-        the unset-means-midpoint default (covered by test_capacity_guard.py's
-        ``TestReRoutableShedThreshold``).
+        the unset-means-midpoint default (covered by
+        ``TestReRoutableShedThreshold`` in
+        ``tests/app/lib/rabbitmq/capacity_guard/test_re_routable_shed_threshold.py``).
     """
 
     client_limit: int
@@ -173,8 +175,9 @@ FACTORY_HARD_CAP = 118
 # rows below say what they mean at a glance, and so a change to the
 # unset-means-midpoint default (which would also land on 109 here) cannot
 # silently move them. That default -- including the width-1 band case -- is
-# covered by test_capacity_guard.py's TestReRoutableShedThreshold
-# (test_a_width_1_band_sheds_at_the_soft_threshold_when_unset).
+# covered by TestReRoutableShedThreshold
+# (test_a_width_1_band_sheds_at_the_soft_threshold_when_unset) in
+# tests/app/lib/rabbitmq/capacity_guard/test_re_routable_shed_threshold.py.
 FACTORY_SHED_THRESHOLD = 109
 
 # The SHIPPED PACKED geometry (Epic 3, t1.tj2.xn): client_limit 8, prefetch 15.
@@ -202,7 +205,9 @@ PACKED_HARD_CAP = 3_342
 # DELIBERATE: it makes the row model the shipped posture. The row still does
 # not RIDE on the default -- it pins the value -- so a change to the resolver's
 # midpoint arithmetic cannot silently move it; the resolver itself is
-# unit-tested in tests/app/lib/rabbitmq/test_capacity_guard.py. Derivation:
+# unit-tested in
+# tests/app/lib/rabbitmq/capacity_guard/test_re_routable_shed_threshold.py.
+# Derivation:
 #   soft 800 + (cap 3342 - soft 800) // 2 = 800 + 1271 = 2071
 PACKED_SHED_THRESHOLD = 2_071
 
@@ -275,7 +280,7 @@ def pod_holding(band, mocker):
     the mock relays every call -- arguments and all -- into production
     admission logic. That relay is what makes ``re_routable=`` reach the
     real guard from the servicer, and it covers the REST surface too:
-    ``app/rest/routes.py`` gates on this same singleton.
+    ``app/rest/route_common.py`` gates on this same singleton.
     """
 
     # A band whose shed line is not strictly inside it would make every row
@@ -405,7 +410,7 @@ class TestTheShedThresholdIsClassAware:
         # AC-12 names the client-visible verdict, not just the fact of a
         # rejection: on gRPC that is the retryable status code plus this
         # detail. The prose retry guidance is the REST surface's and is
-        # pinned in tests/app/rest/test_routes.py.
+        # pinned in tests/app/rest/routes/test_capacity_refusals.py.
         with pytest.raises(AioRpcError) as exc_info:
             await consume_non_durable_events(
                 event_consumer_stub, proxy_stamped_metadata, send_request=False
@@ -431,7 +436,7 @@ class TestTheShedThresholdIsClassAware:
         )
 
     def test_rest_stream_is_refused_without_carrying_the_stamp(self, rest_client):
-        # REST/SSE is re-routable by CLASS: _check_non_durable_capacity
+        # REST/SSE is re-routable by CLASS: check_non_durable_capacity
         # passes re_routable=True as a literal and deliberately never reads
         # the stamp, because the chart stamps only the gRPC
         # ConsumeNonDurableEvents route. This request sends no stamp and is
@@ -440,7 +445,7 @@ class TestTheShedThresholdIsClassAware:
         # classification a decision rather than an accident.
         #
         # Task 2 already pins REST classification at unit level
-        # (tests/app/rest/test_routes.py::
+        # (tests/app/rest/routes/test_capacity_refusals.py::
         # TestRestStreamsAreUnconditionallyReRoutable, which also proves
         # sending the stamp changes nothing). The overlap is deliberate:
         # this is the NAMED ACCEPTANCE row for AC-12's REST surface, run

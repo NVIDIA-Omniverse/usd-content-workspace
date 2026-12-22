@@ -13,12 +13,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import React, { Component, Suspense } from "react";
+import React, { Component, Suspense, useEffect } from "react";
 import { IconAlertTriangle } from "@tabler/icons-react";
 import { Alert, Center, Code, List, Stack, Text } from "@mantine/core";
 import { PageLoader } from "@/components/PageLoader";
 import { useAppConfig } from "@/hooks/useAppConfig";
 import { AppConfigError } from "@/services/appConfigService";
+import { registerFeatureFlagConsole } from "@/state/featureFlagConsole";
 
 export interface AppConfigProviderProps {
   children?: React.ReactNode;
@@ -67,7 +68,8 @@ class AppConfigErrorBoundary extends Component<AppConfigErrorBoundaryProps, AppC
 }
 
 function AppConfigGate({ children }: { children?: React.ReactNode }) {
-  useAppConfig();
+  const { features } = useAppConfig();
+  useEffect(() => registerFeatureFlagConsole(features), [features]);
   return <>{children}</>;
 }
 

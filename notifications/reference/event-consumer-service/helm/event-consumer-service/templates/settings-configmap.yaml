@@ -9,78 +9,192 @@ metadata:
   labels:
     {{- include "event-consumer-service.labels" . | nindent 4 }}
 data:
-  # Observability (OpenTelemetry over OTLP/gRPC).
-  # The standardized `observability` block takes precedence; the service uses
-  # gRPC, so endpoints are read from `.endpoint.grpc`. notification-common gates
-  # the metrics and tracing signals independently via OMNI_EVENTS_METRICS_ENABLED
-  # and OMNI_EVENTS_TRACING_ENABLED, so each toggle maps straight to its own env
-  # var. There is no dedicated logs signal or endpoint in the standardized
-  # schema: notification-common ships logs whenever either signal is enabled and
-  # reuses the tracing endpoint (falling back to the metrics endpoint when only
-  # metrics is enabled). Each unset endpoint falls back to the other signal's
-  # endpoint so no OTLP endpoint is emitted empty (all point at the same
-  # collector). When neither signal is enabled, the legacy `telemetry` block is
-  # used so existing values render identically.
-  {{- $obs := .Values.observability }}
-  {{- if or $obs.metrics.enabled $obs.tracing.enabled }}
-  {{- $metricsEndpoint := dig "endpoint" "grpc" "" $obs.metrics }}
-  {{- $tracingEndpoint := dig "endpoint" "grpc" "" $obs.tracing }}
-  {{- if and $obs.metrics.enabled (not $metricsEndpoint) }}{{ fail "observability.metrics.endpoint.grpc must be set when observability.metrics.enabled is true" }}{{ end }}
-  {{- if and $obs.tracing.enabled (not $tracingEndpoint) }}{{ fail "observability.tracing.endpoint.grpc must be set when observability.tracing.enabled is true" }}{{ end }}
-  {{- $metricsEndpoint = $metricsEndpoint | default $tracingEndpoint }}
-  {{- $tracingEndpoint = $tracingEndpoint | default $metricsEndpoint }}
-  OMNI_EVENTS_METRICS_ENABLED: "{{ $obs.metrics.enabled }}"
-  OMNI_EVENTS_TRACING_ENABLED: "{{ $obs.tracing.enabled }}"
+  # Observability, from the `observability` block.
+  # Logs go to stdout only, as text or, with logging.structured.enabled, as one
+  # JSON object per line; they are never exported over OTLP. The log level, the
+  # log format and the service name rows below are always rendered. The
+  # service name falls back to the chart name when the value is empty, so the
+  # row is never empty; it names the service in telemetry only, never in
+  # permission checks. The access-records row is always rendered; the header
+  # map row is rendered only while access records are enabled, as a JSON
+  # object, and the accessLogHeaders helper fails the render on a map that is
+  # not string to string or that names the Last-Event-ID header. The two
+  # operation-filter rows are each rendered, comma-separated, only while their
+  # list is non-empty, whether access records are on or off; the
+  # accessLogOperations helper fails the render on a malformed or blank entry,
+  # on both lists set, and, while access records are on, on a name the service
+  # does not publish. The forwarded-headers row is always rendered,
+  # comma-separated ("" forwards nothing). The access-record and forwarding
+  # rows are rendered only here: the autoscaler and the queue-policy hook Job
+  # serve no requests, so their pods get none of them.
+  # The log format and service name rows render the same helpers as the
+  # autoscaler's and the queue-policy hook Job's explicit env entries, so every
+  # pod writes the same format under the same name.
+  # Traces and metrics are exported over OTLP/gRPC, so each signal reads its
+  # endpoint from its own `.endpoint.grpc`. While either observability signal
+  # is enabled, each endpoint row is rendered only while its own signal is
+  # enabled, and enabling a signal without its endpoint fails the render. While
+  # both are off, the endpoint rows come from the deprecated `telemetry` block.
+  # The sampling ratio row is rendered only while observability.tracing is
+  # enabled, so tracing enabled through the deprecated `telemetry` block keeps
+  # the service's default sampler. The traceSamplingRatio helper fails the
+  # render on a ratio that is not a number from 0 to 1, or that is nonzero and
+  # yet converts to 0.
+  # The OMNI_EVENTS_TRACING_ENABLED and OMNI_EVENTS_METRICS_ENABLED rows are
+  # rendered only while at least one observability signal is enabled. The
+  # service falls back to OMNI_EVENTS_TELEMETRY_ENABLED only for a signal flag
+  # that is unset, so rendering them as "false" would switch off the legacy
+  # block. The deprecated `telemetry` block applies only while both
+  # observability signals are off.
+  # The block is read nil-safely (`dig` below, and the logLevel,
+  # structuredLogging, telemetryServiceName, traceSamplingRatio,
+  # accessLogHeaders, accessLogOperations and forwardHeaders helpers), so a
+  # values file that sets `observability` or one of its sub-blocks to null
+  # renders the defaults.
+  # The tracing, metrics and access-records switches decide which rows render,
+  # so they are read the way the service reads the rendered string (the
+  # pydanticBool helper): Go template truthiness would treat a quoted "false"
+  # or "0" as true. An empty value counts as false, as an absent or null one
+  # does, and renders as "false", because the service cannot read an empty
+  # string as a bool. Any other value the service could not read as a bool
+  # fails the render, so the rows these switches decide agree with what the
+  # service will do. Otherwise each switch's own row renders the value as
+  # given, which the service reads the same way.
+  {{- /*
+  The log-format switch, logging.structured.enabled, is read under the same
+  rules, so a value the service would refuse at startup fails the render
+  instead of crash-looping the pods. The structuredLogging helper applies
+  them, so the autoscaler's and the queue-policy hook Job's entries, which
+  render the same helper, are refused or accepted alike.
+  */}}
+  {{- $obs := .Values.observability | default dict }}
+  {{- $tracingValue := dig "tracing" "enabled" false $obs }}
+  {{- $metricsValue := dig "metrics" "enabled" false $obs }}
+  {{- $accessValue := dig "logging" "access" "enabled" false $obs }}
+  {{- if eq (toString $tracingValue) "" }}{{ $tracingValue = false }}{{ end }}
+  {{- if eq (toString $metricsValue) "" }}{{ $metricsValue = false }}{{ end }}
+  {{- if eq (toString $accessValue) "" }}{{ $accessValue = false }}{{ end }}
+  {{- range $key, $value := dict "observability.tracing.enabled" $tracingValue "observability.metrics.enabled" $metricsValue "observability.logging.access.enabled" $accessValue }}
+  {{- if not (include "event-consumer-service.pydanticBool" $value) }}
+  {{- fail (printf "%s must be true or false (got %q). Any case is accepted, and so are 1, yes, on, t and y for true and 0, no, off, f and n for false." $key (toString $value)) }}
+  {{- end }}
+  {{- end }}
+  {{- $tracingEnabled := eq (include "event-consumer-service.pydanticBool" $tracingValue) "true" }}
+  {{- $metricsEnabled := eq (include "event-consumer-service.pydanticBool" $metricsValue) "true" }}
+  {{- $accessEnabled := eq (include "event-consumer-service.pydanticBool" $accessValue) "true" }}
+  OMNI_EVENTS_LOG_LEVEL: {{ include "event-consumer-service.logLevel" . | quote }}
+  OMNI_EVENTS_STRUCTURED_LOGGING: {{ include "event-consumer-service.structuredLogging" . | quote }}
+  OMNI_EVENTS_SERVICE_NAME: {{ include "event-consumer-service.telemetryServiceName" . | quote }}
+  OMNI_EVENTS_ACCESS_LOG_ENABLED: "{{ $accessValue }}"
+  {{- if $accessEnabled }}
+  OMNI_EVENTS_ACCESS_LOG_HEADERS: {{ include "event-consumer-service.accessLogHeaders" . | quote }}
+  {{- end }}
+  {{- $accessOperations := include "event-consumer-service.accessLogOperations" . | fromJson }}
+  {{- with $accessOperations.include }}
+  OMNI_EVENTS_ACCESS_LOG_INCLUDE_OPERATIONS: {{ . | quote }}
+  {{- end }}
+  {{- with $accessOperations.exclude }}
+  OMNI_EVENTS_ACCESS_LOG_EXCLUDE_OPERATIONS: {{ . | quote }}
+  {{- end }}
+  OMNI_EVENTS_FORWARD_HEADERS: {{ include "event-consumer-service.forwardHeaders" . | quote }}
+  {{- if or $tracingEnabled $metricsEnabled }}
+  {{- $tracingEndpoint := dig "tracing" "endpoint" "grpc" "" $obs }}
+  {{- $metricsEndpoint := dig "metrics" "endpoint" "grpc" "" $obs }}
+  {{- if and $metricsEnabled (not $metricsEndpoint) }}{{ fail "observability.metrics.endpoint.grpc must be set when observability.metrics.enabled is true" }}{{ end }}
+  {{- if and $tracingEnabled (not $tracingEndpoint) }}{{ fail "observability.tracing.endpoint.grpc must be set when observability.tracing.enabled is true" }}{{ end }}
+  OMNI_EVENTS_TRACING_ENABLED: "{{ $tracingValue }}"
+  OMNI_EVENTS_METRICS_ENABLED: "{{ $metricsValue }}"
+  {{- if $tracingEnabled }}
   OMNI_EVENTS_OTLP_TRACING_ENDPOINT: {{ $tracingEndpoint | quote }}
+  OMNI_EVENTS_TRACE_SAMPLING_RATIO: {{ include "event-consumer-service.traceSamplingRatio" . | quote }}
+  {{- end }}
+  {{- if $metricsEnabled }}
   OMNI_EVENTS_OTLP_METRICS_ENDPOINT: {{ $metricsEndpoint | quote }}
-  OMNI_EVENTS_OTLP_LOGS_ENDPOINT: {{ $tracingEndpoint | quote }}
+  {{- end }}
   {{- else }}
+  # The deprecated `telemetry` block (both observability signals are off).
   OMNI_EVENTS_TELEMETRY_ENABLED: "{{ .Values.telemetry.enabled }}"
   OMNI_EVENTS_OTLP_TRACING_ENDPOINT: "{{ .Values.telemetry.otlp_tracing_endpoint }}"
   OMNI_EVENTS_OTLP_METRICS_ENDPOINT: "{{ .Values.telemetry.otlp_metrics_endpoint }}"
-  OMNI_EVENTS_OTLP_LOGS_ENDPOINT: "{{ .Values.telemetry.otlp_logs_endpoint }}"
   {{- end }}
+  {{- /*
+  Every row whose setting is an integer (an `int` or `int | None` field)
+  renders its value through the event-consumer-service.integer helper in
+  _helpers.tpl, so a values-file number of 1,000,000 or more prints as digits
+  rather than in the exponent form pydantic refuses. A new integer row must do
+  the same. Float, bool and string rows print the value directly.
+  */}}
   OMNI_EVENTS_GRPC_PORT: "[::]:{{ .Values.service.grpc.port }}"
-  OMNI_EVENTS_LOG_LEVEL: "{{ .Values.logging.level }}"
   OMNI_EVENTS_GRPC_HEALTH_CHECKING_ENABLED: "{{ .Values.service.grpc.healthCheckingEnabled }}"
+  OMNI_EVENTS_GRPC_REFLECTION_ENABLED: "{{ .Values.service.grpc.reflectionEnabled }}"
+  OMNI_EVENTS_GRPC_CAPABILITIES_ENABLED: "{{ .Values.service.grpc.capabilitiesEnabled }}"
+  {{- /*
+  Refuse a gRPC keepalive value below 1 at render time. The service refuses it
+  at startup too, naming the setting, but refusing it here turns a typo into a
+  template error instead of a crash-looping pod. A 0 is the natural way to
+  write "disable", and keepalive has no off switch. The check is on the
+  rendered text (after the integer helper), not on the value's type, so a
+  values-file number and a --set string are judged alike; a value that is not
+  plain digits fails here too, since the setting is an integer.
+  */}}
+  {{- range $key := list "keepaliveTimeMs" "keepaliveTimeoutMs" }}
+  {{- $value := index $.Values.service.grpc $key }}
+  {{- $text := include "event-consumer-service.integer" $value }}
+  {{- if or (not (regexMatch "^\\+?[0-9]+$" $text)) (regexMatch "^\\+?0+$" $text) }}
+  {{- fail (printf "service.grpc.%s must be an integer >= 1 (got %v). Keepalive cannot be turned off, and the service refuses a value below 1 at startup." $key $value) }}
+  {{- end }}
+  {{- end }}
+  # gRPC server keepalive. The server pings each connection after keepaliveTimeMs
+  # without activity and closes it when the ping is not answered within
+  # keepaliveTimeoutMs, so together they bound how long a dead peer holds its
+  # streams. Both are integers >= 1; the chart refuses anything else at render.
+  OMNI_EVENTS_GRPC_KEEPALIVE_TIME_MS: "{{ include "event-consumer-service.integer" .Values.service.grpc.keepaliveTimeMs }}"
+  OMNI_EVENTS_GRPC_KEEPALIVE_TIMEOUT_MS: "{{ include "event-consumer-service.integer" .Values.service.grpc.keepaliveTimeoutMs }}"
   OMNI_EVENTS_PERMISSIONS_ENDPOINT: "{{ .Values.permissions.endpoint }}"
-  OMNI_EVENTS_PERMISSIONS_TTL_SECONDS: "{{ .Values.permissions.ttl_seconds }}"
+  OMNI_EVENTS_PERMISSIONS_TTL_SECONDS: "{{ include "event-consumer-service.integer" .Values.permissions.ttl_seconds }}"
   OMNI_EVENTS_PERMISSIONS_YAML_FILE_PATH: "{{ .Values.permissions.yaml_file_path }}"
   OMNI_EVENTS_REST_API_ENABLED: "{{ .Values.service.rest.enabled }}"
-  OMNI_EVENTS_REST_PORT: "{{ .Values.service.rest.port }}"
+  OMNI_EVENTS_REST_PORT: "{{ include "event-consumer-service.integer" .Values.service.rest.port }}"
   OMNI_EVENTS_CORS_ALLOW_ORIGINS: {{ include "event-consumer-service.corsAllowOrigins" . | quote }}
   {{- /*
-  The helpers in _helpers.tpl select the effective principalSource and fail
-  the render on any auth combination the service would refuse at startup
-  (notification-common's AuthSettings, and permissions.enabled without
-  permissions.endpoint).
+  The helpers in _helpers.tpl resolve the effective principalSource and fail
+  the render on an unknown principalSource, a mode without the values it
+  needs, and the permissions conflicts (disabled with permissions.enabled,
+  permissions.enabled without permissions.endpoint, and
+  permissions.per_queue.enabled without permissions.enabled).
+  openId.tokenVerificationType is checked only at startup.
   */}}
   {{- include "event-consumer-service.validateAuthSettings" . }}
   {{- $ps := include "event-consumer-service.principalSource" . }}
   OMNI_EVENTS_PERMISSIONS_ENABLED: "{{ .Values.permissions.enabled }}"
+  OMNI_EVENTS_PER_QUEUE_PERMISSIONS_ENABLED: "{{ .Values.permissions.per_queue.enabled }}"
   OMNI_EVENTS_STORAGE_PERMISSIONS_ENABLED: "{{ .Values.permissions.storage_permissions.enabled }}"
+  # Storage-permission timing. Both are read only while the storage permission
+  # gate above is on, and both render unconditionally (their defaults are not
+  # null); pydantic bounds them at startup.
+  OMNI_EVENTS_UNAUTHORIZED_RECHECK_SECONDS: "{{ include "event-consumer-service.integer" .Values.permissions.storage_permissions.unauthorized_recheck_seconds }}"
+  OMNI_EVENTS_PREVIOUSLY_VISIBLE_PATHS_TTL_SECONDS: "{{ include "event-consumer-service.integer" .Values.permissions.storage_permissions.previously_visible_paths_ttl_seconds }}"
   OMNI_EVENTS_PRINCIPAL_SOURCE: "{{ $ps }}"
-  OMNI_EVENTS_ALLOW_UNVERIFIED_JWT: "{{ include "event-consumer-service.allowUnverifiedJwt" . }}"
   OMNI_EVENTS_USER_INFO_SERVICE_URI: "{{ .Values.userInfoService.uri }}"
   OMNI_EVENTS_OPENID_ENABLED: "{{ .Values.openId.enabled }}"
   OMNI_EVENTS_TOKEN_VERIFICATION_TYPE: "{{ .Values.openId.tokenVerificationType | default "jwt" }}"
   OMNI_EVENTS_OPENID_CONFIGURATION_URI: "{{ if or (eq $ps "jwt") (eq $ps "opaque") }}{{ .Values.openId.openIdConfigurationUri }}{{ end }}"
   OMNI_EVENTS_PRINCIPAL_ID_CLAIM: "{{ if ne $ps "disabled" }}{{ .Values.openId.principalIdClaim }}{{ end }}"
   OMNI_EVENTS_JWT_AUDIENCES: "{{ if or (eq $ps "jwt") (eq $ps "opaque") }}{{ include "event-consumer-service.jwtAudiences" . }}{{ end }}"
-  OMNI_EVENTS_AUTH_CONTEXT_TTL: "{{ .Values.authContextTtl }}"
-  OMNI_EVENTS_RABBITMQ_CHANNEL_CLIENT_LIMIT: "{{ .Values.rabbitmq.channel_client_limit }}"
-  OMNI_EVENTS_RABBITMQ_CHANNEL_POOL_SIZE: "{{ .Values.rabbitmq.channel_pool_size }}"
-  OMNI_EVENTS_RABBITMQ_CHANNEL_POOL_MIN_SIZE: "{{ .Values.rabbitmq.channel_pool_min_size }}"
+  OMNI_EVENTS_AUTH_CONTEXT_TTL: "{{ include "event-consumer-service.integer" .Values.authContextTtl }}"
+  OMNI_EVENTS_RABBITMQ_CHANNEL_CLIENT_LIMIT: "{{ include "event-consumer-service.integer" .Values.rabbitmq.channel_client_limit }}"
+  OMNI_EVENTS_RABBITMQ_CHANNEL_POOL_SIZE: "{{ include "event-consumer-service.integer" .Values.rabbitmq.channel_pool_size }}"
+  OMNI_EVENTS_RABBITMQ_CHANNEL_POOL_MIN_SIZE: "{{ include "event-consumer-service.integer" .Values.rabbitmq.channel_pool_min_size }}"
   OMNI_EVENTS_RABBITMQ_CHANNEL_OVERFLOW_ENABLED: "{{ .Values.rabbitmq.channel_overflow_enabled }}"
-  OMNI_EVENTS_RABBITMQ_CHANNEL_WAIT_MS: "{{ .Values.rabbitmq.channel_wait_ms }}"
-  OMNI_EVENTS_NON_DURABLE_QUEUE_TTL_SECONDS: "{{ .Values.rabbitmq.non_durable_queue_ttl_seconds }}"
-  OMNI_EVENTS_READINESS_MIN_AVAILABLE_CHANNELS: "{{ .Values.rabbitmq.readiness_min_available_channels }}"
+  OMNI_EVENTS_RABBITMQ_CHANNEL_WAIT_MS: "{{ include "event-consumer-service.integer" .Values.rabbitmq.channel_wait_ms }}"
+  OMNI_EVENTS_NON_DURABLE_QUEUE_TTL_SECONDS: "{{ include "event-consumer-service.integer" .Values.rabbitmq.non_durable_queue_ttl_seconds }}"
+  OMNI_EVENTS_READINESS_MIN_AVAILABLE_CHANNELS: "{{ include "event-consumer-service.integer" .Values.rabbitmq.readiness_min_available_channels }}"
   # Memory-safe non-durable stream cap inputs (SR-3.5). The prefetch is the
   # dominant broker-memory lever and the divisor in the computed cap; the budget
   # is fleet-wide MiB apportioned across the max-replicas divisor below. Both
   # render unconditionally as quoted strings.
-  OMNI_EVENTS_RABBITMQ_CHANNEL_PREFETCH_COUNT: "{{ .Values.rabbitmq.channel_prefetch_count }}"
-  OMNI_EVENTS_BROKER_STREAM_MEMORY_BUDGET_MIB: "{{ .Values.rabbitmq.broker_stream_memory_budget_mib }}"
+  OMNI_EVENTS_RABBITMQ_CHANNEL_PREFETCH_COUNT: "{{ include "event-consumer-service.integer" .Values.rabbitmq.channel_prefetch_count }}"
+  OMNI_EVENTS_BROKER_STREAM_MEMORY_BUDGET_MIB: "{{ include "event-consumer-service.integer" .Values.rabbitmq.broker_stream_memory_budget_mib }}"
   # The absolute per-pod cap override is optional and omitting the key is
   # meaningful: unset (null) means the cap is COMPUTED from the budget and
   # prefetch above. Null (or omitted) is the ONLY input that suppresses the key.
@@ -90,7 +204,7 @@ data:
   # computed default. (The field is int | None, so an unconditional empty render
   # would also fail the pydantic parse -- absence, not emptiness, is unset.)
   {{- if not (kindIs "invalid" .Values.rabbitmq.max_non_durable_streams_per_pod) }}
-  OMNI_EVENTS_MAX_NON_DURABLE_STREAMS_PER_POD: "{{ .Values.rabbitmq.max_non_durable_streams_per_pod }}"
+  OMNI_EVENTS_MAX_NON_DURABLE_STREAMS_PER_POD: "{{ include "event-consumer-service.integer" .Values.rabbitmq.max_non_durable_streams_per_pod }}"
   {{- end }}
   # The divisor that apportions the fleet-wide broker memory budget into a
   # per-pod non-durable stream cap. One helm value feeds both consumers of the
@@ -98,7 +212,7 @@ data:
   # one - so an operator never sets the same fleet ceiling twice. When
   # autoscaling is disabled there is no autoscaler to own the ceiling, so
   # replicaCount IS the fleet ceiling and supplies the divisor.
-  OMNI_EVENTS_SCALER_MAX_REPLICAS: "{{ if .Values.channelPoolAutoscaling.enabled }}{{ .Values.channelPoolAutoscaling.maxReplicas }}{{ else }}{{ .Values.replicaCount }}{{ end }}"
+  OMNI_EVENTS_SCALER_MAX_REPLICAS: "{{ if .Values.channelPoolAutoscaling.enabled }}{{ include "event-consumer-service.integer" .Values.channelPoolAutoscaling.maxReplicas }}{{ else }}{{ include "event-consumer-service.integer" .Values.replicaCount }}{{ end }}"
   # The shed threshold is optional and omitting the key is meaningful: when it
   # is unset the service computes the midpoint of the soft-threshold/cap band
   # itself. Null (or omitted) is therefore the ONLY input that suppresses the
@@ -110,19 +224,49 @@ data:
   # pod loudly at startup. That is the intended posture: a misconfigured
   # ceiling must never degrade quietly into the computed default.
   {{- if not (kindIs "invalid" .Values.rabbitmq.max_re_routable_streams_per_pod) }}
-  OMNI_EVENTS_MAX_RE_ROUTABLE_STREAMS_PER_POD: "{{ .Values.rabbitmq.max_re_routable_streams_per_pod }}"
+  OMNI_EVENTS_MAX_RE_ROUTABLE_STREAMS_PER_POD: "{{ include "event-consumer-service.integer" .Values.rabbitmq.max_re_routable_streams_per_pod }}"
   {{- end }}
   # Durable channel pool and durable consumer QoS. The durable pool serves
   # durable queue operations and DLQ browse, admitted against its own budget and
   # strict by construction (no durable overflow twin). The durable pool prefetch
   # is effectively inert -- every durable consumer and DLQ browse overrides it
   # per checkout via set_qos.
-  OMNI_EVENTS_DURABLE_CONSUMER_PREFETCH_COUNT: "{{ .Values.rabbitmq.durable_consumer_prefetch_count }}"
-  OMNI_EVENTS_RABBITMQ_DURABLE_CHANNEL_POOL_SIZE: "{{ .Values.rabbitmq.durable_channel_pool_size }}"
-  OMNI_EVENTS_RABBITMQ_DURABLE_CHANNEL_POOL_MIN_SIZE: "{{ .Values.rabbitmq.durable_channel_pool_min_size }}"
-  OMNI_EVENTS_RABBITMQ_DURABLE_CHANNEL_PREFETCH_COUNT: "{{ .Values.rabbitmq.durable_channel_prefetch_count }}"
-  OMNI_EVENTS_RABBITMQ_DURABLE_CHANNEL_WAIT_MS: "{{ .Values.rabbitmq.durable_channel_wait_ms }}"
-  OMNI_EVENTS_RABBITMQ_DURABLE_CHANNEL_CLIENT_LIMIT: "{{ .Values.rabbitmq.durable_channel_client_limit }}"
+  OMNI_EVENTS_DURABLE_CONSUMER_PREFETCH_COUNT: "{{ include "event-consumer-service.integer" .Values.rabbitmq.durable_consumer_prefetch_count }}"
+  OMNI_EVENTS_DEAD_LETTER_BROWSE_PREFETCH_COUNT: "{{ include "event-consumer-service.integer" .Values.rabbitmq.dead_letter_browse_prefetch_count }}"
+  OMNI_EVENTS_RABBITMQ_DURABLE_CHANNEL_POOL_SIZE: "{{ include "event-consumer-service.integer" .Values.rabbitmq.durable_channel_pool_size }}"
+  OMNI_EVENTS_RABBITMQ_DURABLE_CHANNEL_POOL_MIN_SIZE: "{{ include "event-consumer-service.integer" .Values.rabbitmq.durable_channel_pool_min_size }}"
+  OMNI_EVENTS_RABBITMQ_DURABLE_CHANNEL_PREFETCH_COUNT: "{{ include "event-consumer-service.integer" .Values.rabbitmq.durable_channel_prefetch_count }}"
+  OMNI_EVENTS_RABBITMQ_DURABLE_CHANNEL_WAIT_MS: "{{ include "event-consumer-service.integer" .Values.rabbitmq.durable_channel_wait_ms }}"
+  OMNI_EVENTS_RABBITMQ_DURABLE_CHANNEL_CLIENT_LIMIT: "{{ include "event-consumer-service.integer" .Values.rabbitmq.durable_channel_client_limit }}"
+  # Consumer timing, both floats. The liveness poll is how often an idle
+  # consume or browse loop checks that its AMQP consumer is still attached; an
+  # idle REST/SSE stream also ends only at its next poll wake during shutdown,
+  # which the grace-period guard in deployment.yaml deliberately does not
+  # budget. The ack delay is how long a delivery stays unacknowledged on the
+  # delayed-ack paths, counting against the stream's prefetch meanwhile.
+  OMNI_EVENTS_CONSUMER_LIVENESS_POLL_SECONDS: "{{ .Values.rabbitmq.consumer_liveness_poll_seconds }}"
+  OMNI_EVENTS_SERVER_ACK_DELAY_SECONDS: "{{ .Values.rabbitmq.server_ack_delay_seconds }}"
+  # The dead-letter queue's own bounds. CREATE-TIME ONLY: they become RabbitMQ
+  # queue arguments when the service first declares the queue, and queue
+  # arguments cannot change afterwards. On a deployment whose dead-letter queue
+  # already exists, a changed value does not retune it: each pod logs the
+  # "Dead-letter queue argument mismatch" ERROR when it (re)connects and
+  # carries on against the existing queue. The chart cannot see the broker, so
+  # it cannot detect that drift at render time.
+  OMNI_EVENTS_DEAD_LETTER_QUEUE_MESSAGE_TTL_MS: "{{ include "event-consumer-service.integer" .Values.rabbitmq.dead_letter_queue_message_ttl_ms }}"
+  OMNI_EVENTS_DEAD_LETTER_QUEUE_MAX_LENGTH: "{{ include "event-consumer-service.integer" .Values.rabbitmq.dead_letter_queue_max_length }}"
+  {{- /*
+  Whether the service uses the RabbitMQ management API (off by default). The
+  switch row always renders. Only while it is on are the management API URL and
+  its credential Secret required: the helper then fails the render without
+  them, the URL row renders, and deployment.yaml maps the credential into the
+  pod. With it off the management API values are inert.
+  */}}
+  OMNI_EVENTS_RABBITMQ_MANAGEMENT_ENABLED: {{ include "event-consumer-service.managementApiEnabled" . | quote }}
+  {{- if eq (include "event-consumer-service.pydanticBool" (include "event-consumer-service.managementApiEnabled" .)) "true" }}
+  {{- include "event-consumer-service.validateManagementApiSettings" . }}
+  OMNI_EVENTS_RABBITMQ_MANAGEMENT_URL: {{ include "event-consumer-service.managementApiBaseUrl" . | quote }}
+  {{- end }}
   # Graceful-drain shutdown settings (SR-6.1 / SR-7.1), in the order the
   # shutdown path spends them. All three are plain floats with safe code
   # defaults, so they render unconditionally as quoted strings (no nil test);
@@ -138,3 +282,5 @@ data:
   OMNI_EVENTS_SHUTDOWN_DRAIN_WINDOW_SECONDS: "{{ .Values.shutdown.drainWindowSeconds }}"
   OMNI_EVENTS_SHUTDOWN_DRAIN_POLL_INTERVAL_SECONDS: "{{ .Values.shutdown.drainPollIntervalSeconds }}"
   OMNI_EVENTS_REDIS_ENABLED: "{{ .Values.redis.enabled }}"
+  # Rendered whether or not Redis is enabled; the service reads it only when it is.
+  OMNI_EVENTS_CACHE_WRITER_BUFFER_CAP: "{{ include "event-consumer-service.integer" .Values.redis.cache_writer_buffer_cap }}"

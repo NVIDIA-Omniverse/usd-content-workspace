@@ -29,6 +29,47 @@ where
         None
     }
 
+    async fn list_routes(&self, request: Request<ListRoutesRequest>) -> Result<ListRoutesResponse> {
+        let permission_metadata = request.get_permission_request_metadata(&self.inner.forward_headers)?;
+        let mut response = self.next.list_routes(request).await?;
+
+        // Routes follow the same rule as top level addresses: an evaluated route is
+        // listed when the caller is explicitly allowed on it. A route is retained
+        // without evaluation when its endpoint bypasses permission enforcement or when
+        // the pattern has inner wildcards and cannot name a resource.
+        let mut batch = self.batch();
+        let unevaluated: BitVec = response
+            .items
+            .iter()
+            .map(|item| {
+                let Some(prefix) = get_concrete_route_prefix(item) else {
+                    return Ok(true);
+                };
+
+                if self.inner.filter.is_route_excluded(prefix)? {
+                    return Ok(true);
+                }
+
+                batch
+                    .add_resource_hierarchically(prefix, Some(ResourceType::Folder), Action::ListRoutes)
+                    .map_err(Error::response_resource_url_invalid)?;
+
+                Ok(false)
+            })
+            .collect::<Result<_>>()?;
+
+        let mut retain_iter = batch
+            .execute(&permission_metadata)
+            .await?
+            .into_retain_iter_with_deny_on_missing();
+        let mut unevaluated = unevaluated.into_iter();
+        response
+            .items
+            .retain(|_| unevaluated.next() == Some(true) || retain_iter.next() == Some(true));
+
+        Ok(response)
+    }
+
     async fn list_top_level_addresses(
         &self,
         request: Request<ListTopLevelAddressesRequest>,
@@ -69,4 +110,11 @@ where
 
         Ok(response)
     }
+}
+
+/// Return the folder address a route pattern covers, unless the pattern has inner wildcards.
+fn get_concrete_route_prefix(route: &Route) -> Option<&str> {
+    let route::RouteType::WildcardPattern(pattern) = route.route_type.as_ref()?;
+
+    super::get_concrete_pattern_prefix(pattern)
 }

@@ -3,6 +3,8 @@
 
 User Info Service exposes a REST (HTTP/JSON) API that provides read-only access to user and group information from the organization's directory.
 
+The endpoints below are served under the current `/api/v1beta` prefix. The same endpoints, with identical behavior, are also served under `/api/v1alpha`.
+
 All endpoints return JSON responses. All error responses use a consistent body with `error` (machine-readable code) and `message` (human-readable description) fields.
 
 The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "SHOULD NOT", "RECOMMENDED", "MAY", and "OPTIONAL" in this section are to be interpreted as described in [RFC 2119](https://datatracker.ietf.org/doc/html/rfc2119).
@@ -51,7 +53,7 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "S
 ---
 
 (userinfo-api-rest-api-get-users-me)=
-## GET /api/v1alpha/users/me — Get current user
+## GET /api/v1beta/users/me — Get current user
 
 Returns the profile of the currently authenticated user. The caller's identity is the subject of the bearer token in the `Authorization: Bearer <token>` header, and the response is the directory record that matches that subject. The response reflects the same directory data as all other endpoints.
 
@@ -66,7 +68,7 @@ A typical use case is displaying the current user's name and email in an applica
 Request:
 
 ```http
-GET /api/v1alpha/users/me HTTP/1.1
+GET /api/v1beta/users/me HTTP/1.1
 Authorization: Bearer eyJhbG...
 ```
 
@@ -93,7 +95,7 @@ Content-Type: application/json
 ---
 
 (userinfo-api-rest-api-get-users)=
-## GET /api/v1alpha/users — List users
+## GET /api/v1beta/users — List users
 
 Lists users in the directory with optional filtering. Results are paginated.
 
@@ -120,7 +122,7 @@ This endpoint supports two primary usage patterns. First, it can resolve a known
 Request:
 
 ```http
-GET /api/v1alpha/users?email=jane.doe@example.com HTTP/1.1
+GET /api/v1beta/users?email=jane.doe@example.com HTTP/1.1
 Authorization: Bearer eyJhbG...
 ```
 
@@ -150,7 +152,7 @@ Content-Type: application/json
 Request:
 
 ```http
-GET /api/v1alpha/users?display_name=Jan*&limit=5 HTTP/1.1
+GET /api/v1beta/users?display_name=Jan*&limit=5 HTTP/1.1
 Authorization: Bearer eyJhbG...
 ```
 
@@ -184,7 +186,7 @@ Content-Type: application/json
 ---
 
 (userinfo-api-rest-api-get-user-by-id)=
-## GET /api/v1alpha/users/{userId} — Get user by ID
+## GET /api/v1beta/users/{userId} — Get user by ID
 
 Returns a single user by their unique identity provider identifier.
 
@@ -192,9 +194,9 @@ This endpoint is used when a service or UI already has a user identifier — for
 
 **Path parameters:**
 
-| Parameter | Description |
-|---|---|
-| `userId` | Unique identifier of the user. |
+| Parameter | Required | Description |
+|---|---|---|
+| `userId` | yes | Unique identifier of the user. |
 
 **Response:** `200 OK` — {ref}`User <userinfo-api-rest-api-user-object>` object.
 
@@ -203,7 +205,7 @@ This endpoint is used when a service or UI already has a user identifier — for
 Request:
 
 ```http
-GET /api/v1alpha/users/a1b2c3d4-e5f6-7890-abcd-ef1234567890 HTTP/1.1
+GET /api/v1beta/users/a1b2c3d4-e5f6-7890-abcd-ef1234567890 HTTP/1.1
 Authorization: Bearer eyJhbG...
 ```
 
@@ -228,17 +230,17 @@ Content-Type: application/json
 ---
 
 (userinfo-api-rest-api-list-user-groups)=
-## GET /api/v1alpha/users/{userId}/groups — List groups for a user
+## GET /api/v1beta/users/{userId}/groups — List groups for a user
 
-Lists the groups that the specified user is a direct member of. Supports optional display-name filtering. Results are paginated.
+Lists the groups that the specified user is a direct member of. Supports optional display-name filtering. Results are paginated. Returns `404 Not Found` if the user does not exist; an existing user with no group memberships returns `200 OK` with an empty `items` list.
 
 This endpoint is used to determine what groups a user directly belongs to — for example, to display a user's group memberships in an administration panel, or to evaluate group-based access control decisions.
 
 **Path parameters:**
 
-| Parameter | Description |
-|---|---|
-| `userId` | Unique identifier of the user. |
+| Parameter | Required | Description |
+|---|---|---|
+| `userId` | yes | Unique identifier of the user. |
 
 **Query parameters:**
 
@@ -260,7 +262,7 @@ This endpoint is used to determine what groups a user directly belongs to — fo
 Request:
 
 ```http
-GET /api/v1alpha/users/a1b2c3d4-e5f6-7890-abcd-ef1234567890/groups HTTP/1.1
+GET /api/v1beta/users/a1b2c3d4-e5f6-7890-abcd-ef1234567890/groups HTTP/1.1
 Authorization: Bearer eyJhbG...
 ```
 
@@ -292,7 +294,7 @@ Content-Type: application/json
 ---
 
 (userinfo-api-rest-api-get-user-group)=
-## GET /api/v1alpha/users/{userId}/groups/{groupId} — Check user group membership
+## GET /api/v1beta/users/{userId}/groups/{groupId} — Check user group membership
 
 Checks whether the specified user is a direct member of the specified group. If the user is a member, returns the group details. Returns `404 Not Found` if the user is not a direct member of the group or if either the user or group does not exist.
 
@@ -300,10 +302,10 @@ This endpoint is useful for point membership checks — for example, verifying t
 
 **Path parameters:**
 
-| Parameter | Description |
-|---|---|
-| `userId` | Unique identifier of the user. |
-| `groupId` | Unique identifier of the group. |
+| Parameter | Required | Description |
+|---|---|---|
+| `userId` | yes | Unique identifier of the user. |
+| `groupId` | yes | Unique identifier of the group. |
 
 **Response:** `200 OK` — {ref}`Group <userinfo-api-rest-api-group-object>` object (confirming membership).
 
@@ -312,7 +314,7 @@ This endpoint is useful for point membership checks — for example, verifying t
 Request:
 
 ```http
-GET /api/v1alpha/users/a1b2c3d4-e5f6-7890-abcd-ef1234567890/groups/g1h2i3j4-k5l6-7890-mnop-qr1234567890 HTTP/1.1
+GET /api/v1beta/users/a1b2c3d4-e5f6-7890-abcd-ef1234567890/groups/g1h2i3j4-k5l6-7890-mnop-qr1234567890 HTTP/1.1
 Authorization: Bearer eyJhbG...
 ```
 
@@ -334,7 +336,7 @@ Content-Type: application/json
 ---
 
 (userinfo-api-rest-api-get-groups)=
-## GET /api/v1alpha/groups — List groups
+## GET /api/v1beta/groups — List groups
 
 Lists groups in the directory with optional display-name filtering. Results are paginated.
 
@@ -360,7 +362,7 @@ This endpoint is used for group discovery and auto-completion — for example, w
 Request:
 
 ```http
-GET /api/v1alpha/groups?display_name=Eng*&limit=5 HTTP/1.1
+GET /api/v1beta/groups?display_name=Eng*&limit=5 HTTP/1.1
 Authorization: Bearer eyJhbG...
 ```
 
@@ -392,7 +394,7 @@ Content-Type: application/json
 ---
 
 (userinfo-api-rest-api-get-group-by-id)=
-## GET /api/v1alpha/groups/{groupId} — Get group by ID
+## GET /api/v1beta/groups/{groupId} — Get group by ID
 
 Returns a single group by its unique identity provider identifier.
 
@@ -400,9 +402,9 @@ This endpoint is used when a service or UI has a group identifier — for exampl
 
 **Path parameters:**
 
-| Parameter | Description |
-|---|---|
-| `groupId` | Unique identifier of the group. |
+| Parameter | Required | Description |
+|---|---|---|
+| `groupId` | yes | Unique identifier of the group. |
 
 **Response:** `200 OK` — {ref}`Group <userinfo-api-rest-api-group-object>` object.
 
@@ -411,7 +413,7 @@ This endpoint is used when a service or UI has a group identifier — for exampl
 Request:
 
 ```http
-GET /api/v1alpha/groups/g1h2i3j4-k5l6-7890-mnop-qr1234567890 HTTP/1.1
+GET /api/v1beta/groups/g1h2i3j4-k5l6-7890-mnop-qr1234567890 HTTP/1.1
 Authorization: Bearer eyJhbG...
 ```
 
@@ -433,7 +435,7 @@ Content-Type: application/json
 ---
 
 (userinfo-api-rest-api-list-group-members)=
-## GET /api/v1alpha/groups/{groupId}/users — List group members
+## GET /api/v1beta/groups/{groupId}/users — List group members
 
 Lists the users that are direct members of the specified group. Supports optional email and display-name filtering. Results are paginated.
 
@@ -441,9 +443,9 @@ This endpoint is the inverse of listing a user's groups — it answers "who belo
 
 **Path parameters:**
 
-| Parameter | Description |
-|---|---|
-| `groupId` | Unique identifier of the group. |
+| Parameter | Required | Description |
+|---|---|---|
+| `groupId` | yes | Unique identifier of the group. |
 
 **Query parameters:**
 
@@ -466,7 +468,7 @@ This endpoint is the inverse of listing a user's groups — it answers "who belo
 Request:
 
 ```http
-GET /api/v1alpha/groups/g1h2i3j4-k5l6-7890-mnop-qr1234567890/users HTTP/1.1
+GET /api/v1beta/groups/g1h2i3j4-k5l6-7890-mnop-qr1234567890/users HTTP/1.1
 Authorization: Bearer eyJhbG...
 ```
 
@@ -504,18 +506,18 @@ Content-Type: application/json
 ---
 
 (userinfo-api-rest-api-get-group-member)=
-## GET /api/v1alpha/groups/{groupId}/users/{userId} — Get group member
+## GET /api/v1beta/groups/{groupId}/users/{userId} — Get group member
 
 Checks whether the specified user is a direct member of the specified group. If the user is a member, returns the user details. Returns `404 Not Found` if the user is not a direct member of the group or if either the user or group does not exist.
 
-This endpoint is the inverse of `GET /api/v1alpha/users/{userId}/groups/{groupId}` — it answers "is this user in the group?" from the group's perspective and returns the user object rather than the group object.
+This endpoint is the inverse of `GET /api/v1beta/users/{userId}/groups/{groupId}` — it answers "is this user in the group?" from the group's perspective and returns the user object rather than the group object.
 
 **Path parameters:**
 
-| Parameter | Description |
-|---|---|
-| `groupId` | Unique identifier of the group. |
-| `userId` | Unique identifier of the user. |
+| Parameter | Required | Description |
+|---|---|---|
+| `groupId` | yes | Unique identifier of the group. |
+| `userId` | yes | Unique identifier of the user. |
 
 **Response:** `200 OK` — {ref}`User <userinfo-api-rest-api-user-object>` object.
 
@@ -524,7 +526,7 @@ This endpoint is the inverse of `GET /api/v1alpha/users/{userId}/groups/{groupId
 Request:
 
 ```http
-GET /api/v1alpha/groups/g1h2i3j4-k5l6-7890-mnop-qr1234567890/users/a1b2c3d4-e5f6-7890-abcd-ef1234567890 HTTP/1.1
+GET /api/v1beta/groups/g1h2i3j4-k5l6-7890-mnop-qr1234567890/users/a1b2c3d4-e5f6-7890-abcd-ef1234567890 HTTP/1.1
 Authorization: Bearer eyJhbG...
 ```
 
@@ -556,11 +558,11 @@ info:
   description: >-
     Read-only identity service providing user and group information
     from the organization's directory for the NVIDIA Omniverse platform.
-  version: v1alpha
+  version: v1beta
   contact:
     name: NVIDIA Omniverse
 paths:
-  /api/v1alpha/users/me:
+  /api/v1beta/users/me:
     get:
       summary: Get current user
       description: >-
@@ -580,8 +582,16 @@ paths:
                 $ref: "#/components/schemas/User"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "502":
+          $ref: "#/components/responses/BadGateway"
 
-  /api/v1alpha/users:
+  /api/v1beta/users:
     get:
       summary: List users
       description: >-
@@ -603,10 +613,20 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/UserPage"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "502":
+          $ref: "#/components/responses/BadGateway"
 
-  /api/v1alpha/users/{userId}:
+  /api/v1beta/users/{userId}:
     get:
       summary: Get user by ID
       description: Returns a single user by their unique identity provider identifier.
@@ -623,12 +643,22 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/User"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "502":
+          $ref: "#/components/responses/BadGateway"
 
-  /api/v1alpha/users/{userId}/groups:
+  /api/v1beta/users/{userId}/groups:
     get:
       summary: List groups for a user
       description: Lists the groups that the specified user is a direct member of.
@@ -648,12 +678,22 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/GroupPage"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "502":
+          $ref: "#/components/responses/BadGateway"
 
-  /api/v1alpha/users/{userId}/groups/{groupId}:
+  /api/v1beta/users/{userId}/groups/{groupId}:
     get:
       summary: Check user group membership
       description: >-
@@ -673,12 +713,22 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Group"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "502":
+          $ref: "#/components/responses/BadGateway"
 
-  /api/v1alpha/groups:
+  /api/v1beta/groups:
     get:
       summary: List groups
       description: Lists groups in the directory with optional display-name filtering.
@@ -697,10 +747,20 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/GroupPage"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "502":
+          $ref: "#/components/responses/BadGateway"
 
-  /api/v1alpha/groups/{groupId}:
+  /api/v1beta/groups/{groupId}:
     get:
       summary: Get group by ID
       description: Returns a single group by its unique identity provider identifier.
@@ -717,12 +777,22 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Group"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "502":
+          $ref: "#/components/responses/BadGateway"
 
-  /api/v1alpha/groups/{groupId}/users:
+  /api/v1beta/groups/{groupId}/users:
     get:
       summary: List group members
       description: Lists the users that are direct members of the specified group.
@@ -743,12 +813,22 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/UserPage"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "502":
+          $ref: "#/components/responses/BadGateway"
 
-  /api/v1alpha/groups/{groupId}/users/{userId}:
+  /api/v1beta/groups/{groupId}/users/{userId}:
     get:
       summary: Get group member
       description: >-
@@ -768,10 +848,20 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/User"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "502":
+          $ref: "#/components/responses/BadGateway"
 
 components:
   securitySchemes:
@@ -915,14 +1005,49 @@ components:
           description: Human-readable error description.
 
   responses:
+    BadRequest:
+      description: The request is malformed, for example an unparseable pagination cursor.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
     Unauthorized:
       description: Missing or invalid bearer token.
       content:
         application/json:
           schema:
             $ref: "#/components/schemas/Error"
+    Forbidden:
+      description: The caller is not permitted to perform this operation.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
     NotFound:
       description: The requested resource does not exist.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    RateLimited:
+      description: A rate limit has been exceeded.
+      headers:
+        Retry-After:
+          description: Number of seconds to wait before retrying.
+          schema:
+            type: integer
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    InternalServerError:
+      description: An unexpected internal error occurred.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    BadGateway:
+      description: The identity provider returned an unexpected error.
       content:
         application/json:
           schema:

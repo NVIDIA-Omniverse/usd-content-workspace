@@ -464,10 +464,10 @@ class TestFleetBudgetInvariant:
 
     That clause is deliberately NOT verified by provoking a live watermark
     alarm. Doing so needs a prod-sized broker filled to ~2.4 GB, while CI runs
-    a plain ``rabbitmq:4.1.3`` container; such a test would be slow, hostile to
-    every other job on the runner, and flaky, and it would still exercise no
-    service code path. The service-side contract IS this arithmetic, so this
-    is where it is pinned.
+    default-sized stock RabbitMQ containers; such a test would be slow, hostile
+    to every other job on the runner, and flaky, and it would still exercise no
+    service code path. The service-side contract IS this arithmetic, so this is
+    where it is pinned.
     """
 
     def test_fleet_worst_case_fits_the_budget_at_the_legacy_prefetch(self, cap_inputs):

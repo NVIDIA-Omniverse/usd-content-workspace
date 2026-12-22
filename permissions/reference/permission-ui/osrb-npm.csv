@@ -1,0 +1,56 @@
+Component,Origin,License,Copyright,Location
+@babel/runtime,https://github.com/babel/babel,MIT,Copyright (c) 2014-present Sebastian McKenzie and other contributors,node_modules/@babel/runtime
+@floating-ui/core,https://github.com/floating-ui/floating-ui,MIT,Copyright (c) 2021-present Floating UI contributors,node_modules/@floating-ui/core
+@floating-ui/dom,https://github.com/floating-ui/floating-ui,MIT,Copyright (c) 2021-present Floating UI contributors,node_modules/@floating-ui/dom
+@floating-ui/react,https://github.com/floating-ui/floating-ui,MIT,Copyright (c) 2021-present Floating UI contributors,node_modules/@floating-ui/react
+@floating-ui/react-dom,https://github.com/floating-ui/floating-ui,MIT,Copyright (c) 2021-present Floating UI contributors,node_modules/@floating-ui/react-dom
+@floating-ui/utils,https://github.com/floating-ui/floating-ui,MIT,Copyright (c) 2021-present Floating UI contributors,node_modules/@floating-ui/utils
+@mantine/code-highlight,https://github.com/mantinedev/mantine,MIT,Copyright (c) 2021 Vitaly Rtishchev,node_modules/@mantine/code-highlight
+@mantine/core,https://github.com/mantinedev/mantine,MIT,Copyright (c) 2021 Vitaly Rtishchev,node_modules/@mantine/core
+@mantine/form,https://github.com/mantinedev/mantine,MIT,Copyright (c) 2021 Vitaly Rtishchev,node_modules/@mantine/form
+@mantine/hooks,https://github.com/mantinedev/mantine,MIT,Copyright (c) 2021 Vitaly Rtishchev,node_modules/@mantine/hooks
+@mantine/modals,https://github.com/mantinedev/mantine,MIT,Copyright (c) 2021 Vitaly Rtishchev,node_modules/@mantine/modals
+@mantine/notifications,https://github.com/mantinedev/mantine,MIT,Copyright (c) 2021 Vitaly Rtishchev,node_modules/@mantine/notifications
+@mantine/store,https://github.com/mantinedev/mantine,MIT,Copyright (c) 2021 Vitaly Rtishchev,node_modules/@mantine/store
+@standard-schema/spec,https://github.com/standard-schema/standard-schema,MIT,Copyright (c) 2024 Colin McDonnell,node_modules/@standard-schema/spec
+@tabler/icons,https://github.com/tabler/tabler-icons,MIT,Copyright (c) 2020-2024 Paweł Kuna,node_modules/@tabler/icons
+@tabler/icons-react,https://github.com/tabler/tabler-icons,MIT,Copyright (c) 2020-2024 Paweł Kuna,node_modules/@tabler/icons-react
+@tanstack/query-core,https://github.com/TanStack/query,MIT,Copyright (c) 2021-present Tanner Linsley,node_modules/@tanstack/query-core
+@tanstack/react-query,https://github.com/TanStack/query,MIT,Copyright (c) 2021-present Tanner Linsley,node_modules/@tanstack/react-query
+@types/react,https://github.com/DefinitelyTyped/DefinitelyTyped,MIT,Copyright (c) Microsoft Corporation.,node_modules/@types/react
+clsx,https://github.com/lukeed/clsx,MIT,Copyright (c) Luke Edwards <luke.edwards05@gmail.com> (lukeed.com),node_modules/clsx
+cookie,https://github.com/jshttp/cookie,MIT,Copyright (c) 2012-2014 Roman Shtylman <shtylman@gmail.com>. Copyright (c) 2015 Douglas Christopher Wilson <doug@somethingdoug.com>,node_modules/cookie
+csstype,https://github.com/frenic/csstype,MIT,Copyright (c) 2017-2018 Fredrik Nicol,node_modules/csstype
+dedent,https://github.com/dmnd/dedent,MIT,Desmond Brand <dmnd@desmondbrand.com>,node_modules/dedent
+detect-node-es,https://github.com/thekashey/detect-node,MIT,Copyright (c) 2017 Ilya Kantor,node_modules/detect-node-es
+dom-helpers,https://github.com/react-bootstrap/dom-helpers,MIT,Copyright (c) 2015 Jason Quense,node_modules/dom-helpers
+fast-deep-equal,https://github.com/epoberezkin/fast-deep-equal,MIT,Copyright (c) 2017 Evgeny Poberezkin,node_modules/fast-deep-equal
+get-nonce,https://github.com/theKashey/get-nonce,MIT,Copyright (c) 2020 Anton Korzunov,node_modules/get-nonce
+highlight.js,https://github.com/highlightjs/highlight.js,BSD-3-Clause,"Copyright (c) 2006, Ivan Sagalaev.. All rights reserved.",node_modules/highlight.js
+js-tokens,https://github.com/lydell/js-tokens,MIT,"Copyright (c) 2014, 2015, 2016, 2017, 2018 Simon Lydell",node_modules/js-tokens
+jwt-decode,https://github.com/auth0/jwt-decode,MIT,"Copyright (c) 2015 Auth0, Inc. <support@auth0.com> (http://auth0.com)",node_modules/jwt-decode
+klona,https://github.com/lukeed/klona,MIT,Copyright (c) Luke Edwards <luke.edwards05@gmail.com> (lukeed.com),node_modules/klona
+loose-envify,https://github.com/zertosh/loose-envify,MIT,Copyright (c) 2015 Andres Suarez <zertosh@gmail.com>,node_modules/loose-envify
+object-assign,https://github.com/sindresorhus/object-assign,MIT,Copyright (c) Sindre Sorhus <sindresorhus@gmail.com> (sindresorhus.com),node_modules/object-assign
+oidc-client-ts,https://github.com/authts/oidc-client-ts,Apache-2.0,"pamapa <pammann@gmx.net>, pascalluginbuehl <pascal.luginbuehl@bluewin.ch>",node_modules/oidc-client-ts
+prop-types,https://github.com/facebook/prop-types,MIT,"Copyright (c) 2013-present, Facebook, Inc.",node_modules/prop-types
+react,https://github.com/facebook/react,MIT,"Copyright (c) Meta Platforms, Inc. and affiliates.",node_modules/react
+react-dom,https://github.com/facebook/react,MIT,"Copyright (c) Meta Platforms, Inc. and affiliates.",node_modules/react-dom
+react-is,https://github.com/facebook/react,MIT,"Copyright (c) Facebook, Inc. and its affiliates.",node_modules/react-is
+react-number-format,https://github.com/s-yadav/react-number-format,MIT,Copyright (c) 2020-present Sudhanshu Yadav,node_modules/react-number-format
+react-oidc-context,https://github.com/authts/react-oidc-context,MIT,Copyright (c) 2021 pamapa,node_modules/react-oidc-context
+react-remove-scroll,https://github.com/theKashey/react-remove-scroll,MIT,Copyright (c) 2017 Anton Korzunov,node_modules/react-remove-scroll
+react-remove-scroll-bar,https://github.com/theKashey/react-remove-scroll-bar,MIT,Anton Korzunov <thekashey@gmail.com>,node_modules/react-remove-scroll-bar
+react-router,https://github.com/remix-run/react-router,MIT,Copyright (c) React Training LLC 2015-2019. Copyright (c) Remix Software Inc. 2020-2021. Copyright (c) Shopify Inc. 2022-2023,node_modules/react-router
+react-router-dom,https://github.com/remix-run/react-router,MIT,Copyright (c) React Training LLC 2015-2019. Copyright (c) Remix Software Inc. 2020-2021. Copyright (c) Shopify Inc. 2022-2023,node_modules/react-router-dom
+react-style-singleton,https://github.com/theKashey/react-style-singleton,MIT,Copyright (c) 2017 Anton Korzunov,node_modules/react-style-singleton
+react-transition-group,https://github.com/reactjs/react-transition-group,BSD-3-Clause,"Copyright (c) 2018, React Community. Forked from React (https://github.com/facebook/react) Copyright 2013-present, Facebook, Inc.. All rights reserved.",node_modules/react-transition-group
+scheduler,https://github.com/facebook/react,MIT,"Copyright (c) Meta Platforms, Inc. and affiliates.",node_modules/scheduler
+set-cookie-parser,https://github.com/nfriedly/set-cookie-parser,MIT,Copyright (c) 2015 Nathan Friedly <nathan@nfriedly.com> (http://nfriedly.com/),node_modules/set-cookie-parser
+tabbable,https://github.com/focus-trap/tabbable,MIT,Copyright (c) 2015 David Clark,node_modules/tabbable
+tagged-tag,https://github.com/sindresorhus/tagged-tag,MIT,Copyright (c) Sindre Sorhus <sindresorhus@gmail.com> (https://sindresorhus.com),node_modules/tagged-tag
+tslib,https://github.com/Microsoft/tslib,0BSD,Copyright (c) Microsoft Corporation.,node_modules/tslib
+type-fest,https://github.com/sindresorhus/type-fest,(MIT OR CC0-1.0),Copyright (c) Sindre Sorhus <sindresorhus@gmail.com> (https://sindresorhus.com),node_modules/@mantine/core/node_modules/type-fest
+use-callback-ref,https://github.com/theKashey/use-callback-ref,MIT,Copyright (c) 2017 Anton Korzunov,node_modules/use-callback-ref
+use-sidecar,https://github.com/theKashey/use-sidecar,MIT,Copyright (c) 2017 Anton Korzunov,node_modules/use-sidecar
+zod,https://github.com/colinhacks/zod,MIT,Copyright (c) 2025 Colin McDonnell,node_modules/zod

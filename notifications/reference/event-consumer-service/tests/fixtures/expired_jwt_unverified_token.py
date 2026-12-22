@@ -2,11 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """
-A real, already-expired JWT for the ``jwtUnverified`` mode.
+A real, already-expired JWT for the shipped ``jwtUnverified`` mode.
 
-``jwtUnverified`` is the opt-in ``principal_source`` (the library's built-in
-default, refused without ``allow_unverified_jwt``): the token is validated
-by the component in front of the service, and the service
+``jwtUnverified`` is this chart's default ``principal_source``: the token
+is validated by the component in front of the service, and the service
 only decodes the payload to read the principal claim. That decode
 deliberately does not check ``exp``, so an expired-but-upstream-validated
 token is one this mode is supposed to serve -- which is exactly the case

@@ -81,6 +81,7 @@ fn span_ext_get_trace_context(
 #[derive(Debug)]
 pub struct LoggingLayerBuilder<W: for<'a> MakeWriter<'a> + 'static> {
     make_writer: W,
+    json_fields: Vec<&'static str>,
     /// Otel resource attributes, converted to JSON values.
     resource: Vec<(String, serde_json::Value)>,
 }
@@ -96,6 +97,7 @@ impl<W: for<'a> MakeWriter<'a> + 'static> LoggingLayerBuilder<W> {
         LoggingLayerBuilder {
             make_writer,
             resource: self.resource,
+            json_fields: self.json_fields,
         }
     }
 
@@ -105,15 +107,31 @@ impl<W: for<'a> MakeWriter<'a> + 'static> LoggingLayerBuilder<W> {
         self
     }
 
+    /// Embed named fields recorded with `%` or `?` as JSON when their formatted
+    /// values parse successfully. For example, `access = %serde_json::json!({"ok": true})`
+    /// becomes a nested object when `access` is configured here.
+    ///
+    /// Invalid JSON remains a string. Plain string fields (without `%` or `?`),
+    /// other fields, and reserved fields keep their existing format.
+    pub fn with_json_fields<I>(mut self, fields: I) -> Self
+    where
+        I: IntoIterator<Item = &'static str>,
+    {
+        self.json_fields = fields.into_iter().collect();
+        self
+    }
+
     /// Build the logging layer.
     pub fn build(self) -> LoggingLayer<W> {
         let Self {
             make_writer,
             resource,
+            json_fields,
         } = self;
         LoggingLayer {
             make_writer,
             resource,
+            json_fields,
         }
     }
 }
@@ -145,6 +163,7 @@ impl MakeWriter<'_> for Stdout {
 #[derive(Debug)]
 pub struct LoggingLayer<W> {
     make_writer: W,
+    json_fields: Vec<&'static str>,
     /// Otel resource attributes, converted to JSON values.
     resource: Vec<(String, serde_json::Value)>,
 }
@@ -155,6 +174,7 @@ impl LoggingLayer<Stdout> {
         LoggingLayerBuilder {
             make_writer: Stdout,
             resource: Vec::new(),
+            json_fields: Vec::new(),
         }
     }
 }
@@ -194,6 +214,7 @@ impl<W: for<'a> MakeWriter<'a> + 'static> LoggingLayer<W> {
         let mut visitor = FieldVisitor {
             serializer: &mut map_serializer,
             reserved: RESERVED,
+            json_fields: &self.json_fields,
         };
         event.record(&mut visitor);
 

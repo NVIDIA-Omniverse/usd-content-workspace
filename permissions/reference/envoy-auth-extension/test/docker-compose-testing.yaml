@@ -65,13 +65,12 @@ services:
     networks:
       - envoy-auth-test-network
 
-  envoy-auth-ext-service-test:
+  envoy-auth-extension-service-test:
+    image: envoy-auth-extension:test
     build:
       context: ..
-      dockerfile: docker/envoy-auth-ext.Dockerfile
-      tags:
-        - latest
-    container_name: envoy-auth-ext-service-test
+      dockerfile: docker/envoy-auth-extension.Dockerfile
+    container_name: envoy-auth-extension-service-test
     ports:
       - "59051:50051"
     volumes:
@@ -82,7 +81,7 @@ services:
     networks:
       - envoy-auth-test-network
     environment:
-      - OTEL_SERVICE_NAME=envoy-auth-ext-service
+      - OTEL_SERVICE_NAME=envoy-auth-extension-service
       - OTEL_SDK_DISABLED=true
       - BUNYAN=true
       - LOG_LEVEL=debug  # Log verbosity (trace, debug, info, warn, error)

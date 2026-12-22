@@ -17,16 +17,18 @@ import { ReactNode } from "react";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { act, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { ContextMenuProvider } from "mantine-contextmenu";
 import { http, HttpResponse } from "msw";
 import { setupServer } from "msw/node";
 import { BrowserRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe } from "vitest";
 import { Notifications } from "@mantine/notifications";
+import { folderContentQueryKey } from "@/hooks/useFolderContentQuery";
 import { DiscoveredApi } from "@/hooks/useServiceApi";
 import { useStorageSubscription } from "@/hooks/useStorageSubscription";
 import { DiscoveryAuthConfig } from "@/services/auth";
 import { OmniEvent } from "@/services/notificationService";
-import { ListStatResult } from "@/services/storage";
+import { ListStatResult, TopLevelAddressEntry } from "@/services/storage";
 import { useAppStore } from "@/state/appStore";
 import { render } from "@/test-utils";
 import { mockGetBoundingClientRect } from "@/test-utils/element";
@@ -77,6 +79,7 @@ vi.mock("@/hooks/useServiceApi", async () => {
         const api = await mocks.getApi(name);
         return api ? create(api.url, options) : null;
       },
+      getServices: () => Promise.resolve([{ name: "storage-service", version: "1.2.5-hf.6" }]),
     }),
   };
 });
@@ -85,7 +88,10 @@ vi.mock("@/hooks/useAppConfig", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/hooks/useAppConfig")>();
   return {
     ...actual,
-    useAppConfig: () => ({ defaultDiscovery: mocks.defaultDiscovery }),
+    useAppConfig: () => ({
+      defaultDiscovery: mocks.defaultDiscovery,
+      features: { archiveService: true, usdSearch: true },
+    }),
   };
 });
 
@@ -303,6 +309,47 @@ describe("PathTree", () => {
 
     const bucket2 = await screen.findByRole("treeitem", { name: "bucket2" });
     expect(bucket2).toBeVisible();
+  });
+
+  it("sorts top-level addresses alphabetically by full address", async () => {
+    server.use(
+      http.get("http://*/v1alpha/capabilities/top-level-addresses", () => {
+        const items: TopLevelAddressEntry[] = [
+          { topLevelAddress: "s3://aaa/" },
+          { topLevelAddress: "omniverse://test/" },
+          { topLevelAddress: "http://test-server/bucket10/" },
+          { topLevelAddress: "http://test-server/bucket2/" },
+          { topLevelAddress: "http://test-server/Bucket1/" },
+        ];
+        return HttpResponse.json({ items });
+      })
+    );
+
+    act(() => {
+      useAppStore.setState({
+        endpoints: new Set(["http://test-endpoint/"]),
+        connections: {
+          "http://test-endpoint/": testConnection,
+        },
+      });
+    });
+
+    render(component());
+
+    await userEvent.click(await screen.findByRole("treeitem", { name: "test-endpoint" }));
+    await screen.findByRole("treeitem", { name: "aaa" });
+
+    const names = screen.getAllByRole("treeitem").map((item) => item.getAttribute("title"));
+    expect(names).toEqual([
+      "Omniverse",
+      "test-endpoint",
+      "Bucket1",
+      "bucket2",
+      "bucket10",
+      "test",
+      "aaa",
+      "Add Connection",
+    ]);
   });
 
   it("renders folders", async () => {
@@ -579,6 +626,66 @@ describe("PathTree", () => {
     expect(screen.getByText("Delete")).toBeVisible();
   });
 
+  it.each([404, 500])(
+    "shows disabled folder actions on error and enables them after recovery (status %s)",
+    async (status) => {
+      const address = "http://test-server/bucket2/folder3/";
+      let failed = true;
+      const metadataRequested = vi.fn();
+      server.use(
+        http.get("http://*/v1alpha/filefolder/liststat/:resourceAddress", ({ params }) => {
+          if (params.resourceAddress === address && failed) {
+            return new HttpResponse(null, { status });
+          }
+          return undefined;
+        }),
+        http.post("http://*/v1alpha/metadata/:resourceAddress", () => {
+          metadataRequested();
+          return undefined;
+        })
+      );
+      act(() => {
+        useAppStore.setState({
+          endpoints: new Set(["http://test-endpoint/"]),
+          connections: { "http://test-endpoint/": { ...testConnection, endpoint: "http://test-endpoint/" } },
+        });
+      });
+      const queryClient = createTestQueryClient();
+      render(
+        <QueryClientProvider client={queryClient}>
+          <ContextMenuProvider>
+            <BrowserRouter>
+              <PathTree />
+            </BrowserRouter>
+          </ContextMenuProvider>
+        </QueryClientProvider>
+      );
+      await userEvent.click(await screen.findByRole("treeitem", { name: "test-endpoint" }));
+      await userEvent.click(await screen.findByRole("treeitem", { name: "bucket2" }));
+      const folder = await screen.findByRole("treeitem", { name: "folder3" });
+      await userEvent.click(folder);
+      const queryKey = folderContentQueryKey("http://test-endpoint/", address);
+      await waitFor(() => expect(queryClient.getQueryState(queryKey)?.status).toBe("error"));
+      await userEvent.pointer({ keys: "[MouseRight]", target: folder });
+      for (const name of ["Download", "Copy", "Rename", "Cut", "Delete"]) {
+        expect(await screen.findByRole("button", { name })).toBeDisabled();
+      }
+      expect(folder).toHaveAttribute("data-context-menu-active");
+      expect(metadataRequested).not.toHaveBeenCalled();
+      await userEvent.click(screen.getByRole("button", { name: "Delete" }));
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      failed = false;
+      await act(() => queryClient.invalidateQueries({ queryKey }));
+      await waitFor(() => expect(queryClient.getQueryState(queryKey)?.status).toBe("success"));
+      await waitFor(() => expect(screen.getByRole("button", { name: "Download" })).toBeEnabled());
+      expect(screen.getByRole("button", { name: "Delete" })).toBeEnabled();
+      expect(metadataRequested).toHaveBeenCalled();
+      failed = true;
+      await act(() => queryClient.invalidateQueries({ queryKey }));
+      await waitFor(() => expect(screen.getByRole("button", { name: "Delete" })).toBeDisabled());
+    }
+  );
+
   it.each(["folder3", "bucket1"])("refreshes a renamed folder while %s is selected", async (selectedName) => {
     const parent = "http://test-server/bucket2/";
     const oldAddress = `${parent}folder3/`;
@@ -798,6 +905,28 @@ describe("PathTree", () => {
 
     expect(await screen.findByText("Delete")).toBeVisible();
     expect(screen.getByText("Log Out")).toBeVisible();
+  });
+
+  it("opens the About dialog with service versions from the connection context menu", async () => {
+    act(() => {
+      useAppStore.setState({
+        endpoints: new Set(["http://test-endpoint/"]),
+        connections: {
+          "http://test-endpoint/": { ...testConnection, endpoint: "http://test-endpoint/" },
+        },
+      });
+    });
+
+    render(component());
+
+    const endpoint = await screen.findByRole("treeitem", { name: "test-endpoint" });
+    await userEvent.pointer({ keys: "[MouseRight>]", target: endpoint });
+    await userEvent.click(await screen.findByText("About..."));
+
+    expect(await screen.findByRole("dialog")).toBeVisible();
+    expect(screen.getByText("Storage Navigator")).toBeVisible();
+    expect(await screen.findByText("storage-service")).toBeVisible();
+    expect(screen.getByText("1.2.5-hf.6")).toBeVisible();
   });
 
   it("displays an error icon on a tree node when loading fails", async () => {

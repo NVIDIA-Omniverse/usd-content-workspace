@@ -65,14 +65,20 @@ config:
     # derives the URL from httpProxy.fqdn.domain as "permissions.<domain>".
     backend: "https://permissions.example.com"
 
-    # Optional. Base URL of the User Info Service; when unset, the Users and
-    # Groups pages are hidden and principal autocomplete falls back to a plain
-    # text field. The UI calls endpoints under "/api/v1alpha/..." relative to
-    # this base URL.
-    userService: "https://userinfo.example.com"
-
   # Optional Content-Security-Policy header applied by the nginx frontend.
+  # When set, nginx also sends "Strict-Transport-Security: max-age=3600".
   csp: ""
+
+# Optional User Info Service integration, disabled by default. When disabled,
+# the Users and Groups pages are hidden and principal autocomplete falls back
+# to a plain text field.
+userService:
+  enabled: true
+  # Base URL of the User Info Service. The UI calls endpoints under
+  # "/api/v1alpha/..." relative to this base URL.
+  # When httpProxy.enabled is true and this value is left empty, the chart
+  # derives the URL from httpProxy.fqdn.domain as "userinfo.<domain>".
+  endpoint: "https://userinfo.example.com"
 
 httpProxy:
   enabled: true
@@ -90,8 +96,10 @@ Notes on the values:
 - **`openId.openIdConfigurationUri`** must point at the same identity provider the Permission Service trusts. The chart derives the `authority` URL the browser sends to the IdP by trimming the standard `/.well-known/openid-configuration` suffix.
 - **`openId.clientRegistrations`** holds the OIDC client registered in the IdP for the browser app. Entries are keyed by `name`; the chart prefers the entry named `permission-ui`, and falls back to `default` when no `permission-ui` entry is present.
 - **`config.endpoints.backend`** is the Permission Service REST base URL. If you enable the chart's `httpProxy` section but leave `backend` empty, the chart defaults the URL to `permissions.<httpProxy.fqdn.domain>` on the matching protocol.
-- **`config.endpoints.userService`** is optional; leave it unset in deployments that do not run a User Info Service.
-- **`httpProxy`** exposes the UI through a Contour `HTTPProxy`. The final hostname is composed as `<host>.<domain>` and the redirect URI handed to the IdP is derived the same way — the identity provider must have `<protocol>://<host>.<domain>/openid` registered as a redirect URI for the configured client.
+- **`userService.enabled`** turns on the User Info Service integration and defaults to `false`; leave it disabled in deployments that do not run a User Info Service. When it is enabled, **`userService.endpoint`** is the User Info Service base URL. If `httpProxy` is enabled and `endpoint` is left empty, the chart defaults the URL to `userinfo.<httpProxy.fqdn.domain>` on the matching protocol. The chart ignores any User Info URL placed under `config.endpoints`.
+- **`httpProxy`** exposes the UI through a Contour `HTTPProxy`. The final hostname is composed as `<host>.<domain>`, or just `<domain>` when `host` is empty. The protocol is `https` when `httpProxy.tls.enabled` is `true` and `http` otherwise.
+- **Redirect URI** — the chart always derives the redirect URI handed to the IdP from the `httpProxy` hostname, protocol, and `httpProxy.path` as `<protocol>://<hostname><path>/openid`, even when `httpProxy.enabled` is `false`. The identity provider must have that URI registered as a redirect URI for the configured client. When the UI is exposed through an ingress other than the chart's `HTTPProxy`, still set `httpProxy.fqdn`, `httpProxy.path`, and `httpProxy.tls.enabled` to match the public URL; otherwise the redirect URI points at the placeholder `web.permissions.nodomain.none`.
+- **`httpProxy.tls`** — with `tls.enabled: true`, the `HTTPProxy` terminates TLS with the secret named in `tls.secretName`, or `tls-cert-<release fullname>` (for example, `tls-cert-permission-ui`) when that is empty. The secret must already exist in the namespace, unless `tls.certManager.enabled` is `true` and `tls.certManager.issuerRef` names a valid cert-manager issuer, in which case the chart requests the certificate for the UI hostname.
 
 (permission-service-web-ui-install-the-permission-web-ui)=
 ### Install the Permission Web UI
@@ -123,7 +131,7 @@ Verify the UI is responding from inside the cluster:
 curl http://permission-ui.storage-apis.svc.cluster.local:8080/config/main.json
 ```
 
-When the ingress is enabled, the UI is reachable at `https://<httpProxy.fqdn.host>.<httpProxy.fqdn.domain>/`.
+When the ingress is enabled, the UI is reachable at `<protocol>://<httpProxy.fqdn.host>.<httpProxy.fqdn.domain><httpProxy.path>`, where the protocol is `https` when `httpProxy.tls.enabled` is `true`.
 
 ```{note}
 The user signing in to the UI must be granted the relevant meta-permissions in the Permission Service. See {ref}`Granting administrative permissions <permission-service-deployment-granting-administrative-permissions>` for the list of actions and how to seed the corresponding Cedar policies.
@@ -216,16 +224,16 @@ The service form is the UI counterpart to the {ref}`service metadata API <permis
 :alt: Diagnostics page with authorization parameters and a Run diagnostics button
 ```
 
-The **Diagnostics** page exposes the {ref}`POST /v1beta/diagnostics/authorize/ <permission-service-diagnostics-diagnostics-api>` endpoint as a form. It is intended as a troubleshooting tool for policy authors: instead of making an authorization call and receiving a single allow / deny / skip decision, it returns the **ordered list of policies** that would be evaluated for the supplied PARC parameters and the **evaluation priority** configured for the matching resource type.
+The **Diagnostics** page exposes the {ref}`POST /v1beta/diagnostics/authorize/batch/ <permission-service-diagnostics-diagnostics-api>` endpoint as a form. It is intended as a troubleshooting tool for policy authors: instead of making an authorization call and receiving a single allow / deny / skip decision, it returns, for each supplied resource, the **ordered list of policies** that would be evaluated for the supplied PARC parameters and the **evaluation priority** configured for that resource type under the selected service.
 
 The form accepts the same parameters as the real authorization endpoint:
 
 - **Principal** — optional; when empty, the signed-in user is used. Same user autocomplete as the policy form.
 - **Service** and **Action** — both required; same metadata-backed autocomplete as the other pages.
-- **Resource type** and **Resource ID** — optional, but mutually required (supplying one without the other is rejected by the form).
 - **Context** — optional free-form JSON passed as the Cedar evaluation context, useful for testing policies with `when` or `unless` clauses that inspect `context` attributes.
+- **Resources** — one or more rows of **Resource type** and **Resource ID**. A row with an ID requires a type, and rows without an ID are ignored. **Add resource** adds a row, and the hierarchy button next to a URL row inserts a row for each of its ancestor folders up to the root, using the parent types registered for the selected service.
 
-**Run diagnostics** submits the form. The **Results** panel below the form lists the matching policies sorted by `order` ascending and `id` ascending, exactly as they would be evaluated in a real authorization request, with their Cedar text rendered inline. The evaluation priority displayed above the table is taken from the resource type's metadata and governs how Cedar decisions are combined in the live authorization pipeline — see {ref}`How authorization requests are evaluated <permission-service-policy-evaluation-how-authorization-requests-are-evaluated>` for the details of that combination.
+**Run diagnostics** submits the form as one batch entry per resource row, each with the selected action, or as one entry without a resource when no row has an ID. The **Results** panel below the form shows one group per entry, headed by the resource in the canonical form the service evaluates (after URL remapping and URL encoding). Each group shows the evaluation priority and lists the matching policies sorted by `order` ascending and `id` ascending, exactly as they would be evaluated in a real authorization request, with their Cedar text rendered inline. The evaluation priority governs how Cedar decisions are combined in the live authorization pipeline — see {ref}`How authorization requests are evaluated <permission-service-policy-evaluation-how-authorization-requests-are-evaluated>` for the details of that combination. Policies can be selected in the results and deleted with **Delete selected**, after which diagnostics run again.
 
 ```{note}
 The diagnostics endpoint is gated by the `permissions:diagnostics` meta-permission and the check is always performed, even when the principal in the form matches the signed-in user. Users without that permission see a `403 Forbidden` response when they submit the form. See {ref}`Granting administrative permissions <permission-service-deployment-granting-administrative-permissions>` for how to grant it.

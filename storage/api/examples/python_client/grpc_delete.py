@@ -17,12 +17,12 @@ import argparse
 import sys
 
 import grpc
-import requests
-from nvidia.omniverse.storage.fileobject.v1alpha.fileobject_pb2 import ResourceIdentity
 from nvidia.omniverse.storage.fileobject.v1alpha.fileobject_service_pb2 import (
     DeleteRequest,
 )
+from utils import GRPC_SERVICE_ENDPOINT
 
+# isort: split
 # start example
 from nvidia.omniverse.storage.fileobject.v1alpha.fileobject_service_pb2_grpc import (
     FileObjectServiceStub,
@@ -35,21 +35,24 @@ def delete(
 ):
     with grpc.insecure_channel(grpc_address) as channel:
         storage_api_server = FileObjectServiceStub(channel)
-        try:
-            reply = storage_api_server.Delete(DeleteRequest(resource_address=resource_address))
-            print(f"Done deleting via grpc, file {resource_address}!")
-        except grpc.RpcError as e:
-            print(f"Failure to delete {resource_address}: {str(e)}")
+        storage_api_server.Delete(DeleteRequest(resource_address=resource_address))
+        print(f"Done deleting via grpc, file {resource_address}!")
 
 
 # end example
 
-if __name__ == "__main__":
 
+def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("resource_address", help="The resource address of the data object to delete")
     args = parser.parse_args()
-    delete(
-        "127.0.0.1:50051",
-        resource_address=args.resource_address,
-    )
+
+    try:
+        delete(GRPC_SERVICE_ENDPOINT, resource_address=args.resource_address)
+    except grpc.RpcError as e:
+        print(f"Failed to delete {args.resource_address}: {e}", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

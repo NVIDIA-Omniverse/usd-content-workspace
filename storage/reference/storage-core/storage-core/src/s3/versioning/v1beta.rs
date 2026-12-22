@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use storage_core_util::api_types::version_resource_address;
 use storage_core_util::{debug_limited, trace_limited};
 use tracing::instrument;
 
@@ -88,12 +89,11 @@ impl VersioningTrait for Storage {
                                     nanos: ts.subsec_nanos() as i32,
                                 });
                         trace_limited!(?object);
+                        let resource_info =
+                            WrappedResourceInfo::from((&identity, data_object_size, last_modified_timestamp)).0;
                         VersionInfo {
-                            resource_info: Some(
-                                WrappedResourceInfo::from((&identity, data_object_size, last_modified_timestamp))
-                                    .0
-                                    .into(),
-                            ),
+                            resource_address: version_resource_address(&resource_info),
+                            resource_info: Some(resource_info.into()),
                             sorting_key: None,
                         }
                     })

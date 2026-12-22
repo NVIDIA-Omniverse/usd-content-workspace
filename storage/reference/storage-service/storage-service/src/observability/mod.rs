@@ -15,13 +15,12 @@
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 
-use init_tracing_opentelemetry::tracing_subscriber_ext::{
-    build_metrics_layer_with_resource, build_tracer_layer_with_resource,
-};
+use init_tracing_opentelemetry::tracing_subscriber_ext::build_tracer_layer_with_resource;
 use opentelemetry::KeyValue;
 use opentelemetry_prometheus_text_exporter::PrometheusExporter;
 use opentelemetry_sdk::{metrics::SdkMeterProvider, trace::SdkTracerProvider, Resource};
 use serde::Deserialize;
+use storage_core_util::observability::metric_cardinality_view;
 
 use error::Error;
 use tracing::{debug, info, Subscriber};
@@ -45,7 +44,7 @@ pub struct Guard {
 /// Initialize tracing from env.
 pub async fn init_observability(service_name: &'static str, service_version: &'static str) -> Result<Guard, Error> {
     // Override the default logger to catch wireup errors.
-    let (default_logger_layer, default_logger_write_guard) = create_stdout_logger()?;
+    let (default_logger_layer, default_logger_write_guard) = create_stderr_logger()?;
     let default_logger_guard =
         tracing::subscriber::set_default(tracing_subscriber::registry().with(default_logger_layer));
 
@@ -163,7 +162,7 @@ impl OtelConfig {
                 info!("configuring otlp metrics exporter");
 
                 let (layer, layer_guard) =
-                    build_metrics_layer_with_resource(resource.clone()).map_err(Error::metrics_exporter_init)?;
+                    build_metrics_layer(resource.clone()).map_err(Error::metrics_exporter_init)?;
                 result.meter_provider = Some(layer_guard);
 
                 self.continue_with_logs_exporter(result, resource, subscriber.with(layer))
@@ -175,6 +174,7 @@ impl OtelConfig {
                 let provider = SdkMeterProvider::builder()
                     .with_resource(resource.clone())
                     .with_reader(exporter.clone())
+                    .with_view(metric_cardinality_view)
                     .build();
 
                 result.prometheus_exporter = Some(exporter);
@@ -201,7 +201,7 @@ impl OtelConfig {
             self.otel_logs_exporter
         };
 
-        let (stdout_logger_layer, logs_guard) = create_stdout_logger()?;
+        let (stderr_logger_layer, logs_guard) = create_stderr_logger()?;
         result.logs_guard = Some(logs_guard);
 
         // todo: support otlp logs exporter.
@@ -209,7 +209,7 @@ impl OtelConfig {
             LogsExporter::None => {
                 info!("no logs exporter selected");
 
-                self.continue_with_traces_exporter(result, resource, subscriber.with(stdout_logger_layer))
+                self.continue_with_traces_exporter(result, resource, subscriber.with(stderr_logger_layer))
             },
             LogsExporter::Otlp => {
                 info!("configuring otlp logs exporter");
@@ -219,7 +219,7 @@ impl OtelConfig {
                 self.continue_with_traces_exporter(
                     result,
                     resource,
-                    subscriber.with(stdout_logger_layer).with(otel_logger_layer),
+                    subscriber.with(stderr_logger_layer).with(otel_logger_layer),
                 )
             },
         }
@@ -282,7 +282,32 @@ struct OtelInitResult {
     logs_guard: Option<WorkerGuard>,
 }
 
-fn create_stdout_logger<S>() -> Result<(Box<dyn Layer<S> + Send + Sync + 'static>, WorkerGuard), Error>
+/// Builds the OTLP metrics layer and meter provider and installs the provider globally, as
+/// `build_metrics_layer_with_resource` does, with storage-core's [`metric_cardinality_view`]
+/// applied: serving v1alpha, v1beta and v1beta2 for two backends binds more series per instrument
+/// than the OpenTelemetry default limit, and the series bound last would stop reporting.
+fn build_metrics_layer<S>(
+    resource: Resource,
+) -> Result<
+    (
+        init_tracing_opentelemetry::tracing_opentelemetry::MetricsLayer<S, SdkMeterProvider>,
+        SdkMeterProvider,
+    ),
+    init_tracing_opentelemetry::Error,
+>
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+{
+    let meter_provider = init_tracing_opentelemetry::otlp::metrics::init_meterprovider(resource, |builder| {
+        builder.with_view(metric_cardinality_view)
+    })?;
+    let layer = init_tracing_opentelemetry::tracing_opentelemetry::MetricsLayer::new(meter_provider.clone());
+    opentelemetry::global::set_meter_provider(meter_provider.clone());
+
+    Ok((layer, meter_provider))
+}
+
+fn create_stderr_logger<S>() -> Result<(Box<dyn Layer<S> + Send + Sync + 'static>, WorkerGuard), Error>
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
 {
@@ -290,12 +315,13 @@ where
     use tracing_subscriber::fmt::{layer, time::ChronoLocal};
 
     let filter = EnvFilter::from_default_env();
-    let (writer, guard) = NonBlockingBuilder::default().lossy(false).finish(std::io::stdout());
+    let (writer, guard) = NonBlockingBuilder::default().lossy(false).finish(std::io::stderr());
     let use_json = std::env::var("STRUCTURED_LOGGING").as_deref() == Ok("true");
     let layer: Box<dyn Layer<S> + Send + Sync + 'static> = if use_json {
         Box::new(
             layer()
                 .json()
+                .flatten_event(true)
                 .with_writer(writer)
                 .with_current_span(true)
                 .with_filter(filter),

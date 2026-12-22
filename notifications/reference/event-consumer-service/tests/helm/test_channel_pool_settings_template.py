@@ -1,14 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Helm-template pins for the channel wait, durable-consumer prefetch, and the
-five durable-pool knobs (SDD SR-7.1).
+"""Helm-template pins for the channel wait, the durable-consumer and dead-letter
+browse prefetches, and the five durable-pool knobs.
 
-SR-7.1 enumerates a group of settings that had no chart path: the non-durable
-`channel_wait_ms`, the `durable_consumer_prefetch_count`, and the five
-`rabbitmq_durable_channel_*` settings. This Task's engineer subtask templates
-all seven into settings-configmap.yaml with `## @param` rows; this module pins
-that surface.
+SDD SR-7.1 enumerates a group of settings that had no chart path: the
+non-durable `channel_wait_ms`, the `durable_consumer_prefetch_count`, and the
+five `rabbitmq_durable_channel_*` settings. The per-session
+`dead_letter_browse_prefetch_count` of the dead-letter browse joins them. The
+chart templates all eight into settings-configmap.yaml with `## @param` rows;
+this module pins that surface.
 
 These are all plain non-null-defaulted ints, so unlike the cap override they
 render unconditionally on every branch and none is autoscaling-branch dependent
@@ -31,7 +32,7 @@ import pytest
 import yaml
 
 from app.config.settings import Settings
-from tests.helm.conftest import disable_policy_hook, select_tokenless_auth
+from tests.helm.conftest import disable_policy_hook
 
 CHART_PATH = Path(__file__).resolve().parents[2] / "helm" / "event-consumer-service"
 VALUES_YAML = CHART_PATH / "values.yaml"
@@ -81,7 +82,16 @@ KNOBS = [
         "1",
         "7",
     ),
+    (
+        "OMNI_EVENTS_DEAD_LETTER_BROWSE_PREFETCH_COUNT",
+        "rabbitmq.dead_letter_browse_prefetch_count",
+        "10",
+        "19",
+    ),
 ]
+
+ENV_DEAD_LETTER_BROWSE_PREFETCH = "OMNI_EVENTS_DEAD_LETTER_BROWSE_PREFETCH_COUNT"
+VALUES_DEAD_LETTER_BROWSE_PREFETCH = "rabbitmq.dead_letter_browse_prefetch_count"
 
 # (env, values_key, default, sentinel) unpacked for readability in ids.
 KNOB_IDS = [env for env, _, _, _ in KNOBS]
@@ -99,7 +109,6 @@ def _render(*extra_set: str, show_only: str | None = None) -> str:
     # Before the caller's own overrides: helm takes the last --set, so an
     # explicit policyHook setting in extra_set still wins.
     disable_policy_hook(args)
-    select_tokenless_auth(args)
     for kv in extra_set:
         args.extend(["--set", kv])
     result = subprocess.run(args, capture_output=True, text=True)
@@ -184,8 +193,8 @@ class TestKnobNamesMatchDeclaredSettings:
     pydantic-settings silently ignores an unknown OMNI_EVENTS_ var, so a typo'd
     key does nothing in production. The five durable names and
     `rabbitmq_channel_wait_ms` arrive in Settings.model_fields by inheritance
-    from CommonSettings; `durable_consumer_prefetch_count` is declared on
-    Settings directly.
+    from CommonSettings; `durable_consumer_prefetch_count` and
+    `dead_letter_browse_prefetch_count` are declared on Settings directly.
     """
 
     @pytest.mark.parametrize("env, values_key, default, sentinel", KNOBS, ids=KNOB_IDS)
@@ -211,6 +220,19 @@ class TestEachKnobIsEmittedExactlyOnce:
         occurrences = sum(1 for line in out.splitlines() if env in line)
 
         assert occurrences == 1
+
+
+class TestDeadLetterBrowsePrefetchCount:
+    """The dead-letter browse prefetch passes an operator's value through as given."""
+
+    def test_zero_renders_rather_than_being_replaced(self):
+        # A prefetch of 0 means unlimited to set_qos, so the service refuses it
+        # at startup. The chart must hand it over unchanged so that refusal
+        # happens; a `| default` or `{{- with }}` guard would treat 0 as unset
+        # and quietly render the default instead.
+        data = _settings_configmap_data(f"{VALUES_DEAD_LETTER_BROWSE_PREFETCH}=0")
+
+        assert data[ENV_DEAD_LETTER_BROWSE_PREFETCH] == "0"
 
 
 # ---------------------------------------------------------------------------

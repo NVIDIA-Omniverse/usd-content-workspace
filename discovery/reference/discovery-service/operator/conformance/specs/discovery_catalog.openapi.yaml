@@ -18,8 +18,8 @@ info:
   title: Auto-Discovery Catalog HTTP Conformance Profile
   version: v2beta
   description: >-
-    Test profile aligned with docs/service/docs/service-api.md and the current
-    operator implementation. Not an independently approved API standard and
+    Test profile aligned with docs/api/docs/discovery-openapi.yaml and the
+    current operator implementation. Not an independently approved API standard and
     not the target-service capabilities REST v1beta contract.
 paths:
   /api/v2beta/services:
@@ -50,9 +50,13 @@ components:
       properties:
         name:
           type: string
+          minLength: 1
+        version:
+          type: string
+          minLength: 1
         capability_source:
           type: string
-          enum: [grpc]
+          enum: [grpc, openapi]
         rest:
           $ref: '#/components/schemas/RestTransport'
         grpc:
@@ -72,8 +76,10 @@ components:
             properties:
               name:
                 type: string
+                minLength: 1
               versions:
                 type: object
+                minProperties: 1
                 additionalProperties:
                   $ref: '#/components/schemas/VersionDetail'
     VersionDetail:
@@ -98,3 +104,4 @@ components:
             properties:
               service:
                 type: string
+                minLength: 1

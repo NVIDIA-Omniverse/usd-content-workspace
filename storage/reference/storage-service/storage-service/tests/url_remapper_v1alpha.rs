@@ -13,6 +13,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// v1alpha and v1beta keep the resource identity surface, deprecated in favour of v1beta2.
+#![allow(deprecated)]
+
 mod common;
 
 use std::{
@@ -1708,16 +1711,25 @@ async fn test_query_metadata_for_resource_address(
     let client = storage_service.metadata_v1alpha_client(interface).await;
 
     let path = get_random_path();
-    let original_uri = storage_service.remapper_original_url_builder().path(&path).to_string();
+    let original_uri = storage_service
+        .remapper_original_url_builder()
+        .path(&path)
+        .query("version-id=v1")
+        .to_string();
     let (value, etag) = client
         .set_random_metadata_value(ResourceLocation::resource_address(&original_uri), "a")
+        .await
+        .unwrap();
+    let original_plain_uri = storage_service.remapper_original_url_builder().path(&path).to_string();
+    client
+        .set_random_metadata_value(ResourceLocation::resource_address(&original_plain_uri), "b")
         .await
         .unwrap();
 
     let mapped_uri = storage_service
         .remapper_mapped_url_builder()
         .path(&path)
-        .query("etag=123")
+        .query("version-id=v1")
         .to_string();
     let query_response = client
         .query_metadata_sorted(QueryMetadataRequest {
@@ -3166,6 +3178,50 @@ async fn test_container_shadowed_by_rule_follows_target_permission(
     assert_eq!(listed, expected_listed);
 }
 
+/// The route of a container shadowed by a rewrite rule follows the rule's target permission, and
+/// the backend's own route for the container is never listed alongside it.
+#[rstest]
+#[case::target_allowed(Decision::Allow, 1)]
+#[case::target_missing(Decision::Missing, 0)]
+#[case::target_denied(Decision::Deny, 0)]
+#[test_log::test(tokio::test)]
+async fn test_container_route_shadowed_by_rule_follows_target_permission(
+    #[case] target_decision: Decision,
+    #[case] expected_count: usize,
+) {
+    use common::clients::capabilities::types::v1alpha::{route::RouteType, Route};
+
+    let env = common::env::get_env().unwrap_azure();
+    let permission_context = PermissionContext::new();
+    let permission_service = GrpcPermissionService::new(permission_context.clone());
+    let rule_set = permission_context.new_rule_set();
+    let container = env.storage_container_url();
+    let target = "omniverse://shadow-target.example.com/".to_string();
+    rule_set.allow_folder_read(&container);
+    rule_set.set_folder_read(&target, target_decision);
+
+    let storage_service = StorageService::builder()
+        .enable_az_with_permissions(true, true)
+        .enable_postgres_metadata()
+        .enable_url_remapper(&container, &target)
+        .enable_permissions("grpc", permission_service.endpoint_url(), false)
+        .start();
+    let client = storage_service.capabilities_v1alpha_client(Interface::Grpc).await;
+    let entry = Route {
+        route_type: Some(RouteType::WildcardPattern(format!("{container}**"))),
+    };
+
+    let response = client
+        .list_routes(Default::default())
+        .await
+        .expect("routes listing failed");
+
+    assert_eq!(
+        response.items.iter().filter(|item| **item == entry).count(),
+        expected_count
+    );
+}
+
 #[rstest]
 #[case::allowed(Decision::Allow, true)]
 #[case::missing(Decision::Missing, false)]
@@ -3199,6 +3255,100 @@ async fn test_alias_visibility_in_routes_follows_target_permission(
         .expect("routes listing failed");
 
     assert_eq!(response.items.contains(&entry), expected_listed);
+}
+
+#[rstest]
+#[case::all_targets_allowed(Decision::Allow, Decision::Allow, &["omniverse://nested.example.com/**"])]
+#[case::only_host_target_allowed(Decision::Allow, Decision::Deny, &["omniverse://nested.example.com/**"])]
+#[case::only_folder_target_allowed(Decision::Deny, Decision::Allow, &["omniverse://nested.example.com/**"])]
+#[case::all_targets_denied(Decision::Deny, Decision::Deny, &[])]
+#[test_log::test(tokio::test)]
+async fn test_nested_alias_routes_collapse_to_host_visible_by_any_target(
+    #[case] host_target_decision: Decision,
+    #[case] folder_target_decision: Decision,
+    #[case] expected_routes: &[&str],
+) {
+    use common::clients::capabilities::types::v1alpha::route::RouteType;
+
+    let env = common::env::get_env().unwrap_s3();
+    let permission_context = PermissionContext::new();
+    let permission_service = GrpcPermissionService::new(permission_context.clone());
+    let rule_set = permission_context.new_rule_set();
+    let host_target_url = env.resource_url("nested-host-target/");
+    let folder_target_url = env.resource_url("nested-folder-target/");
+    rule_set.set_folder_read(&host_target_url, host_target_decision);
+    rule_set.set_folder_read(&folder_target_url, folder_target_decision);
+    let storage_service = StorageService::builder()
+        .enable_s3(false)
+        .with_url_remapper_config(serde_json::json!({
+            "enabled": true,
+            "rewrite_rules": {
+                "omniverse://nested.example.com/": { "target": &host_target_url },
+                "omniverse://nested.example.com/Folder/": { "target": &folder_target_url },
+            },
+        }))
+        .enable_permissions("grpc", permission_service.endpoint_url(), false)
+        .start();
+    let client = storage_service.capabilities_v1alpha_client(Interface::Grpc).await;
+
+    let response = client
+        .list_routes(Default::default())
+        .await
+        .expect("routes listing failed");
+
+    let routes: Vec<&str> = response
+        .items
+        .iter()
+        .filter_map(|item| match &item.route_type {
+            Some(RouteType::WildcardPattern(pattern)) if pattern.starts_with("omniverse://nested.example.com/") => {
+                Some(pattern.as_str())
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(routes, expected_routes);
+}
+
+#[test_log::test(tokio::test)]
+async fn test_adjacent_alias_routes_are_not_collapsed_to_parent() {
+    use common::clients::capabilities::types::v1alpha::route::RouteType;
+
+    let env = common::env::get_env().unwrap_s3();
+    let storage_service = StorageService::builder()
+        .enable_s3(false)
+        .with_url_remapper_config(serde_json::json!({
+            "enabled": true,
+            "rewrite_rules": {
+                "omniverse://adjacent.example.com/Folder/": { "target": env.resource_url("adjacent-target/") },
+                "omniverse://adjacent.example.com/FolderSuffix/": { "target": env.resource_url("adjacent-suffix-target/") },
+            },
+        }))
+        .start();
+    let client = storage_service.capabilities_v1alpha_client(Interface::Grpc).await;
+
+    let response = client
+        .list_routes(Default::default())
+        .await
+        .expect("routes listing failed");
+
+    let mut routes: Vec<&str> = response
+        .items
+        .iter()
+        .filter_map(|item| match &item.route_type {
+            Some(RouteType::WildcardPattern(pattern)) if pattern.starts_with("omniverse://adjacent.example.com/") => {
+                Some(pattern.as_str())
+            },
+            _ => None,
+        })
+        .collect();
+    routes.sort_unstable();
+    assert_eq!(
+        routes,
+        [
+            "omniverse://adjacent.example.com/Folder/**",
+            "omniverse://adjacent.example.com/FolderSuffix/**",
+        ]
+    );
 }
 
 #[test_log::test(tokio::test)]

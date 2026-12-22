@@ -53,6 +53,23 @@ from typing import (
 if TYPE_CHECKING:
     from fastapi import FastAPI
 
+
+def folder_destination_error(
+    backend: "StorageBackendInterface", destination_resource_address: str, fail_if_exists: bool
+) -> Optional[OSError]:
+    """The one rule for a Copy or Move onto an existing folder: the error to refuse it with, or None.
+
+    A file cannot replace a folder: IsADirectoryError (a state conflict); under fail_if_exists something is there:
+    FileExistsError. The handlers call this for an early answer before the etag pre-checks; the backend calls it
+    again under its write lock, which is the check that decides (see copy() and move()).
+    """
+    if not backend.is_dir(destination_resource_address):
+        return None
+    if fail_if_exists:
+        return FileExistsError(f"A folder exists at {destination_resource_address}")
+    return IsADirectoryError(f"A folder exists at the destination: {destination_resource_address}")
+
+
 REDIRECT_NATIVE_METADATA_HEADER = "x-nvidia-storage-native-metadata-token"
 
 
@@ -176,6 +193,7 @@ class RedirectUploadState:
     native_metadata: Dict[str, Any] = field(default_factory=dict)
     previous_version: Optional[str] = None
     fail_if_exists: bool = False
+    if_match_etag: Optional[str] = None
 
 
 class StorageBackendInterface(ABC):
@@ -427,14 +445,19 @@ class StorageBackendInterface(ABC):
         previous_version: Optional[str] = None,
         fail_if_exists: bool = False,
         native_metadata: Optional[Dict[str, Any]] = None,
+        *,
+        if_match_etag: Optional[str] = None,
     ) -> str:
         """Write content to a resource address, creating a new version.
 
         Creates a new immutable version of the resource. If previous_version
         is provided, validates that it matches the current latest version
-        (optimistic concurrency control). If fail_if_exists is True, the
-        operation atomically fails when a resource already exists at the
-        destination address (create-only semantic).
+        (optimistic concurrency control). If if_match_etag is provided, validates
+        that the ETag of the object currently at the address equals it -- the
+        address+etag precondition, checked on its own rather than translated into
+        a previous_version. If fail_if_exists is True, the operation atomically
+        fails when a resource already exists at the destination address
+        (create-only semantic). The three are mutually exclusive.
 
         Args:
             resource_address: Resource address to write to
@@ -446,6 +469,9 @@ class StorageBackendInterface(ABC):
                 newly created immutable version. It must be returned by stat()
                 when that version is latest and by stat_identity() for the exact
                 resource identity.
+            if_match_etag: Optional ETag the object currently at the address must
+                have, compared by equality inside the same critical section as the
+                commit.
 
         Returns:
             Resource identity of the newly created version
@@ -453,7 +479,8 @@ class StorageBackendInterface(ABC):
         Raises:
             ValueError: If resource_address points to a folder
             PermissionError: If write permission is denied
-            EtagMismatchError: If previous_version doesn't match current latest
+            EtagMismatchError: If previous_version doesn't match current latest, or
+                if_match_etag doesn't match the current ETag
             FileExistsError: If fail_if_exists is True and a resource already
                 exists at resource_address.
         """
@@ -504,30 +531,45 @@ class StorageBackendInterface(ABC):
         pass
 
     @abstractmethod
-    def remove_by_address(self, resource_address: str) -> None:
+    def remove_by_address(
+        self, resource_address: str, previous_version: Optional[str] = None, *, if_match_etag: Optional[str] = None
+    ) -> None:
         """Remove the current version of a resource.
 
         Removes only the latest version, leaving historical versions intact.
 
         Args:
             resource_address: Resource address to remove
+            previous_version: Optional expected latest identity. When given, the removal only happens if that
+                identity is still the latest one at the address, re-checked inside the same critical section
+                as the removal -- a pre-check by the handler alone would let a write landing between the
+                check and the removal be deleted. This is how write enforces its own preconditions.
+            if_match_etag: Optional ETag the object currently at the address must have, enforced the same way.
+                Mutually exclusive with previous_version.
 
         Raises:
             FileNotFoundError: If resource doesn't exist
             PermissionError: If delete permission is denied
+            EtagMismatchError: If previous_version is no longer the latest version, or if_match_etag no longer
+                matches the current ETag
         """
         pass
 
     @abstractmethod
-    def obliterate(self, resource_address: str) -> None:
+    def obliterate(self, resource_address: str, previous_version: Optional[str] = None, *, if_match_etag: Optional[str] = None) -> None:
         """Permanently delete a resource and all its versions.
 
         Args:
             resource_address: Resource address to obliterate
+            previous_version: Optional expected latest identity, enforced inside the same critical section as
+                the removal. See remove_by_address().
+            if_match_etag: Optional ETag the object currently at the address must have. See remove_by_address().
 
         Raises:
             FileNotFoundError: If resource doesn't exist
             PermissionError: If delete permission is denied
+            EtagMismatchError: If previous_version is no longer the latest version, or if_match_etag no longer
+                matches the current ETag
         """
         pass
 
@@ -909,6 +951,7 @@ class StorageBackendInterface(ABC):
         resource_address: Optional[str] = None,
         previous_version: Optional[str] = None,
         fail_if_exists: bool = False,
+        if_match_etag: Optional[str] = None,
     ) -> Optional[str]:
         """Create pending redirect-upload state.
 
@@ -917,7 +960,7 @@ class StorageBackendInterface(ABC):
         the redirect target. The target consumes the token exactly once and
         atomically applies its metadata and write preconditions.
         """
-        if native_metadata or previous_version is not None or fail_if_exists:
+        if native_metadata or previous_version is not None or fail_if_exists or if_match_etag is not None:
             raise NotImplementedError("Redirect upload state is not supported by this backend")
         return None
 
@@ -951,19 +994,46 @@ class StorageBackendInterface(ABC):
         """
         raise NotImplementedError("Multipart uploads not supported by this backend")
 
-    def get_upload_part_path(self, upload_id: str, part_number: int, resource_address: str) -> str:
+    def get_upload_part_path(self, upload_id: str, part_number: int, resource_address: Optional[str] = None) -> str:
         """Get the filesystem path where an upload part should be stored.
+
+        Implementations must derive the path from the upload session alone (never from a client-supplied
+        address or path) and keep it inside their upload area.
 
         Args:
             upload_id: Upload session identifier
             part_number: Part number (0-indexed)
-            resource_address: Target resource address
+            resource_address: Target resource address (informational; must not be used to build the path)
 
         Returns:
             Filesystem path for storing the part
 
         Raises:
             NotImplementedError: If multipart uploads not supported
+            ValueError: If upload_id or part_number is invalid
+        """
+        raise NotImplementedError("Multipart uploads not supported by this backend")
+
+    def read_upload_part(self, upload_id: str, part_number: int, completion_headers: Dict[str, str]) -> bytes:
+        """Return the data of one uploaded part, for CompleteMultipartUpload.
+
+        completion_headers are the headers the client collected from the part upload response (the
+        completion_header_names of the part's redirect). They are untrusted client input: locate the part
+        from server-side session state only, and use the headers just to check that the client completes
+        the part it uploaded. Never read a path or URL taken from them.
+
+        Args:
+            upload_id: Upload session identifier (already decoded and validated)
+            part_number: Part number (0-indexed)
+            completion_headers: Header name -> value, as sent by the client for this part
+
+        Returns:
+            The part's bytes
+
+        Raises:
+            NotImplementedError: If multipart uploads not supported
+            ValueError: If a required header is missing or does not match the stored part
+            FileNotFoundError: If the part was not uploaded to this session
         """
         raise NotImplementedError("Multipart uploads not supported by this backend")
 
@@ -1030,6 +1100,8 @@ class StorageBackendInterface(ABC):
         upload_id: str,
         previous_version: Optional[str] = None,
         fail_if_exists: bool = False,
+        *,
+        if_match_etag: Optional[str] = None,
     ) -> str:
         """Encode an upload identifier for multipart uploads.
 
@@ -1037,6 +1109,8 @@ class StorageBackendInterface(ABC):
             upload_id: Unique upload identifier
             previous_version: Optional resource identity of expected latest version
             fail_if_exists: Whether to enforce create-only semantic at completion.
+            if_match_etag: Optional ETag the object at the destination must still have at completion. Read back
+                with decode_upload_if_match_etag().
 
         Returns:
             Encoded upload identifier string
@@ -1060,6 +1134,14 @@ class StorageBackendInterface(ABC):
         """
         pass
 
+    def decode_upload_if_match_etag(self, value: str) -> Optional[str]:
+        """Return the if_match_etag encoded into a multipart upload identifier, or None.
+
+        A separate accessor rather than a fourth element of decode_upload_id(), so backends that implement
+        decode_upload_id() without address+etag support keep working unchanged.
+        """
+        return None
+
     # =============================================================================
     # Copy/Move Operations (v1alpha only)
     # =============================================================================
@@ -1070,6 +1152,9 @@ class StorageBackendInterface(ABC):
         source_resource_address: str,
         destination_resource_address: str,
         fail_if_exists: bool = False,
+        destination_previous_version: Optional[str] = None,
+        *,
+        destination_if_match_etag: Optional[str] = None,
     ) -> str:
         """Copy a resource to a new address.
 
@@ -1082,6 +1167,10 @@ class StorageBackendInterface(ABC):
             destination_resource_address: Destination resource address
             fail_if_exists: If True, raise FileExistsError when a resource
                 already exists at the destination address.
+            destination_previous_version: Optional expected latest identity at the destination, enforced
+                inside the same critical section as the write. See write_version().
+            destination_if_match_etag: Optional ETag the object at the destination must have, enforced inside
+                the same critical section as the write. Mutually exclusive with destination_previous_version.
 
         Returns:
             Resource identity of the newly created version at destination
@@ -1091,7 +1180,11 @@ class StorageBackendInterface(ABC):
             ValueError: If source is a folder
             PermissionError: If read/write permission is denied
             FileExistsError: If fail_if_exists is True and a resource already
-                exists at the destination address.
+                exists at the destination address, a folder included.
+            IsADirectoryError: If a folder exists at the destination address (and fail_if_exists is False):
+                a file cannot replace a folder. Raised before anything is written.
+            EtagMismatchError: If destination_previous_version is no longer the latest version there, or
+                destination_if_match_etag no longer matches the ETag there.
         """
         pass
 
@@ -1101,6 +1194,11 @@ class StorageBackendInterface(ABC):
         source_resource_address: str,
         destination_resource_address: str,
         fail_if_exists: bool = False,
+        destination_previous_version: Optional[str] = None,
+        source_previous_version: Optional[str] = None,
+        *,
+        destination_if_match_etag: Optional[str] = None,
+        source_if_match_etag: Optional[str] = None,
     ) -> str:
         """Move/rename a resource to a new address.
 
@@ -1114,6 +1212,15 @@ class StorageBackendInterface(ABC):
             destination_resource_address: Destination resource address
             fail_if_exists: If True, raise FileExistsError when a resource
                 already exists at the destination address.
+            destination_previous_version: Optional expected latest identity at the destination, enforced
+                inside the same critical section as the write. See write_version().
+            source_previous_version: Optional expected latest identity at the source, enforced inside that
+                same critical section and re-asserted when the source is removed. A pre-check in the handler
+                is not enough: a write that lands between the check and the move would be moved away and
+                deleted while the caller is told the move succeeded.
+            destination_if_match_etag / source_if_match_etag: The address+etag counterparts of the two
+                preconditions above, enforced the same way. Each is mutually exclusive with its previous_version
+                counterpart.
 
         Returns:
             Resource identity of the newly created version at destination
@@ -1123,6 +1230,10 @@ class StorageBackendInterface(ABC):
             ValueError: If source is a folder
             PermissionError: If read/write/delete permission is denied
             FileExistsError: If fail_if_exists is True and a resource already
-                exists at the destination address.
+                exists at the destination address, a folder included.
+            IsADirectoryError: If a folder exists at the destination address (and fail_if_exists is False):
+                a file cannot replace a folder. Raised before anything is written.
+            EtagMismatchError: If source_previous_version or destination_previous_version is no longer the
+                latest version at its address, or an if_match_etag no longer matches the ETag there.
         """
         pass

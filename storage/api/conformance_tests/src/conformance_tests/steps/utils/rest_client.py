@@ -21,7 +21,10 @@ from typing import (
     Optional,
     Tuple,
 )
-from urllib.parse import quote_plus
+from urllib.parse import (
+    quote,
+    quote_plus,
+)
 
 import requests
 
@@ -29,9 +32,47 @@ import requests
 DEFAULT_TIMEOUT = int(os.getenv("STORAGEAPI_TEST_HTTP_TIMEOUT", "60"))
 
 
+# Versions routed as /<api>/{address}/<sub-operation>, with the address as one percent-encoded path segment.
+_ADDRESS_ROUTED_VERSIONS = frozenset({"v1beta2"})
+
+# v1alpha/v1beta filefolder path layout per operation, and the v1beta2 sub-operation that replaces it.
+_FOLDER_PATHS = {
+    "create": ("{address}", ""),
+    "delete": ("list/{address}", ""),
+    "list": ("list/{address}", "/list"),
+    "liststat": ("liststat/{address}", "/liststat"),
+    "folder-mode": ("get-folder-mode/{address}", "/folder-mode"),
+}
+
+
 class RestClient:
     def __init__(self, base_url: str):
         self._base_url = base_url
+
+    def _fileobject_url(self, fileobject_version: str, address: str, legacy_prefix: str, sub_operation: str = "") -> str:
+        """URL of a FileObject operation on a data object.
+
+        v1beta2 routes /fileobject/{address}<sub_operation> with the address as one percent-encoded segment;
+        v1alpha and v1beta route /fileobject/<legacy_prefix>{address}, the address plus-quoted.
+        """
+        if fileobject_version in _ADDRESS_ROUTED_VERSIONS:
+            return f"{self._base_url}/{fileobject_version}/fileobject/{quote(address, safe='')}{sub_operation}"
+        return f"{self._base_url}/{fileobject_version}/fileobject/{legacy_prefix}{quote_plus(address)}"
+
+    def _object_url(self, fileobject_version: str, address: str) -> str:
+        """URL of a data object; sub-operations such as /copy are appended to it in every version."""
+        return self._fileobject_url(fileobject_version, address, "by-address/")
+
+    def _upload_options_url(self, fileobject_version: str, address: str) -> str:
+        """URL of the upload options of a data object."""
+        return self._fileobject_url(fileobject_version, address, "upload-options/by-address/", "/upload-options")
+
+    def _folder_url(self, filefolder_version: str, address: str, operation: str) -> str:
+        """URL of a FileFolder operation, laid out like _fileobject_url() (see _FOLDER_PATHS)."""
+        legacy, sub_operation = _FOLDER_PATHS[operation]
+        if filefolder_version in _ADDRESS_ROUTED_VERSIONS:
+            return f"{self._base_url}/{filefolder_version}/filefolder/{quote(address, safe='')}{sub_operation}"
+        return f"{self._base_url}/{filefolder_version}/filefolder/{legacy.format(address=quote_plus(address))}"
 
     def list_services(self) -> requests.Response:
         for version in ("v1alpha", "v1beta", "v1"):
@@ -45,15 +86,15 @@ class RestClient:
 
     def enumerate_data_objects(self, address: str, fileobject_version: str, **kwargs) -> requests.Response:
         kwargs.setdefault("timeout", DEFAULT_TIMEOUT)
-        return requests.get(f"{self._base_url}/{fileobject_version}/fileobject/data-objects/{quote_plus(address)}", **kwargs)
+        return requests.get(self._fileobject_url(fileobject_version, address, "data-objects/", "/enumerate"), **kwargs)
 
     def stat_data_object(self, address: str, fileobject_version: str, **kwargs) -> requests.Response:
         kwargs.setdefault("timeout", DEFAULT_TIMEOUT)
-        return requests.head(f"{self._base_url}/{fileobject_version}/fileobject/by-address/{quote_plus(address)}", **kwargs)
+        return requests.head(self._object_url(fileobject_version, address), **kwargs)
 
     def read_data_object_by_address(self, address: str, fileobject_version: str, **kwargs) -> requests.Response:
         kwargs.setdefault("timeout", DEFAULT_TIMEOUT)
-        return requests.get(f"{self._base_url}/{fileobject_version}/fileobject/by-address/{quote_plus(address)}", **kwargs)
+        return requests.get(self._object_url(fileobject_version, address), **kwargs)
 
     def read_data_object_by_identity(self, identity: str, fileobject_version: str, **kwargs) -> requests.Response:
         kwargs.setdefault("timeout", DEFAULT_TIMEOUT)
@@ -61,7 +102,7 @@ class RestClient:
 
     def get_upload_options(self, address: str, write_version: str, **kwargs) -> requests.Response:
         kwargs.setdefault("timeout", DEFAULT_TIMEOUT)
-        return requests.get(f"{self._base_url}/{write_version}/fileobject/upload-options/by-address/{quote_plus(address)}", **kwargs)
+        return requests.get(self._upload_options_url(write_version, address), **kwargs)
 
     def get_native_metadata_support(self, address: str, fileobject_version: str, **kwargs) -> requests.Response:
         kwargs.setdefault("timeout", DEFAULT_TIMEOUT)
@@ -79,39 +120,36 @@ class RestClient:
 
     def write_data_object(self, address: str, write_version: str, **kwargs) -> requests.Response:
         kwargs.setdefault("timeout", DEFAULT_TIMEOUT)
-        return requests.put(f"{self._base_url}/{write_version}/fileobject/by-address/{quote_plus(address)}", **kwargs)
+        return requests.put(self._object_url(write_version, address), **kwargs)
 
     def complete_redirect_upload(self, address: str, additional_headers: List[Tuple[str, str]], write_version: str) -> requests.Response:
         json_message = {"additional_headers": [{"name": h[0], "value": h[1]} for h in additional_headers]}
         return requests.post(
-            f"{self._base_url}/{write_version}/fileobject/by-address/{quote_plus(address)}/redirect/complete",
+            f"{self._object_url(write_version, address)}/redirect/complete",
             json=json_message,
             timeout=DEFAULT_TIMEOUT,
         )
 
     def create_multipart_part_upload_request(self, address: str, multipart_version: str, **kwargs) -> requests.Response:
         kwargs.setdefault("timeout", DEFAULT_TIMEOUT)
-        return requests.post(
-            f"{self._base_url}/{multipart_version}/fileobject/by-address/{quote_plus(address)}/multipart/prepare", **kwargs
-        )
+        return requests.post(f"{self._object_url(multipart_version, address)}/multipart/prepare", **kwargs)
 
     def complete_multipart_upload(self, address: str, multipart_version: str, **kwargs) -> requests.Response:
         kwargs.setdefault("timeout", DEFAULT_TIMEOUT)
-        return requests.post(
-            f"{self._base_url}/{multipart_version}/fileobject/by-address/{quote_plus(address)}/multipart/complete", **kwargs
-        )
+        return requests.post(f"{self._object_url(multipart_version, address)}/multipart/complete", **kwargs)
 
     def abort_multipart_upload(self, address: str, upload_id: str, multipart_version: str, **kwargs) -> requests.Response:
         kwargs.setdefault("timeout", DEFAULT_TIMEOUT)
         return requests.post(
-            f"{self._base_url}/{multipart_version}/fileobject/by-address/{quote_plus(address)}/multipart/abort",
+            f"{self._object_url(multipart_version, address)}/multipart/abort",
             json={"upload_id": upload_id},
             **kwargs,
         )
 
     def enumerate_versions(self, address: str, versioning_version: str, **kwargs) -> requests.Response:
         kwargs.setdefault("timeout", DEFAULT_TIMEOUT)
-        return requests.get(f"{self._base_url}/{versioning_version}/versioning/{quote_plus(address)}/versions", **kwargs)
+        encoded = quote(address, safe="") if versioning_version in _ADDRESS_ROUTED_VERSIONS else quote_plus(address)
+        return requests.get(f"{self._base_url}/{versioning_version}/versioning/{encoded}/versions", **kwargs)
 
     def is_versioned(self, resource_address: str, versioning_version: str, **kwargs) -> requests.Response:
         kwargs.setdefault("timeout", DEFAULT_TIMEOUT)
@@ -122,15 +160,15 @@ class RestClient:
 
     def list_data_objects(self, address: str, filefolder_version: str, **kwargs) -> requests.Response:
         kwargs.setdefault("timeout", DEFAULT_TIMEOUT)
-        return requests.get(f"{self._base_url}/{filefolder_version}/filefolder/list/{quote_plus(address)}", **kwargs)
+        return requests.get(self._folder_url(filefolder_version, address, "list"), **kwargs)
 
     def list_stat_data_objects(self, address: str, filefolder_version: str, **kwargs) -> requests.Response:
         kwargs.setdefault("timeout", DEFAULT_TIMEOUT)
-        return requests.get(f"{self._base_url}/{filefolder_version}/filefolder/liststat/{quote_plus(address)}", **kwargs)
+        return requests.get(self._folder_url(filefolder_version, address, "liststat"), **kwargs)
 
     def delete_data_object(self, address: str, fileobject_version: str, **kwargs) -> requests.Response:
         kwargs.setdefault("timeout", DEFAULT_TIMEOUT)
-        return requests.delete(f"{self._base_url}/{fileobject_version}/fileobject/by-address/{quote_plus(address)}", **kwargs)
+        return requests.delete(self._object_url(fileobject_version, address), **kwargs)
 
     def copy_object(
         self,
@@ -151,27 +189,83 @@ class RestClient:
             f"{self._base_url}/{fileobject_version}/fileobject/by-identity/{quote_plus(source_identity)}/copy", json=json_message, **kwargs
         )
 
+    def copy_from_address(
+        self,
+        source_address: str,
+        destination_address: str,
+        fileobject_version: str,
+        if_match_source_etag: Optional[str] = None,
+        if_match_destination_etag: Optional[str] = None,
+        fail_if_exists: Optional[bool] = None,
+        **kwargs,
+    ) -> requests.Response:
+        # The conditions are query parameters; the body names only the destination.
+        params: Dict[str, Any] = {}
+        if if_match_source_etag is not None:
+            params["if_match_source_etag"] = if_match_source_etag
+        if if_match_destination_etag is not None:
+            params["if_match_destination_etag"] = if_match_destination_etag
+        if fail_if_exists is not None:
+            params["fail_if_exists"] = "true" if fail_if_exists else "false"
+        kwargs.setdefault("timeout", DEFAULT_TIMEOUT)
+        return requests.post(
+            f"{self._object_url(fileobject_version, source_address)}/copy",
+            json={"destination_resource_address": destination_address},
+            params=params,
+            **kwargs,
+        )
+
+    def move_from_address(
+        self,
+        source_address: str,
+        destination_address: str,
+        fileobject_version: str,
+        if_match_source_etag: Optional[str] = None,
+        if_match_destination_etag: Optional[str] = None,
+        fail_if_exists: Optional[bool] = None,
+        **kwargs,
+    ) -> requests.Response:
+        # The conditions are query parameters; the body names only the destination.
+        params: Dict[str, Any] = {}
+        if if_match_source_etag is not None:
+            params["if_match_source_etag"] = if_match_source_etag
+        if if_match_destination_etag is not None:
+            params["if_match_destination_etag"] = if_match_destination_etag
+        if fail_if_exists is not None:
+            params["fail_if_exists"] = "true" if fail_if_exists else "false"
+        kwargs.setdefault("timeout", DEFAULT_TIMEOUT)
+        return requests.post(
+            f"{self._object_url(fileobject_version, source_address)}/move",
+            json={"destination_resource_address": destination_address},
+            params=params,
+            **kwargs,
+        )
+
     def delete_folder(self, address: str, filefolder_version: str, **kwargs) -> requests.Response:
         kwargs.setdefault("timeout", DEFAULT_TIMEOUT)
-        return requests.delete(f"{self._base_url}/{filefolder_version}/filefolder/list/{quote_plus(address)}", **kwargs)
+        return requests.delete(self._folder_url(filefolder_version, address, "delete"), **kwargs)
 
     def create_folder(self, address: str, filefolder_version: str, **kwargs) -> requests.Response:
         """Create a folder at the given address. Returns 201 when created, 200 if already exists (idempotent)."""
         kwargs.setdefault("timeout", DEFAULT_TIMEOUT)
-        return requests.put(f"{self._base_url}/{filefolder_version}/filefolder/{quote_plus(address)}", **kwargs)
+        return requests.put(self._folder_url(filefolder_version, address, "create"), **kwargs)
 
     def get_folder_mode(self, folder_address: str, filefolder_version: str, **kwargs) -> requests.Response:
         kwargs.setdefault("timeout", DEFAULT_TIMEOUT)
-        return requests.get(f"{self._base_url}/{filefolder_version}/filefolder/get-folder-mode/{quote_plus(folder_address)}", **kwargs)
+        return requests.get(self._folder_url(filefolder_version, folder_address, "folder-mode"), **kwargs)
 
     def list_top_level_addresses(self, capabilities_version: str, **kwargs) -> requests.Response:
         kwargs.setdefault("timeout", DEFAULT_TIMEOUT)
         return requests.get(f"{self._base_url}/{capabilities_version}/capabilities/top-level-addresses", **kwargs)
 
+    def list_routes(self, capabilities_version: str, **kwargs) -> requests.Response:
+        kwargs.setdefault("timeout", DEFAULT_TIMEOUT)
+        return requests.get(f"{self._base_url}/{capabilities_version}/capabilities/routes", **kwargs)
+
     def move_data_object(self, source_address: str, move_version: str, **kwargs) -> requests.Response:
         kwargs.setdefault("timeout", DEFAULT_TIMEOUT)
         return requests.post(
-            f"{self._base_url}/{move_version}/fileobject/by-address/{quote_plus(source_address)}/move",
+            f"{self._object_url(move_version, source_address)}/move",
             **kwargs,
         )
 

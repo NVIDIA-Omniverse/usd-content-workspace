@@ -17,25 +17,31 @@
 
 This module implements the FileObjectService from the Storage API, which
 provides core file operations:
-- Read: Download file content by resource identity
-- ReadFromAddress: Download file content by resource address
+- Read: Download file content by resource identity (deprecated; v1alpha and v1beta)
+- ReadFromAddress: Download file content by resource address (v1alpha, v1beta; read in v1beta2), where a
+  versioned address reads that exact version
 - Write: Upload file content (body, redirect, or multipart)
 - Delete: Remove a file
 - Stat: Get file metadata
 - Enumerate: Recursively list files in a directory tree
-- Copy: Copy a file (v1alpha only)
-- Move: Move/rename a file (v1alpha only)
+- Copy: Copy a file (v1alpha by resource identity, deprecated; v1beta2 by resource address)
+- Move: Move/rename a file (v1alpha with previous_version, deprecated; v1beta2 with etag preconditions)
 
 The service supports multiple upload methods:
 - Body: Small files uploaded directly in the HTTP request body
 - Redirect: Medium files uploaded via HTTP redirect
 - Multipart: Large files uploaded in multiple parts
 
-Version management is automatic - each write creates a new immutable version.
+On versioned storage each write creates a new immutable version; on unversioned storage a write replaces the
+object and the previous instance is gone.
 """
 
 import asyncio
+import copy
+import inspect
 import json
+import logging
+import re
 import urllib.parse
 import uuid
 from typing import (
@@ -43,12 +49,16 @@ from typing import (
     Any,
     Dict,
     List,
+    NoReturn,
     Optional,
+    Union,
+    cast,
 )
 
 from fastapi import (
     Header,
     HTTPException,
+    Query,
     Request,
     Response,
 )
@@ -56,7 +66,13 @@ from local_filesystem_service.backends.storage_backend_interface import (
     REDIRECT_NATIVE_METADATA_HEADER,
     EtagMismatchError,
     FolderMode,
+    folder_destination_error,
 )
+from local_filesystem_service.error_status import (
+    FOLDER_DESTINATION_ERRORS,
+    error_status,
+)
+from local_filesystem_service.etag import etag_for_identity as _etag_for_identity
 from local_filesystem_service.filesystem import (
     REDIRECT_HOST,
     REDIRECT_PORT,
@@ -68,6 +84,7 @@ from local_filesystem_service.filesystem import (
 from local_filesystem_service.filesystem import is_read_only as backend_is_read_only
 from local_filesystem_service.filesystem import (
     is_versioning_enabled,
+    versioned_resource_address,
 )
 from local_filesystem_service.filesystem.file_system_provider import (
     NoVersionFoundException,
@@ -98,14 +115,20 @@ from .rest_messages import (
     CompleteMultipartUploadRequest,
     CompleteUploadRequest,
     CopyRequest,
+    CopyRequestV1Beta2,
     CopyResponse,
+    CopyResponseV1Beta2,
     EnumerateResponse,
+    EnumerateResponseV1Beta2,
     HTTPHeader,
     HTTPValidationError,
     IsReadOnlyResponse,
     Metadata,
+    MetadataV1Beta2,
     MoveRequest,
+    MoveRequestV1Beta2,
     MoveResponse,
+    MoveResponseV1Beta2,
     MultipartUploadAbortRequest,
     MultipartUploadProperties,
     MultipartUploadRequest,
@@ -114,6 +137,7 @@ from .rest_messages import (
     OptimisticLockingSupportResponse,
     ReadResponse,
     ResourceInfo,
+    ResourceInfoV1Beta2,
     UploadOptionsResponse,
     UploadPartResponse,
     UploadPreference,
@@ -122,14 +146,18 @@ from .rest_messages import (
     WriteTypeInterval,
 )
 from .routes import (
+    ENCODED_SEGMENT,
     fileobject_service_alpha,
     fileobject_service_beta,
+    fileobject_service_beta2,
 )
 from .utils import is_served_resource_address as _is_served_resource_address
 
 # =============================================================================
 # Constants
 # =============================================================================
+
+logger = logging.getLogger(__name__)
 
 # HTTP Content-Type constants
 CONTENT_TYPE_APPLICATION_JSON = "application/json"
@@ -139,6 +167,15 @@ CONTENT_TYPE_APPLICATION_OCTET_STREAM = "application/octet-stream"
 # These headers carry metadata about file objects in responses
 OV_STORAGE_METADATA_HEADER = "x-nvidia-omniverse-storage-metadata"
 OV_STORAGE_RESOURCE_IDENTITY_HEADER = "x-nvidia-omniverse-storage-resource-identity"
+# v1beta2 reports the resource validator in its own header rather than the standard ETag: a strong HTTP ETag would
+# have to differ between a body and a redirect answer for the same instance, and weak ETags never match under the
+# strong comparison a conditional operation needs.
+ETAG_HEADER = "x-nvidia-omniverse-storage-etag"
+# The conditional parameters (if_match_etag, if_match_source_etag, if_match_destination_etag) are query parameters,
+# like fail_if_exists: one etag exactly as reported, quotes included, percent-encoded as a query value.
+IF_MATCH_ETAG_QUERY = Annotated[Optional[str], Query(), WithJsonSchema({"type": "string", "maxLength": 4096})]
+RESOURCE_ADDRESS_HEADER = "x-nvidia-omniverse-storage-resource-address"
+VERSIONED_RESOURCE_ADDRESS_HEADER = "x-nvidia-omniverse-storage-versioned-resource-address"
 OV_STORAGE_NATIVE_METADATA_HEADER = "x-nvidia-omniverse-storage-native-metadata"
 
 _METADATA_HEADERS_SPEC = {
@@ -158,7 +195,110 @@ _METADATA_HEADERS_SPEC = {
             },
         },
     },
+    # The handlers emit this, and the hand-written spec declares it; without it here the served schema and the
+    # spec disagree, which is exactly the drift oasdiff is meant to catch.
+    ETAG_HEADER: {
+        "required": True,
+        "description": (
+            'The etag of the data object, a strong entity-tag (RFC 9110 syntax), quotes included, e.g. "3f2a...". '
+            "Send it unchanged in the if_match_etag, if_match_source_etag or if_match_destination_etag query "
+            "parameter; the JSON body etag fields (ResourceInfo.etag) carry exactly the same quoted value. This is "
+            "not the standard HTTP ETag header, which v1beta2 does not use."
+        ),
+        "schema": {
+            "type": "string",
+        },
+    },
+    RESOURCE_ADDRESS_HEADER: {
+        "required": True,
+        "description": (
+            "The plain, unversioned address -- the form a later write, delete or move must be given. "
+            "Percent-encoded: HTTP header values are not allowed to carry non-ASCII bytes, so the path is "
+            "RFC 3986 percent-encoded (UTF-8). Clients must percent-decode before use."
+        ),
+        "schema": {
+            "type": "string",
+        },
+    },
+    VERSIONED_RESOURCE_ADDRESS_HEADER: {
+        "required": False,
+        "description": (
+            "The versioned address of the exact instance, where the backend has one. Percent-encoded exactly "
+            "as the plain resource-address header is."
+        ),
+        "schema": {
+            "type": "string",
+        },
+    },
 }
+
+
+# The etag and the first-class address headers are a v1beta2 addition: the v1alpha and v1beta ResourceInfo have
+# neither, so their published contracts must not advertise any of them.
+_V1BETA2_ONLY_HEADERS = frozenset({ETAG_HEADER, RESOURCE_ADDRESS_HEADER, VERSIONED_RESOURCE_ADDRESS_HEADER})
+
+
+def _pre_v1beta2_route_params(route_params: Dict[str, Any]) -> Dict[str, Any]:
+    """Same route, with the v1beta2-only headers dropped from every declared response (v1alpha and v1beta)."""
+    pre_v1beta2 = copy.deepcopy(route_params)
+    for response in pre_v1beta2.get("responses", {}).values():
+        if "headers" in response:
+            response["headers"] = {k: v for k, v in response["headers"].items() if k not in _V1BETA2_ONLY_HEADERS}
+    return pre_v1beta2
+
+
+# v1alpha/v1beta path prefix -> the v1beta2 sub-operation suffix that replaces it.
+_V1BETA2_SUB_OPERATIONS = {"by-address": "", "upload-options/by-address": "/upload-options", "data-objects": "/enumerate"}
+
+
+def _v1beta2_path(path: str) -> str:
+    """The v1beta2 form of a v1alpha/v1beta path: /<api>/{resource_address}/<sub-operation>.
+
+    /by-address/{a}/copy becomes /{a}/copy, /upload-options/by-address/{a} /{a}/upload-options and /data-objects/{a}
+    /{a}/enumerate. The address is a single percent-encoded path segment (see routes.py), so a sub-operation suffix
+    can never be mistaken for the end of an address.
+    """
+    match = re.fullmatch(r"/(by-address|upload-options/by-address|data-objects)/\{(\w+):path\}(.*)", path)
+    if match is None:
+        raise ValueError(f"no v1beta2 form for {path}")
+    prefix, name, rest = match.groups()
+    return f"/{{{name}:{ENCODED_SEGMENT}}}{rest}{_V1BETA2_SUB_OPERATIONS[prefix]}"
+
+
+def _v1beta2_route_params(route_params: Dict[str, Any], **overrides: Any) -> Dict[str, Any]:
+    """Same route for the v1beta2 router, with the given route parameters replaced (e.g. response_model).
+
+    The metadata header is declared with the v1beta2 Metadata, which has no native_metadata, and the resource
+    identity header, which v1beta2 does not have, is left out. The path takes the v1beta2 form (see _v1beta2_path()).
+    """
+    v1beta2 = copy.deepcopy(route_params)
+    v1beta2["path"] = _v1beta2_path(v1beta2["path"])
+    for response in v1beta2.get("responses", {}).values():
+        if "headers" in response:
+            response["headers"] = {k: v for k, v in response["headers"].items() if k != OV_STORAGE_RESOURCE_IDENTITY_HEADER}
+        metadata_header = response.get("headers", {}).get(OV_STORAGE_METADATA_HEADER)
+        if metadata_header is not None:
+            metadata_header["content"][CONTENT_TYPE_APPLICATION_JSON]["schema"] = MetadataV1Beta2.model_json_schema()
+    v1beta2.update(overrides)
+    return v1beta2
+
+
+def _without_v1beta2_headers(response):
+    """Drop the v1beta2-only headers from a response served on the v1alpha or v1beta router.
+
+    Starlette's MutableHeaders supports __delitem__ but not pop().
+    """
+    for header in _V1BETA2_ONLY_HEADERS:
+        if header in response.headers:
+            del response.headers[header]
+    return response
+
+
+def _without_identity_header(response):
+    """Drop the resource identity header, which v1beta2 does not have, from a response served on the v1beta2 router."""
+    if OV_STORAGE_RESOURCE_IDENTITY_HEADER in response.headers:
+        del response.headers[OV_STORAGE_RESOURCE_IDENTITY_HEADER]
+    return response
 
 
 def _metadata_model(metadata, native_metadata_support_scope: Optional[str] = None, backend=None) -> Metadata:
@@ -173,9 +313,120 @@ def _metadata_model(metadata, native_metadata_support_scope: Optional[str] = Non
     )
 
 
-def _metadata_header_value(metadata: Metadata) -> str:
+def _metadata_model_v1beta2(metadata) -> MetadataV1Beta2:
+    """Convert backend metadata into the v1beta2 Metadata model, which has no native_metadata yet."""
+    return MetadataV1Beta2(
+        data_object_size=metadata.data_object_size,
+        last_modified_timestamp=metadata.last_modified_timestamp.isoformat(),
+    )
+
+
+def _response_metadata(metadata, native_metadata_support_scope: Optional[str], backend, first_class: bool) -> MetadataV1Beta2:
+    """The Metadata a response reports: the v1beta2 model for v1beta2 (first_class), else the full model."""
+    if first_class:
+        return _metadata_model_v1beta2(metadata)
+    return _metadata_model(metadata, native_metadata_support_scope=native_metadata_support_scope, backend=backend)
+
+
+def _metadata_header_value(metadata: MetadataV1Beta2) -> str:
     """Serialize Metadata as an ASCII-safe JSON header value."""
     return json.dumps(metadata.model_dump(mode="json"), separators=(",", ":"), ensure_ascii=True)
+
+
+def _encode_address_for_header(address: str) -> str:
+    """Percent-encode a resource address so it survives being put in an HTTP header.
+
+    Starlette encodes header values as Latin-1, so a raw address containing any non-Latin-1 character -- an
+    object named "\u6587\u4ef6.usd", say -- raises UnicodeEncodeError and turns a Stat or a body
+    ReadFromAddress into a 500. The metadata header dodges this with ensure_ascii=True on its JSON; an address
+    is a URL, so it dodges it the way a URL does, the same quoting the redirect-URL code already applies.
+
+    The reserved delimiters that make the address parseable are left alone -- the scheme separator, the path
+    separators and the ";" that introduces the version suffix -- so an ASCII address is returned byte for
+    byte and only the characters that cannot travel in a header are escaped.
+    """
+    return urllib.parse.quote(address, safe="/:;@$&+,=~*'()!-._")
+
+
+def if_match_satisfied(current_etag: str, if_match: str) -> bool:
+    """Whether an if_match_* query value matches the current etag.
+
+    The parameter carries exactly one etag, quotes included, as the service reported it, and matches only when it
+    is byte-for-byte the current one: it has none of the list, "*" or weak-tag forms of the standard If-Match.
+    """
+    return if_match == current_etag
+
+
+def _address_headers(backend, encoded_identity: str, headers: Dict[str, Any]) -> Dict[str, Any]:
+    """Add the plain and versioned address headers to a header dict.
+
+    The plain address is what a later write/delete/move must be given; the versioned one names the exact
+    instance and is only emitted where the backend actually has a version for it. Both are percent-encoded;
+    see _encode_address_for_header().
+    """
+    plain, versioned, _ = addresses_and_etag(backend, encoded_identity)
+    headers[RESOURCE_ADDRESS_HEADER] = _encode_address_for_header(plain)
+    if versioned:
+        headers[VERSIONED_RESOURCE_ADDRESS_HEADER] = _encode_address_for_header(versioned)
+    return headers
+
+
+def _read_by_identity_headers(resource_identity: str, metadata: Metadata) -> Dict[str, Any]:
+    """Response headers for the by-identity read, which only v1alpha and v1beta serve."""
+    return {
+        "x-nvidia-omniverse-storage-metadata": _metadata_header_value(metadata),
+        "x-nvidia-omniverse-storage-resource-identity": resource_identity,
+    }
+
+
+def addresses_and_etag(backend, encoded_identity: str) -> tuple[str, Optional[str], str]:
+    """Return (plain address, versioned address or None, etag) for an opaque resource identity.
+
+    The plain address is what a later write/delete/move must be given; the versioned one names the exact
+    instance and is what makes address+etag a replacement for the identity. address_from_identity() strips the
+    version suffix; the versioned one is None on storage without versions (see versioned_resource_address()).
+    """
+    # A content-path identity (FileFolder.List, the Stat fallback) means "whatever the address holds now": derive
+    # the pair from the version it currently denotes, or the etag would match no conditional operation.
+    resolve = getattr(backend, "current_version_identity", None)
+    version_identity = resolve(encoded_identity) if resolve is not None else encoded_identity
+    plain = backend.address_from_identity(version_identity)
+    return plain, versioned_resource_address(backend, version_identity), _etag_for_identity(version_identity)
+
+
+def _resource_info(
+    backend, encoded_identity: str, metadata, native_metadata_support_scope: str, first_class: bool
+) -> Union[ResourceInfo, ResourceInfoV1Beta2]:
+    """The ResourceInfo of one exact version, given its identity and backend metadata.
+
+    v1beta2 (first_class) answers with the address+etag ResourceInfo and the v1beta2 Metadata, which has no
+    native_metadata; v1alpha and v1beta answer with the identity and the full Metadata.
+    """
+    if not first_class:
+        return ResourceInfo(
+            resource_identity=encoded_identity,
+            metadata=_metadata_model(metadata, native_metadata_support_scope=native_metadata_support_scope, backend=backend),
+        )
+    address, versioned, etag = addresses_and_etag(backend, encoded_identity)
+    return ResourceInfoV1Beta2(
+        metadata=_metadata_model_v1beta2(metadata),
+        resource_address=address,
+        versioned_resource_address=versioned,
+        etag=etag,
+    )
+
+
+async def _resource_info_for_identity(
+    backend, encoded_identity: str, native_metadata_support_scope: str, first_class: bool = True
+) -> Union[ResourceInfo, ResourceInfoV1Beta2]:
+    """Build a ResourceInfo bound to one exact version, given its identity (see _resource_info()).
+
+    Callers that have just created a version use this rather than re-statting the address: a re-stat resolves head,
+    which under a concurrent writer describes the other writer's version and hands the client an etag that guards
+    content it never wrote.
+    """
+    stat = await asyncio.to_thread(backend.stat_identity, encoded_identity)
+    return _resource_info(backend, encoded_identity, stat.metadata, native_metadata_support_scope, first_class)
 
 
 def _parse_native_metadata_header(header_value: Optional[str]) -> Dict[str, Any]:
@@ -262,6 +513,27 @@ async def enumerate_(
     max_page_size: Annotated[Optional[int], WithJsonSchema(MAX_PAGE_SIZE_SCHEMA)] = 1000,
     continuation_handle: PAGE_HANDLE_TYPE = None,
 ) -> EnumerateResponse:
+    """_enumerate() for v1alpha and v1beta: AddressInfo entries, without the v1beta2-only etag and versioned address."""
+    return await _enumerate(resource_address, max_page_size, continuation_handle, first_class=False)
+
+
+async def enumerate_beta2(
+    resource_address: RESOURCE_ADDRESS_TYPE,
+    # No declared default, as the specification declares none: an unset page size means the service's choice.
+    max_page_size: Annotated[Optional[int], WithJsonSchema(MAX_PAGE_SIZE_SCHEMA)] = None,
+    continuation_handle: PAGE_HANDLE_TYPE = None,
+) -> EnumerateResponseV1Beta2:
+    """_enumerate() for v1beta2: ResourceInfo entries, with the etag, versioned address and v1beta2 Metadata."""
+    return cast(EnumerateResponseV1Beta2, await _enumerate(resource_address, max_page_size, continuation_handle, first_class=True))
+
+
+async def _enumerate(
+    resource_address: str,
+    max_page_size: Optional[int],
+    continuation_handle: Optional[str],
+    # v1beta2 only: report each entry as a ResourceInfo, with the etag, versioned address and v1beta2 Metadata.
+    first_class: bool,
+) -> EnumerateResponse:
     """Recursively enumerate all data objects under a resource address.
 
     Unlike list() which returns immediate children, enumerate() recursively
@@ -308,25 +580,46 @@ async def enumerate_(
 
     # Request one extra item to accurately detect if more pages exist
     # Run enumerate in thread pool since it's a generator of blocking operations
-    def _enumerate():
-        entries = []
+    def _enumerate_page() -> tuple[List[Union[AddressInfo, ResourceInfoV1Beta2]], bool]:
+        # Paginate on the raw backend items, not on the converted entries: an item left out below still occupies
+        # a backend index, so counting only kept entries would end the enumeration early or skip items.
+        entries: List[Union[AddressInfo, ResourceInfoV1Beta2]] = []
+        raw_count = 0
         for entry_batch in backend.enumerate(resource_address, start_index=start_index, limit=page_size + 1):
             for item in entry_batch:
+                raw_count += 1
+                if raw_count > page_size:
+                    # The lookahead item only tells whether another page exists; it belongs to the next page.
+                    continue
                 if item.metadata is None:
                     continue
-                metadata = _metadata_model(item.metadata, native_metadata_support_scope=item.resource_address, backend=backend)
-                entries.append(AddressInfo(resource_address=item.resource_address, metadata=metadata))
-        return entries
+                if not first_class:
+                    metadata = _metadata_model(item.metadata, native_metadata_support_scope=item.resource_address, backend=backend)
+                    entries.append(AddressInfo(resource_address=item.resource_address, metadata=metadata))
+                    continue
+                try:
+                    identity = item.resource_identity or backend.create_identity_from_resource_address(item.resource_address)
+                    _, versioned, etag = addresses_and_etag(backend, identity)
+                except (FileNotFoundError, NoVersionFoundException):
+                    # Removed, or still being written, between listing and describing it: a v1beta2 entry needs
+                    # an etag, so the object is left out rather than failing the whole page.
+                    continue
+                entries.append(
+                    ResourceInfoV1Beta2(
+                        resource_address=item.resource_address,
+                        metadata=_metadata_model_v1beta2(item.metadata),
+                        etag=etag,
+                        versioned_resource_address=versioned,
+                    )
+                )
+        return entries, raw_count > page_size
 
-    entries = await asyncio.to_thread(_enumerate)
-
-    # Check if there are more items beyond this page
-    has_more = len(entries) > page_size
-    if has_more:
-        entries = entries[:page_size]  # Trim to page_size
+    entries, has_more = await asyncio.to_thread(_enumerate_page)
 
     next_handle = str(start_index + page_size) if has_more else None
-    return EnumerateResponse(items=entries, next_continuation_handle=next_handle)
+    if first_class:
+        return EnumerateResponseV1Beta2(items=cast(List[ResourceInfoV1Beta2], entries), next_continuation_handle=next_handle)
+    return EnumerateResponse(items=cast(List[AddressInfo], entries), next_continuation_handle=next_handle)
 
 
 stat_route_params: Dict[str, Any] = {
@@ -344,6 +637,20 @@ stat_route_params: Dict[str, Any] = {
 
 
 async def stat_(resource_address: RESOURCE_ADDRESS_TYPE) -> Response:
+    """_stat() for v1alpha and v1beta, without the v1beta2-only headers."""
+    return _without_v1beta2_headers(await _stat(resource_address, first_class=False))
+
+
+async def stat_beta2(resource_address: RESOURCE_ADDRESS_TYPE) -> Response:
+    """_stat() for v1beta2: the metadata header carries the v1beta2 Metadata, and there is no identity header."""
+    return _without_identity_header(await _stat(resource_address, first_class=True))
+
+
+async def _stat(
+    resource_address: str,
+    # v1beta2 only: report the v1beta2 Metadata, without native_metadata, in the metadata header.
+    first_class: bool,
+) -> Response:
     """Get metadata for a data object without downloading it.
 
     Returns metadata (size, modification time, resource identity) for a file
@@ -374,15 +681,20 @@ async def stat_(resource_address: RESOURCE_ADDRESS_TYPE) -> Response:
         if not await asyncio.to_thread(backend.exists, resource_address):
             raise HTTPException(status_code=404, detail="Resource address not found")
         info = await asyncio.to_thread(backend.stat, resource_address)
-        metadata = _metadata_model(info.metadata, native_metadata_support_scope=resource_address, backend=backend)
+        metadata = _response_metadata(info.metadata, resource_address, backend, first_class)
         identity = await asyncio.to_thread(backend.create_identity_from_resource_address, resource_address)
         return JSONResponse(
             status_code=204,
             content=None,
-            headers={
-                "x-nvidia-omniverse-storage-metadata": _metadata_header_value(metadata),
-                "x-nvidia-omniverse-storage-resource-identity": identity,
-            },
+            headers=_address_headers(
+                backend,
+                identity,
+                {
+                    "x-nvidia-omniverse-storage-metadata": _metadata_header_value(metadata),
+                    "x-nvidia-omniverse-storage-resource-identity": identity,
+                    ETAG_HEADER: (_etag_for_identity(identity)),
+                },
+            ),
         )
     except (FileNotFoundError, IsADirectoryError) as e:
         raise HTTPException(status_code=404, detail=str(e))
@@ -418,6 +730,30 @@ read_from_address_route_params: Dict[str, Any] = {
 async def read_from_address(
     resource_address: RESOURCE_ADDRESS_TYPE,
     download_preference: Annotated[Optional[str], WithJsonSchema(DOWNLOAD_PREFERENCE_SCHEMA)] = None,
+):
+    """_read_from_address() for v1alpha and v1beta: no if-match header, and without the v1beta2-only headers."""
+    return _without_v1beta2_headers(
+        await _read_from_address(resource_address, download_preference=download_preference, if_match_etag=None, first_class=False)
+    )
+
+
+async def read_beta2(
+    resource_address: RESOURCE_ADDRESS_TYPE,
+    download_preference: Annotated[Optional[str], WithJsonSchema(DOWNLOAD_PREFERENCE_SCHEMA)] = None,
+    if_match_etag: IF_MATCH_ETAG_QUERY = None,
+):
+    """_read_from_address() for v1beta2: the if-match header, the v1beta2 Metadata in the metadata header, no identity header."""
+    return _without_identity_header(
+        await _read_from_address(resource_address, download_preference=download_preference, if_match_etag=if_match_etag, first_class=True)
+    )
+
+
+async def _read_from_address(
+    resource_address: str,
+    download_preference: Optional[str],
+    if_match_etag: Optional[str],
+    # v1beta2 only: report the v1beta2 Metadata, without native_metadata, in the metadata header.
+    first_class: bool,
 ):
     """Download a data object by its resource address.
 
@@ -458,35 +794,69 @@ async def read_from_address(
             raise HTTPException(
                 status_code=error_code_to_use, detail="Resource address is folder, can't be read. No object found at that address"
             )
-        info = await asyncio.to_thread(backend.stat, resource_address)
-        metadata = _metadata_model(info.metadata, native_metadata_support_scope=resource_address, backend=backend)
-        await asyncio.to_thread(backend.check_read_permission_on_address, resource_address)
-        if download_preference == "body" or download_preference is None:
+        # v1: optionally pin the read to an exact instance via if_match_etag. Evaluated before the stat, so a
+        # missing object answers the precondition (412) instead of falling through to the unconditional-read
+        # 404: the caller asked whether this address still holds exactly version E, and it does not. Delete
+        # answers the same question the same way, and the published 412 contract says so explicitly.
+        if_match_etag = reject_empty_if_match(if_match_etag)
+        pinned_identity = await raise_on_if_match_mismatch(resource_address, if_match_etag) if if_match_etag else None
+        if pinned_identity is not None:
+            # A conditional read is pinned to the checked instance, so its metadata must come from that
+            # instance too. Re-statting the address resolves head, and a concurrent overwrite would pair the
+            # pinned bytes and etag with the other version's size and native metadata. gRPC already does this.
+            identity = pinned_identity
+            info = await asyncio.to_thread(backend.stat_identity, identity)
+        else:
+            info = await asyncio.to_thread(backend.stat, resource_address)
             identity = await asyncio.to_thread(backend.create_identity_from_resource_address, resource_address)
-            headers = {
+        metadata = _response_metadata(info.metadata, resource_address, backend, first_class)
+        await asyncio.to_thread(backend.check_read_permission_on_address, resource_address)
+        current_etag = _etag_for_identity(identity)
+        headers = _address_headers(
+            backend,
+            identity,
+            {
                 "x-nvidia-omniverse-storage-metadata": _metadata_header_value(metadata),
                 "x-nvidia-omniverse-storage-resource-identity": identity,
-            }
+                ETAG_HEADER: (current_etag),
+            },
+        )
+        # v1: when if_match_etag is set, serve the exact checked version by identity so a concurrent write after
+        # the check cannot change the bytes the client receives (the headers already describe that version).
+        pin_to_identity = pinned_identity is not None
+
+        def body_source():
+            stream = backend.read_from_identity(identity) if pin_to_identity else backend.read_from_address(resource_address)
+            # Open the file and read the first chunk now, while a FileNotFoundError (the object went away after it
+            # was checked and described) can still become a 404; once the response has started it cannot.
+            first_chunk = next(stream, None)
+
+            def replay():
+                if first_chunk is not None:
+                    yield first_chunk
+                yield from stream
+
+            return replay()
+
+        if download_preference == "body" or download_preference is None:
             return StreamingResponse(
-                backend.read_from_address(resource_address),
+                await asyncio.to_thread(body_source),
                 media_type="application/octet-stream",
                 headers=headers,
             )
         elif download_preference == "redirect":
             # Try to use redirect if backend supports it
             try:
-                url = await asyncio.to_thread(backend.construct_redirect_url, resource_address, REDIRECT_HOST, REDIRECT_PORT)
+                if pin_to_identity:
+                    url = await asyncio.to_thread(backend.construct_redirect_url_for_identity, identity, REDIRECT_HOST, REDIRECT_PORT)
+                else:
+                    url = await asyncio.to_thread(backend.construct_redirect_url, resource_address, REDIRECT_HOST, REDIRECT_PORT)
                 redirect_data = ReadResponse(redirect_target_url=url, additional_headers={})
                 return JSONResponse(content=redirect_data.model_dump(), status_code=300)
             except (NotImplementedError, AttributeError):
                 # Backend doesn't support redirects (e.g., Nucleus), fall back to body download
-                identity = await asyncio.to_thread(backend.create_identity_from_resource_address, resource_address)
-                headers = {
-                    "x-nvidia-omniverse-storage-metadata": _metadata_header_value(metadata),
-                    "x-nvidia-omniverse-storage-resource-identity": identity,
-                }
                 return StreamingResponse(
-                    backend.read_from_address(resource_address),
+                    await asyncio.to_thread(body_source),
                     media_type="application/octet-stream",
                     headers=headers,
                 )
@@ -529,6 +899,14 @@ read_route_params: Dict[str, Any] = {
 async def read(
     resource_identity: RESOURCE_IDENTITY_TYPE,
     download_preference: Annotated[Optional[str], WithJsonSchema(DOWNLOAD_PREFERENCE_SCHEMA)] = None,
+):
+    """_read() for v1alpha and v1beta. v1beta2 has no read by identity."""
+    return await _read(resource_identity, download_preference)
+
+
+async def _read(
+    resource_identity: str,
+    download_preference: Optional[str],
 ):
     """Download a specific version of a data object by its resource identity.
 
@@ -582,10 +960,7 @@ async def read(
         except (PermissionError, IsADirectoryError) as e:
             raise HTTPException(status_code=403, detail=str(e))
 
-        headers = {
-            "x-nvidia-omniverse-storage-metadata": _metadata_header_value(metadata),
-            "x-nvidia-omniverse-storage-resource-identity": resource_identity,
-        }
+        headers = _read_by_identity_headers(resource_identity, metadata)
 
         async def generate():
             for chunk in content_generator:
@@ -614,10 +989,7 @@ async def read(
             except (PermissionError, IsADirectoryError) as e:
                 raise HTTPException(status_code=403, detail=str(e))
 
-            headers = {
-                "x-nvidia-omniverse-storage-metadata": _metadata_header_value(metadata),
-                "x-nvidia-omniverse-storage-resource-identity": resource_identity,
-            }
+            headers = _read_by_identity_headers(resource_identity, metadata)
 
             async def generate():
                 for chunk in content_generator:
@@ -777,6 +1149,29 @@ async def get_upload_options(
         )
 
 
+def raise_with_status(error: BaseException, table) -> NoReturn:
+    """Raise the HTTPException the shared table gives the error; re-raise an error the table does not cover."""
+    status = error_status(error, table)
+    if status is None:
+        raise error
+    raise HTTPException(status_code=status.http_status, detail=str(error)) from error
+
+
+async def raise_if_destination_is_folder(destination_resource_address: str, fail_if_exists: bool) -> None:
+    """The early answer for a v1beta2 copy or move onto a folder, before the etag pre-checks: folder_destination_error()
+    decides, FOLDER_DESTINATION_ERRORS gives the status. The backend applies the same rule under its write lock."""
+    error = await asyncio.to_thread(folder_destination_error, get_backend(), destination_resource_address, fail_if_exists)
+    if error is not None:
+        raise_with_status(error, FOLDER_DESTINATION_ERRORS)
+
+
+async def raise_if_legacy_destination_is_folder(destination_resource_address: str) -> None:
+    """The deprecated v1alpha copy and move keep answering a folder destination with 400, as copy did before the
+    backend refused it with IsADirectoryError / FileExistsError. Same rule, folder_destination_error()."""
+    if await asyncio.to_thread(folder_destination_error, get_backend(), destination_resource_address, False) is not None:
+        raise HTTPException(400, detail=f"Cannot write to folder addresses: {destination_resource_address}")
+
+
 def raise_on_previous_version_not_latest(resource_address: str, previous_version: str):
     """Validate that a specified version is still the latest version.
 
@@ -805,6 +1200,54 @@ def raise_on_previous_version_not_latest(resource_address: str, previous_version
         raise HTTPException(412, detail="specified previous version, but no version found")
 
 
+def reject_empty_if_match(if_match_etag: Optional[str], field_name: str = "if_match_etag") -> Optional[str]:
+    """Return the supplied if-match etag, rejecting an explicitly empty one with 400.
+
+    Presence, not truthiness. A caller that sends the header with an empty value meant the operation to be
+    conditional and supplied nothing to condition on; treating that as "absent" would silently turn a
+    conditional write or delete into an unconditional one. if_match_source_etag already rejects the empty
+    string this way; this keeps the rest of the surface consistent with it, and with gRPC.
+    """
+    if if_match_etag is None:
+        return None
+    if not if_match_etag:
+        raise HTTPException(400, detail=f"{field_name} must not be empty; omit it to perform the operation unconditionally")
+    return if_match_etag
+
+
+async def raise_on_if_match_mismatch(resource_address: str, if_match_etag: str) -> str:
+    """Address+etag optimistic-locking check: raise 412 unless the ETag currently at resource_address matches
+    if_match_etag. REST counterpart of the gRPC abort_on_if_match_mismatch. The blocking stat runs off the event
+    loop. Returns the current identity so callers can pin subsequent operations to the checked version."""
+    backend = get_backend()
+    try:
+        current_identity = (await asyncio.to_thread(backend.stat, resource_address)).resource_identity
+    except FileNotFoundError:
+        raise HTTPException(412, detail="if_match_etag was specified, but no object was found at the address")
+    except PermissionError as e:
+        # stat() raises more than FileNotFoundError; without these the caller sees 500 for a read-denied source
+        # or a foreign-scheme address, where the same request without a precondition returns 403 / 400.
+        # The OS message is "[Errno 13] Permission denied: <server path>", so report the address the caller
+        # already knows and keep the server's filesystem layout in the log.
+        logger.info("if_match precondition denied on %s: %s", resource_address, e)
+        raise HTTPException(403, detail=f"permission denied on {resource_address}") from e
+    except IsADirectoryError as e:
+        raise HTTPException(
+            status.HTTP_404_NOT_FOUND if backend.folder_mode() == FolderMode.HYBRID else status.HTTP_400_BAD_REQUEST,
+            detail=str(e),
+        ) from e
+    except ValueError as e:
+        raise HTTPException(400, detail=str(e)) from e
+    if not if_match_satisfied(_etag_for_identity(current_identity), if_match_etag):
+        raise HTTPException(412, detail="if_match_etag does not match the current etag at the resource address")
+    return current_identity
+
+
+async def matched_if_match_etag(resource_address: str, if_match: str) -> str:
+    """Pre-check an if-match etag and return the current etag it matched, for the backend to re-check at commit."""
+    return _etag_for_identity(await raise_on_if_match_mismatch(resource_address, if_match))
+
+
 def generate_upload_part_properties(upload_id: str, part_number: str, resource_address: str) -> WriteRedirectProperties:
     """Generate redirect properties for uploading a multipart part.
 
@@ -824,8 +1267,9 @@ def generate_upload_part_properties(upload_id: str, part_number: str, resource_a
         - completion_header_names: Headers to collect from response
 
     Note:
-        The completion_header_names (\"local-file\") are used later when
-        completing the multipart upload to locate and assemble the parts.
+        The completion_header_names (\"x-nvidia-storage-part-receipt\") carry an
+        opaque receipt per part. Completion checks it against the part the service
+        stored for the session; the client never names a file to assemble.
     """
     backend = get_backend()
     redirect_props = backend.construct_upload_part_redirect(upload_id, int(part_number), resource_address, REDIRECT_HOST, REDIRECT_PORT)
@@ -869,6 +1313,51 @@ async def write(
         Optional[str],
         Header(alias=OV_STORAGE_NATIVE_METADATA_HEADER),
     ] = None,
+) -> JSONResponse:
+    """Upload a new version of a data object using the v1alpha surface (native metadata, no if-match header)."""
+    return await _write(
+        resource_address,
+        request,
+        data_object_size=data_object_size,
+        previous_version=previous_version,
+        upload_preference=upload_preference,
+        fail_if_exists=fail_if_exists,
+        native_metadata_header=native_metadata_header,
+    )
+
+
+async def write_beta2(
+    resource_address: RESOURCE_ADDRESS_TYPE,
+    request: Request,
+    data_object_size: Annotated[int, WithJsonSchema({"type": "integer", "format": "int64"})],
+    if_match_etag: IF_MATCH_ETAG_QUERY = None,
+    upload_preference: Annotated[Optional[str], WithJsonSchema(UPLOAD_PREFERENCE_SCHEMA)] = None,
+    fail_if_exists: OPTIONAL_BOOL_TYPE = None,
+) -> JSONResponse:
+    """Upload a new version of a data object using the v1beta2 surface (the if-match header, ResourceInfo without identity)."""
+    return await _write(
+        resource_address,
+        request,
+        data_object_size=data_object_size,
+        if_match_etag=if_match_etag,
+        upload_preference=upload_preference,
+        fail_if_exists=fail_if_exists,
+        native_metadata_header=None,
+        first_class=True,
+    )
+
+
+async def _write(
+    resource_address: str,
+    request: Request,
+    data_object_size: int,
+    previous_version: Optional[str] = None,
+    if_match_etag: Optional[str] = None,
+    upload_preference: Optional[str] = None,
+    fail_if_exists: Optional[bool] = None,
+    native_metadata_header: Optional[str] = None,
+    # v1beta2 only: the if-match header precondition, and whether to answer with the v1beta2 ResourceInfo.
+    first_class: bool = False,
 ) -> JSONResponse:
     """Upload a new version of a data object.
 
@@ -933,6 +1422,25 @@ async def write(
                 status_code=400,
                 detail="fail_if_exists and previous_version are mutually exclusive",
             )
+
+        # v1beta2: the address+etag optimistic-locking precondition (v1alpha and v1beta pass previous_version
+        # instead). Mutually exclusive with fail_if_exists, and applied up-front so it covers body, redirect, and
+        # multipart write modes.
+        if_match_etag = reject_empty_if_match(if_match_etag)
+        if if_match_etag:
+            if write_fail_if_exists:
+                raise HTTPException(
+                    status_code=400,
+                    detail="if_match_etag is mutually exclusive with fail_if_exists",
+                )
+            if not backend.get_optimistic_locking_support().write:
+                raise HTTPException(
+                    status_code=501,
+                    detail=f"Write with if_match_etag is not supported by {type(backend).__name__} backend.",
+                )
+            # Pre-check, then carry the matched ETag itself to the commit (body, redirect, and multipart), where the
+            # backend re-checks it, so the write commits conditionally rather than only pre-checking.
+            if_match_etag = await matched_if_match_etag(resource_address, if_match_etag)
 
         if upload_preference is None:
             if 0 <= data_object_size < 1024:
@@ -1001,24 +1509,23 @@ async def write(
         if upload_preference is None or upload_preference == "body":
             body_data = await request.body()
             try:
-                await asyncio.to_thread(
+                written_identity = await asyncio.to_thread(
                     backend.write_version,
                     resource_address,
                     body_data,
                     previous_version,
                     write_fail_if_exists,
                     native_metadata,
+                    if_match_etag=if_match_etag,
                 )
             except FileExistsError as e:
                 raise HTTPException(status_code=409, detail=str(e)) from e
             except EtagMismatchError as e:
                 raise HTTPException(status_code=412, detail=str(e)) from e
-            uploaded_stat = await asyncio.to_thread(backend.stat, resource_address)
-            identity = await asyncio.to_thread(backend.create_identity_from_resource_address, resource_address)
-            resource_info = ResourceInfo(
-                resource_identity=identity,
-                metadata=_metadata_model(uploaded_stat.metadata, native_metadata_support_scope=resource_address, backend=backend),
-            )
+            # Describe the version this request just created, not whatever is at head now. Re-statting the
+            # address loses the race against a concurrent writer: the 201 would carry B's etag and versioned
+            # address, and A's next conditional write would silently overwrite B.
+            resource_info = await _resource_info_for_identity(backend, written_identity, resource_address, first_class)
             return JSONResponse(content=resource_info.model_dump(), status_code=201)
         elif upload_preference == "redirect":
             additional_headers = []
@@ -1028,6 +1535,7 @@ async def write(
                 resource_address=resource_address,
                 previous_version=previous_version,
                 fail_if_exists=write_fail_if_exists,
+                if_match_etag=if_match_etag,
             )
             upload_route = f"/upload-token/{redirect_upload_token}/" if redirect_upload_token is not None else "/upload/"
             url = f"{REDIRECT_HOST}:{REDIRECT_PORT}{upload_route}" + urllib.parse.quote_plus(resource_address.replace("\\", "/"))
@@ -1047,7 +1555,7 @@ async def write(
             backend.create_upload_session(upload_id, native_metadata=native_metadata)
             multipart_response = MultipartUploadResponse(
                 multipart=MultipartUploadProperties(
-                    upload_id=backend.encode_upload_id(upload_id, previous_version, write_fail_if_exists),
+                    upload_id=backend.encode_upload_id(upload_id, previous_version, write_fail_if_exists, if_match_etag=if_match_etag),
                     first_part_write_redirect=generate_upload_part_properties(upload_id, "0", resource_address),
                 )
             )
@@ -1067,7 +1575,7 @@ async def write_beta(
     fail_if_exists: OPTIONAL_BOOL_TYPE = None,
 ) -> JSONResponse:
     """Upload a new version of a data object using the stable v1beta surface."""
-    return await write(
+    return await _write(
         resource_address,
         request,
         data_object_size=data_object_size,
@@ -1089,6 +1597,24 @@ async def complete_redirect_upload(
     destination_resource_address: RESOURCE_ADDRESS_TYPE,
     completion: CompleteUploadRequest,
 ) -> ResourceInfo:
+    """_complete_redirect_upload() for v1alpha and v1beta, answering with their ResourceInfo."""
+    return cast(ResourceInfo, await _complete_redirect_upload(destination_resource_address, completion, first_class=False))
+
+
+async def complete_redirect_upload_beta2(
+    destination_resource_address: RESOURCE_ADDRESS_TYPE,
+    completion: CompleteUploadRequest,
+) -> ResourceInfoV1Beta2:
+    """_complete_redirect_upload() for v1beta2, answering with the v1beta2 ResourceInfo."""
+    return cast(ResourceInfoV1Beta2, await _complete_redirect_upload(destination_resource_address, completion, first_class=True))
+
+
+async def _complete_redirect_upload(
+    destination_resource_address: str,
+    completion: CompleteUploadRequest,
+    # v1beta2 only: answer with the v1beta2 ResourceInfo and Metadata.
+    first_class: bool,
+) -> Union[ResourceInfo, ResourceInfoV1Beta2]:
     """Complete a redirect-based upload and finalize the new version.
 
     After a client uploads via HTTP redirect, this method verifies the
@@ -1143,10 +1669,7 @@ async def complete_redirect_upload(
 
     try:
         result = await asyncio.to_thread(backend.complete_redirect_upload, destination_resource_address, headers_dict)
-        return ResourceInfo(
-            resource_identity=result.resource_identity,
-            metadata=_metadata_model(result.metadata, native_metadata_support_scope=destination_resource_address, backend=backend),
-        )
+        return _resource_info(backend, result.resource_identity, result.metadata, destination_resource_address, first_class)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except FileNotFoundError as e:
@@ -1211,6 +1734,23 @@ complete_multipart_upload_route_params: Dict[str, Any] = {
 
 
 async def complete_multipart_upload(resource_address: RESOURCE_ADDRESS_TYPE, completion: CompleteMultipartUploadRequest) -> ResourceInfo:
+    """_complete_multipart_upload() for v1alpha and v1beta, answering with their ResourceInfo."""
+    return cast(ResourceInfo, await _complete_multipart_upload(resource_address, completion, first_class=False))
+
+
+async def complete_multipart_upload_beta2(
+    resource_address: RESOURCE_ADDRESS_TYPE, completion: CompleteMultipartUploadRequest
+) -> ResourceInfoV1Beta2:
+    """_complete_multipart_upload() for v1beta2, answering with the v1beta2 ResourceInfo."""
+    return cast(ResourceInfoV1Beta2, await _complete_multipart_upload(resource_address, completion, first_class=True))
+
+
+async def _complete_multipart_upload(
+    resource_address: str,
+    completion: CompleteMultipartUploadRequest,
+    # v1beta2 only: answer with the v1beta2 ResourceInfo and Metadata.
+    first_class: bool,
+) -> Union[ResourceInfo, ResourceInfoV1Beta2]:
     """Finalize a multipart upload by assembling all parts.
 
     Assembles the uploaded parts into the final file, creates a new version,
@@ -1257,6 +1797,7 @@ async def complete_multipart_upload(resource_address: RESOURCE_ADDRESS_TYPE, com
         raise HTTPException(status_code=403, detail=f"Can't write to that resource address: {e}") from e
 
     upload_id, previous_version, fail_if_exists = await asyncio.to_thread(backend.decode_upload_id, completion.upload_id)
+    if_match_etag = await asyncio.to_thread(backend.decode_upload_if_match_etag, completion.upload_id)
     if not await asyncio.to_thread(backend.upload_session_exists, upload_id):
         raise HTTPException(400, detail=f"No active multipart upload for upload id {upload_id}")
 
@@ -1275,6 +1816,8 @@ async def complete_multipart_upload(resource_address: RESOURCE_ADDRESS_TYPE, com
                 detail=f"Multipart upload with previous_version parameter is not supported by {type(backend).__name__} backend.",
             )
         raise_on_previous_version_not_latest(resource_address, previous_version)
+    if if_match_etag is not None:
+        await raise_on_if_match_mismatch(resource_address, if_match_etag)
 
     assembled_data = bytearray()
     # Assemble the parts into the final file
@@ -1284,43 +1827,30 @@ async def complete_multipart_upload(resource_address: RESOURCE_ADDRESS_TYPE, com
         if part.part_number != i:
             raise HTTPException(status_code=400, detail=f"Invalid part number: {i}")
         i += 1
-        header_name = "local-file"
-        found = False
-        for header in part.additional_headers:
-            if header.name == header_name:
-                found = True
-                source_file = header.value
-                with backend.safe_open(source_file, "rb") as input_file:
-                    data = input_file.read()
-                    assembled_data.extend(data)
-                break
-        if not found:
-            raise HTTPException(
-                status_code=400,
-                detail=f"part {part.part_number} is missing the required header {header_name}",
-            )
+        completion_headers = {header.name: header.value for header in part.additional_headers}
+        try:
+            assembled_data.extend(await asyncio.to_thread(backend.read_upload_part, upload_id, part.part_number, completion_headers))
+        except (ValueError, FileNotFoundError) as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
 
     try:
-        await asyncio.to_thread(
+        written_identity = await asyncio.to_thread(
             backend.write_version,
             resource_address,
             assembled_data,
             previous_version,
             fail_if_exists,
             native_metadata,
+            if_match_etag=if_match_etag,
         )
     except FileExistsError as e:
         raise HTTPException(status_code=409, detail=str(e)) from e
     except EtagMismatchError as e:
         await asyncio.to_thread(backend.cleanup_upload_session, upload_id)
         raise HTTPException(status_code=412, detail=str(e)) from e
-    stat = await asyncio.to_thread(backend.stat, resource_address)
     backend.cleanup_upload_session(upload_id)
-    identity = await asyncio.to_thread(backend.create_identity_from_resource_address, resource_address)
-    return ResourceInfo(
-        resource_identity=identity,
-        metadata=_metadata_model(stat.metadata, native_metadata_support_scope=resource_address, backend=backend),
-    )
+    # Bound to the version this upload created, not to the destination head: see write() above.
+    return await _resource_info_for_identity(backend, written_identity, resource_address, first_class)
 
 
 abort_multipart_upload_route_params: Dict[str, Any] = {
@@ -1368,17 +1898,33 @@ async def abort_multipart_upload(resource_address: RESOURCE_ADDRESS_TYPE, params
     return Response(status_code=204)
 
 
-@fileobject_service_beta.delete(
-    "/by-address/{resource_address:path}",
-    status_code=status.HTTP_204_NO_CONTENT,
-)
-@fileobject_service_alpha.delete(
-    "/by-address/{resource_address:path}",
-    status_code=status.HTTP_204_NO_CONTENT,
-)
 async def delete_data_object(
     resource_address: RESOURCE_ADDRESS_TYPE,
     previous_version: RESOURCE_IDENTITY_TYPE | None = None,
+):
+    """_delete_data_object() for v1alpha and v1beta: previous_version, no if-match header."""
+    return await _delete_data_object(resource_address, previous_version=previous_version, if_match_etag=None)
+
+
+delete_route_params: Dict[str, Any] = {
+    "path": "/by-address/{resource_address:path}",
+    "status_code": status.HTTP_204_NO_CONTENT,
+    "methods": ["DELETE"],
+}
+
+
+async def delete_data_object_beta2(
+    resource_address: RESOURCE_ADDRESS_TYPE,
+    if_match_etag: IF_MATCH_ETAG_QUERY = None,
+):
+    """_delete_data_object() for v1beta2: the if-match header, no previous_version."""
+    return await _delete_data_object(resource_address, previous_version=None, if_match_etag=if_match_etag)
+
+
+async def _delete_data_object(
+    resource_address: str,
+    previous_version: Optional[str],
+    if_match_etag: Optional[str],
 ):
     """Delete a file and all its versions.
 
@@ -1387,14 +1933,15 @@ async def delete_data_object(
 
     Args:
         resource_address: File address to delete
-        previous_version: Optional expected current version (for optimistic locking)
+        previous_version: Optional expected current version (for optimistic locking, v1alpha and v1beta)
+        if_match_etag: Optional expected current ETag (for optimistic locking, v1beta2)
 
     Returns:
         Response with status 204 (No Content).
 
     Raises:
         HTTPException(400): If address is invalid, versioned, or not a file
-        HTTPException(412): If previous_version doesn't match current version
+        HTTPException(412): If previous_version or if_match_etag doesn't match the current version
 
     Note:
         - Cannot delete individual versions, only the entire file
@@ -1413,7 +1960,17 @@ async def delete_data_object(
             detail=f"Cannot delete individual version address: {resource_address}",
         )
 
+    # This runs before the exists / is_file checks, as it does on write, so a malformed if-match header always fails with
+    # 400 instead of with whatever the target's state happens to produce (412 for a missing object, "not a file"
+    # for a folder).
+    if_match_etag = reject_empty_if_match(if_match_etag)
+
+    # Idempotent: deleting a non-existent object still succeeds -- but not when the caller supplied a
+    # concurrency token. A client holding etag E that issues DELETE(X, if_match_etag=E) after someone else
+    # removed X must be able to tell "I deleted the version I checked" from "the world changed under me".
     if not await asyncio.to_thread(backend.exists, resource_address):
+        if if_match_etag:
+            raise HTTPException(412, detail="if_match_etag was specified, but no object was found at the address")
         return
 
     if not await asyncio.to_thread(backend.is_file, resource_address):
@@ -1426,13 +1983,25 @@ async def delete_data_object(
                 detail=f"Delete operation with previous_version parameter is not supported by {type(backend).__name__} backend.",
             )
         raise_on_previous_version_not_latest(resource_address, previous_version)
-    if is_versioning_enabled():
-        # Versioned storage keeps prior versions readable by identity after delete.
-        await asyncio.to_thread(backend.remove_by_address, resource_address)
-    else:
-        # Unversioned storage has no history: hard-delete so identity reads of the removed
-        # object fail with NOT_FOUND.
-        await asyncio.to_thread(backend.obliterate, resource_address)
+    if if_match_etag:
+        if not backend.get_optimistic_locking_support().delete:
+            raise HTTPException(
+                status_code=501,
+                detail=f"Delete with if_match_etag is not supported by {type(backend).__name__} backend.",
+            )
+        if_match_etag = await matched_if_match_etag(resource_address, if_match_etag)
+    # Hand the precondition itself to the backend so it is re-evaluated in the same critical section as the
+    # removal. A pre-check alone would let a write landing between the check and the removal be deleted.
+    try:
+        if is_versioning_enabled():
+            # Versioned storage keeps prior versions readable by identity after delete.
+            await asyncio.to_thread(backend.remove_by_address, resource_address, previous_version, if_match_etag=if_match_etag)
+        else:
+            # Unversioned storage has no history: hard-delete so identity reads of the removed
+            # object fail with NOT_FOUND.
+            await asyncio.to_thread(backend.obliterate, resource_address, previous_version, if_match_etag=if_match_etag)
+    except EtagMismatchError as e:
+        raise HTTPException(412, detail=str(e)) from e
 
 
 @fileobject_service_alpha.post(
@@ -1505,6 +2074,7 @@ async def copy_(
             400,
             detail=f"Cannot copy to individual version address: {copy_request.destination_resource_address}",
         )
+    await raise_if_legacy_destination_is_folder(copy_request.destination_resource_address)
 
     copy_fail_if_exists = bool(copy_request.fail_if_exists)
     if copy_request.previous_version is not None and copy_fail_if_exists:
@@ -1542,30 +2112,81 @@ async def copy_(
         raise HTTPException(409, detail=str(e)) from e
     except PermissionError as e:
         raise HTTPException(403, detail=str(e)) from e
-    except (FileNotFoundError, ValueError) as e:
+    except (FileNotFoundError, ValueError, IsADirectoryError) as e:
+        # IsADirectoryError: a folder appeared at the destination after the pre-check.
         raise HTTPException(400, detail=str(e)) from e
 
 
+def _documented_as(implementation) -> Dict[str, Any]:
+    """Route parameters publishing the implementation's docstring for a thin per-version wrapper of it."""
+    return {"description": inspect.cleandoc(implementation.__doc__ or "")}
+
+
+# v1alpha and v1beta are served through thin wrappers of the v1beta2 implementation that leave out the v1beta2
+# parameters and answer with the v1alpha/v1beta messages, so their published contracts are unchanged.
 for fileobject_service in [fileobject_service_alpha, fileobject_service_beta]:
     fileobject_service.add_api_route(**enumerate_root_route_params, endpoint=enumerate_root)
-    fileobject_service.add_api_route(**enumerate_route_params, endpoint=enumerate_)
-    fileobject_service.add_api_route(**stat_route_params, endpoint=stat_)
-    fileobject_service.add_api_route(**read_from_address_route_params, endpoint=read_from_address)
-    fileobject_service.add_api_route(**read_route_params, endpoint=read)
+    fileobject_service.add_api_route(**enumerate_route_params, **_documented_as(_enumerate), endpoint=enumerate_)
+    fileobject_service.add_api_route(**_pre_v1beta2_route_params(stat_route_params), **_documented_as(_stat), endpoint=stat_)
+    fileobject_service.add_api_route(
+        **_pre_v1beta2_route_params(read_from_address_route_params),
+        **_documented_as(_read_from_address),
+        endpoint=read_from_address,
+    )
+    fileobject_service.add_api_route(**_pre_v1beta2_route_params(read_route_params), **_documented_as(_read), endpoint=read)
+    fileobject_service.add_api_route(
+        **complete_redirect_route_params, **_documented_as(_complete_redirect_upload), endpoint=complete_redirect_upload
+    )
+    fileobject_service.add_api_route(
+        **complete_multipart_upload_route_params, **_documented_as(_complete_multipart_upload), endpoint=complete_multipart_upload
+    )
+    fileobject_service.add_api_route(**delete_route_params, **_documented_as(_delete_data_object), endpoint=delete_data_object)
+
+# The operations whose contract is unchanged from v1beta share their implementation across all versions; v1beta2
+# only serves them at its own paths (see _v1beta2_route_params()).
+for fileobject_service in [fileobject_service_alpha, fileobject_service_beta]:
     fileobject_service.add_api_route(**get_upload_options_route_params, endpoint=get_upload_options)
-    fileobject_service.add_api_route(**complete_redirect_route_params, endpoint=complete_redirect_upload)
     fileobject_service.add_api_route(
         **prepare_multipart_upload_route_params,
         endpoint=prepare_multipart_upload_part_request,
     )
-    fileobject_service.add_api_route(**complete_multipart_upload_route_params, endpoint=complete_multipart_upload)
     fileobject_service.add_api_route(**abort_multipart_upload_route_params, endpoint=abort_multipart_upload)
 
 
-fileobject_service_alpha.add_api_route(**write_route_params, endpoint=write)
+fileobject_service_alpha.add_api_route(**write_route_params, **_documented_as(_write), endpoint=write)
 fileobject_service_alpha.add_api_route(**native_metadata_support_route_params, endpoint=get_native_metadata_support)
 fileobject_service_alpha.add_api_route(**read_only_route_params, endpoint=is_read_only)
 fileobject_service_beta.add_api_route(**write_route_params, endpoint=write_beta)
+
+# v1beta2: the address+etag surface, at /{resource_address}/<sub-operation>. It has no read by identity.
+fileobject_service_beta2.add_api_route(
+    **_v1beta2_route_params(enumerate_route_params), **_documented_as(_enumerate), endpoint=enumerate_beta2
+)
+fileobject_service_beta2.add_api_route(**_v1beta2_route_params(get_upload_options_route_params), endpoint=get_upload_options)
+fileobject_service_beta2.add_api_route(
+    **_v1beta2_route_params(prepare_multipart_upload_route_params), endpoint=prepare_multipart_upload_part_request
+)
+fileobject_service_beta2.add_api_route(**_v1beta2_route_params(abort_multipart_upload_route_params), endpoint=abort_multipart_upload)
+fileobject_service_beta2.add_api_route(
+    **_v1beta2_route_params(complete_redirect_route_params),
+    **_documented_as(_complete_redirect_upload),
+    endpoint=complete_redirect_upload_beta2,
+)
+fileobject_service_beta2.add_api_route(
+    **_v1beta2_route_params(complete_multipart_upload_route_params),
+    **_documented_as(_complete_multipart_upload),
+    endpoint=complete_multipart_upload_beta2,
+)
+fileobject_service_beta2.add_api_route(**_v1beta2_route_params(stat_route_params), **_documented_as(_stat), endpoint=stat_beta2)
+fileobject_service_beta2.add_api_route(
+    **_v1beta2_route_params(read_from_address_route_params), **_documented_as(_read_from_address), endpoint=read_beta2
+)
+fileobject_service_beta2.add_api_route(
+    **_v1beta2_route_params(delete_route_params), **_documented_as(_delete_data_object), endpoint=delete_data_object_beta2
+)
+fileobject_service_beta2.add_api_route(
+    **_v1beta2_route_params(write_route_params, response_model=ResourceInfoV1Beta2), endpoint=write_beta2
+)
 
 
 @fileobject_service_alpha.get(
@@ -1668,6 +2289,7 @@ async def move_object(
         raise HTTPException(error_code_to_send, detail="Cannot move directories")
 
     # Check source_previous_version if specified
+    checked_source_version = None
     if move_request.source_previous_version is not None:
         # Check if backend supports optimistic locking for move
         if not backend.get_optimistic_locking_support().move:
@@ -1683,12 +2305,17 @@ async def move_object(
                 raise HTTPException(
                     status.HTTP_400_BAD_REQUEST, f"Invalid source_previous_version given: {move_request.source_previous_version}"
                 )
-            current_info = await asyncio.to_thread(backend.stat, source_resource_address)
-            if current_info.resource_identity != move_request.source_previous_version:
+            # is_version_latest() compares the versions the identities name, not the encoded strings, so an
+            # identity issued before identities became storage-root-relative still matches an unchanged source.
+            is_latest = await asyncio.to_thread(backend.is_version_latest, source_resource_address, move_request.source_previous_version)
+            if not is_latest:
                 raise HTTPException(
                     status.HTTP_412_PRECONDITION_FAILED,
                     detail="source_previous_version no longer matches current version at source_resource_address",
                 )
+            # Carried into the backend so the check is re-evaluated under the write lock, as move_beta2
+            # does with if_match_source_etag: the pre-check above alone leaves the same race open here.
+            checked_source_version = move_request.source_previous_version
         except FileNotFoundError:
             raise HTTPException(
                 status.HTTP_404_NOT_FOUND,
@@ -1711,6 +2338,7 @@ async def move_object(
             status.HTTP_400_BAD_REQUEST,
             detail="Invalid destination resource address. Versioned addresses can't be used as move destination.",
         )
+    await raise_if_legacy_destination_is_folder(move_request.destination_resource_address)
 
     move_fail_if_exists = bool(move_request.fail_if_exists)
     if move_request.destination_previous_version is not None and move_fail_if_exists:
@@ -1720,6 +2348,7 @@ async def move_object(
         )
 
     # Check destination_previous_version if specified
+    checked_destination_version = None
     if move_request.destination_previous_version is not None:
         # Check if backend supports optimistic locking for move
         if not backend.get_optimistic_locking_support().move:
@@ -1731,6 +2360,7 @@ async def move_object(
             move_request.destination_resource_address,
             move_request.destination_previous_version,
         )
+        checked_destination_version = move_request.destination_previous_version
 
     if move_fail_if_exists and not backend.get_optimistic_locking_support().move_fail_if_exists:
         raise HTTPException(
@@ -1745,8 +2375,13 @@ async def move_object(
             source_resource_address,
             move_request.destination_resource_address,
             move_fail_if_exists,
+            checked_destination_version,
+            checked_source_version,
         )
         return MoveResponse(resource_identity=result_identity)
+    except EtagMismatchError as e:
+        # The source changed between the pre-check and the commit; the precondition still holds.
+        raise HTTPException(status.HTTP_412_PRECONDITION_FAILED, detail=str(e)) from e
     except FileExistsError as e:
         raise HTTPException(status.HTTP_409_CONFLICT, detail=str(e)) from e
     except FileNotFoundError:
@@ -1755,3 +2390,209 @@ async def move_object(
         raise HTTPException(status.HTTP_403_FORBIDDEN, detail="Permission denied")
     except OSError as exc:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+
+@fileobject_service_beta2.post(
+    f"/{{resource_address:{ENCODED_SEGMENT}}}/copy",
+    status_code=201,
+    responses={
+        status.HTTP_201_CREATED: {"description": "Successful response"},
+        status.HTTP_422_UNPROCESSABLE_ENTITY: {"content": {"application/json": HTTPValidationError.model_json_schema()}},
+    },
+)
+async def copy_beta2(
+    resource_address: RESOURCE_ADDRESS_TYPE,
+    copy_request: CopyRequestV1Beta2,
+    if_match_source_etag: IF_MATCH_ETAG_QUERY = None,
+    if_match_destination_etag: IF_MATCH_ETAG_QUERY = None,
+    fail_if_exists: OPTIONAL_BOOL_TYPE = None,
+) -> CopyResponseV1Beta2:
+    """Copy a file object by source resource_address (v1 address+etag replacement for copy). The source is the
+    path resource_address; the optional if_match_source_etag pins the source version, and the destination and optional
+    if_match_destination_etag are in the body."""
+    _abort_if_read_only("Copy")
+    backend = get_backend()
+
+    source_address = resource_address
+    # if_match_source_etag is optional, but an explicitly empty one is malformed: absence means "do not pin".
+    if if_match_source_etag is not None and not if_match_source_etag:
+        raise HTTPException(400, detail="if_match_source_etag must not be empty; omit it to copy the current source")
+    if not await asyncio.to_thread(backend.is_address_valid, source_address):
+        raise HTTPException(400, detail=f"Invalid source address: {source_address}")
+    # Pin the source to the requested etag; 412 if the source no longer matches. Keep the checked identity:
+    # copying from the bare address re-resolves head, so a write landing in between would be copied instead.
+    # Evaluated before the missing-source check: a conditional operation against an address that holds nothing is
+    # a precondition failure, not a not-found. 404 stays the answer when no precondition was sent.
+    pinned_source = source_address
+    source_pinned = False
+    if if_match_source_etag:
+        source_pinned = True
+        pinned_source = backend.url_from_identity(await raise_on_if_match_mismatch(source_address, if_match_source_etag))
+    if not await asyncio.to_thread(backend.exists, source_address):
+        raise HTTPException(404, detail="Source resource not found")
+    if await asyncio.to_thread(backend.is_dir, source_address):
+        raise HTTPException(400, detail="Cannot copy folders, only files")
+    if not await asyncio.to_thread(backend.is_address_valid, copy_request.destination_resource_address):
+        raise HTTPException(400, detail=f"{copy_request.destination_resource_address} is not a valid destination address")
+    if await asyncio.to_thread(backend.is_version_address, copy_request.destination_resource_address):
+        raise HTTPException(400, detail=f"Cannot copy to individual version address: {copy_request.destination_resource_address}")
+
+    fail_if_exists = bool(fail_if_exists)
+    destination_if_match = None
+    if_match_destination_etag = reject_empty_if_match(if_match_destination_etag, "if_match_destination_etag")
+    if if_match_destination_etag and fail_if_exists:
+        raise HTTPException(
+            400,
+            detail=(
+                "if_match_destination_etag and fail_if_exists are mutually exclusive: if_match_destination_etag requires the "
+                "destination to exist and match, fail_if_exists requires it not to exist. Set only one."
+            ),
+        )
+    await raise_if_destination_is_folder(copy_request.destination_resource_address, fail_if_exists)
+    if if_match_destination_etag:
+        if not backend.get_optimistic_locking_support().copy:
+            raise HTTPException(501, detail=f"Copy with if_match_destination_etag is not supported by {type(backend).__name__} backend.")
+        destination_if_match = await matched_if_match_etag(copy_request.destination_resource_address, if_match_destination_etag)
+    if fail_if_exists and not backend.get_optimistic_locking_support().copy_fail_if_exists:
+        raise HTTPException(501, detail=f"Copy with fail_if_exists is not supported by {type(backend).__name__} backend.")
+
+    try:
+        # The destination etag goes down to the backend so the precondition is re-evaluated in the same critical
+        # section as the write, not merely pre-checked here.
+        new_identity = await asyncio.to_thread(
+            backend.copy,
+            pinned_source,
+            copy_request.destination_resource_address,
+            fail_if_exists,
+            destination_if_match_etag=destination_if_match,
+        )
+        # Bind the response to the newly created version (new_identity), not the destination head.
+        return CopyResponseV1Beta2(
+            resource_info=cast(
+                ResourceInfoV1Beta2, await _resource_info_for_identity(backend, new_identity, copy_request.destination_resource_address)
+            ),
+        )
+    except EtagMismatchError as e:
+        # The destination changed between the pre-check and the commit; the precondition still holds.
+        raise HTTPException(412, detail=str(e)) from e
+    except FileExistsError as e:
+        raise HTTPException(409, detail=str(e)) from e
+    except IsADirectoryError as e:
+        # A folder appeared at the destination after the pre-check: the backend's folder_destination_error().
+        raise_with_status(e, FOLDER_DESTINATION_ERRORS)
+    except PermissionError as e:
+        raise HTTPException(403, detail=str(e)) from e
+    except FileNotFoundError as e:
+        if source_pinned:
+            # The pinned version disappeared after the pre-check (an unversioned backend drops superseded versions
+            # on overwrite): the source the caller asserted is gone, so the precondition failed.
+            raise HTTPException(412, detail="the pinned source version no longer exists") from e
+        # The source went away after the pre-check (e.g. a concurrent delete): not found, as the pre-check answers.
+        raise HTTPException(404, detail=str(e)) from e
+    except ValueError as e:
+        raise HTTPException(400, detail=str(e)) from e
+
+
+@fileobject_service_beta2.post(
+    f"/{{resource_address:{ENCODED_SEGMENT}}}/move",
+    status_code=201,
+    responses={
+        status.HTTP_201_CREATED: {"description": "Successful response"},
+        status.HTTP_422_UNPROCESSABLE_ENTITY: {"content": {"application/json": HTTPValidationError.model_json_schema()}},
+    },
+)
+async def move_beta2(
+    resource_address: RESOURCE_ADDRESS_TYPE,
+    move_request: MoveRequestV1Beta2,
+    if_match_source_etag: IF_MATCH_ETAG_QUERY = None,
+    if_match_destination_etag: IF_MATCH_ETAG_QUERY = None,
+    fail_if_exists: OPTIONAL_BOOL_TYPE = None,
+) -> MoveResponseV1Beta2:
+    """Move a file object by source resource_address (v1 address+etag replacement for move). The source is the
+    path resource_address; the optional if_match_source_etag is a precondition on the source, and the destination and
+    optional if_match_destination_etag are in the body."""
+    _abort_if_read_only("Move")
+    backend = get_backend()
+
+    source_address = resource_address
+    # if_match_source_etag is an optional precondition; an explicitly empty one is malformed.
+    if if_match_source_etag is not None and not if_match_source_etag:
+        raise HTTPException(400, detail="if_match_source_etag must not be empty; omit it to move the current source")
+    if await asyncio.to_thread(backend.is_version_address, source_address) or await asyncio.to_thread(
+        backend.is_version_address, move_request.destination_resource_address
+    ):
+        raise HTTPException(400, detail="Cannot move from/to an individual version address")
+    if not await asyncio.to_thread(backend.is_address_valid, source_address):
+        raise HTTPException(400, detail="Invalid source resource address")
+    # if_match_source_etag asserts the source has not changed; 412 if it no longer matches. Evaluated before the
+    # missing-source check: a conditional operation against an address that holds nothing is a precondition
+    # failure, not a not-found. 404 stays the answer when no precondition was sent.
+    source_if_match = None
+    if if_match_source_etag:
+        source_if_match = await matched_if_match_etag(source_address, if_match_source_etag)
+    if not await asyncio.to_thread(backend.exists, source_address):
+        raise HTTPException(404, detail="Source file not found")
+    if await asyncio.to_thread(backend.is_dir, source_address):
+        # Match the v1beta2 Move over gRPC and the deprecated REST move: a folder source is NOT_FOUND in HYBRID
+        # folder mode, where folders are not addressable objects, and INVALID_ARGUMENT otherwise.
+        raise HTTPException(
+            status.HTTP_404_NOT_FOUND if backend.folder_mode() == FolderMode.HYBRID else status.HTTP_400_BAD_REQUEST,
+            detail="Cannot move directories",
+        )
+    if not await asyncio.to_thread(backend.is_address_valid, move_request.destination_resource_address):
+        raise HTTPException(400, detail=f"{move_request.destination_resource_address} is not a valid destination address")
+
+    fail_if_exists = bool(fail_if_exists)
+    destination_if_match = None
+    if_match_destination_etag = reject_empty_if_match(if_match_destination_etag, "if_match_destination_etag")
+    if if_match_destination_etag and fail_if_exists:
+        raise HTTPException(
+            400,
+            detail=(
+                "if_match_destination_etag and fail_if_exists are mutually exclusive: if_match_destination_etag requires the "
+                "destination to exist and match, fail_if_exists requires it not to exist. Set only one."
+            ),
+        )
+    await raise_if_destination_is_folder(move_request.destination_resource_address, fail_if_exists)
+    if if_match_destination_etag and not backend.get_optimistic_locking_support().move:
+        raise HTTPException(501, detail=f"Move with if_match_destination_etag is not supported by {type(backend).__name__} backend.")
+    if if_match_destination_etag:
+        destination_if_match = await matched_if_match_etag(move_request.destination_resource_address, if_match_destination_etag)
+    if fail_if_exists and not backend.get_optimistic_locking_support().move_fail_if_exists:
+        raise HTTPException(501, detail=f"Move with fail_if_exists is not supported by {type(backend).__name__} backend.")
+
+    try:
+        # Both etags go down to the backend so the preconditions are re-evaluated in the same critical section
+        # as the write, not merely pre-checked here. Without the source one a write landing between the check
+        # and the move is moved away and removed while the caller gets 201.
+        result_identity = await asyncio.to_thread(
+            backend.move,
+            source_address,
+            move_request.destination_resource_address,
+            fail_if_exists,
+            destination_if_match_etag=destination_if_match,
+            source_if_match_etag=source_if_match,
+        )
+        # Bind the response to the newly created version (result_identity), not the destination head.
+        return MoveResponseV1Beta2(
+            resource_info=cast(
+                ResourceInfoV1Beta2,
+                await _resource_info_for_identity(backend, result_identity, move_request.destination_resource_address),
+            ),
+        )
+    except EtagMismatchError as e:
+        # The source or destination changed between the pre-check and the commit; the precondition holds.
+        raise HTTPException(412, detail=str(e)) from e
+    except FileExistsError as e:
+        raise HTTPException(409, detail=str(e)) from e
+    except FileNotFoundError:
+        raise HTTPException(404, detail="Source not found")
+    except PermissionError:
+        raise HTTPException(403, detail="Permission denied")
+    except IsADirectoryError as exc:
+        # A folder appeared at the destination after the pre-check: the backend's folder_destination_error().
+        raise_with_status(exc, FOLDER_DESTINATION_ERRORS)
+    except OSError as exc:
+        raise HTTPException(400, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(400, detail=str(exc))

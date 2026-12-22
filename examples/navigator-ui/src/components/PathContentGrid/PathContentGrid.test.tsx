@@ -146,6 +146,24 @@ describe("PathContentGrid", () => {
     }
   });
 
+  it("displays a search result row using the file thumbnail and no folder-navigation behavior", async () => {
+    const searchResult: Path = {
+      ...createMockFile("other-folder/search-result.usd"),
+      location: "other-folder",
+      score: 0.75,
+    } as Path;
+
+    render(component([searchResult]));
+
+    const tile = await screen.findByRole("gridcell", { name: "search-result.usd" });
+    expect(tile).toBeVisible();
+    expect(within(tile).getByRole("img")).toHaveAttribute("src", fileImage);
+
+    await userEvent.dblClick(tile);
+    // Search results are files only; double-click must not attempt folder navigation.
+    expect(window.location.pathname).toBe("/");
+  });
+
   it("displays top level addresses", async () => {
     render(component([bucket1, bucket2]));
 

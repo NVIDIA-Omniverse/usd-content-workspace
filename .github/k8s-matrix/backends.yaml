@@ -1,0 +1,121 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Disposable backing services for one k8s-matrix cell: rustfs as the
+# S3-compatible object store (the same image storage-service CI tests against)
+# and PostgreSQL 16 for metadata (the major version the dev cluster runs).
+# Credentials come from the matrix-backend Secret that run-cell.sh generates
+# for each run. Nothing here persists: both use emptyDir.
+apiVersion: v1
+kind: Service
+metadata:
+  name: rustfs
+spec:
+  selector: {app: rustfs}
+  ports:
+    - {name: s3, port: 9000, targetPort: 9000}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rustfs
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: rustfs}
+  template:
+    metadata:
+      labels: {app: rustfs}
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: rustfs
+          image: rustfs/rustfs:1.0.0-alpha.91@sha256:7a4448322e8f5fb2df8d8dff2e706874543fb31f91dfa463909eb30342b5986f
+          env:
+            - name: RUSTFS_ACCESS_KEY
+              valueFrom: {secretKeyRef: {name: matrix-backend, key: S3_ACCESS_KEY_ID}}
+            - name: RUSTFS_SECRET_KEY
+              valueFrom: {secretKeyRef: {name: matrix-backend, key: S3_SECRET_ACCESS_KEY}}
+            - name: RUSTFS_ROOT_USER
+              valueFrom: {secretKeyRef: {name: matrix-backend, key: S3_ACCESS_KEY_ID}}
+            - name: RUSTFS_ROOT_PASSWORD
+              valueFrom: {secretKeyRef: {name: matrix-backend, key: S3_SECRET_ACCESS_KEY}}
+          ports:
+            - containerPort: 9000
+          readinessProbe:
+            tcpSocket: {port: 9000}
+            periodSeconds: 2
+          volumeMounts:
+            - {name: data, mountPath: /data}
+      volumes:
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+spec:
+  selector: {app: postgres}
+  ports:
+    - {name: postgres, port: 5432}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: postgres}
+  template:
+    metadata:
+      labels: {app: postgres}
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: postgres
+          image: postgres:16.16-alpine3.24@sha256:42914b05f8e415ea80eb523e0e969468b03c9275dbe9de3fe7d465d2b0f3b7c9
+          env:
+            - name: POSTGRES_PASSWORD
+              valueFrom: {secretKeyRef: {name: matrix-backend, key: DB_PASSWORD}}
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "postgres"]
+            periodSeconds: 2
+          volumeMounts:
+            - {name: database, mountPath: /var/lib/postgresql/data}
+      volumes:
+        - name: database
+          emptyDir: {}
+---
+# Creates the versioned bucket. Nucleus data is only ever migrated to versioned
+# buckets, so that is the configuration worth qualifying.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: create-bucket
+spec:
+  backoffLimit: 6
+  template:
+    spec:
+      restartPolicy: OnFailure
+      automountServiceAccountToken: false
+      containers:
+        - name: aws
+          image: amazon/aws-cli:2.44.6@sha256:e07188145126632ca45119edb68b75d58d1892d208eb5700b3ac669c1f0b5991
+          env:
+            - name: AWS_ACCESS_KEY_ID
+              valueFrom: {secretKeyRef: {name: matrix-backend, key: S3_ACCESS_KEY_ID}}
+            - name: AWS_SECRET_ACCESS_KEY
+              valueFrom: {secretKeyRef: {name: matrix-backend, key: S3_SECRET_ACCESS_KEY}}
+            - {name: AWS_DEFAULT_REGION, value: us-east-1}
+            - {name: AWS_ENDPOINT_URL, value: "http://rustfs:9000"}
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              aws s3api head-bucket --bucket scenes 2>/dev/null || aws s3api create-bucket --bucket scenes
+              aws s3api put-bucket-versioning --bucket scenes --versioning-configuration Status=Enabled
+              aws s3api get-bucket-versioning --bucket scenes

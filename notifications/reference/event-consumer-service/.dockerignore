@@ -29,7 +29,9 @@ README.md
 !ATTRIBUTIONS.md
 helm/README.md
 
-# OSS License files - ensure everything in oss directory is included
+# oss/ (the Apache-2.0 license copy and the security policy) ships in the image.
+# The re-include brings back oss/SECURITY.md, which the markdown rules above
+# would otherwise drop.
 !oss
 !oss/**
 

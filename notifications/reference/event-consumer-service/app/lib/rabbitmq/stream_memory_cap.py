@@ -44,12 +44,13 @@ cannot see: the queues left behind by dropped non-durable streams during their
 reconnect grace. An orphaned queue holds no stream, so it contributes nothing to
 the count the cap divides the budget across.
 
-The mechanism: ``rabbitmq_base`` declares a non-durable queue with only
-``{"x-expires": non_durable_queue_ttl_seconds * 1000}`` (default 20 s). There is
-no ``x-message-ttl`` and no ``x-max-length`` -- only the DLQ carries a length
-bound. So for the whole grace window the queue stays bound to the topic
-exchange and keeps accumulating every matching event, with no consumer draining
-it and nothing bounding its depth.
+The mechanism: ``rabbitmq_base`` declares a non-durable queue as a
+broker-durable classic queue with only
+``{"x-queue-type": "classic", "x-expires": non_durable_queue_ttl_seconds * 1000}``
+(default 20 s). There is no ``x-message-ttl`` and no ``x-max-length`` -- only
+the DLQ carries a length bound. So for the whole grace window the queue stays
+bound to the topic exchange and keeps accumulating every matching event, with no
+consumer draining it and nothing bounding its depth.
 
 Under mass churn (a reconnect storm, a rolling restart) the resulting term is::
 
@@ -59,6 +60,22 @@ Unlike the prefetch-held term above, this memory is disk-pageable -- the broker
 can page these bodies out under pressure, since nothing is holding them in an
 unacked delivery window -- and it is time-bounded: each orphan self-deletes at
 the ``x-expires`` deadline.
+
+The queue being broker-durable does not put its events on disk for persistence.
+Events are published non-persistent, so neither the orphan backlog nor the
+messages a live stream holds are written to broker disk to survive a restart,
+and nothing is fsynced for them. A classic queue may still page message bodies
+out to disk under memory pressure; that is the disk-pageability above, not
+persistence. So the memory side is unchanged: the backlog stays disk-pageable
+and TTL-bounded, and the held messages are still held in memory.
+``BYTES_PER_HELD_MESSAGE`` was re-checked against the broker-durable
+shape and stays. The re-check ran on 2026-11-11 on a single-node RabbitMQ 4.0.5
+broker on Mnesia, comparing the two queue shapes on that same broker: on 1,000
+held 600 B messages, queue-process memory measured 683 kB for a transient
+classic queue against 724 kB for a durable one (+6%), and
+``message_bytes_ram`` was identical. It compares the shapes only and does not
+re-measure the 1.5-1.8 kB band, which stays tied to the prod-sized 3-node 4.1.3
+measurement under "Measurement provenance" above.
 
 It is deliberately NOT folded into ``per_stream_worst_case_bytes``. That
 function answers "what does one live stream hold?", and this term is neither

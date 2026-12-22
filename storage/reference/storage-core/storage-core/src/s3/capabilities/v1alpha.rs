@@ -45,35 +45,16 @@ impl Capabilities for Storage {
 
     #[instrument(name = "s3::list_routes", skip_all)]
     async fn list_routes(&self, _request: Request<ListRoutesRequest>) -> Result<ListRoutesResponse> {
-        // When unconfigured endpoints are allowed, start with the broad wildcards that cover
-        // all AWS S3 buckets.  When blocked, omit those wildcards so clients only discover
-        // the explicitly configured endpoint routes (added below).
-        let mut items = if self.config.allow_unconfigured_endpoints {
-            vec![
-                Route {
-                    route_type: Some(RouteType::WildcardPattern("https://*.s3.*.amazonaws.com/**".into())),
-                },
-                Route {
-                    route_type: Some(RouteType::WildcardPattern("https://*.s3-*.amazonaws.com/**".into())),
-                },
-            ]
-        } else {
-            vec![]
-        };
-
-        // Always advertise routes for any configured secret hostnames so that
-        // clients can reach them regardless of the allow_unconfigured_endpoints setting.
-        let secrets_guard = self.secrets.read().await;
-        if let Some(secrets) = &*secrets_guard {
-            for key in secrets.keys() {
-                let pattern = format!("{}/**", key);
-                items.push(Route {
+        Ok(ListRoutesResponse {
+            items: self
+                .route_patterns_internal()
+                .await
+                .into_iter()
+                .map(|pattern| Route {
                     route_type: Some(RouteType::WildcardPattern(pattern)),
-                });
-            }
-        }
-
-        Ok(ListRoutesResponse { items })
+                })
+                .collect(),
+        })
     }
 }
 

@@ -15,8 +15,8 @@
 
 //! REST transport smoke tests.
 //!
-//! Exercises the public REST API (`/healthz`, `/readyz`, `/api/v1alpha/users`,
-//! `/api/v1alpha/groups`, `/api/v1alpha/users/{id}/groups`) through the public
+//! Exercises the public REST API (`/healthz`, `/readyz`, `/api/v1beta/users`,
+//! `/api/v1beta/groups`, `/api/v1beta/users/{id}/groups`) through the public
 //! ingress. When the deployment fronts the service with a Contour
 //! `authExtension` (or any other auth gateway that authenticates every path),
 //! the smoke test acquires a service bearer through `acquire_service_bearer`
@@ -888,22 +888,22 @@ pub async fn run_rest_tests(
 
     // 4a. List users ----------------------------------------------------------
     println!();
-    println!("Test 4a: GET /api/v1alpha/users (list one page)");
+    println!("Test 4a: GET /api/v1beta/users (list one page)");
     println!(
         "   {INFO} verifies the users list endpoint returns a page with items and pagination fields"
     );
     let start = Instant::now();
     let users_page: UserInfoPage = match client
         .get_json(
-            "GET /api/v1alpha/users",
-            &format!("/api/v1alpha/users?limit={}", args.page_limit),
+            "GET /api/v1beta/users",
+            &format!("/api/v1beta/users?limit={}", args.page_limit),
         )
         .await
     {
         Ok(page) => page,
         Err(e) => {
             runner.record_fail(
-                "List users (/api/v1alpha/users)",
+                "List users (/api/v1beta/users)",
                 start.elapsed().as_millis(),
                 &e,
             );
@@ -912,10 +912,10 @@ pub async fn run_rest_tests(
     };
     if users_page.items.is_empty() {
         runner.record_fail(
-            "List users (/api/v1alpha/users)",
+            "List users (/api/v1beta/users)",
             start.elapsed().as_millis(),
             &TestError::new(
-                "GET /api/v1alpha/users returned 0 items",
+                "GET /api/v1beta/users returned 0 items",
                 format!(
                     "{HINT}   * The directory appears to be empty from the service's point of view\n\
                      {HINT}   * Verify the Entra app registration has admin-consented `User.Read.All` permission\n\
@@ -936,51 +936,51 @@ pub async fn run_rest_tests(
             .unwrap_or("<none>"),
     );
     runner.record_pass(
-        "List users (/api/v1alpha/users)",
+        "List users (/api/v1beta/users)",
         start.elapsed().as_millis(),
     );
     let sample_user_id = users_page.items[0].id.clone();
 
     // 4b. Get one user --------------------------------------------------------
     println!();
-    println!("Test 4b: GET /api/v1alpha/users/{{userId}} (single user detail)");
+    println!("Test 4b: GET /api/v1beta/users/{{userId}} (single user detail)");
     println!("   {INFO} fetches user '{sample_user_id}' — the first entry from the users list");
     let start = Instant::now();
-    let path = format!("/api/v1alpha/users/{sample_user_id}");
+    let path = format!("/api/v1beta/users/{sample_user_id}");
     if let Err(e) = client
-        .get_json::<serde_json::Value>("GET /api/v1alpha/users/{id}", &path)
+        .get_json::<serde_json::Value>("GET /api/v1beta/users/{id}", &path)
         .await
     {
         runner.record_fail(
-            "Get user (/api/v1alpha/users/{id})",
+            "Get user (/api/v1beta/users/{id})",
             start.elapsed().as_millis(),
             &e,
         );
         return Err(());
     }
     runner.record_pass(
-        "Get user (/api/v1alpha/users/{id})",
+        "Get user (/api/v1beta/users/{id})",
         start.elapsed().as_millis(),
     );
 
     // 4c. List groups ---------------------------------------------------------
     println!();
-    println!("Test 4c: GET /api/v1alpha/groups (list one page)");
+    println!("Test 4c: GET /api/v1beta/groups (list one page)");
     println!(
         "   {INFO} verifies the groups list endpoint returns a page with items and pagination fields"
     );
     let start = Instant::now();
     let groups_page: UserInfoPage = match client
         .get_json(
-            "GET /api/v1alpha/groups",
-            &format!("/api/v1alpha/groups?limit={}", args.page_limit),
+            "GET /api/v1beta/groups",
+            &format!("/api/v1beta/groups?limit={}", args.page_limit),
         )
         .await
     {
         Ok(page) => page,
         Err(e) => {
             runner.record_fail(
-                "List groups (/api/v1alpha/groups)",
+                "List groups (/api/v1beta/groups)",
                 start.elapsed().as_millis(),
                 &e,
             );
@@ -989,10 +989,10 @@ pub async fn run_rest_tests(
     };
     if groups_page.items.is_empty() {
         runner.record_fail(
-            "List groups (/api/v1alpha/groups)",
+            "List groups (/api/v1beta/groups)",
             start.elapsed().as_millis(),
             &TestError::new(
-                "GET /api/v1alpha/groups returned 0 items",
+                "GET /api/v1beta/groups returned 0 items",
                 format!(
                     "{HINT}   * The directory appears to have no groups\n\
                      {HINT}   * Verify the Entra app registration has admin-consented `Group.Read.All` permission\n\
@@ -1013,57 +1013,57 @@ pub async fn run_rest_tests(
             .unwrap_or("<none>"),
     );
     runner.record_pass(
-        "List groups (/api/v1alpha/groups)",
+        "List groups (/api/v1beta/groups)",
         start.elapsed().as_millis(),
     );
     let sample_group_id = groups_page.items[0].id.clone();
 
     // 4d. Get one group -------------------------------------------------------
     println!();
-    println!("Test 4d: GET /api/v1alpha/groups/{{groupId}} (single group detail)");
+    println!("Test 4d: GET /api/v1beta/groups/{{groupId}} (single group detail)");
     println!("   {INFO} fetches group '{sample_group_id}' — the first entry from the groups list");
     let start = Instant::now();
-    let path = format!("/api/v1alpha/groups/{sample_group_id}");
+    let path = format!("/api/v1beta/groups/{sample_group_id}");
     if let Err(e) = client
-        .get_json::<serde_json::Value>("GET /api/v1alpha/groups/{id}", &path)
+        .get_json::<serde_json::Value>("GET /api/v1beta/groups/{id}", &path)
         .await
     {
         runner.record_fail(
-            "Get group (/api/v1alpha/groups/{id})",
+            "Get group (/api/v1beta/groups/{id})",
             start.elapsed().as_millis(),
             &e,
         );
         return Err(());
     }
     runner.record_pass(
-        "Get group (/api/v1alpha/groups/{id})",
+        "Get group (/api/v1beta/groups/{id})",
         start.elapsed().as_millis(),
     );
 
     // 4e. Group membership for one user ---------------------------------------
     println!();
-    println!("Test 4e: GET /api/v1alpha/users/{{userId}}/groups (user's groups)");
+    println!("Test 4e: GET /api/v1beta/users/{{userId}}/groups (user's groups)");
     println!(
         "   {INFO} fetches group membership of user '{sample_user_id}' to validate the user-to-group resolution path"
     );
     let start = Instant::now();
     let path = format!(
-        "/api/v1alpha/users/{sample_user_id}/groups?limit={}",
+        "/api/v1beta/users/{sample_user_id}/groups?limit={}",
         args.page_limit
     );
     if let Err(e) = client
-        .get_json::<UserInfoPage>("GET /api/v1alpha/users/{id}/groups", &path)
+        .get_json::<UserInfoPage>("GET /api/v1beta/users/{id}/groups", &path)
         .await
     {
         runner.record_fail(
-            "User group membership (/api/v1alpha/users/{id}/groups)",
+            "User group membership (/api/v1beta/users/{id}/groups)",
             start.elapsed().as_millis(),
             &e,
         );
         return Err(());
     }
     runner.record_pass(
-        "User group membership (/api/v1alpha/users/{id}/groups)",
+        "User group membership (/api/v1beta/users/{id}/groups)",
         start.elapsed().as_millis(),
     );
 

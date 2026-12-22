@@ -1208,7 +1208,7 @@ In deployments with multiple replicas, each instance uses its own in-memory cach
 
 .. attention::
 
-  The Storage Service requires Redis 8.4 or later, or Valkey 8.1 or later.
+  The Storage Service requires Valkey 9.0 or later, or Redis 8.4 or later, for the per-field hash expiry (``HPEXPIRE``) of the metadata cache.
 
 To enable the Redis client, update the service values as follows:
 

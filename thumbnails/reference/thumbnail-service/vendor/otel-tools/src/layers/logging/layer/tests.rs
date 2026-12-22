@@ -375,3 +375,76 @@ fn log_levels() {
     assert_eq!(level(&Level::WARN), "warn");
     assert_eq!(level(&Level::ERROR), "error");
 }
+
+/// Capture one event with JSON conversion enabled for the selected fields.
+fn capture_with_json(fields: &[&'static str], f: impl FnOnce()) -> String {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    let buf = TraceCapture::new();
+    let layer = LoggingLayer::builder()
+        .with_json_fields(fields.iter().copied())
+        .with_make_writer(buf.clone())
+        .build();
+    let subscriber = tracing_subscriber::registry().with(layer);
+    tracing::subscriber::with_default(subscriber, f);
+    buf.take()
+}
+
+#[test]
+fn json_fields_reserved_field_is_skipped() {
+    let output = capture_with_json(&["level"], || {
+        tracing::info!(level = %serde_json::json!({"transport": "REST"}), "reserved");
+    });
+    assert_eq!(output.matches(r#""level""#).count(), 1, "{output}");
+    assert_eq!(deserialize(&output)["level"], "info");
+}
+
+#[test]
+fn json_fields_display_value_is_transformed() {
+    let value = serde_json::json!({"transport": "REST"});
+    let output = capture_with_json(&["access"], || {
+        tracing::info!(access = %value, "object");
+    });
+    assert_eq!(deserialize(&output)["access"], value);
+}
+
+#[test]
+fn json_fields_debug_value_is_transformed() {
+    let output = capture_with_json(&["access"], || {
+        tracing::info!(access = ?[1, 2], "array");
+    });
+    assert_eq!(deserialize(&output)["access"], serde_json::json!([1, 2]));
+}
+
+#[test]
+fn json_fields_plain_string_is_preserved() {
+    let value = r#"{"transport":"REST"}"#;
+    let output = capture_with_json(&["access"], || {
+        tracing::info!(access = value, "string");
+    });
+    assert_eq!(deserialize(&output)["access"], value);
+}
+
+#[test]
+fn json_fields_invalid_formatted_json_is_preserved() {
+    let output = capture_with_json(&["access"], || {
+        tracing::info!(access = %"invalid json", "fallback");
+    });
+    assert_eq!(deserialize(&output)["access"], "invalid json");
+}
+
+#[test]
+fn json_fields_unmatched_field_is_preserved() {
+    let output = capture_with_json(&["other"], || {
+        tracing::info!(access = %serde_json::json!({"transport": "REST"}), "unmatched");
+    });
+    assert_eq!(deserialize(&output)["access"], r#"{"transport":"REST"}"#);
+}
+
+#[test]
+fn json_fields_are_opt_in() {
+    let resource = Resource::builder_empty().build();
+    let output = capture(&resource, || {
+        tracing::info!(access = %serde_json::json!({"transport": "REST"}), "plain");
+    });
+    assert_eq!(deserialize(&output)["access"], r#"{"transport":"REST"}"#);
+}

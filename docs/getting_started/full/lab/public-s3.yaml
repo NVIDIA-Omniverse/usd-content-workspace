@@ -1,0 +1,19 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+replicaCount: 1
+image:
+  pullPolicy: Never
+resources:
+  requests:
+    cpu: 2
+    memory: 2Gi
+config:
+  storage:
+    s3:
+      endpoints:
+        "https://omniverse-content-production.s3.us-west-2.amazonaws.com":
+          region: us-west-2
+          bucket: omniverse-content-production
+          readOnly: true
+          credentials:
+            anonymous: true

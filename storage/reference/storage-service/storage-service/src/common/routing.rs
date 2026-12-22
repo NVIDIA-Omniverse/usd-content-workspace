@@ -98,6 +98,42 @@ pub fn s3_object_uri_regex(scheme: &str, authority: &str, path: &str) -> String 
     any_s3_uri_regex(scheme, authority, path, true)
 }
 
+/// Create a regular expression matching the exact wildcard routes of an Azure Blob account.
+///
+/// The regex matches the account route `<scheme>://<authority>/**` and the container routes
+/// `<scheme>://<authority>/<container>/**`.
+pub fn az_blob_route_regex(scheme: &str, authority: &str) -> String {
+    let mut pattern = String::new();
+    append_scheme_authority(&mut pattern, scheme, authority);
+    append_authority_slash(&mut pattern);
+    pattern.push_str(r"(?:[a-z0-9-]+/)?\*\*\z");
+
+    pattern
+}
+
+/// Create a regular expression matching the exact wildcard route of an S3 endpoint.
+///
+/// The regex matches `<scheme>://<authority>/**` for a virtual-hosted bucket and
+/// `<scheme>://<authority>/<bucket>/**` for a path-routed bucket.
+///
+/// The path must not be percent-decoded before passing it to this function.
+pub fn s3_route_regex(scheme: &str, authority: &str, path: &str) -> String {
+    let mut pattern = String::new();
+    append_scheme_authority(&mut pattern, scheme, authority);
+    append_authority_slash(&mut pattern);
+
+    let bucket = path.trim_matches('/');
+    if !bucket.is_empty() {
+        for byte in percent_decode_str(bucket) {
+            append_path_byte(&mut pattern, byte);
+        }
+        append_path_byte(&mut pattern, b'/');
+    }
+    pattern.push_str(r"\*\*\z");
+
+    pattern
+}
+
 fn any_az_blob_uri_regex(scheme: &str, authority: &str, require_trailing_slash: bool) -> String {
     let mut pattern = String::new();
     append_scheme_authority(&mut pattern, scheme, authority);
@@ -542,6 +578,91 @@ mod tests {
     fn test_s3_object_uri_regex_ignore(#[case] path: &str, #[case] uri: &str) {
         let regex = create_regex(&s3_object_uri_regex("HtTpS", "Example.COM", path));
         assert!(!regex.is_match(uri));
+    }
+
+    #[rstest]
+    #[case("https://example.com/**")]
+    #[case("HTTPS://EXAMPLE.COM/**")]
+    #[case("https://example.com/container/**")]
+    #[case("https://example.com/my-container-01/**")]
+    fn test_az_blob_route_regex_match(#[case] route: &str) {
+        let regex = create_regex(&az_blob_route_regex("HtTpS", "Example.COM"));
+        assert!(regex.is_match(route));
+    }
+
+    #[rstest]
+    #[case("https://example.com")]
+    #[case("https://example.com/")]
+    #[case("https://example.com**")]
+    #[case("https://example.com/*")]
+    #[case("https://example.com/**/")]
+    #[case("https://example.com//**")]
+    #[case("https://example.com/container")]
+    #[case("https://example.com/container/")]
+    #[case("https://example.com/container**")]
+    #[case("https://example.com/container/blob/**")]
+    #[case("https://example.com/Container/**")]
+    #[case("https://example.com/container_name/**")]
+    #[case("https://example.com/%63ontainer/**")]
+    #[case("https://example.com/container%2f**")]
+    #[case("https://example.com/container%2F**")]
+    #[case("https://*.blob.core.windows.net/**")]
+    #[case("http://example.com/**")]
+    #[case("https://example.com.evil/**")]
+    #[case("https://other.example/**")]
+    #[case("prefixhttps://example.com/**")]
+    #[case("\nhttps://example.com/**")]
+    #[case("https://example.com/**\n")]
+    fn test_az_blob_route_regex_ignore(#[case] route: &str) {
+        let regex = create_regex(&az_blob_route_regex("HtTpS", "Example.COM"));
+        assert!(!regex.is_match(route));
+    }
+
+    #[rstest]
+    #[case("", "https://example.com/**")]
+    #[case("/", "https://example.com/**")]
+    #[case("", "HTTPS://EXAMPLE.COM/**")]
+    #[case("/bucket", "https://example.com/bucket/**")]
+    #[case("/bucket/", "https://example.com/bucket/**")]
+    #[case("bucket", "https://example.com/bucket/**")]
+    #[case("/bucket", "HTTPS://EXAMPLE.COM/bucket/**")]
+    #[case("/bucket", "https://example.com/bucket%2f**")]
+    #[case("/Bucket", "https://example.com/%42ucket/**")]
+    #[case("/%42ucket", "https://example.com/Bucket/**")]
+    #[case("/a+b", "https://example.com/a%2Bb/**")]
+    #[case("/a%2Bb", "https://example.com/a+b/**")]
+    fn test_s3_route_regex_match(#[case] path: &str, #[case] route: &str) {
+        let regex = create_regex(&s3_route_regex("HtTpS", "Example.COM", path));
+        assert!(regex.is_match(route));
+    }
+
+    #[rstest]
+    #[case("", "https://example.com")]
+    #[case("", "https://example.com/")]
+    #[case("", "https://example.com**")]
+    #[case("", "https://example.com/*")]
+    #[case("", "https://example.com//**")]
+    #[case("", "https://example.com/bucket/**")]
+    #[case("", "https://example.com%2f**")]
+    #[case("", "http://example.com/**")]
+    #[case("", "https://example.com.evil/**")]
+    #[case("", "https://*.s3.*.amazonaws.com/**")]
+    #[case("", "prefixhttps://example.com/**")]
+    #[case("", "\nhttps://example.com/**")]
+    #[case("", "https://example.com/**\n")]
+    #[case("/bucket", "https://example.com/**")]
+    #[case("/bucket", "https://example.com/bucket")]
+    #[case("/bucket", "https://example.com/bucket/")]
+    #[case("/bucket", "https://example.com/bucket**")]
+    #[case("/bucket", "https://example.com/bucket/**/")]
+    #[case("/bucket", "https://example.com/bucket/path/**")]
+    #[case("/bucket", "https://example.com/bucket2/**")]
+    #[case("/bucket", "https://example.com/Bucket/**")]
+    #[case("/a+b", "https://example.com/a%20b/**")]
+    #[case("/a%20b", "https://example.com/a+b/**")]
+    fn test_s3_route_regex_ignore(#[case] path: &str, #[case] route: &str) {
+        let regex = create_regex(&s3_route_regex("HtTpS", "Example.COM", path));
+        assert!(!regex.is_match(route));
     }
 
     #[rstest]

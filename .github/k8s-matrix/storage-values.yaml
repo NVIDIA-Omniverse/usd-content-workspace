@@ -1,0 +1,51 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# storage-service values for a k8s-matrix cell (namespace k8s-matrix). Images are
+# loaded into the kind node by run-cell.sh, so nothing is pulled in-cluster.
+# The chart's smoke test runs as a post-install hook and again under helm test.
+replicaCount: 1
+# A hosted runner's kind node has 2 CPUs; the chart's default request of 8 cannot be scheduled there.
+# Requests only: the limits stay the chart's, so the pod can still burst.
+resources:
+  requests:
+    cpu: 500m
+    memory: 1Gi
+image:
+  pullPolicy: Never
+service:
+  annotations:
+    discovery.omniverse.nvidia.com/enabled: "true"
+    discovery.omniverse.nvidia.com/visibility: internal
+extraEnvFrom:
+  - secretRef: {name: matrix-backend}
+config:
+  storage:
+    s3:
+      endpoints:
+        "http://rustfs.k8s-matrix.svc.cluster.local:9000/scenes":
+          bucket: scenes
+          region: us-east-1
+          endpointUrl: http://rustfs.k8s-matrix.svc.cluster.local:9000
+          addressingStyle: path
+          credentials:
+            accessKey:
+              accessKeyId: "${S3_ACCESS_KEY_ID}"
+              secretAccessKey: "${S3_SECRET_ACCESS_KEY}"
+          metadataBackend: local
+  metadata:
+    local:
+      postgres:
+        host: postgres.k8s-matrix.svc.cluster.local
+        dbname: postgres
+        credentials:
+          password:
+            user: postgres
+            password: "${DB_PASSWORD}"
+tests:
+  enabled: true
+  storageApiResourceBase: "http://rustfs.k8s-matrix.svc.cluster.local:9000/scenes/smoke/"
+  ttlSecondsAfterFinished: 3600
+smokeTest:
+  image:
+    pullPolicy: Never

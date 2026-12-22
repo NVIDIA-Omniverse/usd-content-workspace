@@ -10,7 +10,7 @@
       "name": "Apache-2.0",
       "identifier": "Apache-2.0"
     },
-    "version": "0.0.54"
+    "version": "0.0.56"
   },
   "paths": {
     "/health": {
@@ -27,7 +27,7 @@
           "400": {
             "description": "The payload was parsed correctly but the operation failed due to invalid information being provided.",
             "content": {
-              "application/json": {
+              "text/plain": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorString"
                 }
@@ -37,7 +37,7 @@
           "401": {
             "description": "Returned if the user lacks valid authentication credentials to call this API.",
             "content": {
-              "application/json": {
+              "text/plain": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorString"
                 }
@@ -47,7 +47,7 @@
           "429": {
             "description": "Returned when the client sends too many requests and needs to slow down.",
             "content": {
-              "application/json": {
+              "text/plain": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorString"
                 }
@@ -57,7 +57,7 @@
           "500": {
             "description": "Returned when an unexpected server error occurs.",
             "content": {
-              "application/json": {
+              "text/plain": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorString"
                 }
@@ -96,9 +96,9 @@
             }
           },
           "400": {
-            "description": "The payload was parsed correctly but the operation failed due to invalid information being provided.",
+            "description": "Returned when the request body is not valid JSON, or when the payload is valid but cannot be evaluated, for example a resource id that cannot be encoded.",
             "content": {
-              "application/json": {
+              "text/plain": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorString"
                 }
@@ -108,7 +108,7 @@
           "401": {
             "description": "Returned if the user lacks valid authentication credentials to call this API.",
             "content": {
-              "application/json": {
+              "text/plain": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorString"
                 }
@@ -118,7 +118,37 @@
           "403": {
             "description": "Returned when the user does not have access to check authorization for the specified payload.",
             "content": {
-              "application/json": {
+              "text/plain": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorString"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Returned when the request body is larger than the maximum allowed size (2 MB).",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorString"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Returned when the `Content-Type` header is missing or is not a JSON media type.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorString"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Returned when the request payload fails validation.",
+            "content": {
+              "text/plain": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorString"
                 }
@@ -128,7 +158,7 @@
           "429": {
             "description": "Returned when the client sends too many requests and needs to slow down.",
             "content": {
-              "application/json": {
+              "text/plain": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorString"
                 }
@@ -138,7 +168,17 @@
           "500": {
             "description": "Returned when an unexpected server error occurs.",
             "content": {
-              "application/json": {
+              "text/plain": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorString"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Returned when the authentication credentials cannot be verified right now, for example because the identity provider is unavailable.",
+            "content": {
+              "text/plain": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorString"
                 }
@@ -177,9 +217,9 @@
             }
           },
           "400": {
-            "description": "The payload was parsed correctly but the operation failed due to invalid information being provided.",
+            "description": "Returned when the request body is not valid JSON, or when the payload is valid but cannot be evaluated, for example a resource id that cannot be encoded.",
             "content": {
-              "application/json": {
+              "text/plain": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorString"
                 }
@@ -189,7 +229,7 @@
           "401": {
             "description": "Returned if the user lacks valid authentication credentials to call this API.",
             "content": {
-              "application/json": {
+              "text/plain": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorString"
                 }
@@ -199,7 +239,37 @@
           "403": {
             "description": "Returned when the user does not have access to check authorization for the specified payload.",
             "content": {
-              "application/json": {
+              "text/plain": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorString"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Returned when the request body is larger than the maximum allowed size (2 MB).",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorString"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Returned when the `Content-Type` header is missing or is not a JSON media type.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorString"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Returned when the request payload fails validation.",
+            "content": {
+              "text/plain": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorString"
                 }
@@ -209,7 +279,7 @@
           "429": {
             "description": "Returned when the client sends too many requests and needs to slow down.",
             "content": {
-              "application/json": {
+              "text/plain": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorString"
                 }
@@ -219,7 +289,17 @@
           "500": {
             "description": "Returned when an unexpected server error occurs.",
             "content": {
-              "application/json": {
+              "text/plain": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorString"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Returned when the authentication credentials cannot be verified right now, for example because the identity provider is unavailable.",
+            "content": {
+              "text/plain": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorString"
                 }
@@ -247,7 +327,7 @@
           "service": {
             "type": "string",
             "maxLength": 255,
-            "pattern": "^[a-zA-Z0-9_.:/-]+$"
+            "pattern": "^[a-zA-Z0-9_./-]+$"
           }
         }
       },
@@ -444,7 +524,7 @@
               "null"
             ],
             "maxLength": 256,
-            "pattern": "^[a-zA-Z0-9_.:/-]+$"
+            "pattern": "^[a-zA-Z0-9_./-]+$"
           }
         }
       },
@@ -483,7 +563,7 @@
           "type": {
             "type": "string",
             "maxLength": 255,
-            "pattern": "^[a-zA-Z0-9_.:/-]+$"
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]*(::[A-Za-z_][A-Za-z0-9_]*)*$"
           }
         }
       }

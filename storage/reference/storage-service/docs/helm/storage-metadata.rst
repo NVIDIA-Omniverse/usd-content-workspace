@@ -35,6 +35,90 @@ The Azure storage account ``mystorageacc.blob.core.windows.net`` and the S3 buck
       metadata-backend-d:
         cosmosdb: ...
 
+.. _metadata-namespace-permissions:
+
+Namespace permissions
+---------------------
+
+When the :doc:`permission service integration <storage-permissions>` is enabled, every metadata request is authorized against the object or folder it addresses. A metadata backend can additionally require a permission for the metadata namespace that a request reads or modifies. The following settings are located under each ``config.metadata.<id>`` entry, next to the backend type settings.
+
+``config.metadata.<id>.namespacePermissionsEnabled``
+  :Required: no
+  :Type: boolean
+  :Default: ``false``
+
+  Whether metadata requests routed to this backend also require the ``MetadataNamespace`` permission. Enabling it while ``config.permissions.enabled`` is ``false`` prevents the service from starting.
+
+``config.metadata.<id>.namespacePermissionsExemptNamespaces``
+  :Required: no
+  :Type: list[string]
+  :Default: ``[]``
+
+  Namespaces that skip the namespace permission check. Names are compared exactly. Requests without a namespace use the ``default`` namespace, so listing ``default`` exempts them.
+
+With namespace permissions enabled, the service checks the ``MetadataNamespace`` resource type of the permission service, whose resource id is the namespace name, for example ``MetadataNamespace::"thumbnails"``. The action is the one the request uses for its object or folder check, so ``get_metadata``, ``query_metadata``, ``update_metadata`` and ``delete_metadata`` map to ``read`` or ``write`` unless ``config.permissions.actionNames`` overrides them. The namespace check is added to the object or folder check, not substituted for it:
+
+* A get, update or delete batch entry succeeds only if both checks allow it. An entry that fails either check is rejected with a permission-denied error, while the other entries of the batch proceed.
+* A query fails with a permission-denied error if either check fails.
+* The virtual ``acl`` key belongs to the ``default`` namespace and is checked like any other key in it.
+* A namespace without a matching policy is denied. The permission service registers the ``MetadataNamespace`` type for ``storage-service``, but no policies for it, so administrators must add policies for every namespace that is not exempt before enabling the check.
+
+The check applies to every resource URI that routes to the backend, regardless of scheme and host casing or percent-encoding, and it is independent of the endpoint's ``permissionsEnabled`` setting: an endpoint that opted out of object and folder checks still gets namespace checks when its metadata backend enables them. When the addresses of storage endpoints bound to different metadata backends overlap, the settings of the backend that serves the request apply.
+
+.. code-block:: yaml
+
+  config:
+    permissions:
+      enabled: true
+    metadata:
+      metadata-backend-a:
+        postgres: ...
+        namespacePermissionsEnabled: true
+        namespacePermissionsExemptNamespaces:
+          - default
+
+.. _metadata-resource-attribution:
+
+Resource attribution
+--------------------
+
+When enabled and a metadata backend is configured, the service records when and by whom objects and folders were created and last modified, in these keys:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Namespace
+     - Key
+     - Value
+   * - ``default``
+     - ``created_timestamp``
+     - Time the resource was created, in seconds since the Unix epoch. Written once.
+   * - ``system``
+     - ``created_by``
+     - User id of the caller that created the resource. Written together with ``created_timestamp``, so resources that already have a ``created_timestamp`` get none.
+   * - ``system``
+     - ``modified_by``
+     - User id of the caller of the latest write, copy, move or folder creation. Removed when that request carries no user id.
+   * - ``system``
+     - ``modified_timestamp``
+     - Time of the latest write, copy, move or folder creation, in seconds since the Unix epoch.
+
+Deleting an object or folder, or moving an object away, removes these keys from its address. A failure to record them does not fail the storage request.
+
+``config.resourceAttribution.enabled``
+  :Required: no
+  :Type: boolean
+  :Default: ``false``
+
+  Record ``created_timestamp``, ``created_by``, ``modified_by`` and ``modified_timestamp``. Resources created while it is disabled get no ``created_timestamp``, so the first write to them after it is enabled is recorded as their creation. Enable it only when a trusted proxy sets the user id header and overwrites any value sent by clients. With namespace permissions enabled, grant users only the ``read`` action on ``MetadataNamespace::"system"`` so that clients cannot change these keys.
+
+``config.resourceAttribution.userIdHeader``
+  :Required: no
+  :Type: string
+  :Default: ``user-id``
+
+  Name of the request header that carries the caller's user id. The default is the header set by the Envoy auth extension.
+
 Azure Cosmos DB backend
 -----------------------
 
@@ -425,6 +509,10 @@ A minimal configuration with AWS IRSA credentials could look like this:
         dynamodb:
           table: "mytablename"
           region: "us-east-1"
+          credentials:
+            webIdentityToken:
+              webIdentityTokenFile: "${AWS_WEB_IDENTITY_TOKEN_FILE}"
+              roleArn: "${AWS_ROLE_ARN}"
 
 Authentication
 ^^^^^^^^^^^^^^
@@ -644,6 +732,13 @@ The table below provides an overview of top-level settings.
 
   Maximum number of metadata keys to query in a single batch.
 
+``config.metadata.<id>.postgres.writeBatchSize``
+  :Required: no
+  :Type: integer
+  :Default: ``32``
+
+  Maximum number of metadata entries of a batch update or delete that are pipelined on a single database connection.
+
 ``config.metadata.<id>.postgres.queryAllThreshold``
   :Required: no
   :Type: integer
@@ -805,12 +900,20 @@ A minimal configuration with the cache enabled could look like this:
 Redis/Valkey L2 cache tier
 ^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-The optional Redis/Valkey L2 cache tier requires the `Redis client <./redis-client.md>`_ to be configured. When enabled, the shared cache is used to exchange operation results between replicas and invalidate individual cache entries when mutating metadata operations are called.
+The optional Redis/Valkey L2 cache tier requires the `Redis client <./redis-client.md>`_ to be configured. When enabled, the shared cache is used to exchange operation results between replicas and invalidate individual cache entries when mutating metadata operations are called. It needs Valkey 9.0 or later, or Redis 8.4 or later; the service refuses to start with the L2 tier enabled on an older server.
+
+.. _postgres-database-migrations:
 
 Database migrations
 -------------------
 
-Database migrations are applied automatically whenever a metadata backend initializes. When a PostgreSQL metadata backend is configured, the chart also renders an init container that runs the service image in bootstrap mode (``STORAGE_SERVICE_BOOTSTRAP_ONLY=true``): it initializes all components - applying the migrations - and exits without serving, so replicas start only after the schema is migrated.
+Database migrations are applied automatically whenever a metadata backend initializes. When a PostgreSQL metadata backend is configured, the chart also renders an init container that runs the service image in bootstrap mode (``STORAGE_SERVICE_BOOTSTRAP_ONLY=true``): it initializes all components - applying the migrations - and exits without serving, so replicas start only after the schema is migrated. One replica migrates at a time; the others wait for it.
+
+Migration ``0003`` creates tables next to the ``metadata`` table and copies no data, so its duration does not depend on the size of the database. It runs while the replicas of the previous release keep serving; their metadata writes wait while it waits for and holds its lock on the ``metadata`` table (taken by ``CREATE TRIGGER``; reads do not wait). Each migration runs in a transaction of its own, which holds the migration lock and, for ``0003``, that lock on ``metadata`` until it commits; the statements after ``CREATE TRIGGER`` only create two functions and record the migration, so once granted the lock is held for a moment. Nothing bounds the wait for the lock: it ends only when the lock is granted, when the init container is killed, or when an atomic Helm upgrade rolls back at its timeout. A non-atomic upgrade that reaches its timeout is marked failed while the init container keeps waiting, and the writes of the previous release keep waiting behind it. Before upgrading, check ``pg_stat_activity`` for long-running or idle-in-transaction sessions that hold a lock on the ``metadata`` table (``pg_locks``). If the migration is stuck behind one, end that session with ``pg_cancel_backend(<pid>)`` or ``pg_terminate_backend(<pid>)`` and the migration proceeds. Cancelling the migration's own backend instead releases the waiting writes, but the init container then fails and is restarted, and the migration waits again until the upgrade is rolled back.
+
+During a rolling upgrade from release 1.2.5, and after a rollback to it, replicas of both releases read each other's latest metadata writes. Metadata of a versioned resource address (``<address>?version-id=<id>`` or ``<address>?etag=<etag>``) is kept apart from the metadata of the resource, and release 1.2.5 does not read it. The metadata caches of the two releases do not invalidate each other's entries, so while replicas of both releases run, a replica can return a value cached before a write through a replica of the other release for up to ``config.metadataCache.cacheTimeToLive``.
+
+The Azure Cosmos DB and Amazon DynamoDB metadata backends are not migrated, so per-version metadata that they hold for versioned storage is no longer reachable after the upgrade.
 
 All PostgreSQL credential kinds work in the init container. The access-token provisioner runs as a native sidecar (an init container with ``restartPolicy: Always``, requiring Kubernetes 1.29 or later) ahead of the bootstrap container, so token files are available during the init phase. The kubelet only guarantees that the provisioner has *started* before the bootstrap container runs; if the token file has not been written yet, the bootstrap container fails and is restarted until it succeeds. To make the ordering strict, give the provisioner container a ``startupProbe`` that checks the token file, e.g.:
 

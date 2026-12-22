@@ -14,7 +14,7 @@
 // limitations under the License.
 
 use storage_core_util::observability::metrics::{
-    BoundTimerMetric, BoundUIntHistogram, TimerMetric, UIntCounter, UIntHistogram,
+    metric_base, BoundTimerMetric, BoundUIntCounter, BoundUIntHistogram, TimerMetric, UIntCounter, UIntHistogram,
 };
 use storage_service_metrics::{
     batch_size_metric_base, call_latency_metric_base, response_count_metric_base,
@@ -25,6 +25,9 @@ use storage_service_metrics::{
 pub struct Metrics {
     pub resolve_identity_latency: BoundTimerMetric,
     pub resolve_identity_results: SimpleResultMetrics,
+    pub resolved_from_latest_state: BoundUIntCounter,
+    pub resolved_from_version_list: BoundUIntCounter,
+    pub resolved_missing: BoundUIntCounter,
     pub get_properties_latency: BoundTimerMetric,
     pub get_properties_results: ResultMetrics,
     pub list_blobs_latency: BoundTimerMetric,
@@ -34,6 +37,13 @@ pub struct Metrics {
 
 impl Metrics {
     pub fn new() -> Self {
+        metric_base!(
+            static RESOLUTION_SOURCES: UIntCounter,
+            name = "azure_blob_identity_resolver_resolution_sources",
+            description = "Azure Blob identity resolver successful resolution count by version id source",
+            { pod, source }
+        );
+
         let op_latency = call_latency_metric_base!(
             "azure_blob_identity_resolver_operation_latency",
             "Azure Blob identity resolver operation latency, seconds",
@@ -54,6 +64,9 @@ impl Metrics {
         Self {
             resolve_identity_latency: bind_op_latency_metric(op_latency, "resolve"),
             resolve_identity_results: bind_op_simple_results_metric(op_results, "resolve"),
+            resolved_from_latest_state: bind_resolution_source_metric(&RESOLUTION_SOURCES, "latest_state"),
+            resolved_from_version_list: bind_resolution_source_metric(&RESOLUTION_SOURCES, "version_list"),
+            resolved_missing: bind_resolution_source_metric(&RESOLUTION_SOURCES, "missing"),
             get_properties_latency: bind_op_latency_metric(op_latency, "get_blob_properties"),
             get_properties_results: bind_op_results_metric(op_results, "get_blob_properties"),
             list_blobs_latency: bind_op_latency_metric(op_latency, "list_blobs"),
@@ -87,4 +100,8 @@ fn bind_op_simple_results_metric(base: &UIntCounter, operation: &'static str) ->
 
 fn bind_batch_size_metric(base: &UIntHistogram, operation: &'static str) -> BoundUIntHistogram {
     base.bind_with_default_attributes([("operation", operation)])
+}
+
+fn bind_resolution_source_metric(base: &UIntCounter, source: &'static str) -> BoundUIntCounter {
+    base.bind_with_default_attributes([("source", source)])
 }

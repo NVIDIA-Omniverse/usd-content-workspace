@@ -26,6 +26,7 @@ use thumbnail_common::{
 };
 use discovery_proto::nvidia::omniverse::discovery::capabilities::v2alpha::capabilities_service_server::CapabilitiesServiceServer;
 use thumbnail_proto::nvidia::omniverse::thumbnail::v1alpha::thumbnail_service_server::ThumbnailServiceServer;
+use thumbnail_service::generation::InlineGeneration;
 use thumbnail_service::grpc::{reflection_builder, CapabilitiesServiceImpl, ThumbnailServiceImpl};
 use thumbnail_service::http::{app, AppState};
 use tokio::sync::watch;
@@ -96,6 +97,14 @@ async fn run() -> i32 {
         }
     };
 
+    let meter = opentelemetry::global::meter("thumbnail-service");
+    let outbound = Arc::new(OutboundClients {
+        association_metrics: Some(
+            thumbnail_common::storage::association::AssociationMetrics::new(&meter),
+        ),
+        ..Arc::unwrap_or_clone(outbound)
+    });
+
     // This single process always "is" whichever role EVENT_CONSUMER_SERVER
     // configures (there's no second process to hand the other role to), so
     // mirror the parsed value rather than hardcoding Http — otherwise
@@ -118,6 +127,11 @@ async fn run() -> i32 {
             return 1;
         }
     };
+
+    info!(
+        synchronous_mode = runtime.service.synchronous_mode,
+        "Thumbnail execution mode configured"
+    );
 
     let http_addr = format!("0.0.0.0:{}", runtime.service.port);
     let grpc_addr = runtime.service.grpc_port.clone();
@@ -172,15 +186,33 @@ async fn run_http_and_grpc_until_either_exits(
     shutdown_tx: watch::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> bool {
+    let generation = if runtime.service.synchronous_mode {
+        match InlineGeneration::new(outbound.clone(), runtime) {
+            Ok(generation) => Some(Arc::new(generation)),
+            Err(error) => {
+                error!(%error, "Invalid inline generation settings");
+                return true;
+            }
+        }
+    } else {
+        None
+    };
     let mut http_task: JoinHandle<Result<(), String>> = tokio::spawn(run_http(
         http_addr,
         outbound.clone(),
         runtime,
         grpc_healthy.clone(),
         shutdown_rx.clone(),
+        generation.clone(),
     ));
-    let mut grpc_task: JoinHandle<Result<(), String>> =
-        tokio::spawn(run_grpc(grpc_addr, outbound, grpc_healthy, shutdown_rx));
+    let mut grpc_task: JoinHandle<Result<(), String>> = tokio::spawn(run_grpc(
+        grpc_addr,
+        outbound,
+        runtime,
+        grpc_healthy,
+        shutdown_rx,
+        generation,
+    ));
 
     let (first_label, first_had_error) = tokio::select! {
         res = &mut http_task => ("HTTP", log_task_outcome("HTTP", res)),
@@ -240,11 +272,20 @@ async fn run_http(
     runtime: &'static RuntimeConfigArgs,
     grpc_healthy: Arc<AtomicBool>,
     shutdown_rx: watch::Receiver<bool>,
+    generation: Option<Arc<InlineGeneration>>,
 ) -> Result<(), String> {
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .map_err(|e| format!("failed to bind HTTP listener on {addr}: {e}"))?;
-    serve_http(listener, outbound, runtime, grpc_healthy, shutdown_rx).await
+    serve_http(
+        listener,
+        outbound,
+        runtime,
+        grpc_healthy,
+        shutdown_rx,
+        generation,
+    )
+    .await
 }
 
 /// Serve HTTP on an already-bound listener.
@@ -261,6 +302,7 @@ async fn serve_http(
     runtime: &'static RuntimeConfigArgs,
     grpc_healthy: Arc<AtomicBool>,
     mut shutdown_rx: watch::Receiver<bool>,
+    generation: Option<Arc<InlineGeneration>>,
 ) -> Result<(), String> {
     match listener.local_addr() {
         Ok(addr) => info!("[HTTP] Server listening on {}", addr),
@@ -269,6 +311,7 @@ async fn serve_http(
 
     let state = AppState {
         outbound,
+        generation,
         runtime,
         grpc_healthy,
     };
@@ -296,8 +339,10 @@ impl Drop for GrpcLivenessGuard {
 async fn run_grpc(
     addr: String,
     outbound: Arc<OutboundClients>,
+    runtime: &'static RuntimeConfigArgs,
     grpc_healthy: Arc<AtomicBool>,
     shutdown_rx: watch::Receiver<bool>,
+    generation: Option<Arc<InlineGeneration>>,
 ) -> Result<(), String> {
     let parsed_addr: std::net::SocketAddr = addr
         .parse()
@@ -305,7 +350,15 @@ async fn run_grpc(
     let listener = tokio::net::TcpListener::bind(parsed_addr)
         .await
         .map_err(|e| format!("failed to bind gRPC listener on {addr}: {e}"))?;
-    serve_grpc(listener, outbound, grpc_healthy, shutdown_rx).await
+    serve_grpc(
+        listener,
+        outbound,
+        runtime,
+        grpc_healthy,
+        shutdown_rx,
+        generation,
+    )
+    .await
 }
 
 /// Serve gRPC on an already-bound listener. See [`serve_http`] for why the bind
@@ -313,8 +366,10 @@ async fn run_grpc(
 async fn serve_grpc(
     listener: tokio::net::TcpListener,
     outbound: Arc<OutboundClients>,
+    runtime: &'static RuntimeConfigArgs,
     grpc_healthy: Arc<AtomicBool>,
     mut shutdown_rx: watch::Receiver<bool>,
+    generation: Option<Arc<InlineGeneration>>,
 ) -> Result<(), String> {
     match listener.local_addr() {
         Ok(addr) => info!("[GRPC] Server listening on {}", addr),
@@ -336,7 +391,8 @@ async fn serve_grpc(
         .set_serving::<CapabilitiesServiceServer<CapabilitiesServiceImpl>>()
         .await;
 
-    let svc = ThumbnailServiceImpl::new(outbound);
+    let mut svc = ThumbnailServiceImpl::new(outbound);
+    svc.generation = generation;
     let reflection_service_v1 = reflection_builder()
         .build_v1()
         .map_err(|e| format!("Failed to build v1 reflection service: {e}"))?;
@@ -357,11 +413,17 @@ async fn serve_grpc(
     let meter = opentelemetry::global::meter("thumbnail-service");
 
     Server::builder()
+        .layer(thumbnail_service::forward::ForwardLayer(
+            runtime.forwarding.clone(),
+        ))
         .layer(
             TonicTraceLayer::builder()
                 .with_rpc_map(rpc_map.clone())
                 .build(),
         )
+        .layer(thumbnail_service::access_log::AccessLogLayer(
+            runtime.access_log.clone(),
+        ))
         .layer(
             TonicMetricLayer::builder(meter)
                 .with_rpc_map(rpc_map)
@@ -382,6 +444,10 @@ async fn serve_grpc(
         .await
         .map_err(|e| format!("gRPC server error: {e}"))
 }
+
+#[cfg(test)]
+#[path = "server/startup_tests.rs"]
+mod startup_tests;
 
 #[cfg(test)]
 mod tests {
@@ -517,12 +583,15 @@ mod tests {
             runtime,
             grpc_healthy.clone(),
             shutdown_rx.clone(),
+            None,
         ));
         let mut grpc_task = tokio::spawn(serve_grpc(
             grpc_listener,
             Arc::new(OutboundClients::for_tests()),
+            runtime,
             grpc_healthy.clone(),
             shutdown_rx.clone(),
+            None,
         ));
 
         wait_until_serving(&http_addr, &mut http_task, Duration::from_secs(5)).await;
@@ -560,6 +629,72 @@ mod tests {
             !grpc_healthy.load(Ordering::Relaxed),
             "gRPC liveness flag should clear once the server exits"
         );
+    }
+
+    /// Exercise the production layer stack, so dropping ForwardLayer from
+    /// serve_grpc fails even while tests with a hand-built server remain green.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn production_grpc_stack_forwards_request_headers_to_storage() {
+        use thumbnail_common::test_fixtures::{
+            init_test_runtime_config,
+            mock_storage_server::{mock_storage, unique_test_address, MetadataOp},
+        };
+        use thumbnail_proto::nvidia::omniverse::thumbnail::v1alpha::{
+            thumbnail_service_client::ThumbnailServiceClient, GetThumbnailsRequest,
+        };
+
+        let mut runtime = init_test_runtime_config("grpc-production-forwarding-test").clone();
+        runtime.forwarding.forward_headers = "x-request-id".parse().unwrap();
+        runtime.forwarding.forward_headers_to_worker = "".parse().unwrap();
+        let runtime = Box::leak(Box::new(runtime));
+        let address = unique_test_address("production-grpc-forwarding");
+        let (listener, grpc_addr) = bound_local_listener().await;
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mut server = tokio::spawn(serve_grpc(
+            listener,
+            Arc::new(OutboundClients::for_tests()),
+            runtime,
+            Arc::new(AtomicBool::new(false)),
+            shutdown_rx,
+            None,
+        ));
+        wait_until_serving(&grpc_addr, &mut server, Duration::from_secs(5)).await;
+        let mut client = ThumbnailServiceClient::connect(format!("http://{grpc_addr}"))
+            .await
+            .unwrap();
+        let mut request = tonic::Request::new(GetThumbnailsRequest {
+            association_target_resource_address: address.clone(),
+            ..Default::default()
+        });
+        request
+            .metadata_mut()
+            .insert("authorization", "Bearer test-token".parse().unwrap());
+        request.metadata_mut().insert(
+            "x-request-id",
+            "production-stack-correlation".parse().unwrap(),
+        );
+        let response = client.get_thumbnails(request).await.unwrap().into_inner();
+        assert!(response.thumbnails.is_empty());
+        let calls = mock_storage().calls_for(&address);
+        assert!(
+            !calls.is_empty(),
+            "the production handler must reach storage"
+        );
+        assert!(calls.iter().any(|call| call.op == MetadataOp::Query));
+        for call in calls {
+            assert_eq!(call.headers.get_all("x-request-id").iter().count(), 1);
+            assert_eq!(
+                call.headers.get("x-request-id").unwrap(),
+                "production-stack-correlation"
+            );
+        }
+        let _ = shutdown_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("production gRPC server must shut down")
+            .unwrap()
+            .unwrap();
     }
 
     // 4.4: an event-consumer supervisor spawned alongside HTTP/gRPC, sharing
@@ -605,12 +740,15 @@ mod tests {
             runtime,
             grpc_healthy.clone(),
             shutdown_rx.clone(),
+            None,
         ));
         let grpc_task = tokio::spawn(serve_grpc(
             grpc_listener,
             outbound.clone(),
+            runtime,
             grpc_healthy,
             shutdown_rx.clone(),
+            None,
         ));
 
         let supervisor_handle = spawn_event_consumer_supervisor(
@@ -789,7 +927,8 @@ mod tests {
             let observed = counter.0.clone();
             let subscriber = Registry::default().with(env_log_filter()).with(counter);
 
-            tracing::subscriber::with_default(subscriber, || match level {
+            let dispatch = thumbnail_common::test_fixtures::tracing_capture::dispatch(subscriber);
+            tracing::dispatcher::with_default(&dispatch, || match level {
                 tracing::Level::DEBUG => tracing::debug!("probe"),
                 tracing::Level::INFO => tracing::info!("probe"),
                 other => panic!("unhandled probe level {other}"),

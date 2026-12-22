@@ -5,4 +5,5 @@ pub mod capabilities;
 pub mod filefolder;
 pub mod fileobject;
 pub mod metadata;
+pub mod v1beta2;
 pub mod versioning;

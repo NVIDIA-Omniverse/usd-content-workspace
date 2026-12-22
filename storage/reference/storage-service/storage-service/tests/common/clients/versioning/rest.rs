@@ -235,7 +235,8 @@ pub mod v1beta {
         #[derive(Serialize, Deserialize, Debug)]
         pub struct VersionInfo {
             pub resource_info: ResourceInfo,
-            pub resource_address: Option<String>,
+            #[serde(default)]
+            pub resource_address: String,
             pub sorting_key: Option<String>,
         }
 
@@ -244,6 +245,7 @@ pub mod v1beta {
                 Self {
                     resource_info: Some(value.resource_info.into()),
                     sorting_key: value.sorting_key,
+                    resource_address: value.resource_address,
                 }
             }
         }

@@ -23,6 +23,7 @@ use thiserror::Error;
 use tonic::Code;
 use tracing::debug;
 
+use crate::access_log_config::redact_address_for_log;
 use crate::OutboundClients;
 
 /// Why a storage Stat call failed.
@@ -36,10 +37,8 @@ pub enum StatError {
     Unauthenticated(String),
     /// The token was accepted, but the caller is not allowed to read the resource.
     ///
-    /// Distinct from [`StatError::Unauthenticated`] because the remedies differ:
-    /// a rejected credential can be refreshed, an authorization decision cannot.
-    /// Folding the two together tells a caller to retry with a new token when a
-    /// new token cannot help.
+    /// Retrying requires read access, either through a grant to the caller or
+    /// through a token that already authorizes the read.
     #[error("{0}")]
     PermissionDenied(String),
     /// Any other failure (connection error, internal storage error, etc.).
@@ -75,7 +74,7 @@ pub async fn stat_file_object(
     super::add_auth_headers(&mut request, auth_token)
         .map_err(|e| StatError::Internal(format!("failed to set auth headers: {e}")))?;
 
-    debug!(resource_address, "stat_file_object: calling storage Stat");
+    debug!(resource_address = %redact_address_for_log(resource_address), "stat_file_object: calling storage Stat");
 
     let response = client
         .stat(request)
@@ -111,8 +110,7 @@ pub async fn stat_file_object(
     }
 
     debug!(
-        resource_address,
-        encoded_identity = %encoded_identity,
+        resource_address = %redact_address_for_log(resource_address),
         "stat_file_object: resolved identity"
     );
     Ok(encoded_identity)

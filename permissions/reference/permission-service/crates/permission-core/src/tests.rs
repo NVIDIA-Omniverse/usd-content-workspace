@@ -119,6 +119,168 @@ fn test_evaluate_policy_condition() {
 }
 
 #[test]
+fn test_evaluate_policy_context_whole_numbers() {
+    let policy = r#"
+        permit(principal, action == Action::"storage:read", resource)
+        when {
+            context.location.lat == 54 &&
+            context.location.lon == -3 &&
+            context.count == 100 &&
+            context.zero == 0
+        };
+    "#;
+
+    for context in [
+        r#"{"location": {"lat": 54, "lon": -3}, "count": 100, "zero": 0}"#,
+        r#"{"location": {"lat": 54.0, "lon": -3.0}, "count": 1e2, "zero": -0}"#,
+    ] {
+        let response = evaluate_with_context(policy, context).unwrap();
+        assert_eq!(response.decision(), Decision::Allow, "context {context}");
+    }
+}
+
+#[test]
+fn test_evaluate_policy_context_signed_64_bit_limits() {
+    let policy = r#"permit(principal, action == Action::"storage:read", resource);"#;
+
+    let context = r#"{"max": 9223372036854775807, "min": -9223372036854775808}"#;
+    let response = evaluate_with_context(policy, context).unwrap();
+    assert_eq!(response.decision(), Decision::Allow);
+}
+
+#[test]
+fn test_evaluate_policy_context_rejects_unsupported_numbers() {
+    let policy = r#"permit(principal, action == Action::"storage:read", resource);"#;
+
+    for context in [
+        r#"{"location": {"lat": 54.32}}"#,
+        r#"{"values": [1, 2.5]}"#,
+        r#"{"big": 9223372036854775808}"#,
+        r#"{"big": 1e19}"#,
+        r#"{"small": -1e19}"#,
+    ] {
+        let err = evaluate_with_context(policy, context).unwrap_err();
+        assert_eq!(err.kind, PolicyErrKind::InvalidContext, "context {context}");
+    }
+}
+
+fn evaluate_with_context(policy: &str, context: &str) -> Result<Response, PolicyErr> {
+    evaluate_policy(
+        policy,
+        &Authorizer::new(),
+        &new_action(),
+        &new_principal(),
+        Some(&new_resource()),
+        Some(serde_json::from_str(context).unwrap()),
+        "groups",
+    )
+}
+
+#[test]
+fn test_evaluate_policy_attribute_whole_numbers() {
+    let policy = r#"
+        permit(principal, action == Action::"storage:read", resource)
+        when {
+            principal.quota == 100 &&
+            principal.limits.max == -3 &&
+            resource.metadata.size == 2147483648 &&
+            resource.versions.contains(0)
+        };
+    "#;
+
+    for (info, data) in [
+        (
+            json!({"quota": 100, "limits": {"max": -3}}),
+            json!({"metadata": {"size": 2147483648_i64}, "versions": [0]}),
+        ),
+        (
+            json!({"quota": 1e2, "limits": {"max": -3.0}}),
+            json!({"metadata": {"size": 2147483648.0}, "versions": [-0.0]}),
+        ),
+    ] {
+        let response = evaluate_with_attributes(policy, info.clone(), data.clone());
+        assert_eq!(
+            response.decision(),
+            Decision::Allow,
+            "info {info}, data {data}"
+        );
+    }
+}
+
+#[test]
+fn test_evaluate_policy_forbid_on_whole_number_attributes() {
+    let policy = r#"
+        forbid(principal, action == Action::"storage:read", resource)
+        when { resource.metadata.size > 1073741824 };
+        forbid(principal, action == Action::"storage:read", resource)
+        when { principal.quota > 1073741824 };
+        permit(principal, action == Action::"storage:read", resource);
+    "#;
+
+    for (info, data) in [
+        (
+            json!({"quota": 1024.0}),
+            json!({"metadata": {"size": 2147483648.0}}),
+        ),
+        (
+            json!({"quota": 2147483648.0}),
+            json!({"metadata": {"size": 1024.0}}),
+        ),
+    ] {
+        let response = evaluate_with_attributes(policy, info.clone(), data.clone());
+        assert_eq!(
+            response.decision(),
+            Decision::Deny,
+            "info {info}, data {data}"
+        );
+        assert_eq!(
+            response.diagnostics().errors().count(),
+            0,
+            "info {info}, data {data}"
+        );
+    }
+}
+
+#[test]
+fn test_evaluate_policy_attribute_unsupported_numbers_are_not_converted() {
+    let policy = r#"
+        permit(principal, action == Action::"storage:read", resource)
+        when { !(principal has value) && !(resource has value) };
+    "#;
+
+    for value in [
+        json!(54.32),
+        json!(9223372036854775808_u64),
+        json!(1e19),
+        json!(-1e19),
+    ] {
+        let response =
+            evaluate_with_attributes(policy, json!({"value": value}), json!({"value": value}));
+        assert_eq!(response.decision(), Decision::Allow, "value {value}");
+    }
+}
+
+fn evaluate_with_attributes(policy: &str, info: Value, data: Value) -> Response {
+    let resource = Resource {
+        data: Some(data),
+        ..new_resource()
+    };
+    evaluate_policy(
+        policy,
+        &Authorizer::new(),
+        &new_action(),
+        &Principal {
+            info: Some(info),
+            ..new_principal()
+        },
+        Some(&resource),
+        None,
+        "groups",
+    )
+    .unwrap()
+}
+
+#[test]
 fn test_evaluate_policy_resource_condition_with_system_attribute() {
     let policy = r#"
         permit(
@@ -1188,6 +1350,30 @@ fn test_process_policy_without_validation_still_returns_hash() {
 }
 
 #[test]
+fn test_process_policy_without_validation_hash_matches_stored_text() {
+    let policies = [
+        r#"forbid(principal, action, resource in Folder::"https://main/secret");"#,
+        r#"permit(principal == Principal::"bob", action == Action::"storage:read", resource == object::"https://main/docs/file name.usd");"#,
+        r#"// comment
+        permit(principal in Group::"editors", action, resource) when { context.order > 1 };"#,
+    ];
+
+    for policy in policies {
+        let processed = process_policy(policy, false).unwrap();
+        assert_eq!(
+            md5_hex(&canonicalize_policy(&processed.text).unwrap()),
+            processed.canonical_hash,
+            "{policy}"
+        );
+        assert_eq!(
+            process_policy(&processed.text, false).unwrap().text,
+            processed.text,
+            "{policy}"
+        );
+    }
+}
+
+#[test]
 fn test_md5_hex_known_value() {
     // RFC 1321 sample.
     assert_eq!(md5_hex(""), "d41d8cd98f00b204e9800998ecf8427e");
@@ -1223,6 +1409,161 @@ fn test_canonicalize_policy_preserves_string_literal_whitespace() {
     let cc = canonicalize_policy(c).unwrap();
     assert_eq!(ca, cb);
     assert_ne!(ca, cc);
+}
+
+#[test]
+fn test_resource_round_trips_through_display_and_from_str() {
+    for (kind, id) in [
+        ("folder", "https://main/docs/"),
+        ("Ns::T", "x"),
+        ("A::B::C", "https://main/a.usd"),
+        ("Ns::T", r#"a::"b"#),
+        ("File", r#"quoted""#),
+    ] {
+        let resource = Resource {
+            id: id.to_string(),
+            kind: kind.to_string(),
+            data: None,
+        };
+        let parsed = Resource::from_str(&resource.to_string()).unwrap();
+        assert_eq!(parsed, resource, "round-trip of {}", resource);
+    }
+}
+
+#[test]
+fn test_resource_from_str_accepts_unquoted_form() {
+    let parsed = Resource::from_str("object::https://main/docs/a.usd").unwrap();
+    assert_eq!(
+        parsed,
+        Resource {
+            id: "https://main/docs/a.usd".to_string(),
+            kind: "object".to_string(),
+            data: None
+        }
+    );
+}
+
+#[test]
+fn test_resource_validation_accepts_cedar_entity_type_names() {
+    for kind in [
+        "object",
+        "folder",
+        "File",
+        "Ns::T",
+        "A::B::C",
+        "_x",
+        "MetadataNamespace",
+        "ResourceAddress",
+        "ifx",
+        "Ns::trueish",
+    ] {
+        resource_of_kind(kind)
+            .validate()
+            .unwrap_or_else(|err| panic!("{kind} should be accepted: {err}"));
+    }
+}
+
+fn resource_of_kind(kind: &str) -> Resource {
+    Resource {
+        id: "https://main/a.usd".to_string(),
+        kind: kind.to_string(),
+        data: None,
+    }
+}
+
+#[test]
+fn test_resource_validation_rejects_non_cedar_entity_type_names() {
+    for kind in [
+        "",
+        "my-type",
+        "1abc",
+        "a.b",
+        "a/b",
+        "a:b",
+        "Ns::",
+        "::T",
+        "Ns:::T",
+        "Ns :: T",
+        "if",
+        "true",
+        "in",
+        "__cedar",
+        "Ns::if",
+        "__cedar::T",
+    ] {
+        assert!(
+            resource_of_kind(kind).validate().is_err(),
+            "{kind:?} should be rejected"
+        );
+    }
+}
+
+#[test]
+fn test_entity_type_name_validation_matches_cedar_parser() {
+    let mut names: Vec<String> = [
+        "object",
+        "Ns::T",
+        "ifx",
+        "Ns::trueish",
+        "_x",
+        "__cedarx",
+        "permit",
+        "forbid",
+        "when",
+        "unless",
+        "principal",
+        "action",
+        "resource",
+        "context",
+    ]
+    .iter()
+    .map(|name| name.to_string())
+    .collect();
+    for word in CEDAR_RESERVED_WORDS {
+        names.push(word.to_string());
+        names.push(format!("Ns::{word}"));
+        names.push(format!("{word}::T"));
+    }
+
+    for name in names {
+        assert_eq!(
+            resource_of_kind(&name).validate().is_ok(),
+            EntityTypeName::from_str(&name).is_ok(),
+            "validation and Cedar's parser disagree on {name:?}"
+        );
+    }
+}
+
+#[test]
+fn test_action_validation_accepts_service_names_without_colons() {
+    for service in ["storage-service", "permissions", "my.svc/v1", "svc_2"] {
+        action_of(service, "meta:read")
+            .validate()
+            .unwrap_or_else(|err| panic!("{service} should be accepted: {err}"));
+    }
+}
+
+fn action_of(service: &str, name: &str) -> Action {
+    Action {
+        name: name.to_string(),
+        service: service.to_string(),
+    }
+}
+
+#[test]
+fn test_action_validation_rejects_colons_in_service() {
+    for service in ["a:b", ":svc", "svc:", "storage:service:v1"] {
+        assert!(
+            action_of(service, "read").validate().is_err(),
+            "{service:?} should be rejected"
+        );
+    }
+}
+
+#[test]
+fn test_action_entity_id_round_trips_when_name_contains_colon() {
+    let action = action_of("storage-service", "meta:read");
+    assert_eq!(Action::from_str(&action.entity_id()).unwrap(), action);
 }
 
 #[test]
@@ -1288,6 +1629,66 @@ fn test_infer_policy_scopes_in_hierarchy_rejects_non_url() {
 }
 
 #[test]
+fn test_process_policy_is_in_hierarchy_normalizes_url_and_infers_prefix() {
+    for (written, normalized) in [
+        ("https://main/docs", "https://main/docs/"),
+        ("https://main/docs/", "https://main/docs/"),
+        ("https://main/my docs", "https://main/my%20docs/"),
+        ("https://main/my%20docs/", "https://main/my%20docs/"),
+    ] {
+        let policy =
+            format!(r#"permit(principal, action, resource is object in folder::"{written}");"#);
+
+        let processed = process_policy(&policy, true).unwrap();
+        assert_eq!(
+            processed.text,
+            format!(r#"permit(principal, action, resource is object in folder::"{normalized}");"#)
+        );
+        assert_eq!(processed.scopes.resource, None);
+        assert_eq!(
+            processed.scopes.resource_prefix,
+            Some(Resource {
+                id: normalized.to_string(),
+                kind: "folder".to_string(),
+                data: None
+            })
+        );
+    }
+}
+
+#[test]
+fn test_process_policy_is_in_url_of_a_single_resource_denotes_a_folder() {
+    let policy =
+        r#"forbid(principal, action, resource is object in object::"https://main/docs/a.usd");"#;
+
+    let processed = process_policy(policy, true).unwrap();
+    assert_eq!(
+        processed.text,
+        r#"forbid(principal, action, resource is object in object::"https://main/docs/a.usd/");"#
+    );
+    let prefix = processed.scopes.resource_prefix.unwrap();
+    assert_eq!(prefix.id, "https://main/docs/a.usd/");
+
+    let nested = resource_hierarchy_ancestors("object", "https://main/docs/a.usd/part.usd");
+    assert!(nested.iter().any(|ancestor| ancestor.id == prefix.id));
+    let exact = resource_hierarchy_ancestors("object", "https://main/docs/a.usd");
+    assert!(
+        !exact.iter().any(|ancestor| ancestor.id == prefix.id),
+        "a URL after `is … in` is a folder, so the resource it names is not inside it"
+    );
+}
+
+#[test]
+fn test_process_policy_is_in_non_url_is_kept_unchanged() {
+    let policy = r#"permit(principal, action, resource is object in object::"not-a-url");"#;
+
+    let processed = process_policy(policy, true).unwrap();
+    assert_eq!(processed.text, policy);
+    assert_eq!(processed.scopes.resource, None);
+    assert_eq!(processed.scopes.resource_prefix, None);
+}
+
+#[test]
 fn test_resource_hierarchy_ancestors_includes_intermediate_folders() {
     let ancestors = resource_hierarchy_ancestors("Folder", "https://main/docs/reports/q1.pdf");
     let ids: Vec<&str> = ancestors.iter().map(|a| a.id.as_str()).collect();
@@ -1312,6 +1713,28 @@ fn test_resource_hierarchy_ancestors_folder_form_includes_self() {
 #[test]
 fn test_resource_hierarchy_ancestors_rejects_non_url() {
     assert!(resource_hierarchy_ancestors("Folder", "not-a-url").is_empty());
+}
+
+#[test]
+fn test_resource_hierarchy_ancestor_ids_exclude_query_and_fragment() {
+    let mut ids = Vec::new();
+    visit_resource_hierarchy_ancestor_ids("https://main:8443/docs/q1.pdf?v=1/2#a/b", |id| {
+        ids.push(id.to_string())
+    });
+    assert_eq!(ids, vec!["https://main:8443/", "https://main:8443/docs/"]);
+
+    let ancestors =
+        resource_hierarchy_ancestors("Folder", "https://main:8443/docs/q1.pdf?v=1/2#a/b");
+    let ancestor_ids: Vec<&str> = ancestors.iter().map(|a| a.id.as_str()).collect();
+    assert_eq!(ancestor_ids, ids);
+}
+
+#[test]
+fn test_resource_hierarchy_ancestor_ids_skip_non_url() {
+    let mut visited = false;
+    visit_resource_hierarchy_ancestor_ids("not-a-url", |_| visited = true);
+    visit_resource_hierarchy_ancestor_ids("mailto:someone@example.com", |_| visited = true);
+    assert!(!visited);
 }
 
 #[test]

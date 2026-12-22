@@ -52,6 +52,9 @@ cd "$(dirname "$0")/.." || exit 0
 ENV_FILE=".env.example"
 CONFIG_SOURCES=(
     crates/common/src/config.rs
+    crates/common/src/access_log_config.rs
+    crates/common/src/forward.rs
+    crates/common/src/processing_limits.rs
     crates/task-worker/src/config.rs
 )
 

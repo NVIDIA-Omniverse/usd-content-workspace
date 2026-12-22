@@ -24,6 +24,7 @@ use mockito::{Matcher, Server};
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::access::{AccessLog, Operation, OperationFilter};
 use crate::entra::client::EntraClient;
 use crate::entra::provider::{EntraAppRoleAssignments, EntraProvider};
 use crate::models::{Group, MAX_PAGE_SIZE, Page, User};
@@ -93,7 +94,7 @@ fn build_test_server_with_retries(mock_url: &str, max_retries: u32) -> TestServe
         provider: Arc::new(provider),
         ready: Arc::new(AtomicBool::new(true)),
         permission_checker: None,
-        access: Arc::new(crate::access::AccessLog::new(false, Vec::new())),
+        access: Arc::new(AccessLog::new(false, Vec::new(), OperationFilter::All)),
         forward_headers: Arc::new(crate::config::ForwardHeaders(Vec::new())),
     };
     TestServer::new(router(state)).expect("failed to create test server")
@@ -123,7 +124,7 @@ struct ErrorResponse {
     message: String,
 }
 
-// ========== GET /api/v1alpha/users ==========
+// ========== GET /api/v1beta/users ==========
 
 #[tokio::test]
 async fn list_users_returns_page() {
@@ -137,7 +138,7 @@ async fn list_users_returns_page() {
         .await;
 
     let server = build_test_server(&mock.url());
-    let resp = server.get("/api/v1alpha/users").await;
+    let resp = server.get("/api/v1beta/users").await;
     resp.assert_status_ok();
     let page: Page<User> = resp.json();
     assert_eq!(page.items.len(), 2);
@@ -159,7 +160,7 @@ async fn list_users_forwards_default_limit() {
         .await;
 
     let server = build_test_server(&mock.url());
-    server.get("/api/v1alpha/users").await.assert_status_ok();
+    server.get("/api/v1beta/users").await.assert_status_ok();
     users_mock.assert_async().await;
 }
 
@@ -180,7 +181,7 @@ async fn list_users_forwards_email_filter() {
 
     let server = build_test_server(&mock.url());
     server
-        .get("/api/v1alpha/users?email=jane@example.com")
+        .get("/api/v1beta/users?email=jane@example.com")
         .await
         .assert_status_ok();
     users_mock.assert_async().await;
@@ -203,7 +204,7 @@ async fn list_users_forwards_display_name_search() {
 
     let server = build_test_server(&mock.url());
     server
-        .get("/api/v1alpha/users?display_name=Jane")
+        .get("/api/v1beta/users?display_name=Jane")
         .await
         .assert_status_ok();
     users_mock.assert_async().await;
@@ -223,7 +224,7 @@ async fn list_users_forwards_custom_limit() {
 
     let server = build_test_server(&mock.url());
     server
-        .get("/api/v1alpha/users?limit=50")
+        .get("/api/v1beta/users?limit=50")
         .await
         .assert_status_ok();
     users_mock.assert_async().await;
@@ -243,7 +244,7 @@ async fn list_users_caps_limit_at_100() {
 
     let server = build_test_server(&mock.url());
     server
-        .get("/api/v1alpha/users?limit=999")
+        .get("/api/v1beta/users?limit=999")
         .await
         .assert_status_ok();
     users_mock.assert_async().await;
@@ -264,7 +265,7 @@ async fn list_users_encodes_next_link_as_cursor() {
         .await;
 
     let server = build_test_server(&mock.url());
-    let page: Page<User> = server.get("/api/v1alpha/users").await.json();
+    let page: Page<User> = server.get("/api/v1beta/users").await.json();
     assert_eq!(page.items.len(), 1);
     assert_sample_user(&page.items[0], "u1");
     let cursor = page.next_cursor.unwrap();
@@ -287,7 +288,7 @@ async fn list_users_decodes_cursor_as_continuation_url() {
 
     let server = build_test_server(&mock.url());
     let page: Page<User> = server
-        .get(&format!("/api/v1alpha/users?cursor={cursor}"))
+        .get(&format!("/api/v1beta/users?cursor={cursor}"))
         .await
         .json();
     assert_eq!(page.items.len(), 1);
@@ -299,10 +300,63 @@ async fn list_users_invalid_cursor_returns_400() {
     let mock = Server::new_async().await;
     let server = build_test_server(&mock.url());
 
-    let resp = server.get("/api/v1alpha/users?cursor=!!!invalid!!!").await;
+    let resp = server.get("/api/v1beta/users?cursor=!!!invalid!!!").await;
     resp.assert_status(StatusCode::BAD_REQUEST);
     let body: ErrorResponse = resp.json();
     assert_eq!(body.error, "bad_request");
+}
+
+#[tokio::test]
+async fn list_users_non_numeric_limit_returns_json_400() {
+    let mock = Server::new_async().await;
+    let server = build_test_server(&mock.url());
+
+    let resp = server.get("/api/v1beta/users?limit=abc").await;
+    assert_json_bad_request(&resp);
+}
+
+#[tokio::test]
+async fn list_groups_negative_limit_returns_json_400() {
+    let mock = Server::new_async().await;
+    let server = build_test_server(&mock.url());
+
+    let resp = server.get("/api/v1beta/groups?limit=-1").await;
+    assert_json_bad_request(&resp);
+}
+
+#[tokio::test]
+async fn list_group_members_non_numeric_limit_returns_json_400() {
+    let mock = Server::new_async().await;
+    let server = build_test_server(&mock.url());
+
+    let resp = server.get("/api/v1beta/groups/g1/users?limit=abc").await;
+    assert_json_bad_request(&resp);
+}
+
+#[tokio::test]
+async fn list_user_groups_non_numeric_limit_returns_json_400() {
+    let mock = Server::new_async().await;
+    let server = build_test_server(&mock.url());
+
+    let resp = server.get("/api/v1beta/users/u1/groups?limit=abc").await;
+    assert_json_bad_request(&resp);
+}
+
+#[tokio::test]
+async fn get_user_invalid_utf8_path_returns_json_400() {
+    let mock = Server::new_async().await;
+    let server = build_test_server(&mock.url());
+
+    let resp = server.get("/api/v1beta/users/%FF").await;
+    assert_json_bad_request(&resp);
+}
+
+fn assert_json_bad_request(resp: &axum_test::TestResponse) {
+    resp.assert_status(StatusCode::BAD_REQUEST);
+    assert_eq!(resp.header("content-type"), "application/json");
+    let body: ErrorResponse = resp.json();
+    assert_eq!(body.error, "bad_request");
+    assert_eq!(body.message, "bad request");
 }
 
 #[tokio::test]
@@ -317,7 +371,7 @@ async fn list_users_empty() {
         .await;
 
     let server = build_test_server(&mock.url());
-    let page: Page<User> = server.get("/api/v1alpha/users").await.json();
+    let page: Page<User> = server.get("/api/v1beta/users").await.json();
     assert!(page.items.is_empty());
     assert!(page.next_cursor.is_none());
 }
@@ -339,7 +393,7 @@ async fn list_users_wildcard_sends_starts_with_filter() {
 
     let server = build_test_server(&mock.url());
     server
-        .get("/api/v1alpha/users?display_name=Jan*")
+        .get("/api/v1beta/users?display_name=Jan*")
         .await
         .assert_status_ok();
     users_mock.assert_async().await;
@@ -362,7 +416,7 @@ async fn list_users_wildcard_escapes_single_quotes() {
 
     let server = build_test_server(&mock.url());
     server
-        .get("/api/v1alpha/users?display_name=O'Bri*")
+        .get("/api/v1beta/users?display_name=O'Bri*")
         .await
         .assert_status_ok();
     users_mock.assert_async().await;
@@ -385,13 +439,13 @@ async fn list_users_wildcard_combined_with_email_filter() {
 
     let server = build_test_server(&mock.url());
     server
-        .get("/api/v1alpha/users?email=jane@example.com&display_name=Jan*")
+        .get("/api/v1beta/users?email=jane@example.com&display_name=Jan*")
         .await
         .assert_status_ok();
     users_mock.assert_async().await;
 }
 
-// ========== GET /api/v1alpha/users/:id ==========
+// ========== GET /api/v1beta/users/:id ==========
 
 #[tokio::test]
 async fn get_user_found() {
@@ -405,7 +459,7 @@ async fn get_user_found() {
         .await;
 
     let server = build_test_server(&mock.url());
-    let resp = server.get("/api/v1alpha/users/uid-42").await;
+    let resp = server.get("/api/v1beta/users/uid-42").await;
     resp.assert_status_ok();
     let user: User = resp.json();
     assert_sample_user(&user, "uid-42");
@@ -424,13 +478,13 @@ async fn get_user_not_found() {
         .await;
 
     let server = build_test_server(&mock.url());
-    let resp = server.get("/api/v1alpha/users/nonexistent").await;
+    let resp = server.get("/api/v1beta/users/nonexistent").await;
     resp.assert_status(StatusCode::NOT_FOUND);
     let body: ErrorResponse = resp.json();
     assert_eq!(body.error, "not_found");
 }
 
-// ========== GET /api/v1alpha/users/me ==========
+// ========== GET /api/v1beta/users/me ==========
 
 #[tokio::test]
 async fn get_me_resolves_user_from_jwt_oid() {
@@ -447,7 +501,7 @@ async fn get_me_resolves_user_from_jwt_oid() {
     let bearer = jwt_with_oid("uid-from-jwt");
     let server = build_test_server(&mock.url());
     let resp = server
-        .get("/api/v1alpha/users/me")
+        .get("/api/v1beta/users/me")
         .add_header("Authorization", format!("Bearer {bearer}"))
         .await;
     resp.assert_status_ok();
@@ -461,7 +515,7 @@ async fn get_me_missing_auth_header() {
     let mock = Server::new_async().await;
     let server = build_test_server(&mock.url());
 
-    let resp = server.get("/api/v1alpha/users/me").await;
+    let resp = server.get("/api/v1beta/users/me").await;
     resp.assert_status(StatusCode::UNAUTHORIZED);
     let body: ErrorResponse = resp.json();
     assert_eq!(body.error, "unauthorized");
@@ -473,7 +527,7 @@ async fn get_me_non_bearer_auth_header() {
     let server = build_test_server(&mock.url());
 
     let resp = server
-        .get("/api/v1alpha/users/me")
+        .get("/api/v1beta/users/me")
         .add_header("Authorization", "Basic user:pass")
         .await;
     resp.assert_status(StatusCode::UNAUTHORIZED);
@@ -484,13 +538,13 @@ async fn get_me_non_jwt_token_returns_401() {
     let mock = Server::new_async().await;
     let server = build_test_server(&mock.url());
     let resp = server
-        .get("/api/v1alpha/users/me")
+        .get("/api/v1beta/users/me")
         .add_header("Authorization", "Bearer not-a-jwt")
         .await;
     resp.assert_status(StatusCode::UNAUTHORIZED);
 }
 
-// ========== GET /api/v1alpha/users/:id/groups ==========
+// ========== GET /api/v1beta/users/:id/groups ==========
 
 #[tokio::test]
 async fn list_user_groups_returns_page() {
@@ -504,7 +558,7 @@ async fn list_user_groups_returns_page() {
         .await;
 
     let server = build_test_server(&mock.url());
-    let resp = server.get("/api/v1alpha/users/uid-1/groups").await;
+    let resp = server.get("/api/v1beta/users/uid-1/groups").await;
     resp.assert_status_ok();
     let page: Page<Group> = resp.json();
     assert_eq!(page.items.len(), 2);
@@ -529,7 +583,7 @@ async fn list_user_groups_forwards_display_name_search() {
 
     let server = build_test_server(&mock.url());
     server
-        .get("/api/v1alpha/users/uid-1/groups?display_name=Admin&limit=5")
+        .get("/api/v1beta/users/uid-1/groups?display_name=Admin&limit=5")
         .await
         .assert_status_ok();
     groups_mock.assert_async().await;
@@ -552,13 +606,13 @@ async fn list_user_groups_wildcard_sends_starts_with_filter() {
 
     let server = build_test_server(&mock.url());
     server
-        .get("/api/v1alpha/users/uid-1/groups?display_name=Adm*")
+        .get("/api/v1beta/users/uid-1/groups?display_name=Adm*")
         .await
         .assert_status_ok();
     groups_mock.assert_async().await;
 }
 
-// ========== GET /api/v1alpha/users/:id/groups/:groupId ==========
+// ========== GET /api/v1beta/users/:id/groups/:groupId ==========
 
 #[tokio::test]
 async fn get_user_group_found() {
@@ -575,7 +629,7 @@ async fn get_user_group_found() {
         .await;
 
     let server = build_test_server(&mock.url());
-    let resp = server.get("/api/v1alpha/users/uid-1/groups/gid-1").await;
+    let resp = server.get("/api/v1beta/users/uid-1/groups/gid-1").await;
     resp.assert_status_ok();
     let group: Group = resp.json();
     assert_sample_group(&group, "gid-1");
@@ -593,11 +647,11 @@ async fn get_user_group_not_found() {
         .await;
 
     let server = build_test_server(&mock.url());
-    let resp = server.get("/api/v1alpha/users/uid-1/groups/gid-99").await;
+    let resp = server.get("/api/v1beta/users/uid-1/groups/gid-99").await;
     resp.assert_status(StatusCode::NOT_FOUND);
 }
 
-// ========== GET /api/v1alpha/groups/:groupId/users ==========
+// ========== GET /api/v1beta/groups/:groupId/users ==========
 
 #[tokio::test]
 async fn list_group_members_returns_page() {
@@ -611,7 +665,7 @@ async fn list_group_members_returns_page() {
         .await;
 
     let server = build_test_server(&mock.url());
-    let resp = server.get("/api/v1alpha/groups/gid-1/users").await;
+    let resp = server.get("/api/v1beta/groups/gid-1/users").await;
     resp.assert_status_ok();
     let page: Page<User> = resp.json();
     assert_eq!(page.items.len(), 2);
@@ -637,7 +691,7 @@ async fn list_group_members_forwards_email_filter() {
 
     let server = build_test_server(&mock.url());
     server
-        .get("/api/v1alpha/groups/gid-1/users?email=jane@example.com")
+        .get("/api/v1beta/groups/gid-1/users?email=jane@example.com")
         .await
         .assert_status_ok();
     members_mock.assert_async().await;
@@ -660,7 +714,7 @@ async fn list_group_members_forwards_display_name_search() {
 
     let server = build_test_server(&mock.url());
     server
-        .get("/api/v1alpha/groups/gid-1/users?display_name=Jane")
+        .get("/api/v1beta/groups/gid-1/users?display_name=Jane")
         .await
         .assert_status_ok();
     members_mock.assert_async().await;
@@ -683,7 +737,7 @@ async fn list_group_members_wildcard_sends_starts_with_filter() {
 
     let server = build_test_server(&mock.url());
     server
-        .get("/api/v1alpha/groups/gid-1/users?display_name=Jan*")
+        .get("/api/v1beta/groups/gid-1/users?display_name=Jan*")
         .await
         .assert_status_ok();
     members_mock.assert_async().await;
@@ -703,7 +757,7 @@ async fn list_group_members_forwards_custom_limit() {
 
     let server = build_test_server(&mock.url());
     server
-        .get("/api/v1alpha/groups/gid-1/users?limit=5")
+        .get("/api/v1beta/groups/gid-1/users?limit=5")
         .await
         .assert_status_ok();
     members_mock.assert_async().await;
@@ -727,7 +781,7 @@ async fn list_group_members_with_pagination() {
         .await;
 
     let server = build_test_server(&mock.url());
-    let page: Page<User> = server.get("/api/v1alpha/groups/gid-1/users").await.json();
+    let page: Page<User> = server.get("/api/v1beta/groups/gid-1/users").await.json();
     assert_eq!(page.items.len(), 1);
     assert_sample_user(&page.items[0], "u1");
     let cursor = page.next_cursor.unwrap();
@@ -747,7 +801,7 @@ async fn list_group_members_empty() {
         .await;
 
     let server = build_test_server(&mock.url());
-    let page: Page<User> = server.get("/api/v1alpha/groups/gid-1/users").await.json();
+    let page: Page<User> = server.get("/api/v1beta/groups/gid-1/users").await.json();
     assert!(page.items.is_empty());
     assert!(page.next_cursor.is_none());
 }
@@ -765,11 +819,11 @@ async fn list_group_members_group_not_found() {
         .await;
 
     let server = build_test_server(&mock.url());
-    let resp = server.get("/api/v1alpha/groups/nonexistent/users").await;
+    let resp = server.get("/api/v1beta/groups/nonexistent/users").await;
     resp.assert_status(StatusCode::NOT_FOUND);
 }
 
-// ========== GET /api/v1alpha/groups/:groupId/users/:userId ==========
+// ========== GET /api/v1beta/groups/:groupId/users/:userId ==========
 
 #[tokio::test]
 async fn get_group_member_found() {
@@ -786,7 +840,7 @@ async fn get_group_member_found() {
         .await;
 
     let server = build_test_server(&mock.url());
-    let resp = server.get("/api/v1alpha/groups/gid-1/users/uid-1").await;
+    let resp = server.get("/api/v1beta/groups/gid-1/users/uid-1").await;
     resp.assert_status_ok();
     let user: User = resp.json();
     assert_sample_user(&user, "uid-1");
@@ -804,11 +858,11 @@ async fn get_group_member_not_found() {
         .await;
 
     let server = build_test_server(&mock.url());
-    let resp = server.get("/api/v1alpha/groups/gid-1/users/uid-99").await;
+    let resp = server.get("/api/v1beta/groups/gid-1/users/uid-99").await;
     resp.assert_status(StatusCode::NOT_FOUND);
 }
 
-// ========== GET /api/v1alpha/groups ==========
+// ========== GET /api/v1beta/groups ==========
 
 #[tokio::test]
 async fn list_groups_returns_page() {
@@ -822,7 +876,7 @@ async fn list_groups_returns_page() {
         .await;
 
     let server = build_test_server(&mock.url());
-    let page: Page<Group> = server.get("/api/v1alpha/groups").await.json();
+    let page: Page<Group> = server.get("/api/v1beta/groups").await.json();
     assert_eq!(page.items.len(), 2);
     assert_sample_group(&page.items[0], "g1");
     assert_sample_group(&page.items[1], "g2");
@@ -845,7 +899,7 @@ async fn list_groups_forwards_display_name_search() {
 
     let server = build_test_server(&mock.url());
     server
-        .get("/api/v1alpha/groups?display_name=Engineering")
+        .get("/api/v1beta/groups?display_name=Engineering")
         .await
         .assert_status_ok();
     groups_mock.assert_async().await;
@@ -868,7 +922,7 @@ async fn list_groups_wildcard_sends_starts_with_filter() {
 
     let server = build_test_server(&mock.url());
     server
-        .get("/api/v1alpha/groups?display_name=Eng*")
+        .get("/api/v1beta/groups?display_name=Eng*")
         .await
         .assert_status_ok();
     groups_mock.assert_async().await;
@@ -887,7 +941,7 @@ async fn list_groups_forwards_default_limit() {
         .await;
 
     let server = build_test_server(&mock.url());
-    server.get("/api/v1alpha/groups").await.assert_status_ok();
+    server.get("/api/v1beta/groups").await.assert_status_ok();
     groups_mock.assert_async().await;
 }
 
@@ -906,7 +960,7 @@ async fn list_groups_with_pagination() {
         .await;
 
     let server = build_test_server(&mock.url());
-    let page: Page<Group> = server.get("/api/v1alpha/groups?limit=1").await.json();
+    let page: Page<Group> = server.get("/api/v1beta/groups?limit=1").await.json();
     assert_eq!(page.items.len(), 1);
     assert_sample_group(&page.items[0], "g1");
     let cursor = page.next_cursor.unwrap();
@@ -914,7 +968,7 @@ async fn list_groups_with_pagination() {
     assert_eq!(decoded, next_link);
 }
 
-// ========== GET /api/v1alpha/groups/:id ==========
+// ========== GET /api/v1beta/groups/:id ==========
 
 #[tokio::test]
 async fn get_group_found() {
@@ -928,7 +982,7 @@ async fn get_group_found() {
         .await;
 
     let server = build_test_server(&mock.url());
-    let resp = server.get("/api/v1alpha/groups/gid-42").await;
+    let resp = server.get("/api/v1beta/groups/gid-42").await;
     resp.assert_status_ok();
     let group: Group = resp.json();
     assert_sample_group(&group, "gid-42");
@@ -947,9 +1001,84 @@ async fn get_group_not_found() {
         .await;
 
     let server = build_test_server(&mock.url());
-    let resp = server.get("/api/v1alpha/groups/nonexistent").await;
+    let resp = server.get("/api/v1beta/groups/nonexistent").await;
     resp.assert_status(StatusCode::NOT_FOUND);
 }
+
+// ========== Version Parity ==========
+
+#[tokio::test]
+async fn every_version_serves_identical_responses() {
+    let mut mock = Server::new_async().await;
+    let _token = mock_token(&mut mock).await;
+    let _users = mock
+        .mock("GET", "/users")
+        .match_query(Matcher::Any)
+        .with_body(json!({ "value": [graph_user_json("u1")] }).to_string())
+        .create_async()
+        .await;
+    let _user = mock
+        .mock("GET", "/users/u1")
+        .match_query(Matcher::Any)
+        .with_body(graph_user_json("u1").to_string())
+        .create_async()
+        .await;
+    let _groups = mock
+        .mock("GET", "/groups")
+        .match_query(Matcher::Any)
+        .with_body(json!({ "value": [graph_group_json("g1")] }).to_string())
+        .create_async()
+        .await;
+    let _group = mock
+        .mock("GET", "/groups/g1")
+        .match_query(Matcher::Any)
+        .with_body(graph_group_json("g1").to_string())
+        .create_async()
+        .await;
+
+    let server = build_test_server(&mock.url());
+    for route in ["/users", "/users/u1", "/groups", "/groups/g1"] {
+        let beta = server.get(&format!("/api/v1beta{route}")).await;
+        let alpha = server.get(&format!("/api/v1alpha{route}")).await;
+        beta.assert_status_ok();
+        alpha.assert_status_ok();
+        assert_eq!(
+            beta.json::<serde_json::Value>(),
+            alpha.json::<serde_json::Value>(),
+            "{route}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn every_version_enforces_permissions_on_every_business_route() {
+    let graph = Server::new_async().await;
+    let mut perm = Server::new_async().await;
+    let _deny = mock_permission_deny(&mut perm).await;
+
+    let server = build_test_server_with_permissions(&graph.url(), &perm.url());
+    for version in super::REST_API_VERSIONS {
+        for route in AUTHORIZED_ROUTES {
+            let path = format!("/api/{version}{route}");
+            let resp = server
+                .get(&path)
+                .add_header("Authorization", "Bearer test-jwt")
+                .await;
+            assert_eq!(resp.status_code(), StatusCode::FORBIDDEN, "{path}");
+        }
+    }
+}
+
+const AUTHORIZED_ROUTES: [&str; 8] = [
+    "/users",
+    "/users/u1",
+    "/users/u1/groups",
+    "/users/u1/groups/g1",
+    "/groups",
+    "/groups/g1",
+    "/groups/g1/users",
+    "/groups/g1/users/u1",
+];
 
 // ========== Error Mapping ==========
 
@@ -966,7 +1095,7 @@ async fn graph_500_maps_to_bad_gateway() {
         .await;
 
     let server = build_test_server(&mock.url());
-    let resp = server.get("/api/v1alpha/users").await;
+    let resp = server.get("/api/v1beta/users").await;
     resp.assert_status(StatusCode::BAD_GATEWAY);
     let body: ErrorResponse = resp.json();
     assert_eq!(body.error, "bad_gateway");
@@ -985,7 +1114,7 @@ async fn graph_403_maps_to_forbidden() {
         .await;
 
     let server = build_test_server(&mock.url());
-    let resp = server.get("/api/v1alpha/users/uid-1").await;
+    let resp = server.get("/api/v1beta/users/uid-1").await;
     resp.assert_status(StatusCode::FORBIDDEN);
     let body: ErrorResponse = resp.json();
     assert_eq!(body.error, "forbidden");
@@ -1005,7 +1134,7 @@ async fn user_fields_mapped_from_graph() {
         .await;
 
     let server = build_test_server(&mock.url());
-    let user: User = server.get("/api/v1alpha/users/u1").await.json();
+    let user: User = server.get("/api/v1beta/users/u1").await.json();
     assert_sample_user(&user, "u1");
 }
 
@@ -1021,7 +1150,7 @@ async fn user_none_fields_omitted_in_json() {
         .await;
 
     let server = build_test_server(&mock.url());
-    let body: serde_json::Value = server.get("/api/v1alpha/users/sparse").await.json();
+    let body: serde_json::Value = server.get("/api/v1beta/users/sparse").await.json();
     assert_eq!(body.get("id").and_then(|v| v.as_str()), Some("sparse"));
     assert_eq!(body.get("display_name").and_then(|v| v.as_str()), Some(""));
     assert!(body.get("email").is_none());
@@ -1039,7 +1168,7 @@ async fn group_fields_mapped_from_graph() {
         .await;
 
     let server = build_test_server(&mock.url());
-    let group: Group = server.get("/api/v1alpha/groups/g1").await.json();
+    let group: Group = server.get("/api/v1beta/groups/g1").await.json();
     assert_sample_group(&group, "g1");
 }
 
@@ -1069,7 +1198,7 @@ async fn retry_on_429_then_success() {
         .await;
 
     let server = build_test_server(&mock.url());
-    let resp = server.get("/api/v1alpha/users").await;
+    let resp = server.get("/api/v1beta/users").await;
     resp.assert_status_ok();
     let page: Page<User> = resp.json();
     assert_eq!(page.items.len(), 1);
@@ -1092,7 +1221,7 @@ async fn retry_exhausted_on_429_returns_429() {
         .await;
 
     let server = build_test_server_with_retries(&mock.url(), 2);
-    let resp = server.get("/api/v1alpha/users").await;
+    let resp = server.get("/api/v1beta/users").await;
     resp.assert_status(StatusCode::TOO_MANY_REQUESTS);
     let body: ErrorResponse = resp.json();
     assert_eq!(body.error, "rate_limited");
@@ -1123,7 +1252,7 @@ async fn readyz_returns_503_when_not_ready() {
         provider: Arc::new(provider),
         ready: Arc::new(AtomicBool::new(false)),
         permission_checker: None,
-        access: Arc::new(crate::access::AccessLog::new(false, Vec::new())),
+        access: Arc::new(AccessLog::new(false, Vec::new(), OperationFilter::All)),
         forward_headers: Arc::new(crate::config::ForwardHeaders(Vec::new())),
     };
     let server = TestServer::new(router(state)).expect("failed to create test server");
@@ -1160,7 +1289,7 @@ fn build_test_server_with_permissions(graph_url: &str, perm_url: &str) -> TestSe
         provider: Arc::new(provider),
         ready: Arc::new(AtomicBool::new(true)),
         permission_checker: Some(Arc::new(checker)),
-        access: Arc::new(crate::access::AccessLog::new(false, Vec::new())),
+        access: Arc::new(AccessLog::new(false, Vec::new(), OperationFilter::All)),
         forward_headers: Arc::new(crate::config::ForwardHeaders(Vec::new())),
     };
     TestServer::new(router(state)).expect("failed to create test server")
@@ -1218,7 +1347,7 @@ async fn permission_allows_list_users() {
 
     let server = build_test_server_with_permissions(&graph.url(), &perm.url());
     let resp = server
-        .get("/api/v1alpha/users")
+        .get("/api/v1beta/users")
         .add_header("Authorization", "Bearer test-jwt")
         .await;
     resp.assert_status_ok();
@@ -1235,7 +1364,7 @@ async fn permission_denies_list_users() {
 
     let server = build_test_server_with_permissions(&graph.url(), &perm.url());
     let resp = server
-        .get("/api/v1alpha/users")
+        .get("/api/v1beta/users")
         .add_header("Authorization", "Bearer test-jwt")
         .await;
     resp.assert_status(StatusCode::FORBIDDEN);
@@ -1251,7 +1380,7 @@ async fn permission_denies_get_user() {
 
     let server = build_test_server_with_permissions(&graph.url(), &perm.url());
     let resp = server
-        .get("/api/v1alpha/users/uid-42")
+        .get("/api/v1beta/users/uid-42")
         .add_header("Authorization", "Bearer test-jwt")
         .await;
     resp.assert_status(StatusCode::FORBIDDEN);
@@ -1263,7 +1392,7 @@ async fn permission_missing_bearer_returns_401() {
     let perm = Server::new_async().await;
 
     let server = build_test_server_with_permissions(&graph.url(), &perm.url());
-    let resp = server.get("/api/v1alpha/users").await;
+    let resp = server.get("/api/v1beta/users").await;
     resp.assert_status(StatusCode::UNAUTHORIZED);
 }
 
@@ -1280,7 +1409,7 @@ async fn permission_service_401_returns_401() {
 
     let server = build_test_server_with_permissions(&graph.url(), &perm.url());
     let resp = server
-        .get("/api/v1alpha/users")
+        .get("/api/v1beta/users")
         .add_header("Authorization", "Bearer bad-token")
         .await;
     resp.assert_status(StatusCode::UNAUTHORIZED);
@@ -1299,7 +1428,7 @@ async fn permission_service_error_returns_500() {
 
     let server = build_test_server_with_permissions(&graph.url(), &perm.url());
     let resp = server
-        .get("/api/v1alpha/users")
+        .get("/api/v1beta/users")
         .add_header("Authorization", "Bearer test-jwt")
         .await;
     resp.assert_status(StatusCode::INTERNAL_SERVER_ERROR);
@@ -1325,7 +1454,7 @@ async fn get_current_user_exempt_from_permission_check() {
     let bearer = jwt_with_oid("me-id");
     let server = build_test_server_with_permissions(&graph.url(), &perm.url());
     let resp = server
-        .get("/api/v1alpha/users/me")
+        .get("/api/v1beta/users/me")
         .add_header("Authorization", format!("Bearer {bearer}"))
         .await;
     resp.assert_status_ok();
@@ -1348,7 +1477,7 @@ async fn permission_check_forwards_bearer_token() {
 
     let server = build_test_server_with_permissions(&graph.url(), &perm.url());
     server
-        .get("/api/v1alpha/users")
+        .get("/api/v1beta/users")
         .add_header("Authorization", "Bearer my-jwt-token")
         .await;
     perm_mock.assert_async().await;
@@ -1378,7 +1507,7 @@ async fn permission_check_includes_resource_for_get_user() {
 
     let server = build_test_server_with_permissions(&graph.url(), &perm.url());
     let resp = server
-        .get("/api/v1alpha/users/uid-42")
+        .get("/api/v1beta/users/uid-42")
         .add_header("Authorization", "Bearer test-jwt")
         .await;
     resp.assert_status_ok();
@@ -1410,7 +1539,7 @@ async fn list_users_filters_denied_items() {
 
     let server = build_test_server_with_permissions(&graph.url(), &perm.url());
     let resp = server
-        .get("/api/v1alpha/users")
+        .get("/api/v1beta/users")
         .add_header("Authorization", "Bearer test-jwt")
         .await;
     resp.assert_status_ok();
@@ -1436,7 +1565,7 @@ async fn permission_allows_list_group_members() {
 
     let server = build_test_server_with_permissions(&graph.url(), &perm.url());
     let resp = server
-        .get("/api/v1alpha/groups/gid-1/users")
+        .get("/api/v1beta/groups/gid-1/users")
         .add_header("Authorization", "Bearer test-jwt")
         .await;
     resp.assert_status_ok();
@@ -1453,7 +1582,7 @@ async fn permission_denies_list_group_members() {
 
     let server = build_test_server_with_permissions(&graph.url(), &perm.url());
     let resp = server
-        .get("/api/v1alpha/groups/gid-1/users")
+        .get("/api/v1beta/groups/gid-1/users")
         .add_header("Authorization", "Bearer test-jwt")
         .await;
     resp.assert_status(StatusCode::FORBIDDEN);
@@ -1484,7 +1613,7 @@ async fn list_group_members_filters_denied_items() {
 
     let server = build_test_server_with_permissions(&graph.url(), &perm.url());
     let resp = server
-        .get("/api/v1alpha/groups/gid-1/users")
+        .get("/api/v1beta/groups/gid-1/users")
         .add_header("Authorization", "Bearer test-jwt")
         .await;
     resp.assert_status_ok();
@@ -1518,7 +1647,7 @@ async fn list_groups_filters_denied_items() {
 
     let server = build_test_server_with_permissions(&graph.url(), &perm.url());
     let resp = server
-        .get("/api/v1alpha/groups")
+        .get("/api/v1beta/groups")
         .add_header("Authorization", "Bearer test-jwt")
         .await;
     resp.assert_status_ok();
@@ -1549,9 +1678,7 @@ async fn get_user_group_escapes_single_quotes_in_filter() {
 
     let server = build_test_server(&mock.url());
     let resp = server
-        .get(
-            "/api/v1alpha/users/uid-1/groups/g%27%20or%20startswith%28id%2C%27%27%29%27%20or%20%27",
-        )
+        .get("/api/v1beta/users/uid-1/groups/g%27%20or%20startswith%28id%2C%27%27%29%27%20or%20%27")
         .await;
     resp.assert_status(StatusCode::NOT_FOUND);
     filter_mock.assert_async().await;
@@ -1574,7 +1701,7 @@ async fn get_group_member_escapes_single_quotes_in_filter() {
 
     let server = build_test_server(&mock.url());
     let resp = server
-        .get("/api/v1alpha/groups/gid-1/users/x%27%20or%20%27a%27%20eq%20%27a")
+        .get("/api/v1beta/groups/gid-1/users/x%27%20or%20%27a%27%20eq%20%27a")
         .await;
     resp.assert_status(StatusCode::NOT_FOUND);
     filter_mock.assert_async().await;
@@ -1595,7 +1722,7 @@ async fn graph_5xx_upstream_body_is_not_leaked_to_client() {
         .await;
 
     let server = build_test_server(&mock.url());
-    let resp = server.get("/api/v1alpha/users").await;
+    let resp = server.get("/api/v1beta/users").await;
     resp.assert_status(StatusCode::BAD_GATEWAY);
     let body: ErrorResponse = resp.json();
     assert_eq!(body.error, "bad_gateway");
@@ -1631,7 +1758,7 @@ async fn graph_403_upstream_body_is_not_leaked_to_client() {
         .await;
 
     let server = build_test_server(&mock.url());
-    let resp = server.get("/api/v1alpha/users/uid-1").await;
+    let resp = server.get("/api/v1beta/users/uid-1").await;
     resp.assert_status(StatusCode::FORBIDDEN);
     let body: ErrorResponse = resp.json();
     assert_eq!(body.error, "forbidden");
@@ -1660,7 +1787,7 @@ async fn graph_401_upstream_body_is_not_leaked_to_client() {
         .await;
 
     let server = build_test_server(&mock.url());
-    let resp = server.get("/api/v1alpha/users/uid-1").await;
+    let resp = server.get("/api/v1beta/users/uid-1").await;
     resp.assert_status(StatusCode::UNAUTHORIZED);
     let body: ErrorResponse = resp.json();
     assert_eq!(body.error, "unauthorized");
@@ -1689,7 +1816,7 @@ async fn graph_404_upstream_body_is_not_leaked_to_client() {
         .await;
 
     let server = build_test_server(&mock.url());
-    let resp = server.get("/api/v1alpha/users/nonexistent").await;
+    let resp = server.get("/api/v1beta/users/nonexistent").await;
     resp.assert_status(StatusCode::NOT_FOUND);
     let body: ErrorResponse = resp.json();
     assert_eq!(body.error, "not_found");
@@ -1710,7 +1837,7 @@ async fn invalid_cursor_details_are_not_leaked_to_client() {
     let mock = Server::new_async().await;
     let server = build_test_server(&mock.url());
 
-    let resp = server.get("/api/v1alpha/users?cursor=!!!invalid!!!").await;
+    let resp = server.get("/api/v1beta/users?cursor=!!!invalid!!!").await;
     resp.assert_status(StatusCode::BAD_REQUEST);
     let body: ErrorResponse = resp.json();
     assert_eq!(body.error, "bad_request");
@@ -1930,7 +2057,7 @@ fn access_records(capture: &AccessCapture) -> Vec<serde_json::Value> {
         .collect()
 }
 
-fn build_access_test_server(mock_url: &str) -> TestServer {
+fn build_access_test_server(mock_url: &str, filter: OperationFilter) -> TestServer {
     let client = Arc::new(EntraClient::with_base_url(
         "test-tenant".into(),
         "test-client".into(),
@@ -1943,7 +2070,7 @@ fn build_access_test_server(mock_url: &str) -> TestServer {
         provider: Arc::new(provider),
         ready: Arc::new(AtomicBool::new(true)),
         permission_checker: None,
-        access: Arc::new(crate::access::AccessLog::new(true, Vec::new())),
+        access: Arc::new(AccessLog::new(true, Vec::new(), filter)),
         forward_headers: Arc::new(crate::config::ForwardHeaders(Vec::new())),
     };
     TestServer::new(router(state)).expect("failed to create test server")
@@ -1963,9 +2090,9 @@ async fn access_log_business_call_is_combined() {
     let capture = AccessCapture::default();
     {
         let _guard = tracing::subscriber::set_default(access_subscriber(capture.clone()));
-        let server = build_access_test_server(&mock.url());
+        let server = build_access_test_server(&mock.url(), OperationFilter::All);
         server
-            .get("/api/v1alpha/users?email=jane@example.com")
+            .get("/api/v1beta/users?email=jane@example.com")
             .await
             .assert_status_ok();
     }
@@ -1974,7 +2101,8 @@ async fn access_log_business_call_is_combined() {
     assert_eq!(records.len(), 1);
     let record = &records[0];
     assert_eq!(record["transport"], "REST");
-    assert_eq!(record["operation"], "GET /api/v1alpha/users");
+    assert_eq!(record["operation"], "listUsers");
+    assert_eq!(record["endpoint"], "GET /api/v1beta/users");
     assert_eq!(record["request"]["params"]["email"], "jane@example.com");
     assert_eq!(record["response"]["status"], 200);
     assert_eq!(record["response"]["detail"]["item_count"], 1);
@@ -1988,9 +2116,9 @@ async fn access_log_unauthenticated_is_call_level() {
     let capture = AccessCapture::default();
     {
         let _guard = tracing::subscriber::set_default(access_subscriber(capture.clone()));
-        let server = build_access_test_server(&mock.url());
+        let server = build_access_test_server(&mock.url(), OperationFilter::All);
         server
-            .get("/api/v1alpha/users/me")
+            .get("/api/v1beta/users/me")
             .await
             .assert_status(StatusCode::UNAUTHORIZED);
     }
@@ -1999,7 +2127,8 @@ async fn access_log_unauthenticated_is_call_level() {
     assert_eq!(records.len(), 1);
     let record = &records[0];
     assert_eq!(record["transport"], "REST");
-    assert_eq!(record["operation"], "GET /api/v1alpha/users/me");
+    assert_eq!(record["operation"], "getCurrentUser");
+    assert_eq!(record["endpoint"], "GET /api/v1beta/users/me");
     assert!(record.get("request").is_none());
     assert_eq!(record["response"]["status"], 401);
 }
@@ -2009,7 +2138,7 @@ async fn access_log_unknown_route_is_call_level() {
     let capture = AccessCapture::default();
     {
         let _guard = tracing::subscriber::set_default(access_subscriber(capture.clone()));
-        let server = build_access_test_server("http://unused.example");
+        let server = build_access_test_server("http://unused.example", OperationFilter::All);
         server.get("/no/such/path").await.assert_status_not_found();
     }
 
@@ -2017,9 +2146,32 @@ async fn access_log_unknown_route_is_call_level() {
     assert_eq!(records.len(), 1);
     let record = &records[0];
     assert_eq!(record["transport"], "REST");
-    assert_eq!(record["operation"], "GET /no/such/path");
+    assert!(record.get("operation").is_none());
+    assert_eq!(record["endpoint"], "GET /no/such/path");
     assert!(record.get("request").is_none());
     assert_eq!(record["response"]["status"], 404);
+    assert!(record["response"].get("detail").is_none());
+}
+
+#[tokio::test]
+async fn access_log_unsupported_method_omits_operation() {
+    let capture = AccessCapture::default();
+    {
+        let _guard = tracing::subscriber::set_default(access_subscriber(capture.clone()));
+        let server = build_access_test_server("http://unused.example", OperationFilter::All);
+        server
+            .post("/api/v1beta/users")
+            .await
+            .assert_status(StatusCode::METHOD_NOT_ALLOWED);
+    }
+
+    let records = access_records(&capture);
+    assert_eq!(records.len(), 1);
+    let record = &records[0];
+    assert!(record.get("operation").is_none());
+    assert_eq!(record["endpoint"], "POST /api/v1beta/users");
+    assert!(record.get("request").is_none());
+    assert_eq!(record["response"]["status"], 405);
 }
 
 #[tokio::test]
@@ -2027,9 +2179,82 @@ async fn access_log_infra_probe_is_not_recorded() {
     let capture = AccessCapture::default();
     {
         let _guard = tracing::subscriber::set_default(access_subscriber(capture.clone()));
-        let server = build_access_test_server("http://unused.example");
+        let server = build_access_test_server("http://unused.example", OperationFilter::All);
         server.get("/healthz").await.assert_status_ok();
     }
 
     assert!(access_records(&capture).is_empty());
+}
+
+#[tokio::test]
+async fn access_log_excluded_operation_is_not_recorded() {
+    let mut mock = Server::new_async().await;
+    let _token = mock_token(&mut mock).await;
+    let _users = mock
+        .mock("GET", "/users")
+        .match_query(Matcher::Any)
+        .with_body(json!({ "value": [graph_user_json("u1")] }).to_string())
+        .create_async()
+        .await;
+    let _user = mock
+        .mock("GET", "/users/u1")
+        .match_query(Matcher::Any)
+        .with_body(graph_user_json("u1").to_string())
+        .create_async()
+        .await;
+
+    let capture = AccessCapture::default();
+    {
+        let _guard = tracing::subscriber::set_default(access_subscriber(capture.clone()));
+        let server = build_access_test_server(
+            &mock.url(),
+            OperationFilter::Exclude(vec![Operation::ListUsers, Operation::GetCurrentUser]),
+        );
+        server.get("/api/v1beta/users").await.assert_status_ok();
+        server.get("/api/v1alpha/users").await.assert_status_ok();
+        server
+            .get("/api/v1beta/users/me")
+            .await
+            .assert_status(StatusCode::UNAUTHORIZED);
+        server.get("/api/v1beta/users/u1").await.assert_status_ok();
+    }
+
+    let records = access_records(&capture);
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0]["operation"], "getUser");
+    assert_eq!(records[0]["endpoint"], "GET /api/v1beta/users/{userId}");
+}
+
+#[tokio::test]
+async fn access_log_include_filter_still_records_requests_without_operation() {
+    let capture = AccessCapture::default();
+    {
+        let _guard = tracing::subscriber::set_default(access_subscriber(capture.clone()));
+        let server = build_access_test_server(
+            "http://unused.example",
+            OperationFilter::Include(vec![Operation::GetUser]),
+        );
+        server.get("/no/such/path").await.assert_status_not_found();
+        server
+            .post("/api/v1beta/users")
+            .await
+            .assert_status(StatusCode::METHOD_NOT_ALLOWED);
+        server
+            .get("/api/v1beta/users/me")
+            .await
+            .assert_status(StatusCode::UNAUTHORIZED);
+        server.get("/healthz").await.assert_status_ok();
+    }
+
+    let records = access_records(&capture);
+    let endpoints: Vec<&str> = records
+        .iter()
+        .map(|record| record["endpoint"].as_str().expect("endpoint is a string"))
+        .collect();
+    assert_eq!(endpoints, ["GET /no/such/path", "POST /api/v1beta/users"]);
+    assert!(
+        records
+            .iter()
+            .all(|record| record.get("operation").is_none())
+    );
 }

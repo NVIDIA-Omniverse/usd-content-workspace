@@ -25,6 +25,7 @@ const IDP_TAG: &str = "idp";
 #[utoipa::path(
     get,
     path = "/v1beta/idp/keys/",
+    operation_id = "get_idp_keys",
     description = "Returns public keys used for token validation.",
     tag = IDP_TAG,
     responses(

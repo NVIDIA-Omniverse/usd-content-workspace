@@ -20,7 +20,7 @@
 replicaCount: 1
 
 image:
-  repository: "nvcr.io/nvidia/omniverse/envoy-auth-ext"
+  repository: "nvcr.io/nvidia/omniverse/envoy-auth-extension"
   pullPolicy: IfNotPresent
   tag: "0.0.0"
   pullSecrets: []
@@ -101,10 +101,29 @@ openId:
   principalIdClaim: "sub"
 
   ## @param openId.maxTokenLength
-  ## Maximum accepted size, in bytes, of a bearer token presented in the
-  ## `Authorization` header. Tokens exceeding this cap are rejected before any
-  ## caching, header parsing, or outbound forwarding to the identity provider.
+  ## Maximum accepted size, in bytes, of an access token presented in the
+  ## `Authorization` header or in a cookie listed in `openId.cookies.names`.
+  ## Tokens exceeding this cap are rejected before any caching, header parsing,
+  ## or outbound forwarding to the identity provider.
   maxTokenLength: 8192
+
+  ## Reading the access token from cookies, for clients that cannot send the `Authorization`
+  ## header (for example, browser applications using cookie-based sessions).
+  cookies:
+    ## @param openId.cookies.enabled
+    ## Determines if the service reads the access token from the cookies listed in `names`.
+    ## Cookies are checked only when a request has no `Authorization` header; a present but
+    ## invalid header is rejected without falling back to cookies.
+    ## When true, `names` must list at least one cookie.
+    enabled: false
+
+    ## @param openId.cookies.names
+    ## Ordered list of cookie names that may carry the access token. The first listed cookie
+    ## with a non-empty value is used, and its token is verified like a bearer token.
+    ## Names must be valid cookie names (RFC 6265) and are matched case-sensitively.
+    ## Ignored when `openId.cookies.enabled` is false.
+    names:
+      - "access-token"
 
 config:
   server:
@@ -138,13 +157,34 @@ config:
   # How long, in seconds, an idle connection to the identity provider is kept open for reuse
   idpPoolIdleTimeout: 90
 
+## gRPC server settings for the `Check` endpoint Envoy calls
+grpc:
+  ## @param grpc.tonicInitialConnectionWindowSize
+  ## HTTP/2 connection-level flow control window, in bytes, for each connection from Envoy.
+  tonicInitialConnectionWindowSize: 65535
+
+  ## @param grpc.tonicInitialStreamWindowSize
+  ## HTTP/2 stream-level flow control window, in bytes, for each request on a connection.
+  tonicInitialStreamWindowSize: 65535
+
+  ## @param grpc.tonicMaxDecodingMessageSize
+  ## Maximum size, in bytes, of a decoded `Check` request. Larger requests are rejected
+  ## with the `OUT_OF_RANGE` gRPC status.
+  tonicMaxDecodingMessageSize: 4194304
+
+  ## @param grpc.tonicTcpNodelay
+  ## Sets `TCP_NODELAY` on connections accepted from Envoy, disabling Nagle's algorithm so small
+  ## gRPC responses are sent immediately instead of waiting to be coalesced. Set to false to keep
+  ## the operating system default (Nagle enabled), for example to compare latency.
+  tonicTcpNodelay: true
+
 ## Logs, metrics and traces configuration
 observability:
   ## Logging configuration
   logging:
     ## @param observability.logging.level
     ## Defines the log level for the service.
-    ## Supports tracing directives syntax, e.g. "info", "envoy_auth_ext=debug,hyper=warn".
+    ## Supports tracing directives syntax, e.g. "info", "envoy_auth_extension=debug,hyper=warn".
     ## Debug and trace levels are intended for temporary troubleshooting only.
     level: "info"
 
@@ -155,11 +195,11 @@ observability:
       ## When disabled, the service uses human-readable pretty-printed logs.
       enabled: false
 
-  ## @param observability.serviceName The service name defined in metrics and traces ("envoy-auth-ext-service" by default).
-  serviceName: "envoy-auth-ext-service"
+  ## @param observability.serviceName The service name defined in metrics and traces ("envoy-auth-extension-service" by default).
+  serviceName: "envoy-auth-extension-service"
 
-  ## @param observability.serviceScope The service scope defined in metrics and traces ("envoy_auth_ext" by default).
-  serviceScope: "envoy_auth_ext"
+  ## @param observability.serviceScope The service scope defined in metrics and traces ("envoy_auth_extension" by default).
+  serviceScope: "envoy_auth_extension"
 
   ## @param observability.tracing.enabled
   ## Enables exporting trace spans to an OpenTelemetry collector.
@@ -219,6 +259,16 @@ service:
 # This value provides a name (identifier) for the Contour ExtensionService entity
 extensionService:
   name: "auth-extension"
+
+  ## @param extensionService.circuitBreakerPolicy
+  ## Replaces Contour's global circuit breakers as a whole; fields left out
+  ## get Envoy's defaults. Keys: maxConnections, maxPendingRequests,
+  ## maxRequests, maxRetries, perHostMaxConnections (integers).
+  circuitBreakerPolicy: {}
+    # maxConnections: 1024
+    # maxPendingRequests: 1024
+    # maxRequests: 1024
+    # maxRetries: 3
 
 livenessProbe:
   initialDelaySeconds: 5

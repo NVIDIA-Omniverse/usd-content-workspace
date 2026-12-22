@@ -18,12 +18,14 @@ use crate::events::consumer::EventConsumerArgs;
 use crate::events::publisher::EventPublishingArgs;
 use crate::grpc::GrpcArgs;
 use crate::metrics::MetricsArgs;
+use crate::shutdown::ShutdownArgs;
 use crate::traces::TracingArgs;
 use clap::{ArgAction, Args, Parser, ValueEnum};
 use permission_auth::config::AuthConfig;
 use permission_auth::interceptors::access_token_file::AccessTokenFileArgs;
 use permission_auth::interceptors::client_credentials::ClientCredentialsArgs;
 use permission_db::postgres::PostgresArgs;
+use permission_db::MIN_POLICY_ORDER;
 use std::time::Duration;
 
 /// Defines the database backend type used by the service.
@@ -80,6 +82,9 @@ pub struct ServiceConfig {
 
     #[command(flatten)]
     pub service: ServiceArgs,
+
+    #[command(flatten)]
+    pub shutdown: ShutdownArgs,
 
     #[command(flatten)]
     pub tracing: TracingArgs,
@@ -316,7 +321,12 @@ pub struct PolicyArgs {
 
     /// Default order assigned to policies when no explicit order is specified.
     /// Lower values are evaluated first (firewall-style ordering).
-    #[arg(long, env = "DEFAULT_POLICY_ORDER", default_value_t = 0)]
+    #[arg(
+        long,
+        env = "DEFAULT_POLICY_ORDER",
+        default_value_t = 0,
+        value_parser = clap::value_parser!(i32).range(i64::from(MIN_POLICY_ORDER)..)
+    )]
     pub default_policy_order: i32,
 }
 
@@ -336,8 +346,61 @@ impl ServiceConfig {
     }
 
     pub fn opentelemetry_scope(&self) -> opentelemetry::InstrumentationScope {
-        opentelemetry::InstrumentationScope::builder(self.service.name.clone())
+        opentelemetry::InstrumentationScope::builder(self.service.scope.clone())
             .with_version(env!("CARGO_PKG_VERSION"))
             .build()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ServiceConfig;
+    use clap::Parser;
+
+    #[test]
+    fn opentelemetry_scope_is_named_after_the_service_scope() {
+        let config = ServiceConfig::parse_from([
+            "permission-service",
+            "--enable-auth=false",
+            "--database-type=config-file",
+            "--service-name=custom-service",
+            "--service-scope=custom_scope",
+        ]);
+
+        assert_eq!(config.opentelemetry_scope().name(), "custom_scope");
+    }
+
+    #[test]
+    fn opentelemetry_scope_defaults_to_permission_service() {
+        let _service_scope = UnsetEnvVar::new("SERVICE_SCOPE");
+        let config = ServiceConfig::parse_from([
+            "permission-service",
+            "--enable-auth=false",
+            "--database-type=config-file",
+        ]);
+
+        assert_eq!(config.opentelemetry_scope().name(), "permission_service");
+    }
+
+    /// Removes an environment variable for the guard's lifetime and restores its previous value on drop.
+    struct UnsetEnvVar {
+        name: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl UnsetEnvVar {
+        fn new(name: &'static str) -> Self {
+            let previous = std::env::var_os(name);
+            std::env::remove_var(name);
+            Self { name, previous }
+        }
+    }
+
+    impl Drop for UnsetEnvVar {
+        fn drop(&mut self) {
+            if let Some(value) = &self.previous {
+                std::env::set_var(self.name, value);
+            }
+        }
     }
 }

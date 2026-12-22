@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import os
+import sys
 from argparse import ArgumentParser
 from typing import (
     Iterable,
@@ -22,10 +22,14 @@ from typing import (
 )
 from urllib.parse import quote_plus
 
-from requests import Session
-
-REST_SERVICE_ENDPOINT = os.environ.get("TEST_STORAGE_API_REST_ENDPOINT", "http://localhost:8011")
-REST_SERVICE_ADDRESS = f"{REST_SERVICE_ENDPOINT}/v1alpha"
+from requests import (
+    RequestException,
+    Session,
+)
+from utils import (
+    REST_API_ROOT,
+    unexpected_response,
+)
 
 
 class Metadata(TypedDict):
@@ -54,13 +58,13 @@ class ListStatFileFoldersResponse(TypedDict):
 
 
 # start example
-def list_file_folders(resource_address: str, stat: bool = False, max_page_size: int | None = None):
+def list_file_folders(api_root: str, resource_address: str, stat: bool = False, max_page_size: int | None = None):
     with Session() as session:
         if stat:
-            for list_stat_response in list_stat_file_folders_paginated(session, resource_address, max_page_size):
+            for list_stat_response in list_stat_file_folders_paginated(session, api_root, resource_address, max_page_size):
                 handle_list_stat_file_folders_response(list_stat_response)
         else:
-            for list_response in list_file_folders_paginated(session, resource_address, max_page_size):
+            for list_response in list_file_folders_paginated(session, api_root, resource_address, max_page_size):
                 handle_list_file_folders_response(list_response)
 
 
@@ -71,7 +75,8 @@ def fetch_paginated(session: Session, url: str, max_page_size: int | None) -> It
 
     while True:
         response = session.get(url, params=query_params)
-        response.raise_for_status()
+        if response.status_code != 200:
+            raise unexpected_response(response)
 
         response_json = response.json()
         yield response_json
@@ -84,24 +89,26 @@ def fetch_paginated(session: Session, url: str, max_page_size: int | None) -> It
 
 def list_file_folders_paginated(
     session: Session,
+    api_root: str,
     address: str,
     max_page_size: int | None,
 ) -> Iterable[ListFileFoldersResponse]:
     return fetch_paginated(
         session,
-        f"{REST_SERVICE_ADDRESS}/filefolder/list/{quote_plus(address)}",
+        f"{api_root}/filefolder/list/{quote_plus(address)}",
         max_page_size,
     )  # type: ignore[return-value]
 
 
 def list_stat_file_folders_paginated(
     session: Session,
+    api_root: str,
     address: str,
     max_page_size: int | None,
 ) -> Iterable[ListStatFileFoldersResponse]:
     return fetch_paginated(
         session,
-        f"{REST_SERVICE_ADDRESS}/filefolder/liststat/{quote_plus(address)}",
+        f"{api_root}/filefolder/liststat/{quote_plus(address)}",
         max_page_size,
     )  # type: ignore[return-value]
 
@@ -111,10 +118,10 @@ def list_stat_file_folders_paginated(
 
 def handle_list_file_folders_response(response: ListFileFoldersResponse):
     for resource_address in response["sub_resource_addresses"]:
-        print(f"folder; address={resource_address!r}")
+        print(f"data object; address={resource_address!r}")
 
     for folder_address in response["subfolder_addresses"]:
-        print(f"data object; address={folder_address['uri']!r}")
+        print(f"folder; address={folder_address['uri']!r}")
 
 
 def handle_list_stat_file_folders_response(response: ListStatFileFoldersResponse):
@@ -135,10 +142,19 @@ def main():
     parser.add_argument("resource_address", type=str)
     parser.add_argument("--stat", default=False, action="store_true")
     parser.add_argument("--max-page-size", default=None, type=int)
+    parser.add_argument(
+        "--server-address",
+        default=REST_API_ROOT,
+        help=f"The root URL of the REST API, below which /fileobject and /filefolder are served (default: {REST_API_ROOT})",
+    )
 
     args = parser.parse_args()
 
-    list_file_folders(args.resource_address, args.stat, args.max_page_size)
+    try:
+        list_file_folders(args.server_address, args.resource_address, args.stat, args.max_page_size)
+    except (RequestException, RuntimeError) as exception:
+        print(f"Failed to list {args.resource_address}: {exception}", file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

@@ -4,7 +4,7 @@
 """
 REAL-broker integration tests for consumer-liveness termination (issue b.9gj).
 
-The unit suite in ``tests/app/lib/rabbitmq/test_rabbitmq_base.py`` proves the
+The unit suite in ``tests/app/lib/rabbitmq/rabbitmq_base/`` proves the
 liveness poll against hand-written channel doubles: the "broker cancel" is a
 ``dict.pop`` on a fake registry and the "closed channel" is a boolean we set.
 That is the right shape for the branch coverage, but it cannot answer the
@@ -80,9 +80,9 @@ Scope notes
   instead of 19, ~30s) and would pay off suite-wide under ``--dist loadscope``,
   which groups a class's tests onto one worker. Changing that default is a
   repo-wide scheduling decision, not this module's to make.
-- Runs in CI's ``integration:`` job against a ``rabbitmq:4.1.3`` service with
-  ``OMNI_EVENTS_REQUIRE_LIVE_BROKER=1`` so a missing broker HARD-fails; skips
-  cleanly in a dev sandbox with no broker.
+- Runs in CI's ``integration:`` job against each broker in the job's matrix,
+  with ``OMNI_EVENTS_REQUIRE_LIVE_BROKER=1`` so a missing broker HARD-fails;
+  skips cleanly in a dev sandbox with no broker.
 """
 
 import asyncio
@@ -97,7 +97,8 @@ from notification_common.errors.errors import QueueNotFoundError
 
 from app.config import settings
 from app.lib.rabbitmq.ack_tracker import AckTracker
-from app.lib.rabbitmq.rabbitmq_base import ConsumerCancelledError, RabbitMQBase
+from app.lib.rabbitmq.consumer_liveness import ConsumerCancelledError
+from app.lib.rabbitmq.rabbitmq_base import RabbitMQBase
 
 # Captured at import time, before the autouse ``mock_queue_iterator`` fixture
 # in ``tests/integration_tests/conftest.py`` replaces the attribute with a
@@ -138,6 +139,22 @@ REQUEUE_GRACE_S = 15.0
 REQUEUE_POLL_S = 0.2
 
 BASELINE_BODY = b'{"event_type": "liveness-probe", "message": {"test": "m"}}'
+
+# Backstop reaping for the rig's queues, so a run killed before teardown does
+# not strand a broker-durable queue on the broker. Long enough that it can
+# never fire during an episode.
+QUEUE_EXPIRES_MS = 10 * 60 * 1000
+
+# The rig's queue shape: the one production declares a non-durable stream's
+# queue with -- broker-durable, non-exclusive, an explicitly classic type and
+# an x-expires -- so the consume loop is measured against the queue it really
+# reads from. A transient non-exclusive queue would also be refused by
+# RabbitMQ 4.3 and later. The x-expires here is the backstop above, not
+# production's reconnect grace, which would let the queue expire mid-episode.
+QUEUE_SHAPE = {
+    "durable": True,
+    "arguments": {"x-queue-type": "classic", "x-expires": QUEUE_EXPIRES_MS},
+}
 
 
 class LivenessOutcome(SimpleNamespace):
@@ -269,7 +286,8 @@ async def live_consume_stream(class_live_broker_connection, class_mocker):
        arm needs it to OUTLIVE its consumer, so that a lost consumer over a
        surviving queue classifies as ``ConsumerCancelledError`` rather than
        ``QueueNotFoundError``. Both declares use ``robust=False``, matching
-       production.
+       production, and the queue has the shape production declares a
+       non-durable stream's queue with (``QUEUE_SHAPE``).
     3. Start the REAL ``_consume_with_client_acks`` on it, publish one
        message, and require it to come out of the generator -- the non-vacuity
        control recorded as ``baseline_record``.
@@ -301,7 +319,7 @@ async def live_consume_stream(class_live_broker_connection, class_mocker):
 
         consume_channel = await connection.channel()
         queue = await consume_channel.declare_queue(
-            queue_name, durable=False, auto_delete=False, robust=False
+            queue_name, auto_delete=False, robust=False, **QUEUE_SHAPE
         )
         await queue.bind(exchange_name, routing_key)
 
@@ -548,7 +566,7 @@ async def broker_cancel_over_a_surviving_queue_episode(live_consume_stream):
     try:
         await admin_channel.queue_delete(stream.queue_name)
         await admin_channel.declare_queue(
-            stream.queue_name, durable=False, auto_delete=False, robust=False
+            stream.queue_name, auto_delete=False, robust=False, **QUEUE_SHAPE
         )
 
         outcome = await _drive_to_termination(stream.generator)

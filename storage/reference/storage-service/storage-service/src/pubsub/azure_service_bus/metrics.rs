@@ -30,9 +30,7 @@ pub struct Metrics {
     pub(super) receive_messages_count: ResultMetrics,
     pub(super) receive_messages_batch_size: BoundUIntHistogram,
     pub(super) receive_messages_active_requests: UpDownCounter,
-    pub(super) complete_message_latency: BoundTimerMetric,
     pub(super) complete_message_count: ResultMetrics,
-    pub(super) complete_message_active_requests: UpDownCounter,
 }
 
 impl Metrics {
@@ -70,12 +68,6 @@ impl Metrics {
                 subscriber_id,
             ),
             complete_message_count: bind_op_simple_result_metric(op_results, "complete_message", subscriber_id),
-            complete_message_latency: bind_op_latency_metric(op_latency, "complete_message", subscriber_id),
-            complete_message_active_requests: bind_op_active_requests_metric(
-                op_active_requests,
-                "complete_message",
-                subscriber_id,
-            ),
         }
     }
 }

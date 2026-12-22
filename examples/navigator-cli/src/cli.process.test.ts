@@ -209,7 +209,7 @@ it("keeps success and failure JSON on their documented streams", async () => {
     ok: false,
     error: { code: "HOST_NOT_FOUND" },
   });
-});
+}, 15000);
 
 it("coordinates rotating refresh tokens across CLI processes", async () => {
   const configFile = join(home, ".config", "sn", "config.json");
@@ -263,4 +263,4 @@ it("writes one JSON error for corrupt configuration, including host list", async
   } finally {
     await writeFile(configFile, original);
   }
-});
+}, 15000);

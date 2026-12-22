@@ -1,0 +1,239 @@
+{
+  "_comment": [
+    "What .github/workflows/ngc-publish.yml builds and publishes for each component.",
+    "Image and chart names are the ones the component's GitLab pipeline publishes to NGC.",
+    "images[].build-args may use ${VERSION} and ${GIT_SHA}; the workflow substitutes them.",
+    "images[].build-contexts holds newline-separated NAME=PATH named build contexts (docker buildx --build-context).",
+    "charts[].repositories maps a values.yaml key to the published image it must point at;",
+    "the workflow rewrites it to nvcr.io/<NGC_ORG>/<NGC_TEAM>/<image>. Every chart also gets",
+    "version, appVersion and image.tag set to the release version."
+  ],
+  "components": {
+    "storage-service": {
+      "images": [
+        {
+          "name": "storage-service",
+          "context": ".",
+          "dockerfile": "storage/reference/storage-service/Dockerfile",
+          "cargo-manifest-dir": "storage/reference/storage-service",
+          "build-args": "COMPONENT_DIR=storage/reference/storage-service\nGIT_REVISION=${GIT_SHA}"
+        }
+      ],
+      "charts": [
+        {
+          "path": "storage/reference/storage-service/helm",
+          "repositories": { "image.repository": "storage-service" }
+        }
+      ]
+    },
+    "permission-service": {
+      "images": [
+        {
+          "name": "permission-service",
+          "context": "permissions/reference/permission-service",
+          "dockerfile": "permissions/reference/permission-service/docker/Dockerfile"
+        },
+        {
+          "name": "permission-smoke-test",
+          "context": "permissions/reference/permission-service",
+          "dockerfile": "permissions/reference/permission-service/docker/Dockerfile.smoke-test"
+        },
+        {
+          "name": "permission-service-conformance-test",
+          "context": "permissions/reference/permission-service",
+          "dockerfile": "permissions/reference/permission-service/docker/Dockerfile.conformance-test"
+        }
+      ],
+      "charts": [
+        {
+          "path": "permissions/reference/permission-service/helm/permission-service",
+          "repositories": {
+            "image.repository": "permission-service",
+            "smokeTest.image.repository": "permission-smoke-test"
+          }
+        },
+        {
+          "path": "permissions/reference/permission-service/helm/permission-service-conformance-test",
+          "repositories": { "image.repository": "permission-service-conformance-test" }
+        }
+      ]
+    },
+    "permission-ui": {
+      "images": [
+        {
+          "name": "permission-ui",
+          "context": "permissions/reference/permission-ui",
+          "dockerfile": "permissions/reference/permission-ui/Dockerfile"
+        }
+      ],
+      "charts": [
+        {
+          "path": "permissions/reference/permission-ui/helm/permission-ui",
+          "repositories": { "image.repository": "permission-ui" }
+        }
+      ]
+    },
+    "auto-discovery-service": {
+      "images": [
+        {
+          "name": "auto-discovery-service",
+          "context": "discovery/reference/discovery-service/operator",
+          "dockerfile": "discovery/reference/discovery-service/operator/Dockerfile"
+        }
+      ],
+      "charts": [
+        {
+          "path": "discovery/reference/discovery-service/operator/helm/auto-discovery-service",
+          "repositories": { "image.repository": "auto-discovery-service" }
+        }
+      ]
+    },
+    "microsoft-graph-userinfo-service": {
+      "images": [
+        {
+          "name": "microsoft-graph-userinfo-service",
+          "context": "user-identity/reference/microsoft-graph-userinfo-service",
+          "dockerfile": "user-identity/reference/microsoft-graph-userinfo-service/Dockerfile"
+        },
+        {
+          "name": "microsoft-graph-userinfo-smoke-test",
+          "context": "user-identity/reference/microsoft-graph-userinfo-service",
+          "dockerfile": "user-identity/reference/microsoft-graph-userinfo-service/Dockerfile.smoke-test"
+        },
+        {
+          "name": "userinfo-conformance-test",
+          "context": "user-identity/reference/microsoft-graph-userinfo-service",
+          "dockerfile": "user-identity/reference/microsoft-graph-userinfo-service/Dockerfile.conformance-test"
+        }
+      ],
+      "charts": [
+        {
+          "path": "user-identity/reference/microsoft-graph-userinfo-service/helm/microsoft-graph-userinfo-service",
+          "repositories": {
+            "image.repository": "microsoft-graph-userinfo-service",
+            "smokeTest.image.repository": "microsoft-graph-userinfo-smoke-test"
+          }
+        },
+        {
+          "path": "user-identity/reference/microsoft-graph-userinfo-service/helm/userinfo-conformance-test",
+          "repositories": { "image.repository": "userinfo-conformance-test" }
+        }
+      ]
+    },
+    "storage-navigator": {
+      "images": [
+        {
+          "name": "storage-navigator",
+          "context": "examples/navigator-ui",
+          "dockerfile": "examples/navigator-ui/Dockerfile",
+          "build-args": "APP_VERSION=${VERSION}"
+        }
+      ],
+      "charts": [
+        {
+          "path": "examples/navigator-ui/helm/storage-navigator",
+          "repositories": { "image.repository": "storage-navigator" }
+        }
+      ]
+    },
+    "thumbnail-service": {
+      "images": [
+        {
+          "name": "thumbnail-service",
+          "context": "thumbnails/reference/thumbnail-service",
+          "dockerfile": "thumbnails/reference/thumbnail-service/docker/Dockerfile",
+          "target": "server"
+        },
+        {
+          "name": "thumbnail-task-worker",
+          "context": "thumbnails/reference/thumbnail-service",
+          "dockerfile": "thumbnails/reference/thumbnail-service/docker/Dockerfile",
+          "target": "task-worker"
+        },
+        {
+          "name": "thumbnail-conformance-test",
+          "context": "thumbnails/reference/thumbnail-service",
+          "dockerfile": "thumbnails/reference/thumbnail-service/Dockerfile.conformance-test"
+        }
+      ],
+      "charts": [
+        {
+          "path": "thumbnails/reference/thumbnail-service/helm/thumbnail-service",
+          "repositories": {
+            "thumbnailService.image.repository": "thumbnail-service",
+            "thumbnailWorker.image.repository": "thumbnail-task-worker"
+          }
+        },
+        {
+          "path": "thumbnails/reference/thumbnail-service/helm/thumbnail-conformance-test",
+          "repositories": { "image.repository": "thumbnail-conformance-test" }
+        }
+      ]
+    },
+    "envoy-auth-extension": {
+      "images": [
+        {
+          "name": "envoy-auth-extension",
+          "context": "permissions/reference/envoy-auth-extension",
+          "dockerfile": "permissions/reference/envoy-auth-extension/docker/envoy-auth-extension.Dockerfile"
+        }
+      ],
+      "charts": [
+        {
+          "path": "permissions/reference/envoy-auth-extension/helm",
+          "repositories": { "image.repository": "envoy-auth-extension" }
+        }
+      ]
+    },
+    "notifications-consumer-service": {
+      "images": [
+        {
+          "name": "event-consumer-service",
+          "context": "notifications/reference/event-consumer-service",
+          "dockerfile": "notifications/reference/event-consumer-service/Dockerfile",
+          "build-contexts": "common=notifications/reference/common"
+        },
+        {
+          "name": "event-consumer-conformance-tests",
+          "context": "notifications/reference/event-consumer-service",
+          "dockerfile": "notifications/reference/event-consumer-service/conformance_tests/Dockerfile"
+        }
+      ],
+      "charts": [
+        {
+          "path": "notifications/reference/event-consumer-service/helm/event-consumer-service",
+          "repositories": { "image.repository": "event-consumer-service" }
+        },
+        {
+          "path": "notifications/reference/event-consumer-service/helm/event-consumer-conformance-tests",
+          "repositories": { "image.repository": "event-consumer-conformance-tests" }
+        }
+      ]
+    },
+    "notifications-publisher-service": {
+      "images": [
+        {
+          "name": "event-aggregation-service",
+          "context": "notifications/reference/event-aggregation-service",
+          "dockerfile": "notifications/reference/event-aggregation-service/Dockerfile",
+          "build-contexts": "common=notifications/reference/common"
+        },
+        {
+          "name": "event-aggregation-conformance-tests",
+          "context": "notifications/reference/event-aggregation-service",
+          "dockerfile": "notifications/reference/event-aggregation-service/conformance_tests/Dockerfile"
+        }
+      ],
+      "charts": [
+        {
+          "path": "notifications/reference/event-aggregation-service/helm/event-aggregation-service",
+          "repositories": { "image.repository": "event-aggregation-service" }
+        },
+        {
+          "path": "notifications/reference/event-aggregation-service/helm/event-aggregation-conformance-tests",
+          "repositories": { "image.repository": "event-aggregation-conformance-tests" }
+        }
+      ]
+    }
+  }
+}

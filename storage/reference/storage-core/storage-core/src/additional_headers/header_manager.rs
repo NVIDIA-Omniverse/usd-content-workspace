@@ -124,9 +124,12 @@ impl TryFrom<&Figment> for Config {
 /// - `v1alpha::Versioning`
 /// - `v1alpha::Metadata`
 /// - `v1beta::FileObject`
+/// - `v1beta2::FileObject`
 /// - `v1beta::FileFolder`
+/// - `v1beta2::FileFolder`
 /// - `v1beta::Capabilities`
 /// - `v1beta::Versioning`
+/// - `v1beta2::Versioning`
 pub struct AdditionalHeadersLayer {
     pub config: Config,
 }

@@ -87,7 +87,7 @@ pub fn extract_resource_identity_from_metadata(value: &prost_types::Value) -> Op
             info!("[PARSE] Processing string_value metadata");
             info!("[PARSE] Parsing JSON string: {}", s);
             if let Ok(json_val) = serde_json::from_str::<serde_json::Value>(s) {
-                // Nested shape: thumbnail.resource_identity (ADR 0002 §2).
+                // Nested shape: thumbnail.resource_identity.
                 if let Some(id) = json_val
                     .get("thumbnail")
                     .and_then(|t| t.get("resource_identity"))
@@ -105,7 +105,7 @@ pub fn extract_resource_identity_from_metadata(value: &prost_types::Value) -> Op
         }
         prost_types::value::Kind::StructValue(struct_val) => {
             info!("[PARSE] Processing struct_value metadata");
-            // Nested shape: thumbnail.resource_identity (ADR 0002 §2).
+            // Nested shape: thumbnail.resource_identity.
             if let Some(id) =
                 read_struct_value_by_path(struct_val, &["thumbnail", "resource_identity"])
             {
@@ -218,9 +218,9 @@ const MAX_EXACT_INTEGER: f64 = 9_007_199_254_740_992.0;
 /// A `Struct` has one numeric kind and it is a double, so `width: 256` becomes
 /// `256.0` the moment it round-trips through stored metadata. That reaches
 /// clients: Navigator's generated code checks the response against a `uint32`
-/// field and rejects the float. Associations stored as a JSON string never had
-/// the problem, because `serde_json` keeps `256` an integer — this restores the
-/// same output for the `StructValue` shape that nested metadata introduced.
+/// field and rejects the float. JSON strings written with integer notation keep
+/// `256` an integer in `serde_json` — this restores that output for the
+/// `StructValue` shape that nested metadata introduced.
 ///
 /// Above 2^53 an integral double is no longer necessarily the value that was
 /// written, so those keep their float form rather than being given a precision
@@ -235,7 +235,7 @@ fn protobuf_number_to_json(n: f64) -> Option<serde_json::Value> {
     serde_json::Number::from_f64(n).map(serde_json::Value::Number)
 }
 
-fn protobuf_value_to_json(value: &prost_types::Value) -> Option<serde_json::Value> {
+pub(crate) fn protobuf_value_to_json(value: &prost_types::Value) -> Option<serde_json::Value> {
     match value.kind.as_ref()? {
         prost_types::value::Kind::NullValue(_) => Some(serde_json::Value::Null),
         prost_types::value::Kind::NumberValue(n) => protobuf_number_to_json(*n),
@@ -260,9 +260,105 @@ fn protobuf_value_to_json(value: &prost_types::Value) -> Option<serde_json::Valu
     }
 }
 
+/// Convert a rollback snapshot without dropping an unrepresentable nested value.
+/// Read-side parsing can tolerate partial metadata, but restoring such a partial
+/// value would silently delete fields or list elements from the prior state.
+pub(crate) fn protobuf_value_to_json_strict(
+    value: &prost_types::Value,
+) -> Option<serde_json::Value> {
+    match value.kind.as_ref()? {
+        prost_types::value::Kind::ListValue(list) => list
+            .values
+            .iter()
+            .map(protobuf_value_to_json_strict)
+            .collect::<Option<Vec<_>>>()
+            .map(serde_json::Value::Array),
+        prost_types::value::Kind::StructValue(object) => object
+            .fields
+            .iter()
+            .map(|(key, value)| {
+                protobuf_value_to_json_strict(value).map(|value| (key.clone(), value))
+            })
+            .collect::<Option<serde_json::Map<_, _>>>()
+            .map(serde_json::Value::Object),
+        _ => protobuf_value_to_json(value),
+    }
+}
+
+/// Decode the two stored association representations for field inspection.
+/// Only the outer JSON string is decoded; nested strings remain ordinary fields.
+/// Whole JSON floats use the same safe integer narrowing as structured metadata;
+/// existing JSON integers retain their full precision.
+/// Pruning must strictly convert structured protobuf values before this step.
+/// Rollback snapshots must retain the original representation instead of decoding it.
+pub(crate) fn decode_association_value(value: serde_json::Value) -> Option<serde_json::Value> {
+    fn narrow_floating_numbers(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Number(number) if number.is_f64() => {
+                if let Some(normalized) = number.as_f64().and_then(protobuf_number_to_json) {
+                    *value = normalized;
+                }
+            }
+            serde_json::Value::Array(values) => {
+                for value in values {
+                    narrow_floating_numbers(value);
+                }
+            }
+            serde_json::Value::Object(fields) => {
+                for value in fields.values_mut() {
+                    narrow_floating_numbers(value);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let value = match value {
+        serde_json::Value::String(encoded) => {
+            let mut decoded = serde_json::from_str(&encoded).ok()?;
+            narrow_floating_numbers(&mut decoded);
+            decoded
+        }
+        value => value,
+    };
+    value.is_object().then_some(value)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn association_json_string_numbers_preserve_precision_and_narrow_safe_whole_floats() {
+        let encoded = r#"{
+            "width": 256.0,
+            "height": 256.0,
+            "quality": 85.0,
+            "fraction": 0.5,
+            "wide_integer": 18446744073709551615,
+            "wide_negative": -9223372036854775808,
+            "wide_float": 9007199254740994.0,
+            "boundary": 9007199254740992.0,
+            "extension": [{"signed": -8.0, "text": "42.0"}]
+        }"#;
+        let decoded = decode_association_value(serde_json::json!(encoded)).unwrap();
+
+        for (field, expected) in [("width", 256), ("height", 256), ("quality", 85)] {
+            assert_eq!(decoded[field].as_u64(), Some(expected), "{field}");
+        }
+        assert_eq!(decoded["fraction"].as_f64(), Some(0.5));
+        assert!(decoded["fraction"].is_f64());
+        assert_eq!(decoded["wide_integer"].as_u64(), Some(u64::MAX));
+        assert_eq!(decoded["wide_negative"].as_i64(), Some(i64::MIN));
+        assert!(decoded["wide_float"].is_f64());
+        assert_eq!(
+            decoded["wide_float"].as_f64(),
+            Some(9_007_199_254_740_994.0)
+        );
+        assert_eq!(decoded["boundary"].as_u64(), Some(9_007_199_254_740_992));
+        assert_eq!(decoded["extension"][0]["signed"].as_i64(), Some(-8));
+        assert_eq!(decoded["extension"][0]["text"], "42.0");
+    }
 
     #[test]
     fn test_parse_thumbnail_key_valid() {
@@ -298,7 +394,7 @@ mod tests {
 
     #[test]
     fn extract_match_info_returns_stored_thumbnail_address_and_target_identity() {
-        // Nested association metadata (ADR 0002 §2) as stored on the target's address.
+        // Nested association metadata as stored on the target's address.
         let stored = serde_json::json!({
             "thumbnail": {
                 "resource_identity": "https://store.test/thumb.png?version-id=thumb",

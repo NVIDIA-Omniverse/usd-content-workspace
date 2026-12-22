@@ -36,9 +36,13 @@ from typing import NamedTuple
 
 import pytest
 
-from tests.helm.conftest import render, render_raw, requires_helm, single_document
-
-DEPLOYMENT_TEMPLATE = "templates/deployment.yaml"
+from tests.helm.conftest import (
+    DEPLOYMENT_TEMPLATE,
+    render,
+    render_raw,
+    requires_helm,
+    single_document,
+)
 
 # The landed values.yaml shutdown.* defaults, read verbatim, not assumed.
 DEFAULT_GRACE_SECONDS = 60

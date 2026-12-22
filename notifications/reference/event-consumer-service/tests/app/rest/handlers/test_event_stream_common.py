@@ -4,20 +4,25 @@
 """Unit tests for common event streaming logic."""
 
 import json
+import logging
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from notification_common.errors.errors import BadRequestError
 
 from app.lib.models.event_message import EventMessage
 from app.lib.rabbitmq import DurableQueueConsumer, NonDurableQueueConsumer
 from app.rest.models.sse_events import ConsumeEvent
+from app.rest.handlers import event_stream_common
 from app.rest.handlers.event_stream_common import event_stream_generator
 from tests.app.rest.handlers.conftest import AsyncIterator
+from tests.fixtures.exception_text import SENTINEL_EXCEPTION_TEXT, record_text
 from tests.fixtures.own_operation_dead_channel import (
     DURABLE_QUEUE_ID as OWN_OPERATION_QUEUE_ID,
     RECONNECT_GUIDANCE,
     OwnOperationDeadChannelRig,
 )
+from tests.fixtures.pool_release import releases_of
 
 
 @pytest.fixture
@@ -410,6 +415,169 @@ class TestEventStreamGeneratorConsumerMetrics:
         assert mock_record_success.call_count == 1
 
 
+#: An event the stream cannot validate, with sentinels in the fields whose
+#: invalid input a validation error's text quotes: the principal and the time.
+#: Its body carries a sentinel too.
+_INVALID_EVENT = {
+    "event_type": "omni.invalid",
+    "principal_identity": {"name": "sentinel-principal"},
+    "occurred_at": "sentinel-not-a-time",
+    "published_at": "2026-01-01T00:00:00Z",
+    "message": {"note": "sentinel-body"},
+}
+
+#: A publisher-chosen event type longer than the line quotes.
+_LONG_EVENT_TYPE = "t" * 200
+
+
+@pytest.mark.asyncio
+class TestEventStreamGeneratorValidationFailureLog:
+    """
+    An event the stream cannot send is logged by its bounded type and the
+    error's class and locations, never by the error's text, which quotes the
+    event's invalid input.
+    """
+
+    @pytest.fixture
+    def failure_records(self, mock_request, queue_id, connection_metadata, caplog):
+        """Stream ``event`` and return the records logged at ERROR."""
+
+        async def _run(event: dict):
+            source = AsyncIterator([EventMessage(event)])
+            with caplog.at_level(logging.ERROR, logger=event_stream_common.logger.name):
+                [
+                    _
+                    async for _ in event_stream_generator(
+                        request=mock_request,
+                        event_source=source,
+                        queue_id=queue_id,
+                        connection_metadata=connection_metadata,
+                    )
+                ]
+            return [r for r in caplog.records if r.levelno == logging.ERROR]
+
+        return _run
+
+    async def test_the_line_carries_no_event_content(self, failure_records):
+        records = await failure_records(_INVALID_EVENT)
+
+        assert not any("sentinel" in str(r.__dict__) for r in records)
+
+    async def test_the_line_names_the_error_class_and_locations(self, failure_records):
+        [record] = await failure_records(_INVALID_EVENT)
+
+        assert record.getMessage() == (
+            "Error validating event data for event_type 'omni.invalid': "
+            "ValidationError (data.principal_identity: string_type; "
+            "data.occurred_at: datetime_from_date_parsing)"
+        )
+
+    async def test_the_line_quotes_a_bounded_event_type(self, failure_records):
+        [record] = await failure_records(
+            {**_INVALID_EVENT, "event_type": _LONG_EVENT_TYPE}
+        )
+
+        assert f"event_type {_LONG_EVENT_TYPE[:64]!r}:" in record.getMessage()
+
+    async def test_another_error_is_named_by_its_class_alone(
+        self, failure_records, mocker
+    ):
+        mocker.patch.object(
+            ConsumeEvent, "__init__", side_effect=ValueError("sentinel-text")
+        )
+
+        [record] = await failure_records(_INVALID_EVENT)
+
+        assert record.getMessage() == (
+            "Error validating event data for event_type 'omni.invalid': ValueError"
+        )
+
+
+#: The route the stream failure tests stream from.
+_STREAM_PATH = "/api/v1beta/events/stream"
+
+
+@pytest.mark.asyncio
+class TestEventStreamGeneratorStreamFailureLog:
+    """
+    A stream that fails is logged at ERROR naming the stream, the request and
+    the exception as notification_common's ``describe_exception`` renders it,
+    with the traceback's frames but never the text of an exception the
+    service did not compose. The client's error event is unaffected.
+    """
+
+    @pytest.fixture
+    def failed_stream(self, mock_request, queue_id, connection_metadata, caplog):
+        """Stream from a source raising ``error``; the events and ERROR records."""
+        mock_request.method = "GET"
+        mock_request.url = MagicMock(path=_STREAM_PATH)
+
+        async def _run(error: Exception):
+            with caplog.at_level(logging.ERROR, logger=event_stream_common.logger.name):
+                events = [
+                    event
+                    async for event in event_stream_generator(
+                        request=mock_request,
+                        event_source=AsyncIterator(error=error),
+                        queue_id=queue_id,
+                        connection_metadata=connection_metadata,
+                        stream_type="test",
+                    )
+                ]
+            records = [
+                r
+                for r in caplog.records
+                if r.getMessage().startswith("Exception in test stream")
+            ]
+            return events, records
+
+        return _run
+
+    async def test_the_line_names_the_stream_request_and_class(self, failed_stream):
+        _, [record] = await failed_stream(RuntimeError(SENTINEL_EXCEPTION_TEXT))
+
+        assert record.getMessage() == (
+            f"Exception in test stream for GET {_STREAM_PATH}: RuntimeError"
+        )
+
+    async def test_the_line_is_logged_at_error(self, failed_stream):
+        _, [record] = await failed_stream(RuntimeError(SENTINEL_EXCEPTION_TEXT))
+
+        assert record.levelno == logging.ERROR
+
+    async def test_the_line_keeps_the_frames(self, failed_stream):
+        _, [record] = await failed_stream(RuntimeError(SENTINEL_EXCEPTION_TEXT))
+
+        assert "in event_stream_generator" in record.exc_text
+
+    async def test_the_line_holds_no_exception_text(self, failed_stream):
+        _, [record] = await failed_stream(RuntimeError(SENTINEL_EXCEPTION_TEXT))
+
+        assert SENTINEL_EXCEPTION_TEXT not in record_text(record)
+
+    async def test_the_line_renders_a_service_composed_exceptions_text(
+        self, failed_stream
+    ):
+        _, [record] = await failed_stream(BadRequestError("bad filter"))
+
+        assert record.getMessage().endswith(": BadRequestError: bad filter")
+
+    async def test_the_error_event_is_the_generic_server_error(self, failed_stream):
+        events, _ = await failed_stream(RuntimeError(SENTINEL_EXCEPTION_TEXT))
+
+        assert events[-1] == {
+            "event": "error",
+            "data": json.dumps(
+                {
+                    "message": "Internal Server Error",
+                    "status_code": 500,
+                    "grpc_code": [13, "internal"],
+                },
+                separators=(",", ":"),
+            ),
+        }
+
+
 # The non-durable queue the own-operation rig consumes from. Its broker name
 # embeds it, as production's does.
 _OWN_OPERATION_NON_DURABLE_QUEUE_ID = "non-durable-whose-channel-dies"
@@ -420,10 +588,11 @@ def _durable_event_source(_rig):
 
 
 def _non_durable_event_source(rig):
-    # A REAL consumer over the rig's queue, with its real cleanup_channel()
-    # as the stream's cleanup_fn, as the non-durable handler wires it.
+    # A REAL consumer over the rig's queue and pool channel, with its real
+    # cleanup_channel() as the stream's cleanup_fn, as the non-durable
+    # handler wires it, so the release the rig counts is this stream's.
     consumer = NonDurableQueueConsumer(
-        rig.queue, _OWN_OPERATION_NON_DURABLE_QUEUE_ID, MagicMock()
+        rig.queue, _OWN_OPERATION_NON_DURABLE_QUEUE_ID, rig.channel
     )
     return consumer.consume(), consumer.cleanup_channel
 
@@ -515,19 +684,19 @@ class TestEventStreamGeneratorOverAConsumeLoopOwnOperationOnADeadChannel:
 
         result.cancel.assert_not_awaited()
 
-    async def test_no_outstanding_delivery_is_nacked(self, run_own_operation_rig):
+    async def test_no_outstanding_delivery_is_handed_back(self, run_own_operation_rig):
         result = await run_own_operation_rig()
 
-        assert result.outstanding_nacks == [0, 0]
+        assert result.outstanding_returns == [0, 0]
 
-    async def test_no_buffered_delivery_is_nacked(self, run_own_operation_rig):
+    async def test_no_buffered_delivery_is_handed_back(self, run_own_operation_rig):
         result = await run_own_operation_rig()
 
-        assert result.buffered_nacks == 0
+        assert result.buffered_returns == 0
 
     async def test_the_pool_channel_is_released_exactly_once(
         self, run_own_operation_rig
     ):
         result = await run_own_operation_rig()
 
-        result.return_channel.assert_awaited_once()
+        assert releases_of(result.return_channel, result.channel) == 1

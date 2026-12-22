@@ -1,0 +1,9 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# The service's tracing calls record `valuable` values, which tracing supports
+# only with this cfg; without it the build fails with
+# "the trait bound `valuable::Value<'_>: tracing::Value` is not satisfied".
+# Note that a RUSTFLAGS environment variable replaces these flags.
+[build]
+rustflags = ["--cfg", "tracing_unstable"]

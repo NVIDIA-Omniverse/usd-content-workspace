@@ -9,6 +9,11 @@ from notification_common.interceptors.metadata import (
     metadata_string_value,
 )
 
+#: Bytes that are not UTF-8 around an ASCII sentinel, as a credential-bearing
+#: metadata value might be.
+SENTINEL = b"SENTINEL-CREDENTIAL"
+UNDECODABLE_SENTINEL = b"\xff" + SENTINEL + b"\xfe"
+
 
 class TestExtractMetadataValue:
 
@@ -56,3 +61,17 @@ class TestMetadataStringValue:
         input_bytes = b"\xff\xfeinvalid"
         with pytest.raises(UnicodeDecodeError):
             metadata_string_value(input_bytes)
+
+    def test_never_logs_an_undecodable_value(self, debug_logs):
+        with pytest.raises(UnicodeDecodeError):
+            metadata_string_value(UNDECODABLE_SENTINEL)
+
+        assert SENTINEL.decode() not in debug_logs.text
+
+    def test_logs_the_decode_failure(self, debug_logs):
+        with pytest.raises(UnicodeDecodeError):
+            metadata_string_value(UNDECODABLE_SENTINEL)
+
+        assert [r.getMessage() for r in debug_logs.records] == [
+            "Failed to decode a gRPC metadata value as UTF-8"
+        ]

@@ -5,6 +5,73 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [0.11.0-alpha.9]
+
+
+### Changed
+
+- Updated the following local packages: storage-core-protos
+
+
+## [0.11.0-alpha.8]
+
+
+### Changed
+
+- Updated the following local packages: storage-core-protos
+
+
+## [0.11.0-alpha.7]
+
+
+### Fixed
+
+- **fileobject:** serve v1alpha native metadata writes and support queries as specified
+
+
+## [0.11.0-alpha.6]
+
+
+### Changed
+
+- Updated the following local packages: storage-core-protos
+
+
+## [0.11.0-alpha.5]
+
+
+### Added
+
+- restore v1beta VersionInfo.resource_address and etag pinning for reads and copy/move sources
+
+
+## [0.11.0-alpha.4]
+
+
+### Added
+
+- REST request extractor helpers `axum::RequestParts` and `axum::JsonRequestParts` to preserve headers, extensions, and raw or deserialized JSON bodies
+- remove the resource identity from v1beta2
+- Serve filefolder v1beta2 with address and etag on ListStat entries
+- Serve fileobject and versioning v1beta2 alongside v1alpha and v1beta
+- **fileobject:** V1 ResourceIdentity retirement — address+etag, if_match, CopyFromAddress/MoveFromAddress
+
+
+### Changed
+
+- Align the fileobject v1alpha surface with storage-protos
+- V1 ResourceIdentity retirement — proto surface + address/etag plumbing
+- Read CI test bucket names from the environment, drop ticket keys from comments
+- Drop internal NVIDIA links from code comments
+
+
+### Fixed
+
+- **metrics:** Raise the per-stream cardinality limit above the OpenTelemetry default
+
+
 ## [0.11.0-alpha.1]
 
 ### Security
@@ -28,7 +95,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- OMPE-104009 canonicalize resource identity URL paths
+- canonicalize resource identity URL paths
 
 
 ## [0.9.0]
@@ -44,7 +111,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- OMPE-92921 block access to unconfigured S3/Azure endpoints
+- block access to unconfigured S3/Azure endpoints
 
 
 ## [0.8.0]
@@ -52,7 +119,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- OMPE-96515 workspace manifest overlay (.wkspc/.manifest)
+- workspace manifest overlay (.wkspc/.manifest)
 
 
 ### Changed
@@ -70,7 +137,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- OMPE-95382 replace mpsc-channel streaming with lazy async_stream BoxStreams to bound memory
+- replace mpsc-channel streaming with lazy async_stream BoxStreams to bound memory
 
 
 ## [0.7.0]
@@ -78,12 +145,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- OMPE-94177 update storage protos to 0.28.0
+- update storage protos to 0.28.0
 
 
 ### Fixed
 
-- Fix OMPE-93491 The L2 cache changes can serve stale data after prefix invalidations and can leave local stale entries
+- Fix The L2 cache changes can serve stale data after prefix invalidations and can leave local stale entries
 
 
 ## [0.6.0]
@@ -91,15 +158,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- OMPE-84310 implement second layer cache using redis/valkey
-- OMPE-92431 cancel tasks
-- OMPE-92558 Add configurable metric prefix
-- OMPE-84456 Add metadata api trait, implementations, and cache
+- implement second layer cache using redis/valkey
+- cancel tasks
+- Add configurable metric prefix
+- Add metadata api trait, implementations, and cache
 
 
 ### Changed
 
-- OMPE-78424 Update Otel service.namespace to omniverse
+- Update Otel service.namespace to omniverse
 
 
 ## [0.5.8]
@@ -116,11 +183,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- OMPE-87307 add structured error details for gRPC and REST
-- OMPE-88199 secrets hot-reload via file polling
-- OMPE-69428 Add env var-based HTTP headers to AdditionalHeaders layer
-- OMPE-30119 Add S3 rate-limit metrics via SDK interceptor
-- OMPE-50888 Logging improvements based on Omniverse Logging SRD
+- add structured error details for gRPC and REST
+- secrets hot-reload via file polling
+- Add env var-based HTTP headers to AdditionalHeaders layer
+- Add S3 rate-limit metrics via SDK interceptor
+- Logging improvements based on Omniverse Logging SRD
 
 
 ### Changed
@@ -158,13 +225,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- OMPE-79307 add cloudfront support to s3 backend.
-- OMPE-80825 Allow using Azure FrontDoor for reads
+- add cloudfront support to s3 backend.
+- Allow using Azure FrontDoor for reads
 
 
 ### Fixed
 
-- OMPE-80756 mask sensitive gRPC headers in debug output.
+- mask sensitive gRPC headers in debug output.
 
 
 ## [0.5.2]
@@ -188,7 +255,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- OMPE-78424: Change observability stack to OpenTelemetry
+- Change observability stack to OpenTelemetry
 
 
 ### Changed
@@ -201,47 +268,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- OMPE-77492 Add source_location to all errors
+- Add source_location to all errors
 
 
 ### Fixed
 
-- OMPE-77659 Fix size of cache_errors array
+- Fix size of cache_errors array
 
 
 ## [0.4.2] - 2026-01-14
 
 ### Added
-- OMPE-75559: AWS AssumeRole / STS / IRSA support for S3 backend.
+- AWS AssumeRole / STS / IRSA support for S3 backend.
 
 ## [0.4.1] - 2025-12-11
 
 ### Fixed
-- OMPE-74954: Fix parsing of timeouts.operation_attempt, make timeouts.keepalive optional. Add tests for serde serialize and deserialize.
+- Fix parsing of timeouts.operation_attempt, make timeouts.keepalive optional. Add tests for serde serialize and deserialize.
 
 ## [0.3.2] - 2025-12-01
 
 ### Added
-- OMPE-64175: List cache layer. Replaces stat cache layer, caching results for stat(), list(), and list_stat().
+- List cache layer. Replaces stat cache layer, caching results for stat(), list(), and list_stat().
 - Updated storage-core-builder to 0.3.2
 - Updated storage-core-protos to 0.25.0
 
 ## [0.3.1] - 2025-10-24
 
 ### Added
-- OMPE-69214: Updated storage-core-builder to 0.3.1
-- OMPE-69214: Updated storage-core-protos to 0.24.0
+- Updated storage-core-builder to 0.3.1
+- Updated storage-core-protos to 0.24.0
 
 ## [0.3.0] - 2025-10-21
 
 ### Added
-- OMPE-64246: Added a serve_with_incoming method to the MetricsServer.
-- OMPE-67765: Update to storage-protos 0.23.0. This added v1beta versions of all services.
+- Added a serve_with_incoming method to the MetricsServer.
+- Update to storage-protos 0.23.0. This added v1beta versions of all services.
 
 ## [0.2.4] - 2025-09-10
 
 ### Added
-- OMPE-62953: Improved Config and Secrets handling and documentation.
+- Improved Config and Secrets handling and documentation.
 - Updated storage-core-builder to 0.2.4
 
 ### Fixed

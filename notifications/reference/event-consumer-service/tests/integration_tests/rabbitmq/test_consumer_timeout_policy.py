@@ -11,7 +11,8 @@ of them at a time:
    hook Job's environment -- covered by ``tests/helm/``.
 2. ``public_scripts/apply_queue_policy.py`` turns that into a
    ``consumer-timeout`` key in a management-API policy PUT -- covered by
-   ``tests/public_scripts/test_apply_queue_policy.py``, against a fake pool.
+   ``tests/public_scripts/apply_queue_policy/test_inputs.py``, which checks the
+   key in the definition the PUT sends.
 3. RabbitMQ, given that policy, actually cancels a consumer that withholds an
    ack -- covered NOWHERE. It was an inference from the RabbitMQ docs, and the
    inference had already been wrong once: the previous implementation passed
@@ -56,7 +57,7 @@ Requirements and why this arm is opt-in
 - It needs the RabbitMQ MANAGEMENT HTTP API, which is the only reach that
   applies a policy without node access (the same reason
   ``apply_queue_policy.py`` uses it). CI's ``integration:`` job therefore runs
-  the ``rabbitmq:4.1.3-management`` image rather than the plain one, which
+  each broker in its matrix as a ``-management`` image, not the plain one, which
   ships the plugin disabled -- on the bare image this whole module skips and
   the job goes green having never exercised it. A local broker without the
   plugin skips the module the same way.
@@ -73,9 +74,11 @@ The policy this module creates is scoped by pattern to its own uuid-named queue
 and nothing else, is given a priority above any deployed policy so an
 unforeseen pattern overlap would resolve in its favour rather than silently
 against it, and is deleted in teardown. ``TestTheNarrowPolicyIsNarrow`` asserts
-that every pre-existing policy on the broker -- ``event-queue-limits`` on a real
-deployment -- came through untouched, so a future edit that widened the pattern
-would fail here instead of retuning a production policy.
+that every policy no test owns -- ``event-queue-limits`` on a real deployment
+-- came through untouched, so a future edit that widened the pattern would fail
+here instead of retuning a production policy. Policies other test modules
+create while this one runs are left out of that comparison (see
+``_foreign_policies``).
 
 Scope notes
 -----------
@@ -107,7 +110,10 @@ from notification_common.config.common_settings import common_settings
 
 from app.config import settings
 from app.lib.rabbitmq.ack_tracker import AckTracker
-from app.lib.rabbitmq.rabbitmq_base import ConsumerCancelledError, RabbitMQBase
+from app.lib.rabbitmq.consumer_liveness import ConsumerCancelledError
+from app.lib.rabbitmq.rabbitmq_base import RabbitMQBase
+from public_scripts import apply_queue_policy
+from tests.integration_tests.rabbitmq.owned_names import OWNED_NAME_PREFIX, is_owned
 
 # Captured at import time, before the autouse ``mock_queue_iterator`` fixture in
 # ``tests/integration_tests/conftest.py`` replaces the attribute with a canned
@@ -145,17 +151,16 @@ MANAGEMENT_ATTEMPTS = 3
 MANAGEMENT_RETRY_DELAY_S = 1.0
 
 # The ack timeout under test, in the units the policy takes. Held AT RabbitMQ's
-# documented 60000 ms minimum -- the same floor `apply_queue_policy
+# documented 60000 ms minimum -- the same floor `queue_policy_inputs
 # ._require_consumer_timeout` refuses to go below -- because a shorter one is
 # unsupported and a longer one only makes this arm slower.
 CONSUMER_TIMEOUT_MS = 60000
 
-# Every policy this module creates is named with this prefix, which is also how
-# the blast-radius snapshots tell "a policy this module owns" from "a policy that
-# was already here". That distinction has to cover SIBLINGS, not just this rig's
-# own policy: under xdist another worker runs this same module concurrently and
-# its policy is live on the broker at the same time.
-POLICY_NAME_PREFIX = "ctimeout-policy-"
+# Every policy this module creates is named with this prefix. It starts with
+# the package's shared test-owned prefix, which is how the blast-radius
+# snapshots tell "a policy a test owns" from "a policy that was already here"
+# (see `_foreign_policies`).
+POLICY_NAME_PREFIX = f"{OWNED_NAME_PREFIX}ctimeout-policy-"
 
 # Above any deployed policy. Only one policy applies to a queue (the
 # highest-priority match), so if a future deployment shipped a pattern that
@@ -231,13 +236,13 @@ def _management_credentials() -> tuple[str, str, str, str]:
     The (base URL, vhost, username, password) to drive the management API with.
 
     Derived from the AMQP URI the service consumes from, so the policy is aimed
-    at the same broker and the same vhost the streams under test live on -- the
-    cross-check ``apply_queue_policy.cross_check_target`` performs in
-    production, done here by construction rather than by assertion.
+    at the same broker and the same vhost the streams under test live on. The
+    vhost comes from ``apply_queue_policy.parse_amqp_uri`` itself, which is how
+    the hook Job picks the vhost in production when none is set, so this rig and
+    the Job cannot disagree about which vhost a URI names.
     """
     parsed = urllib.parse.urlsplit(common_settings.rabbitmq_uri)
-    path = parsed.path.lstrip("/")
-    vhost = urllib.parse.unquote(path) if path else "/"
+    vhost = apply_queue_policy.parse_amqp_uri(common_settings.rabbitmq_uri)[1]
     base_url = os.environ.get(_MANAGEMENT_URL_ENV, "").strip() or (
         f"http://{parsed.hostname or 'localhost'}:{DEFAULT_MANAGEMENT_PORT}"
     )
@@ -349,17 +354,19 @@ async def _policy_fingerprints() -> dict:
 
 def _foreign_policies(fingerprints: dict) -> dict:
     """
-    The policies this module does NOT own -- the set it must leave untouched.
+    The policies no test owns -- the set this module must leave untouched.
 
-    Every ``POLICY_NAME_PREFIX`` policy is dropped, not merely this rig's own:
-    under xdist a sibling worker running this same module has its policy live on
-    the broker at the same time, and a raw before/after comparison would then
-    fail on a neighbour's presence rather than on any damage this module did.
+    Every test-owned policy is dropped (``owned_names.is_owned``), not merely
+    this rig's own. Under xdist, a sibling worker running this same module, or
+    another module that applies live policies, has its policies on the broker
+    at the same time, and a raw before/after comparison would then fail on a
+    neighbour's presence rather than on any damage this module did. Every
+    module that creates a broker policy names it with ``owned_names``.
     """
     return {
         name: fingerprint
         for name, fingerprint in fingerprints.items()
-        if not name.startswith(POLICY_NAME_PREFIX)
+        if not is_owned(name)
     }
 
 
@@ -487,7 +494,7 @@ async def consumer_timeout_rig(class_live_broker_connection, class_mocker):
     class_mocker.patch.object(RabbitMQBase.connector, "closing", False)
 
     suffix = uuid.uuid4()
-    queue_name = f"ctimeout-q-{suffix}"
+    queue_name = f"{OWNED_NAME_PREFIX}ctimeout-q-{suffix}"
     policy_name = f"{POLICY_NAME_PREFIX}{suffix}"
     _base_url, vhost, _username, _password = _management_credentials()
     policy_path = (
@@ -592,9 +599,9 @@ async def consumer_timeout_rig(class_live_broker_connection, class_mocker):
             # skipping the attempt over. It is still only best-effort -- a run
             # killed outright (a SIGPIPE from `pytest ... | head` will do it)
             # never reaches this at all, which is how a stray
-            # `ctimeout-policy-<uuid>` can survive. Such a leftover is inert,
-            # since its pattern is anchored to a queue that no longer exists,
-            # but it should be deleted by hand.
+            # `integration-test-ctimeout-policy-<uuid>` can survive. Such a
+            # leftover is inert, since its pattern is anchored to a queue that
+            # no longer exists, but it should be deleted by hand.
             try:
                 await _management_request("DELETE", policy_path)
             except Exception:  # noqa: BLE001 - cleanup is best-effort
@@ -625,8 +632,8 @@ class TestTheNarrowPolicyIsNarrow:
         # that a red test rather than an incident.
         #
         # Both snapshots are `_foreign_policies` -- see there for why they
-        # exclude every policy this module owns, not just this rig's own. What
-        # is left is exactly the set this module must not disturb.
+        # exclude every test-owned policy, not just this rig's own. What is
+        # left is exactly the set this module must not disturb.
         rig = consumer_timeout_rig
         assert rig.policies_after == rig.policies_before
 
@@ -892,7 +899,7 @@ class TestTheBrokerEnforcesTheAckTimeout:
         Reading the wrapper instead reported ``channel_closed=False`` here, and
         cleanup then nacked delivery tags the dead incarnation had taken with
         it -- each failing with ``ChannelInvalidStateError``, caught and logged
-        by ``AckTracker.nack_all`` at ERROR level once per in-flight delivery,
+        by the tracker's drain at ERROR level once per in-flight delivery,
         up to ``durable_consumer_prefetch_count`` of them every time a stuck
         client was timed out. The two assertions differ for that reason and
         must stay different: the first is the pinned fact, the second is the

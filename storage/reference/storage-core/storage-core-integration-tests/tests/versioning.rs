@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+// These tests drive v1alpha and v1beta, which keep the deprecated identity surface.
+#![allow(deprecated)]
+
 use std::collections::HashSet;
 
 use futures::{stream::StreamExt, TryStreamExt};
@@ -684,4 +687,211 @@ async fn read_versions_cdn(
     }
     debug!(base_address, ?hashes, ?expected_hashes);
     assert_eq!(hashes, expected_hashes);
+}
+
+/// On versioned storage v1beta EnumerateVersions reports each version's versioned address
+/// (`?version-id=`): the version its resource identity names, and ReadFromAddress of it reads that
+/// version's bytes (the fixture's three versions all differ).
+#[rstest]
+#[case::case_01_s3_lorem_ipsum(Backend::S3,
+        HashSet::from([
+            hex!("4998f2f14a77240c7724da8d4a19e01815c9019be819b81bfd5e5059caac4d84"),
+            hex!("2925fb47a5c8516931af8582552a07414714361785e0be1383e0a69a33dff66e"),
+            hex!("a77a57f85809df86df784a927c7abec723847e9e921219a3d83c4d436e7404a6")
+        ])
+    )
+]
+#[case::case_02_azure_lorem_ipsum(Backend::Azure,
+        HashSet::from([
+            hex!("2925fb47a5c8516931af8582552a07414714361785e0be1383e0a69a33dff66e"),
+            hex!("78f5b9115f4924f23bb7dbe646e67dd297479f7711bb06c55360377a9927cb7e"),
+            hex!("a77a57f85809df86df784a927c7abec723847e9e921219a3d83c4d436e7404a6")
+        ])
+    )
+]
+#[test_log::test(tokio::test)]
+async fn versioned_v1beta_versions_read_back_by_their_address(
+    storage_fixture: &StorageFixture,
+    #[case] backend: Backend,
+    #[values(Interface::Grpc, Interface::Rest)] interface: Interface,
+    #[case] expected_hashes: HashSet<[u8; 32]>,
+) {
+    let Some(resource_address) =
+        storage_fixture.make_url(backend, Access::Versioned, "unittests/versioning/Lorem%20ipsum.txt")
+    else {
+        debug!("Skipping test for {:?} {:?}", backend, Access::Versioned);
+        return;
+    };
+    let mut versioning = storage_fixture
+        .versioning_client(backend, Cache::Disabled, interface, ApiVersion::V1Beta)
+        .await;
+    let items: Vec<_> = versioning
+        .enumerate_versions(EnumerateVersionsRequest {
+            resource_address: resource_address.clone(),
+        })
+        .await
+        .expect("enumerate_versions should succeed")
+        .try_collect::<Vec<_>>()
+        .await
+        .expect("enumerate_versions pages")
+        .into_iter()
+        .flat_map(|page| page.items)
+        .collect();
+    assert!(!items.is_empty(), "a versioned object has versions");
+
+    let mut reader = storage_fixture
+        .file_object_client(backend, Cache::Disabled, interface, ApiVersion::V1Beta)
+        .await;
+    let version_id = |address: &str| {
+        url::Url::parse(address)
+            .unwrap_or_else(|e| panic!("{address}: {e}"))
+            .query_pairs()
+            .find(|(name, _)| name == "version-id")
+            .map(|(_, value)| value.into_owned())
+    };
+    let mut hashes = HashSet::new();
+    for item in &items {
+        let address = item
+            .resource_address
+            .clone()
+            .expect("v1beta reports each version's address on versioned storage");
+        let identity = &item
+            .resource_info
+            .as_ref()
+            .and_then(|info| info.resource_identity.as_ref())
+            .expect("each version has a resource identity")
+            .encoded_identity;
+        assert!(version_id(&address).is_some(), "{address}");
+        assert_eq!(
+            version_id(&address),
+            version_id(identity),
+            "the address names the version its identity names"
+        );
+        let body = read_body(&mut reader, &address)
+            .await
+            .unwrap_or_else(|e| panic!("read {address}: {e}"));
+        hashes.insert(<[u8; 32]>::from(Sha256::digest(&body)));
+    }
+    assert_eq!(hashes.len(), items.len(), "each address reads a different version");
+    assert_eq!(hashes, expected_hashes, "the bytes of the fixture's versions");
+}
+
+/// On storage without versions v1beta EnumerateVersions reports no version address, as v1beta2
+/// reports no versioned address. An etag-versioned address (`<address>?etag=<etag>`) that a caller
+/// passes still names one instance: Stat and ReadFromAddress of it succeed while the object has
+/// that etag, and are NOT_FOUND after an overwrite, whatever the caches hold.
+#[rstest]
+#[test_log::test(tokio::test)]
+async fn unversioned_v1beta_versions_read_back_by_their_address(
+    storage_fixture: &StorageFixture,
+    #[values(Backend::S3, Backend::Azure, Backend::Minio)] backend: Backend,
+    #[values(Interface::Grpc, Interface::Rest)] interface: Interface,
+    #[values(Cache::Disabled, Cache::Stat, Cache::List)] cache: Cache,
+) {
+    use bytes::Bytes;
+    use storage_core::traits::fileobject::v1beta2 as fo2;
+    use storage_core_util::api_types::etag_versioned_address;
+
+    let Some(temp_dir) = storage_fixture
+        .temp_directory(backend, Access::PrivateKey, cache, ApiVersion::V1Alpha)
+        .await
+    else {
+        debug!("Skipping — no writable fixture for {:?}", backend);
+        return;
+    };
+    let address = format!("{}/v1beta-version-address.bin", temp_dir.url());
+    let mut writer = storage_fixture
+        .file_object_v1beta2_client(backend, cache, interface)
+        .await;
+    let write = |data: &'static [u8]| {
+        let request = fo2::WriteParameters {
+            destination_resource_address: address.clone(),
+            if_match_etag: None,
+            fail_if_exists: None,
+            data_object_size: data.len() as u64,
+            upload_preference: Some(fo2::UploadPreference::Body.into()),
+        };
+        (request, Bytes::from_static(data))
+    };
+    let (request, data) = write(b"first");
+    let written = match writer
+        .write(request, data)
+        .await
+        .expect("write should succeed")
+        .write_response_type
+    {
+        Some(fo2::write_response::WriteResponseType::ResourceInfo(info)) => info,
+        other => panic!("body write should return resource info, got {other:?}"),
+    };
+    assert_eq!(
+        written.versioned_resource_address, None,
+        "storage without versions reports no versioned address"
+    );
+    let versioned = etag_versioned_address(&written.resource_address, &written.etag).expect("valid address");
+
+    let mut versioning = storage_fixture
+        .versioning_client(backend, cache, interface, ApiVersion::V1Beta)
+        .await;
+    let pages = versioning
+        .enumerate_versions(EnumerateVersionsRequest {
+            resource_address: address.clone(),
+        })
+        .await
+        .expect("enumerate_versions should succeed")
+        .try_collect::<Vec<_>>()
+        .await
+        .expect("enumerate_versions pages");
+    let addresses: Vec<_> = pages
+        .into_iter()
+        .flat_map(|page| page.items)
+        .map(|item| item.resource_address)
+        .collect();
+    assert_eq!(addresses, [None], "one instance, with no version address");
+
+    let mut reader = storage_fixture
+        .file_object_client(backend, cache, interface, ApiVersion::V1Beta)
+        .await;
+    let stat = |address: &str| StatRequest {
+        resource_address: address.to_string(),
+    };
+    reader.stat(stat(&versioned)).await.expect("stat the version");
+    // Fill the parent listing (list cache) and the plain stat entry (stat cache) with the first
+    // instance, so the stat below has a stale cached answer to get wrong.
+    reader.stat(stat(&address)).await.expect("stat the plain address");
+    assert_eq!(
+        read_body(&mut reader, &versioned).await.expect("read the version"),
+        b"first"
+    );
+
+    let (request, data) = write(b"second");
+    writer.write(request, data).await.expect("overwrite should succeed");
+    let error = read_body(&mut reader, &versioned)
+        .await
+        .expect_err("the first instance is gone");
+    assert_eq!(error.code(), Code::NotFound, "{error}");
+    let error = reader
+        .stat(stat(&versioned))
+        .await
+        .expect_err("a stat of the first instance is NOT_FOUND too, whatever the caches hold");
+    assert_eq!(error.code(), Code::NotFound, "{error}");
+}
+
+/// The body ReadFromAddress returns for `address`.
+async fn read_body(
+    reader: &mut Box<dyn storage_core_test::clients::traits::fileobject::FileObject>,
+    address: &str,
+) -> Result<Vec<u8>, Status> {
+    let mut stream = reader
+        .read_from_address(ReadFromAddressRequest {
+            resource_address: address.to_string(),
+            download_preference: Some(DownloadPreference::Body.into()),
+        })
+        .await?;
+    let mut body = Vec::new();
+    while let Some(reply) = stream.next().await {
+        if let Some(read_from_address_response::ReplyType::Chunk(chunk)) = reply?.reply_type {
+            body.extend_from_slice(&chunk.chunk);
+        }
+    }
+    Ok(body)
 }

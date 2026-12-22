@@ -10,11 +10,14 @@ use storage_core::api_services::capabilities::v1alpha::CapabilitiesBuilder as Ca
 use storage_core::api_services::capabilities::v1beta::CapabilitiesBuilder as CapabilitiesBuilderV1Beta;
 use storage_core::api_services::filefolder::v1alpha::FileFolderBuilder as FileFolderBuilderV1Alpha;
 use storage_core::api_services::filefolder::v1beta::FileFolderBuilder as FileFolderBuilderV1Beta;
+use storage_core::api_services::filefolder::v1beta2::FileFolderBuilder as FileFolderBuilderV1Beta2;
 use storage_core::api_services::fileobject::v1alpha::FileObjectBuilder as FileObjectBuilderV1Alpha;
 use storage_core::api_services::fileobject::v1beta::FileObjectBuilder as FileObjectBuilderV1Beta;
+use storage_core::api_services::fileobject::v1beta2::FileObjectBuilder as FileObjectBuilderV1Beta2;
 use storage_core::api_services::metadata::v1alpha::MetadataBuilder as MetadataBuilderV1Alpha;
 use storage_core::api_services::versioning::v1alpha::VersioningBuilder as VersioningBuilderV1Alpha;
 use storage_core::api_services::versioning::v1beta::VersioningBuilder as VersioningBuilderV1Beta;
+use storage_core::api_services::versioning::v1beta2::VersioningBuilder as VersioningBuilderV1Beta2;
 use storage_core::egress_throttle::EgressThrottleLayer;
 use storage_core::layer::LayerArc;
 use storage_core::list_cache::ListCacheLayer;
@@ -27,9 +30,11 @@ use storage_core::storage::StorageService;
 use storage_core::traits::{
     capabilities::v1alpha::Capabilities as CapabilitiesV1Alpha,
     capabilities::v1beta::Capabilities as CapabilitiesV1Beta, filefolder::v1alpha::FileFolder as FileFolderV1Alpha,
-    filefolder::v1beta::FileFolder as FileFolderV1Beta, fileobject::v1alpha::FileObject as FileObjectV1Alpha,
-    fileobject::v1beta::FileObject as FileObjectV1Beta, metadata::v1alpha::Metadata as MetadataV1Alpha,
+    filefolder::v1beta::FileFolder as FileFolderV1Beta, filefolder::v1beta2::FileFolder as FileFolderV1Beta2,
+    fileobject::v1alpha::FileObject as FileObjectV1Alpha, fileobject::v1beta::FileObject as FileObjectV1Beta,
+    fileobject::v1beta2::FileObject as FileObjectV1Beta2, metadata::v1alpha::Metadata as MetadataV1Alpha,
     versioning::v1alpha::Versioning as VersioningV1Alpha, versioning::v1beta::Versioning as VersioningV1Beta,
+    versioning::v1beta2::Versioning as VersioningV1Beta2,
 };
 use storage_core_util::{
     cache::build_redis_client_from_figment,
@@ -62,9 +67,12 @@ where
         + MetadataV1Alpha
         + VersioningV1Alpha
         + FileObjectV1Beta
+        + FileObjectV1Beta2
         + FileFolderV1Beta
+        + FileFolderV1Beta2
         + CapabilitiesV1Beta
         + VersioningV1Beta
+        + VersioningV1Beta2
         + secrets::SecretsReloadable,
     F: FnOnce(&Figment, &Option<Figment>) -> Result<Arc<T>, Box<dyn std::error::Error>>,
 {
@@ -135,6 +143,17 @@ where
                 .backend(backend.clone()),
         )
         .add_service(
+            FileObjectBuilderV1Beta2::new()
+                .layer(operation_metrics_layer.clone())
+                .option_layer(additional_headers_layer.clone())
+                .option_layer(small_object_cache_layer.clone())
+                .option_layer(list_cache_layer.clone())
+                .option_layer(stat_cache_layer.clone())
+                .option_layer(egress_throttle_layer.clone())
+                .layer(sdk_metrics_layer.clone())
+                .backend(backend.clone()),
+        )
+        .add_service(
             FileFolderBuilderV1Alpha::new()
                 .layer(operation_metrics_layer.clone())
                 .option_layer(additional_headers_layer.clone())
@@ -145,6 +164,15 @@ where
         )
         .add_service(
             FileFolderBuilderV1Beta::new()
+                .layer(operation_metrics_layer.clone())
+                .option_layer(additional_headers_layer.clone())
+                .option_layer(list_cache_layer.clone())
+                .option_layer(egress_throttle_layer.clone())
+                .layer(sdk_metrics_layer.clone())
+                .backend(backend.clone()),
+        )
+        .add_service(
+            FileFolderBuilderV1Beta2::new()
                 .layer(operation_metrics_layer.clone())
                 .option_layer(additional_headers_layer.clone())
                 .option_layer(list_cache_layer.clone())
@@ -178,6 +206,14 @@ where
         )
         .add_service(
             VersioningBuilderV1Beta::new()
+                .layer(operation_metrics_layer.clone())
+                .option_layer(additional_headers_layer.clone())
+                .option_layer(egress_throttle_layer.clone())
+                .layer(sdk_metrics_layer.clone())
+                .backend(backend.clone()),
+        )
+        .add_service(
+            VersioningBuilderV1Beta2::new()
                 .layer(operation_metrics_layer.clone())
                 .option_layer(additional_headers_layer.clone())
                 .option_layer(egress_throttle_layer.clone())

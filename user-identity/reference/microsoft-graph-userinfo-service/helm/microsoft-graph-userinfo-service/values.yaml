@@ -401,8 +401,22 @@ observability:
       ## @param observability.logging.access.headers Map of access-record field name to request header name.
       ## Each present header is copied as a top-level field on the record (e.g. `ip: "x-forwarded-for"`).
       ## Credential headers (`Authorization`, `Cookie`) are never copied, and the reserved field names
-      ## `transport`, `operation`, `request`, and `response` are ignored. Header names match case-insensitively.
+      ## `transport`, `operation`, `endpoint`, `request`, and `response` are ignored. Header names match case-insensitively.
       headers: {}
+
+      ## -- Operation filter. Set at most one of the two lists. Entries are operation names exactly as
+      ## they appear in access records (for example `getUser` or `listGroupMembers`), matched with letter
+      ## case. When access logging is enabled, the service refuses to start on an unknown name.
+      ## Requests that match no operation (unknown paths, unsupported methods, unknown gRPC methods)
+      ## are logged whatever the lists contain.
+      operations:
+        ## @param observability.logging.access.operations.include Operation names to log.
+        ## When non-empty, only these operations are logged. Must be empty when `exclude` is set.
+        include: []
+
+        ## @param observability.logging.access.operations.exclude Operation names never logged.
+        ## Must be empty when `include` is set.
+        exclude: []
 
   ## -- OpenTelemetry distributed tracing.
   ## When enabled, traces are exported via OTLP/gRPC to the configured endpoint.
@@ -585,10 +599,6 @@ serviceIdentity:
     enabled: false
     path: "/etc/secrets/access-token/token"
 
-    ## @param serviceIdentity.accessTokenFile.pollInterval How often to check the token file for changes (e.g. "15s", "1m").
-    ##   Kept for structural parity with the common serviceIdentity section; the smoke-test hook is a one-shot Job and reads the file once at startup.
-    pollInterval: "15s"
-
     provisionerSidecar:
       # Full container spec; will be replicated verbatim, with one exception:
       # volume mounts will get an ADDITIONAL volume called `token-exchange` to
@@ -617,10 +627,10 @@ smokeTest:
     ## @param smokeTest.image.repository Smoke test container image.
     repository: nvcr.io/nvidia/omniverse/microsoft-graph-userinfo-smoke-test
 
-    ## @param smokeTest.image.pullPolicy Image pull policy for the smoke test image.
-    pullPolicy: IfNotPresent
+    ## @param smokeTest.image.pullPolicy Image pull policy for the smoke test image; empty falls back to image.pullPolicy.
+    pullPolicy: ""
 
-    ## @param smokeTest.image.tag Image tag. Defaults to the chart appVersion.
+    ## @param smokeTest.image.tag Image tag; empty falls back to image.tag, then the chart appVersion.
     tag: ""
 
     ## @param smokeTest.image.pullSecrets Per-image pull secrets (merged with image.pullSecrets / imagePullSecrets).

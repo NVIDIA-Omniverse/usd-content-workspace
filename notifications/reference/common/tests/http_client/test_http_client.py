@@ -2,6 +2,7 @@
 # AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import aiohttp
 import pytest
 import pytest_asyncio
 
@@ -28,6 +29,19 @@ class TestOpen:
         await client.open()
         # noinspection PyUnresolvedReferences
         assert client.session.closed is False
+
+    async def test_builds_the_shared_session_without_a_session_wide_hook(
+        self, client, mocker
+    ):
+        # The shared session also serves the IdP and other non-Omniverse calls,
+        # so forwarded headers and trace context are added per call, never as
+        # session defaults or a trace config.
+        client_session = mocker.patch.object(aiohttp, "ClientSession")
+
+        await client.open()
+
+        kwargs = client_session.call_args.kwargs
+        assert ("headers" in kwargs, "trace_configs" in kwargs) == (False, False)
 
 
 @pytest.mark.asyncio

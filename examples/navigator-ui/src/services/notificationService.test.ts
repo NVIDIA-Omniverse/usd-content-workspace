@@ -17,7 +17,7 @@ import { createEventSource, type EventSourceMessage, type EventSourceOptions } f
 import { HTTPError } from "ky";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiOptions, create } from "./api";
-import { notificationService, OmniEvent } from "./notificationService";
+import { FilterGroup, notificationService, OmniEvent } from "./notificationService";
 
 let connectErrorResponseCode: number | null = null;
 
@@ -512,6 +512,62 @@ describe("notificationService", () => {
 
     const url = new URL(`http://test.com/${(mockCreateEventSource.mock.calls[1][0] as EventSourceOptions).url}`);
     expect(url.searchParams.get("reconnect_token")).toBe("test-reconnect-token");
+  });
+
+  it.each([401, 403, 404])("should close the previous stream before replacing it after error %s", (statusCode) => {
+    const subscription = service.createEventSource({ path: "/test" });
+    const original = mockCreateEventSource.mock.results[0].value as { close: ReturnType<typeof vi.fn> };
+    const options = mockCreateEventSource.mock.calls[0][0] as EventSourceOptions;
+    original.close.mockImplementation(() => {
+      expect(mockCreateEventSource).toHaveBeenCalledTimes(1);
+    });
+
+    options.onMessage?.({
+      event: "error",
+      data: JSON.stringify({ status_code: statusCode }),
+    } as EventSourceMessage);
+
+    expect(original.close).toHaveBeenCalledTimes(1);
+    expect(mockCreateEventSource).toHaveBeenCalledTimes(2);
+    const replacement = mockCreateEventSource.mock.results[1].value as { close: ReturnType<typeof vi.fn> };
+    expect(replacement.close).not.toHaveBeenCalled();
+
+    subscription.close();
+    expect(replacement.close).toHaveBeenCalledTimes(1);
+    expect(original.close).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([401, 403, 404])("should reconnect to the current path after error %s", (statusCode) => {
+    const subscription = service.createEventSource({ path: "/initial" });
+    subscription.connect("/current");
+
+    const options = mockCreateEventSource.mock.calls[1][0] as EventSourceOptions;
+    if (statusCode === 404) {
+      options.onMessage?.({
+        event: "connected",
+        data: JSON.stringify({
+          message: "Connected",
+          reconnect_token: "stale-reconnect-token",
+        }),
+      } as EventSourceMessage);
+    }
+
+    options.onMessage?.({
+      event: "error",
+      data: JSON.stringify({ status_code: statusCode }),
+    } as EventSourceMessage);
+
+    expect(mockCreateEventSource).toHaveBeenCalledTimes(3);
+    const replacementOptions = mockCreateEventSource.mock.calls[2][0] as EventSourceOptions;
+    const url = new URL(`http://test.com/${replacementOptions.url}`);
+    expect(url.searchParams.has("reconnect_token")).toBe(false);
+    const filterGroups = JSON.parse(url.searchParams.get("filter_groups") ?? "[]") as FilterGroup[];
+    expect(filterGroups.length).toBeGreaterThan(0);
+    for (const group of filterGroups) {
+      expect(group.filters).toEqual([{ filter_type: "STARTS_WITH_LAZY", resource_id: "/current/" }]);
+    }
+
+    subscription.close();
   });
 
   it("should handle expired token", () => {

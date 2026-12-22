@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import sys
 from argparse import ArgumentParser
 from contextlib import contextmanager
 from queue import Queue
@@ -25,6 +26,7 @@ from typing import (
 import requests
 from grpc import (
     Channel,
+    RpcError,
     insecure_channel,
 )
 from nvidia.omniverse.storage.fileobject.v1alpha.fileobject_pb2 import (
@@ -50,10 +52,12 @@ from nvidia.omniverse.storage.fileobject.v1alpha.fileobject_service_pb2_grpc imp
     FileObjectServiceStub,
 )
 from utils import (
+    GRPC_SERVICE_ENDPOINT,
     SupportsRead,
     get_content_length,
     part_count_for_multipart_upload,
     split_contents_for_multipart_upload,
+    unexpected_response,
     upload_part,
 )
 
@@ -104,7 +108,7 @@ def upload(channel: Channel, address: str, upload_preference: str | None, conten
             if resource_info_response.HasField("resource_info"):
                 return
 
-            raise Exception("Resource info message is expected.")
+            raise RuntimeError("Resource info message is expected.")
 
     # Write redirect and multipart upload methods don't operate over the same stream of Write requests, so we should
     # close the write stream.
@@ -116,7 +120,7 @@ def upload(channel: Channel, address: str, upload_preference: str | None, conten
         _write_via_multipart(service, address, flow_control_message.multipart_upload, content)
         return
 
-    raise Exception("Unexpected flow control message.")
+    raise RuntimeError("Unexpected flow control message.")
 
 
 # end example
@@ -159,7 +163,8 @@ def _write_via_redirect(service: FileObjectServiceStub, address: str, parameters
         headers={header.name: header.value for header in parameters.additional_headers},
         data=content,
     )
-    response.raise_for_status()
+    if not response.ok:
+        raise unexpected_response(response)
 
     # Optionally, obtain the resource information of the just uploaded file object
     # This is not required to store the data, but helpful to keep the reference to the stored object.
@@ -280,7 +285,7 @@ def _upload_method_to_string(value: UploadMethod) -> str:
         return "POST"
     elif value == UploadMethod.UPLOAD_METHOD_PUT:
         return "PUT"
-    raise ValueError(f"Unsupported upload method {value!r}.")
+    raise RuntimeError(f"Unsupported upload method {value!r}.")
 
 
 def main():
@@ -293,11 +298,11 @@ def main():
 
     try:
         with open(args.file, mode="rb") as content:
-            with insecure_channel("127.0.0.1:50051") as channel:
+            with insecure_channel(GRPC_SERVICE_ENDPOINT) as channel:
                 upload(channel, args.resource_address, args.upload_preference, content)
-    except Exception as e:
-        print(f"Failed to upload: {e}")
-        exit(1)
+    except (RpcError, requests.RequestException, RuntimeError, OSError) as e:
+        print(f"Failed to upload {args.resource_address}: {e}", file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

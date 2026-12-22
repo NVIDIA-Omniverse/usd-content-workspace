@@ -27,9 +27,15 @@ The gRPC port is selected in this order:
 
 1. The configured gRPC-port annotation on the target Service.
 2. A Service port named `grpc`.
-3. No gRPC address; the target is skipped because the capability query cannot be made.
+3. No gRPC address.
 
-The REST port is the first Service port named `http` or `rest`. When neither exists, the catalog omits the REST block. No fallback REST or gRPC port is assumed.
+The REST port is selected in this order:
+
+1. The configured REST-port annotation on the target Service.
+2. The first Service port named `http` or `rest`.
+3. No REST address; the catalog omits the REST block.
+
+When a gRPC port is found, capabilities are queried through gRPC `ListServices`. Otherwise they are queried through the REST Capabilities API on the REST port, and the entry's `capability_source` is `openapi`. A target with neither port is skipped with a warning. No fallback REST or gRPC port is assumed, and an annotation whose value is not a valid port number is ignored with a warning. An invalid gRPC-port annotation never falls back to REST: without a port named `grpc`, the target is skipped.
 
 (auto-discovery-service-endpoint-resolution-external-addresses)=
 ## External Addresses
@@ -38,8 +44,8 @@ An explicit external endpoint annotation has precedence for its transport. When 
 
 - The HTTPProxy virtual-host FQDN supplies the host.
 - TLS on the virtual host selects `https`; otherwise the URL uses `http`.
-- A route with protocol `h2` supplies the gRPC address.
-- A route without `h2` supplies the REST address.
+- A route to the target's gRPC port supplies the gRPC address, whatever its protocol. Without one, the first route with protocol `h2` that is not on the REST port supplies it. A target with no gRPC port has no gRPC address.
+- A route to the target's REST port supplies the REST address, including an `h2` route, unless the REST port is also the gRPC port.
 - The configured base-path annotation is appended to the REST address only.
 
 A target without an explicit external endpoint or matching HTTPProxy route is omitted from the external catalog. Its internal entry can remain available.

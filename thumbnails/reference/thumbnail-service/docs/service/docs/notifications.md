@@ -1,6 +1,11 @@
 (thumbnail-service-notifications-service-notifications)=
 # Service notifications
 
+This page describes asynchronous mode. With `synchronousMode: true`, Thumbnail Service neither connects
+to Notifications nor provisions queues, consumes events or publishes generation/association events,
+including for direct Associate/Disassociate API calls. See
+{ref}`Synchronous deployment <thumbnail-service-deployment-synchronous-deployment>`.
+
 Thumbnail Service both consumes and publishes events through the **Notification Service**. It consumes storage lifecycle events from a durable queue (see {ref}`Storage event consumption <thumbnail-service-event-consumption-storage-event-consumption>`), and it publishes three event types of its own: one that carries generation work to the worker, and two that tell any interested consumer that a thumbnail association was created or removed. This page describes what each published event is for, when it is emitted, the event schema on the wire, how consumers receive them, and how to enable and credential the publisher in the Helm chart.
 
 Every outgoing event goes to the Notification Service's **Event Aggregation API** at `NOTIFICATIONS_EVENT_AGGREGATION_ENDPOINT` (Helm `notifications.eventAggregation.endpoint`), authenticated with the shared `serviceIdentity` credentials; see {ref}`Authenticating to the Notification Service <thumbnail-service-notifications-authenticating-to-the-notification-service>` below.
@@ -77,6 +82,7 @@ One event is exactly one thumbnail: one source, one fully resolved specification
 
 | Field | Type | Description |
 |---|---|---|
+| `forwarded_headers` | array, optional | Headers selected for the worker; omitted when empty. See {ref}`Forwarded headers <thumbnail-service-notifications-forwarded-headers>` for the entry format and bounds. |
 | `schema_version` | integer | Currently `1`. A worker that receives a **newer** version than it supports withholds the acknowledgement so the message is redelivered or dead-lettered rather than dropped; an older or unparseable version is a permanent validation failure. |
 | `source.resource_address` | string | Address of the file to thumbnail. Required. |
 | `source.resource_identity` | string | Storage identity of that file, as resolved by the service. Required for `FILE` targets. |
@@ -115,6 +121,24 @@ One event is exactly one thumbnail: one source, one fully resolved specification
 ```
 
 The worker accepts the legacy alias `crop_direction` for `crop_strategy` and ignores unknown fields, so additive changes do not require a new `schema_version`.
+
+(thumbnail-service-notifications-forwarded-headers)=
+#### Forwarded headers
+
+The optional `forwarded_headers` field is a list of
+`{"name": "x-request-id", "value": "example"}` objects. Names are lowercase;
+multiple values retain their order. The field is omitted when empty and contains
+only the orchestrator's `observability.headers.forwardToWorker` subset. This
+additive field keeps `schema_version` at `1`; older v1 senders omit it.
+
+The publisher and worker each accept at most 16 UTF-8 values of at most 1024 bytes
+each, within an 8 KiB total header-list budget. Each entry counts its name and value
+in bytes plus 32 bytes of overhead. This event limit is separate from the total
+outbound RPC budget, which also includes credentials, tracing and transport overhead;
+a later call can omit additional forwarded values to fit its remaining capacity.
+Entries exceeding any bound and malformed entries are skipped without
+rejecting otherwise valid work. See {ref}`Request header forwarding <thumbnail-service-observability-request-header-forwarding>`
+for configuration and warning behavior.
 
 (thumbnail-service-notifications-omni-thumbnail-associated)=
 ### `omni.thumbnail.associated`

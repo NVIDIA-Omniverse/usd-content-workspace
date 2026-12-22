@@ -220,13 +220,29 @@ message DeleteMetadataBatchResponseEntrySuccess {}
 
 // A union of all possible resource locations.
 message ResourceLocation {
-  // Either of a resource address or a folder address.
+  // Either of a resource address, a resource identity, or a folder address.
   oneof resource {
     // A resource address.
     string resource_address = 1;
-    // A folder address - the URI of a folder, following RFC 3986 URI syntax.
-    string folder_address = 2;
+    // A resource identity.
+    // Deprecated: use metadata v1beta2, which keys metadata by a (versioned) resource_address, or by the content at a resource address with its ETag (content_at_resource_address).
+    ResourceIdentity resource_identity = 2 [deprecated = true];
+    // A folder address.
+    FolderAddress folder_address = 3;
   }
+}
+
+// An opaque, checkpoint-aware identity of a single resource.
+// Deprecated: use metadata v1beta2, which keys metadata by a (versioned) resource_address, or by the content at a resource address with its ETag (content_at_resource_address).
+message ResourceIdentity {
+  // The encoded resource identity.
+  string encoded_identity = 1;
+}
+
+// The address of a folder.
+message FolderAddress {
+  // The folder URI.
+  string uri = 1;
 }
 
 // Error details for a single failed entry within a batch operation.

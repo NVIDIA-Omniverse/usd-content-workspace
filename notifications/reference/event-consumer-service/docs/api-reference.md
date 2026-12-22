@@ -7,9 +7,9 @@ This page provides detailed reference information for both the Event Aggregation
 Both services provide dual APIs:
 
 - **gRPC API**: Protocol Buffer-based, high-performance, strongly-typed
-- **REST API**: HTTP/JSON-based, easier for testing and web clients
+- **REST API**: HTTP/JSON-based, easier for testing and for HTTP tooling
 
-Use gRPC for production microservices and REST for web clients or when easier HTTP tooling is preferred.
+Use gRPC for production microservices and REST when HTTP tooling is easier. Publishing is meant for server-side callers. A web page can call either REST API from a browser only if the deployment allows that page's origin (CORS); ask your operator.
 
 ## Event Aggregation Service (Publisher API)
 
@@ -33,6 +33,10 @@ metadata = [('authorization', 'Bearer YOUR_TOKEN')]
 ```
 Authorization: Bearer YOUR_TOKEN
 ```
+
+### Limits
+
+Both APIs limit each event's `event_type`, `message`, `occurred_at` and `resource_id`, allow 1 to 1000 events per batch, and bound each request's size, 4 MiB by default. A request that breaks any of these limits publishes nothing. See [Event Structure](publishing-events.md#event-structure) for the limits and [When a Request Breaks a Limit](publishing-events.md#when-a-request-breaks-a-limit) for how each is refused.
 
 ## Publisher gRPC API
 
@@ -60,7 +64,7 @@ message Event {
   string event_type = 1;
   google.protobuf.Struct message = 2;
   google.protobuf.Timestamp occurred_at = 3;
-  EventResource resource = 4;  // Optional
+  EventResource resource = 4;  // Optional, except for the four storage types; see publishing-events.md#resource
 }
 
 message EventResource {
@@ -88,8 +92,8 @@ message PublishingResult {
 |-----------------|---------|
 | `UNAUTHENTICATED` | Invalid or expired authentication token |
 | `PERMISSION_DENIED` | Not authorized to publish this event type |
-| `INVALID_ARGUMENT` | Invalid event structure |
-| `RESOURCE_EXHAUSTED` | Service temporarily overloaded - retry with backoff |
+| `INVALID_ARGUMENT` | Invalid event structure, an event that breaks a [limit](#limits), an empty `message` (`{}`) on any event, or, on an event whose `event_type` is one of the four storage types (`omni.storage.created`, `omni.storage.deleted`, `omni.storage.dir_created`, `omni.storage.dir_deleted`), no `resource` or an empty `resource_id`. Nothing is published |
+| `RESOURCE_EXHAUSTED` | Request too large - don't resend it unchanged; see [When a Request Breaks a Limit](publishing-events.md#when-a-request-breaks-a-limit) |
 | `INTERNAL` | Server error |
 
 **Example**:
@@ -117,7 +121,7 @@ if response.result.success:
 
 ### BatchPublishEvents
 
-Publishes multiple events in parallel.
+Publishes multiple events, one after another rather than in parallel. See [Batch Publishing Multiple Events](publishing-events.md#batch-publishing-multiple-events).
 
 **Request**: `BatchPublishEventsRequest`
 
@@ -135,7 +139,9 @@ message BatchPublishEventsResponse {
 }
 ```
 
-**Note**: Each event in the batch has its own result. Some may succeed while others fail.
+**Note**: Each event in a batch that passes the checks under **Errors** below has its own result: some may publish while others fail to.
+
+**Errors**: the same as [PublishEvent](#publishevent), for each event in the batch. An empty batch, or a batch of more than 1000 events, is also refused with `INVALID_ARGUMENT`. One refused event refuses the whole batch, and nothing is published.
 
 **Example**:
 
@@ -171,7 +177,7 @@ Publishes a single event.
 {
   "event": {
     "event_type": "string",
-    "message": {},
+    "message": {"key": "value"},
     "occurred_at": "2024-10-16T14:30:00Z",
     "resource": {
       "resource_id": "/path/to/resource"
@@ -198,7 +204,7 @@ Publishes a single event.
   "result": {
     "event": { /* echo of event */ },
     "success": false,
-    "failure_reason": "Unable to connect to message broker"
+    "failure_reason": "Failed to publish event: the connection to the broker failed"
   }
 }
 ```
@@ -207,11 +213,11 @@ Publishes a single event.
 
 | Status Code | Description |
 |------------|-------------|
-| 400 | Invalid request format |
+| 400 | An empty `message` (`{}`) on any event, or, on an event whose `event_type` is one of the four storage types (`omni.storage.created`, `omni.storage.deleted`, `omni.storage.dir_created`, `omni.storage.dir_deleted`), no `resource` or an empty `resource_id`. Nothing is published |
 | 401 | Unauthenticated |
 | 403 | Permission denied |
-| 422 | Validation error |
-| 503 | Service unavailable - retry |
+| 413 | Request too large - don't resend it unchanged; see [When a Request Breaks a Limit](publishing-events.md#when-a-request-breaks-a-limit) |
+| 422 | Validation error, such as an event that breaks a [limit](#limits); `loc` names the field |
 
 **Example**:
 
@@ -236,7 +242,7 @@ curl -X POST https://your-aggregation-service.example.com/api/v1beta/events \
 
 #### POST /api/v1beta/events/batch
 
-Publishes multiple events in parallel.
+Publishes multiple events, one after another rather than in parallel. See [Batch Publishing Multiple Events](publishing-events.md#batch-publishing-multiple-events).
 
 **Request Body**:
 
@@ -245,7 +251,7 @@ Publishes multiple events in parallel.
   "events": [
     {
       "event_type": "string",
-      "message": {},
+      "message": {"key": "value"},
       "occurred_at": "2024-10-16T14:30:00Z",
       "resource": {
         "resource_id": "/path/to/resource"
@@ -267,11 +273,21 @@ Publishes multiple events in parallel.
     {
       "event": { /* event 2 */ },
       "success": false,
-      "failure_reason": "Publish failed"
+      "failure_reason": "Failed to publish event: the broker did not accept the event"
     }
   ]
 }
 ```
+
+**Error Responses**:
+
+| Status Code | Description |
+|------------|-------------|
+| 400 | An empty batch, an empty `message` (`{}`) on any event, or, on an event whose `event_type` is one of the four storage types (`omni.storage.created`, `omni.storage.deleted`, `omni.storage.dir_created`, `omni.storage.dir_deleted`), no `resource` or an empty `resource_id`. One such event refuses the whole batch, and nothing is published |
+| 401 | Unauthenticated |
+| 403 | Permission denied |
+| 413 | Request too large - don't resend it unchanged; see [When a Request Breaks a Limit](publishing-events.md#when-a-request-breaks-a-limit) |
+| 422 | Validation error, such as an event that breaks a [limit](#limits) or a batch of more than 1000 events; `loc` names the field |
 
 **Example**:
 
@@ -338,6 +354,8 @@ service EventConsumerService {
 
 Streams events using a non-durable queue (bidirectional streaming).
 
+Don't send the `x-via-proxy` metadata key. It is reserved for the deployment's proxy, and a stream that carries it is refused sooner when the service is under load.
+
 Reattaching to the queue it names is what lets you reconnect after a drop and share one queue across parallel clients. When several clients share a queue this way, at most one of them may change its filters, and that client alone can follow the acknowledgement-driven replay recipe described below.
 
 Pass back a token the server issued, verbatim. A token must be 1 to 200 printable ASCII characters — no spaces, no control characters, nothing non-ASCII — and one that is not is rejected with `INVALID_ARGUMENT`, with a message that names the field and the rule and quotes none of the token. The tokens this service issues are random identifiers well inside that rule, so echoing back what you were given always passes it. A token of legal shape that no longer names a live queue is reported as `NOT_FOUND` instead — see below. Omit the field entirely to start a fresh stream.
@@ -399,7 +417,7 @@ message Event {
 
 `filter_update_ack` is present on a response that acknowledges a request whose filter set the server acted on, and absent on every other response. Receiving it means the server is done with that request: any bind and unbind calls the request led to have returned. It does not report how many calls that was, and the answer may be none. Its two fields:
 
-- `applied_filter_groups` — a verbatim copy of the `filter_groups` of the request being acknowledged. The server holds no filter state and cannot read a queue's bindings back from the broker, so this echoes what you sent rather than reporting what the broker holds.
+- `applied_filter_groups` — a verbatim copy of the `filter_groups` of the request being acknowledged. The server holds no filter state and does not read a non-durable queue's bindings back from the broker, so this echoes what you sent rather than reporting what the broker holds.
 - `unchanged` — `true` when the acknowledged request's `filter_groups` equalled its `previous_filter_groups` **as you sent them**, so the server issued no bind or unbind call. `false` means the two differed as sent, or that the request named no previous set at all, as a fresh connect does. This is a statement about the request the server received, not about the queue: it does not confirm that the queue's bindings match `applied_filter_groups`, and a `false` value does not promise that any bind or unbind call was issued — a request that re-sends the same groups reordered, or with a group repeated, differs as sent and still changes no bindings.
 
 The first response on the stream carries an acknowledgement when the opening request named a filter set the server acted on. A fresh connect, which names `filter_groups` and no `reconnect_token`, is acknowledged with `unchanged` `false`. A reconnect that names `filter_groups` and `previous_filter_groups` together is a filter update applied before the stream yields anything, and is acknowledged with `unchanged` set according to whether the two sets were equal as you sent them. A reconnect carrying only a `reconnect_token` names no set and gets no acknowledgement, because the server keeps no filter state and cannot report a set it was not told. A reconnect that names `filter_groups` without `previous_filter_groups` is not a resume either: it is an incomplete filter update and is rejected with `INVALID_ARGUMENT`, so filter groups the server does not apply are never acknowledged as applied. Two kinds of mid-stream request are never acknowledged: one that names neither `filter_groups` nor `previous_filter_groups`, which is ignored, and one that is rejected, which ends the stream with `INVALID_ARGUMENT`. Nor is an update still in flight when the stream ends with a terminal error, as it does when the broker cancels the consumer (see the `INTERNAL` and `NOT_FOUND` cases above): the stream ends and the update is never acknowledged. Acknowledgements are interleaved with event responses in no guaranteed order, but are ordered with respect to one another, in the order the updates were sent. See [Updating Filters Dynamically](consuming-events.md#grpc-api) for the recipe that uses them to resume a stream whose filters changed.
@@ -547,9 +565,14 @@ Creates a durable queue for persistent event storage.
 
 This operation has ensure-exists semantics when you supply a `queue_id`: it creates the queue if no queue with that id exists, and is a no-op if a queue with that id already exists. The `created` flag in the response tells you which path the call took.
 
-**A `queue_id` you supply must be unique across the whole deployment.** Queue ids share a single namespace. If a queue with your id already exists — whoever created it, and whatever `filter_groups` you send — this call attaches to that queue and returns it with its existing filters and `created` set to `false`. Two callers that pick the same id share one queue: each receives the other's events, and either can delete it. Use a UUID, or a namespaced convention such as `<service-name>-<purpose>`; never a bare generic word like `events`.
+**A `queue_id` you supply must be unique across the whole deployment.** Queue ids share a single namespace. If a queue with your id already exists — whoever created it, and whatever `filter_groups` you send — and you are permitted to create it, this call attaches to that queue and returns it with its existing filters and `created` set to `false`. Two callers that pick the same id and are both permitted it share one queue: each receives the other's events, and either can delete it if permitted to. Use a UUID, or a namespaced convention such as `<service-name>-<purpose>`; never a bare generic word like `events`.
 
-**Per-queue isolation is not enforced.** The three durable-queue permissions are deployment-wide rather than per-queue: a principal granted `consume-durable-queues` can consume from any durable queue whose id it knows, one granted `delete-durable-queues` can delete any of them, and `create-durable-queues` authorizes both creating a queue and updating the filters of any existing one. Treat a `queue_id` as configuration, not as a secret that protects a queue, and ask your operator to grant these permissions to the service accounts that consume events rather than to broad user groups.
+Because an existing queue keeps its existing filters, a client that needs the queue to have exactly the filter groups it stores calls this RPC with its `queue_id` and those filter groups, then [`UpdateDurableQueue`](#updatedurablequeue) with the same filter groups as `new_filter_groups`. On a deployment that uses the RabbitMQ management API, the update replaces whatever filters the queue has with them. On a deployment that does not (the default), the update can remove only the filters the request names in `current_filter_groups`, so a queue whose real filters you do not know is reset by deleting and re-creating it, which loses the messages it holds.
+
+**Authorization.** Three permissions govern durable queues: `create-durable-queues` (creating a queue, attaching to an existing one, and updating a queue's filters), `consume-durable-queues` and `delete-durable-queues`. Each operation is checked before the queue is looked up, so a refused call returns `PERMISSION_DENIED` whether or not the queue exists.
+
+- **By default** these permissions are deployment-wide: any authenticated principal that knows a durable queue's id can create (attach to), consume from, update or delete that queue if it holds the deployment-wide permission, and receives only the events its own event permissions allow. Treat a `queue_id` as configuration, not as a secret that protects a queue, and ask your operator to grant these permissions to the service accounts that consume events rather than to broad user groups.
+- **Where the deployment enforces per-queue authorization**, each check names the queue as `DurableQueue::"<queue_id>"`, and a principal can do each of these only if a permission-service policy grants it that permission on that queue, or on every queue; knowing the id grants nothing by itself. A call that omits `queue_id` is checked against the id the server assigns, so it needs a grant covering every queue; a client whose grants name its queues supplies its own `queue_id`. See [Per-Queue Authorization](permissions.md#per-queue-authorization).
 
 The queue exists until you delete it with `DeleteDurableQueue`, or until it has gone without an attached consumer for the deployment's idle window (24 hours by default), at which point it is deleted along with any messages it still holds. Only an attached consumer keeps a durable queue alive — publishing to it and re-declaring it do not. Consuming from a queue deleted this way returns `NOT_FOUND`; recover by calling this RPC again with the same `queue_id` and the same `filter_groups`, since the queue's subscriptions are rebuilt from the filters. See [Durable Queue Lifetime](consuming-events.md#durable-queue-lifetime).
 
@@ -617,9 +640,29 @@ else:
 
 ### UpdateDurableQueue
 
-Updates filters on an existing durable queue.
+Changes the filters on an existing durable queue. Messages already in the queue stay there, so no messages are lost.
 
-This RPC is authorized by the `create-durable-queues` permission — the same one that authorizes creating a queue. There is no separate update permission, so a principal that can create durable queues can re-filter any existing one.
+`new_filter_groups` is the complete set of filters the queue should have afterwards. What the update starts from depends on whether the deployment uses the RabbitMQ management API, which its operator turns on or leaves off (the default). Your client cannot tell which, so **always send `current_filter_groups` equal to your stored record of the queue's filters**: a client that does works against every deployment.
+
+**Without the management API (the default):**
+
+- `current_filter_groups` must exactly match the queue's real filters. The service binds the filters `new_filter_groups` adds to it, and unbinds the filters it has that `new_filter_groups` lacks.
+- A filter the queue has that `current_filter_groups` leaves out stays in place, and the queue keeps receiving its events. Naming a filter the queue does not have removes nothing.
+- An empty `current_filter_groups` removes nothing. Protobuf cannot tell an omitted list from an empty one, so a request that omits it also leaves every existing filter in place.
+- An empty `new_filter_groups` is accepted, and removes every filter `current_filter_groups` names.
+- A malformed filter group in either list is rejected with `INVALID_ARGUMENT`, and an unknown `queue_id` with `NOT_FOUND`.
+- Repeating the same request changes nothing. An `INTERNAL` status may have applied part of the update; repeat the same request to finish it.
+
+**With the management API:**
+
+- `current_filter_groups` is ignored. The service reads the queue's current filters from the message broker and replaces them: afterwards the queue receives exactly the events `new_filter_groups` selects, and nothing that only an earlier filter selected. Repeating an update with the same `new_filter_groups` changes nothing.
+- `new_filter_groups` must contain at least one filter group. An empty list is rejected with `INVALID_ARGUMENT`.
+- Concurrent updates of the same queue are not serialized. Two at once can leave a mix of both filter sets; the next update leaves exactly its own filters.
+- An `INTERNAL` status whose message says the queue's current filters could not be read means nothing was changed. Retry the update.
+
+**Keep a durable record of each queue's filters.** The service stores no filters, and without the management API nothing can read a queue's filters back from the broker, so the service cannot work out on its own what to remove. Store the filter groups you create the queue with, replace the record with `new_filter_groups` once an update succeeds, and send exactly that record as `current_filter_groups`. Every client that updates the same queue must use the same record. To reset a queue whose real filters you do not know, delete and re-create it (the messages it holds are lost), or ask the operator to turn on the management API.
+
+This RPC is authorized by the `create-durable-queues` permission — the same one that authorizes creating a queue. There is no separate update permission. By default the permission is deployment-wide, so a principal that can create durable queues can re-filter any existing one. Where the deployment enforces [per-queue authorization](permissions.md#per-queue-authorization), the check names the queue as `DurableQueue::"<queue_id>"`, so a principal can re-filter only a queue it is granted `create-durable-queues` on, or every queue if its grant covers every queue. A refused update returns `PERMISSION_DENIED` whether or not the queue exists.
 
 **Request**: `UpdateDurableQueueRequest`
 
@@ -634,8 +677,22 @@ message UpdateDurableQueueRequest {
 | Field | Type | Description |
 |-------|------|-------------|
 | `queue_id` | `string` | Required. The id of the durable queue to update. It must match `^[A-Za-z0-9._-]{1,200}$`; an id that does not is rejected with `INVALID_ARGUMENT` before the broker is contacted. Queue ids share one deployment-wide namespace, so this must be the id of a queue that was created by (or for) your client; see [`CreateDurableQueue`](#createdurablequeue). |
-| `current_filter_groups` | `repeated FilterGroup` | The filters currently in use on the queue. |
-| `new_filter_groups` | `repeated FilterGroup` | The filters to use instead. |
+| `current_filter_groups` | `repeated FilterGroup` | Always send it: your stored record of the filter groups the queue was created or last updated with. Without the management API (the default) it must exactly match the queue's real filters, and the service unbinds the filters it has that `new_filter_groups` lacks. With the management API it is ignored. |
+| `new_filter_groups` | `repeated FilterGroup` | The complete set of filters the queue should have afterwards. Required non-empty when the deployment uses the management API; may be empty otherwise. |
+
+**Example**:
+
+```python
+request = event_consumer_pb2.UpdateDurableQueueRequest(queue_id=queue_id)
+# Your stored record of the queue's filters, and the filters it should have.
+request.current_filter_groups.extend(stored_filter_groups)
+request.new_filter_groups.extend(new_filter_groups)
+
+stub.UpdateDurableQueue(request, metadata=metadata)
+
+# Only now, after the update succeeded, replace the stored record.
+stored_filter_groups = list(new_filter_groups)
+```
 
 **Response**: `UpdateDurableQueueResponse`
 
@@ -677,7 +734,7 @@ stub.DeleteDurableQueue(request, metadata=metadata)
 
 ### ManageDeadLetteredEvents
 
-Operator-facing, bidirectional streaming RPC for inspecting and triaging dead-lettered events across the deployment. The server streams dead-lettered messages with triage metadata; the client replies with per-message actions (`ACTION_REPLAY`, `ACTION_DISCARD`, `ACTION_LEAVE`) keyed by a session-scoped delivery tag; the server streams back a correlated outcome report for each action.
+Operator-facing, bidirectional streaming RPC for inspecting and triaging dead-lettered events across the deployment. The server streams dead-lettered messages with triage metadata; the client replies with per-message actions (`ACTION_REPLAY`, `ACTION_DISCARD`, `ACTION_LEAVE`) keyed by a session-scoped delivery tag; the server streams back a correlated outcome report for each action on a message the session holds.
 
 **gRPC-only**: There is no REST endpoint for this RPC.
 
@@ -693,7 +750,7 @@ This no-store bidirectional RPC is the permanent baseline DLQ-management surface
 message ManageDeadLetteredEventsRequest {
   enum Action {
     ACTION_UNSPECIFIED = 0;
-    ACTION_REPLAY = 1;   // Republish to origin queue (confirm-gated, no-loss)
+    ACTION_REPLAY = 1;   // Republish to origin queue (confirm-gated, no-loss); refused when undecodable_body is set
     ACTION_DISCARD = 2;  // Ack and drop from the dead-letter queue
     ACTION_LEAVE = 3;    // Leave in place for later triage
   }
@@ -725,34 +782,54 @@ Each response carries exactly one of two arms via a `oneof payload`: a `dead_let
 message ManageDeadLetteredEventsResponse {
   message DeadLetteredEvent {
     enum Reason {
-      REASON_UNSPECIFIED = 0;
+      REASON_UNSPECIFIED = 0;     // No x-death record (e.g. published straight to the dead-letter exchange), or an unmapped reason
       REASON_DELIVERY_LIMIT = 1;  // Exceeded its redelivery limit
       REASON_EXPIRED = 2;         // Outlived the queue's configured message TTL
       REASON_MAXLEN = 3;          // Evicted when queue reached its maximum length
     }
 
+    // Describes a message whose body could not be decoded into an event.
+    // Never carries the body itself.
+    message UndecodableBody {
+      enum Problem {
+        PROBLEM_UNSPECIFIED = 0;     // A reason no other value describes
+        PROBLEM_NOT_UTF8 = 1;        // Not valid UTF-8 (UTF-16/UTF-32 JSON with a byte-order mark; without one, usually PROBLEM_NOT_JSON)
+        PROBLEM_NOT_JSON = 2;        // Valid UTF-8 but not JSON (an empty body included)
+        PROBLEM_NOT_AN_OBJECT = 3;   // JSON whose top-level value is not an object
+        PROBLEM_INVALID_STRING = 4;  // A JSON object holding a string not encodable as UTF-8, e.g. "\ud800"
+        PROBLEM_PARSER_LIMIT = 5;    // Nests too deeply, or holds an integer with too many digits
+      }
+
+      int64 size_bytes = 1;  // Size of the message body, in bytes
+      Problem problem = 2;   // Why the body could not be decoded
+    }
+
     Reason reason = 1;
-    string origin_queue = 2;                         // Origin durable queue name
+    string origin_queue = 2;                         // Origin durable queue name; empty with no x-death record
     int64 delivery_count = 3;                        // Broker delivery attempts
-    google.protobuf.Timestamp dead_lettered_at = 4;  // When it was dead-lettered
-    Event event = 5;                                 // event_type, principal_identity, message
-    string resource_id = 6;                          // Resource id of the event
+    google.protobuf.Timestamp dead_lettered_at = 4;  // When it was dead-lettered; unset with no x-death record
+    Event event = 5;                                 // event_type, principal_identity, message; unset when undecodable_body is set
+    string resource_id = 6;                          // Resource id of the event; empty when undecodable_body is set
     int64 delivery_tag = 7;                          // Session-scoped tag to act on
+    UndecodableBody undecodable_body = 8;            // Set only when the body could not be decoded into an event
   }
 
   message ActionOutcome {
+    // Values may be added: treat an outcome value your generated code does
+    // not recognize as "not applied".
     enum Outcome {
       OUTCOME_UNSPECIFIED = 0;
       OUTCOME_REPLAYED = 1;              // Republished to origin queue; DLQ copy removed
       OUTCOME_DISCARDED = 2;             // Acked and dropped from the dead-letter queue
       OUTCOME_LEFT = 3;                  // Left in place for later triage
-      OUTCOME_ORIGIN_QUEUE_DELETED = 4;  // Origin queue gone; DLQ copy left in place (no-loss)
+      OUTCOME_ORIGIN_QUEUE_DELETED = 4;  // Origin queue gone, or origin_queue empty (no replay target: discard or leave it); DLQ copy left in place (no-loss)
       OUTCOME_REPLAY_FAILED = 5;         // Replay unconfirmed; DLQ copy left in place (no-loss)
+      OUTCOME_REPLAY_REFUSED = 6;        // undecodable_body is set; nothing changed, the session still holds the message
     }
 
     int64 delivery_tag = 1;  // Matches the tag the client sent
     Outcome outcome = 2;
-    string detail = 3;       // Human-readable context (e.g. missing queue name)
+    string detail = 3;       // Human-readable context; may be empty
   }
 
   oneof payload {
@@ -766,23 +843,32 @@ message ManageDeadLetteredEventsResponse {
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `reason` | `Reason` | Why the message was dead-lettered: `REASON_DELIVERY_LIMIT`, `REASON_EXPIRED`, or `REASON_MAXLEN`. |
-| `origin_queue` | `string` | Name of the durable queue the message was dead-lettered from. |
+| `reason` | `Reason` | Why the message was dead-lettered: `REASON_DELIVERY_LIMIT`, `REASON_EXPIRED`, or `REASON_MAXLEN`. `REASON_UNSPECIFIED` when the message carries no `x-death` record, as for a message published straight to the dead-letter exchange, or when the broker reports a reason no other value maps. |
+| `origin_queue` | `string` | Name of the durable queue the message was dead-lettered from. Empty when the message carries no `x-death` record. |
 | `delivery_count` | `int64` | Broker delivery attempts before dead-lettering. |
-| `dead_lettered_at` | `Timestamp` | When the message was dead-lettered. |
-| `event` | `Event` | The dead-lettered event (`event_type`, `principal_identity`, `message`). |
-| `resource_id` | `string` | Resource id associated with the event. |
+| `dead_lettered_at` | `Timestamp` | When the message was dead-lettered. Not set when the message carries no `x-death` record, or that record has no usable time. |
+| `event` | `Event` | The dead-lettered event (`event_type`, `principal_identity`, `message`). Not set when `undecodable_body` is set. |
+| `resource_id` | `string` | Resource id associated with the event. Empty when `undecodable_body` is set. |
 | `delivery_tag` | `int64` | Session-scoped tag the client sends back to act on the message. Live-stream-only. |
+| `undecodable_body` | `UndecodableBody` | Set only when the server could not decode the message's body into an event. The body itself is never returned. |
+| `UndecodableBody.size_bytes` | `int64` | The size of the message body, in bytes. |
+| `UndecodableBody.problem` | `Problem` | Why the body could not be decoded: `PROBLEM_NOT_UTF8`, `PROBLEM_NOT_JSON`, `PROBLEM_NOT_AN_OBJECT`, `PROBLEM_INVALID_STRING`, `PROBLEM_PARSER_LIMIT`, or `PROBLEM_UNSPECIFIED` for a reason no other value describes. |
 
 **`ActionOutcome` (report) fields**:
 
 | Field | Type | Description |
 |-------|------|-------------|
 | `delivery_tag` | `int64` | Session-scoped tag identifying the message the outcome pertains to. |
-| `outcome` | `Outcome` | `OUTCOME_REPLAYED`, `OUTCOME_DISCARDED`, `OUTCOME_LEFT`, `OUTCOME_ORIGIN_QUEUE_DELETED`, or `OUTCOME_REPLAY_FAILED`. |
-| `detail` | `string` | Human-readable context (e.g. the missing origin queue name). |
+| `outcome` | `Outcome` | `OUTCOME_REPLAYED`, `OUTCOME_DISCARDED`, `OUTCOME_LEFT`, `OUTCOME_ORIGIN_QUEUE_DELETED`, `OUTCOME_REPLAY_FAILED`, or `OUTCOME_REPLAY_REFUSED`. |
+| `detail` | `string` | Human-readable context, such as the class of the failure for `OUTCOME_REPLAY_FAILED` or why the replay was refused for `OUTCOME_REPLAY_REFUSED`. May be empty. The origin queue a replay targets is not repeated here; it is the `origin_queue` of the `dead_lettered_event` that carried the same `delivery_tag`. |
 
-Each action the operator sends produces exactly one correlated `action_outcome`, keyed by `delivery_tag`, so the operator can observe the result of every action. `ACTION_REPLAY` is confirm-gated and no-loss: the dead-letter copy is removed only after the publish to the origin queue is confirmed. A `ACTION_REPLAY` whose origin queue has been deleted does **not** lose the message — the server leaves the dead-letter copy in place (ACTION_LEAVE semantics) and reports an `OUTCOME_ORIGIN_QUEUE_DELETED` outcome to the operator rather than silently handling it; re-create the origin queue to obtain a viable replay target. A replay that cannot be confirmed reports `OUTCOME_REPLAY_FAILED` and likewise leaves the copy in place.
+Each `ACTION_REPLAY`, `ACTION_DISCARD`, or `ACTION_LEAVE` on a delivery tag the session still holds produces exactly one correlated `action_outcome`, keyed by `delivery_tag`. An action on a tag the session does not hold, because the tag is unknown or was already actioned, produces no `action_outcome`, and neither does an `ACTION_UNSPECIFIED` action or an action value the server does not recognize. `ACTION_REPLAY` is confirm-gated and no-loss: the dead-letter copy is removed only after the publish to the origin queue is confirmed. An `ACTION_REPLAY` whose origin queue has been deleted does **not** lose the message — the server leaves the dead-letter copy in place (ACTION_LEAVE semantics) and reports an `OUTCOME_ORIGIN_QUEUE_DELETED` outcome to the operator rather than silently handling it; re-create the origin queue to obtain a viable replay target. A message with an empty `origin_queue`, such as one published straight to the dead-letter exchange, has no replay target even when its `event` is set: an `ACTION_REPLAY` of it reports `OUTCOME_ORIGIN_QUEUE_DELETED` and leaves it in place, so discard it or leave it. A replay that cannot be confirmed, for example because the broker rejected the republish, reports `OUTCOME_REPLAY_FAILED` and likewise leaves the copy in place. After an `OUTCOME_ORIGIN_QUEUE_DELETED` or an `OUTCOME_REPLAY_FAILED`, the message goes back to the dead-letter queue and is streamed again at once, possibly to the same session, so a loop that replays every entry must not replay it blindly: re-create the origin queue first, or discard the message.
+
+A message whose body the server could not decode into an event is streamed like any other, as a `dead_lettered_event` with `undecodable_body` set and no `event`. Such a message reaches the dead-letter queue by expiring or overflowing on a durable queue before a consumer takes it, or by being published straight to the dead-letter exchange. `ACTION_DISCARD` and `ACTION_LEAVE` work on it as on any other message. `ACTION_REPLAY` is refused with `OUTCOME_REPLAY_REFUSED`, because the message could never be delivered from its origin queue: nothing changes, and the session still holds the message under the same `delivery_tag`, so follow up with `ACTION_DISCARD` or `ACTION_LEAVE`. If the stream ends first, the message returns to the dead-letter queue like any other message the session holds.
+
+A session holds each message it receives until an action on it gets an outcome other than `OUTCOME_REPLAY_REFUSED`, or until the stream ends, so a message whose replay was refused, or one that gets no action, stays held. The number of messages a session holds is bounded by `OMNI_EVENTS_DEAD_LETTER_BROWSE_PREFETCH_COUNT` (Helm `rabbitmq.dead_letter_browse_prefetch_count`, 10 by default), and while the session holds that many, the server streams no new `dead_lettered_event`. Act on every message you receive, or end the stream to return the messages it holds to the dead-letter queue.
+
+`Outcome` values may be added. A client whose generated code predates a value receives it as a number its code does not name; treat any outcome value your code does not recognize as "not applied": the requested action did not take effect.
 
 **Scope**: `ACTION_REPLAY` returns a message to the exact origin queue it dead-lettered from, taken from the message's own broker metadata — an operator cannot redirect a replay to another queue. The permission is coarse and grants deployment-wide dead-letter visibility and action by design; re-consume of a replayed message still runs the existing per-event authorization check.
 
@@ -869,7 +955,9 @@ Streams events from a durable queue (Server-Sent Events). Messages are acknowled
 
 If your application requires explicit client-side acknowledgment of each message (e.g. to guarantee at-least-once processing), or needs to negatively acknowledge a message it failed to process so the broker redelivers it, use the gRPC [`ConsumeDurableEventsWithAcks`](#consumedurableeventswithacks) RPC instead. Its request carries both `ack_delivery_tags` and `nack_delivery_tags`. That RPC uses a bidirectional stream, which keeps the acknowledgment on the same connection and works correctly across multi-pod deployments — a delivery tag is scoped to the broker channel that issued it, so a separate REST call could not settle it reliably.
 
-This endpoint returns `404` when the queue no longer exists — either the `queue_id` is wrong, or the queue was auto-deleted after going without an attached consumer for the deployment's idle window (24 hours by default); recover by creating the queue again with the same `queue_id` and the same `filter_groups`, then resuming. See [Durable Queue Lifetime](consuming-events.md#durable-queue-lifetime).
+The `consume-durable-queues` check runs before the stream opens and before the queue is looked up: a caller it refuses gets an HTTP `403` response, whether or not the queue exists. Where the deployment enforces [per-queue authorization](permissions.md#per-queue-authorization), the check names this queue.
+
+For a permitted caller, this endpoint returns `404` when the queue no longer exists — either the `queue_id` is wrong, or the queue was auto-deleted after going without an attached consumer for the deployment's idle window (24 hours by default); recover by creating the queue again with the same `queue_id` and the same `filter_groups`, then resuming. See [Durable Queue Lifetime](consuming-events.md#durable-queue-lifetime).
 
 **Errors on an open stream**: once the stream has opened its HTTP response status is `200 OK`, so a status that arises after that point — including the `404` above, when the queue is deleted or reaped out from under a running stream — is not an HTTP status. It is delivered as an SSE event named `error` whose `data` carries a `message` and the `status_code` it would have had, after which the stream closes. Handle the `error` event explicitly; a client that watches only for `event` receives no further events and no visible failure. The stream also ends this way with `status_code` `500` and the message `Internal Server Error: The broker cancelled this stream's consumer. Reconnect to resume consuming.` when the broker takes this stream's consumer away — reconnect with the same `queue_id`, and do not recreate the queue; the queue normally survives with everything buffered in it. The `500` does not by itself confirm that the queue survived: if the queue no longer exists, the reconnect returns `404`, and the recovery for a queue that is gone applies. See [Handle Disconnections Gracefully](consuming-events.md#2-handle-disconnections-gracefully).
 
@@ -906,9 +994,14 @@ Creates a durable queue.
 
 This endpoint has ensure-exists semantics when you supply `queue_id`: it creates the queue if no queue with that id exists, and is a no-op if a queue with that id already exists. The `created` field in the response tells you which path the call took. An invalid `queue_id` (one that fails the `^[A-Za-z0-9._-]{1,200}$` validation rule) is rejected with `422 Unprocessable Entity`.
 
-**A `queue_id` you supply must be unique across the whole deployment.** Queue ids share a single namespace. If a queue with your id already exists — whoever created it, and whatever `filter_groups` you send — this endpoint attaches to that queue and returns it with its existing filters and `created` set to `false`. Two callers that pick the same id share one queue: each receives the other's events, and either can delete it. Use a UUID, or a namespaced convention such as `<service-name>-<purpose>`; never a bare generic word like `events`.
+**A `queue_id` you supply must be unique across the whole deployment.** Queue ids share a single namespace. If a queue with your id already exists — whoever created it, and whatever `filter_groups` you send — and you are permitted to create it, this endpoint attaches to that queue and returns it with its existing filters and `created` set to `false`. Two callers that pick the same id and are both permitted it share one queue: each receives the other's events, and either can delete it if permitted to. Use a UUID, or a namespaced convention such as `<service-name>-<purpose>`; never a bare generic word like `events`.
 
-**Per-queue isolation is not enforced.** The three durable-queue permissions are deployment-wide rather than per-queue: a principal granted `consume-durable-queues` can consume from any durable queue whose id it knows, one granted `delete-durable-queues` can delete any of them, and `create-durable-queues` authorizes both creating a queue and updating the filters of any existing one. Treat a `queue_id` as configuration, not as a secret that protects a queue.
+Because an existing queue keeps its existing filters, a client that needs the queue to have exactly the filter groups it stores calls this endpoint with its `queue_id` and those filter groups, then [`PATCH /api/v1beta/queues/durable`](#patch-apiv1betaqueuesdurable) with the same filter groups as `new_filter_groups`. On a deployment that uses the RabbitMQ management API, the update replaces whatever filters the queue has with them. On a deployment that does not (the default), the update can remove only the filters the request names in `current_filter_groups`, so a queue whose real filters you do not know is reset by deleting and re-creating it, which loses the messages it holds.
+
+**Authorization.** Three permissions govern durable queues: `create-durable-queues` (creating a queue, attaching to an existing one, and updating a queue's filters), `consume-durable-queues` and `delete-durable-queues`. Each operation is checked before the queue is looked up, so a refused call gets `403 Forbidden` whether or not the queue exists.
+
+- **By default** these permissions are deployment-wide: any authenticated principal that knows a durable queue's id can create (attach to), consume from, update or delete that queue if it holds the deployment-wide permission, and receives only the events its own event permissions allow. Treat a `queue_id` as configuration, not as a secret that protects a queue.
+- **Where the deployment enforces per-queue authorization**, each check names the queue as `DurableQueue::"<queue_id>"`, and a principal can do each of these only if a permission-service policy grants it that permission on that queue, or on every queue; knowing the id grants nothing by itself. A request that omits `queue_id` is checked against the id the server assigns, so it needs a grant covering every queue. See [Per-Queue Authorization](permissions.md#per-queue-authorization).
 
 **Request Body**:
 
@@ -971,17 +1064,22 @@ curl -X POST https://your-consumer-service.example.com/api/v1beta/queues/durable
 
 #### PATCH /api/v1beta/queues/durable
 
-Updates filters on a durable queue.
+Changes the filters on a durable queue. Messages already in the queue stay there.
 
-This endpoint is authorized by the `create-durable-queues` permission — the same one that authorizes creating a queue. There is no separate update permission.
+`new_filter_groups` is the complete set of filters the queue should have afterwards. As for [`UpdateDurableQueue`](#updatedurablequeue), what the update starts from depends on whether the deployment uses the RabbitMQ management API, so **always send `current_filter_groups` equal to your stored record of the queue's filters**, and keep that record as described there. Each list holds at most 100 filter groups.
+
+- **Without the management API (the default):** `current_filter_groups` is required and must exactly match the queue's real filters; omitting it is rejected with `422 Unprocessable Entity`. The service binds the filters `new_filter_groups` adds to it and unbinds the filters it has that `new_filter_groups` lacks; a filter it leaves out stays in place. An empty `current_filter_groups` removes nothing, and an empty `new_filter_groups` is accepted and removes every filter `current_filter_groups` names. Sending the same request again changes nothing.
+- **With the management API:** `current_filter_groups` is ignored; the service reads the queue's current filters from the message broker and replaces them, so afterwards the queue receives exactly the events `new_filter_groups` selects. An empty `new_filter_groups` is rejected with `422 Unprocessable Entity`. Concurrent updates of the same queue are not serialized: two at once can leave a mix of both filter sets, and the next update leaves exactly its own filters. A `500` whose message says the queue's current filters could not be read means nothing was changed; retry the update.
+
+This endpoint is authorized by the `create-durable-queues` permission — the same one that authorizes creating a queue. There is no separate update permission. Where the deployment enforces [per-queue authorization](permissions.md#per-queue-authorization), the check names the queue as `DurableQueue::"<queue_id>"`. A refused update gets `403 Forbidden` whether or not the queue exists.
 
 **Request Body**:
 
 ```json
 {
   "queue_id": "string",
-  "current_filter_groups": [ /* array of FilterGroup */ ],
-  "new_filter_groups": [ /* array of FilterGroup */ ]
+  "current_filter_groups": [ /* array of FilterGroup: your stored record of the queue's filters */ ],
+  "new_filter_groups": [ /* array of FilterGroup: the filters the queue should have */ ]
 }
 ```
 
@@ -1031,9 +1129,10 @@ curl -X DELETE "https://your-consumer-service.example.com/api/v1beta/queues/dura
 | 401 | Unauthorized | Refresh authentication token |
 | 403 | Forbidden | Check permissions |
 | 404 | Not Found | Check queue_id or endpoint |
+| 413 | Content Too Large (Event Aggregation Service) | Don't resend the request unchanged: split it into smaller batches or shrink its events. See [When a Request Breaks a Limit](publishing-events.md#when-a-request-breaks-a-limit) |
 | 422 | Validation Error | Check request validation |
 | 500 | Internal Server Error | Retry after delay, contact support. On an SSE consume stream this status arrives inside an `error` event rather than as the response status (the response is already `200 OK`), and the stream then closes; `The broker cancelled this stream's consumer.` means reconnect and resume instead — see [Handle Disconnections Gracefully](consuming-events.md#2-handle-disconnections-gracefully) |
-| 503 | Service Unavailable | Retry with exponential backoff |
+| 503 | Service Unavailable (Event Consumer Service): no capacity for the request right now | Retry with exponential backoff |
 
 ### Common gRPC Status Codes
 
@@ -1044,7 +1143,7 @@ curl -X DELETE "https://your-consumer-service.example.com/api/v1beta/queues/dura
 | UNAUTHENTICATED | Auth failed | Refresh token |
 | PERMISSION_DENIED | No permission | Check permissions |
 | NOT_FOUND | Resource not found | Check identifiers |
-| RESOURCE_EXHAUSTED | Service overloaded | Retry with backoff |
+| RESOURCE_EXHAUSTED | From the Event Aggregation Service: the request is too large. From the Event Consumer Service: no capacity for the request right now | Publisher: don't resend the request unchanged; see [When a Request Breaks a Limit](publishing-events.md#when-a-request-breaks-a-limit). Consumer: retry with backoff |
 | UNAVAILABLE | Connection lost (e.g. load balancer idle timeout) | Reconnect automatically |
 | INTERNAL | Server error | Retry after delay. On a consume stream, `The broker cancelled this stream's consumer.` means reconnect and resume instead — see [Handle Disconnections Gracefully](consuming-events.md#2-handle-disconnections-gracefully) |
 
@@ -1058,23 +1157,30 @@ The complete protocol buffer definitions are available in the released archive o
 
 ## OpenAPI Specifications
 
-Full OpenAPI specifications are available in the released archive
+Full OpenAPI specifications are available in the released archive. Each service also serves its live specification at `GET /openapi.json`, with interactive documentation at `/docs` and `/redoc`. These need no token.
+
+## gRPC Service Discovery
+
+Both services enable gRPC server reflection by default, so tools such as `grpcurl` can list and call their services without the proto files. A deployment can turn reflection off.
 
 ## Rate Limits and Quotas
 
-Currently, there are no enforced rate limits at the application level. However:
+There are no enforced rate limits at the application level. However:
 
-- The service may return `RESOURCE_EXHAUSTED` (gRPC) or `503` (HTTP) if temporarily overloaded
-- Implement exponential backoff when you receive these errors
+- The Event Consumer Service may return `RESOURCE_EXHAUSTED` (gRPC) or `503` (HTTP) when it has no capacity for the request; retry with exponential backoff
+- The Event Aggregation Service has no such response: its `RESOURCE_EXHAUSTED` (gRPC) and `413` (HTTP) mean the request is too large, and resending it unchanged fails the same way. See [When a Request Breaks a Limit](publishing-events.md#when-a-request-breaks-a-limit)
 - For high-volume publishing, use batch publishing for better performance
 
 ## Versioning
 
-The current API version is **v1beta**.
+The current API version is **v1beta**. It is the supported API for production use.
 
-- APIs are under the `/api/v1beta/` path (REST) or `v1beta` package (gRPC)
-- Beta APIs may change, but we will maintain backward compatibility where possible
-- When the API reaches GA, it will be versioned as `v1`
+- REST API endpoints start with `/api/v1beta/`; gRPC packages end in `v1beta`.
+- New fields, RPCs, endpoints and enum values can be added, and existing ones keep their meaning. Ignore fields your client does not recognize, and treat an enum value it does not recognize as that enum's `..._UNSPECIFIED` value.
+- A field, RPC, endpoint or parameter that is replaced is marked deprecated in this guide and keeps working until a release that removes it. The release notes of that release announce the removal.
+- Limits and validation can change between service releases, including in ways that refuse requests that used to succeed, such as a new limit on event size. The release notes call out each such change.
+
+This guide is published for each API release, and the version selector shows which one you are reading. The proto and OpenAPI archive with the same release number matches it. The release number is separate from the API version: every `1.0.0-beta.N` release serves the production `v1beta` API.
 
 ## Service Health
 
@@ -1082,9 +1188,9 @@ Both services expose health check endpoints:
 
 **gRPC**: Standard gRPC health checking protocol
 
-**REST**: 
-- `GET /health` - Service health status
-- Returns 200 if healthy
+**REST**: `GET /api/v1beta/health` returns `200` with `{"status":"healthy"}`. The Event Consumer Service also answers on `/api/v1/health`. Neither path needs a token.
+
+The gRPC health check needs no token either. On the Event Consumer Service it reports `NOT_SERVING` while the server is running low on room for new streams or is shutting down; it may still accept streams then.
 
 ## Metrics and Monitoring
 
