@@ -43,9 +43,11 @@ podAnnotations: {}
 podLabels: {}
 
 ## @param securityContext Container security context
+## The image runs as UID 1000 (nvs, the only user in its distroless base);
+## /app/reports, where the JUnit report goes, is owned by that UID.
 securityContext:
   runAsNonRoot: true
-  runAsUser: 65534
+  runAsUser: 1000
   allowPrivilegeEscalation: false
   readOnlyRootFilesystem: false
 
@@ -58,6 +60,12 @@ service:
   restEndpoint: "http://event-aggregation-service:8000"
   ## @param service.healthEndpoint Health endpoint used to wait for service readiness
   healthEndpoint: "http://event-aggregation-service:8000/api/v1beta/health"
+  ## @param service.restMaxRequestBytes REST request-body limit, in bytes, of the
+  ## service under test. Set it to the service chart's `rest.maxRequestBytes`
+  ## (default 4194304): the suite expects a body one byte over this to be
+  ## refused with 413 and a body of exactly this size to be accepted. Must be a
+  ## positive integer.
+  restMaxRequestBytes: 4194304
 
 ## Authentication settings
 auth:

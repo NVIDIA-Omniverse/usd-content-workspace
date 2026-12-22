@@ -53,18 +53,22 @@ impl<A: Capabilities, SA: Match, B: Capabilities> Capabilities for Service<Servi
     async fn list_routes(&self, _request: Request<ListRoutesRequest>) -> Result<ListRoutesResponse> {
         use route::RouteType;
 
-        let tail_response = self.tail.list_routes(Request::new(Default::default())).await?;
+        let head_response_future = self.head.service.list_routes(Request::new(Default::default()));
+        let tail_response_future = self.tail.list_routes(Request::new(Default::default()));
+        let (mut head_response, tail_response) = try_join!(head_response_future, tail_response_future)?;
+
+        // The backend advertises every configured endpoint, including those hidden from routes.
+        head_response.items.retain(|item| match &item.route_type {
+            Some(RouteType::WildcardPattern(pattern)) => self.head.selector.filter_route(pattern),
+            None => true,
+        });
+
+        if tail_response.items.is_empty() {
+            return Ok(head_response);
+        }
 
         Ok(ListRoutesResponse {
-            items: self
-                .head
-                .selector
-                .iter_wildcard_routes()
-                .map(|pattern| Route {
-                    route_type: Some(RouteType::WildcardPattern(pattern.to_owned())),
-                })
-                .chain(tail_response.items)
-                .collect(),
+            items: head_response.items.into_iter().chain(tail_response.items).collect(),
         })
     }
 }

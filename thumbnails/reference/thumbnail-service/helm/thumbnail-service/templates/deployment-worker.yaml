@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-{{- if .Values.thumbnailWorker.enabled }}
+{{- if and (not .Values.synchronousMode) .Values.thumbnailWorker.enabled }}
 {{- include "service.validateObservability" . }}
 {{- include "worker.validate" . }}
 apiVersion: apps/v1

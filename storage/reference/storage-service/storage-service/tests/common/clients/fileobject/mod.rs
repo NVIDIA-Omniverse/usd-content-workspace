@@ -13,6 +13,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// v1alpha and v1beta keep the resource identity surface, deprecated in favour of v1beta2.
+#![allow(deprecated)]
+
 pub mod grpc;
 pub mod rest;
 
@@ -91,6 +94,7 @@ pub mod types {
 }
 
 pub mod v1alpha {
+    use axum::http::HeaderMap;
     use bytes::Bytes;
     use futures::{stream::BoxStream, TryStreamExt};
     use reqwest::StatusCode;
@@ -127,6 +131,26 @@ pub mod v1alpha {
             }
         }
 
+        pub async fn get_optimistic_locking_support(
+            &self,
+            request: impl Into<Request<GetOptimisticLockingSupportRequest>>,
+        ) -> Result<GetOptimisticLockingSupportResponse, Status> {
+            match self {
+                Self::Grpc(client) => client.get_optimistic_locking_support(request.into()).await,
+                Self::Rest(client) => client.get_optimistic_locking_support(request.into()).await,
+            }
+        }
+
+        pub async fn get_native_metadata_support(
+            &self,
+            request: impl Into<Request<GetNativeMetadataSupportRequest>>,
+        ) -> Result<GetNativeMetadataSupportResponse, Status> {
+            match self {
+                Self::Grpc(client) => client.get_native_metadata_support(request.into()).await,
+                Self::Rest(client) => client.get_native_metadata_support(request.into()).await,
+            }
+        }
+
         pub async fn read(&self, request: ReadRequest) -> Result<ReadResponse, Status> {
             match self {
                 Self::Grpc(client) => client.read(request).await,
@@ -144,37 +168,44 @@ pub mod v1alpha {
             }
         }
 
-        pub async fn write(&self, params: WriteParameters, content: impl Into<Bytes>) -> Result<WriteResponse, Status> {
+        pub async fn write(
+            &self,
+            params: impl Into<Request<WriteParameters>>,
+            content: impl Into<Bytes>,
+        ) -> Result<WriteResponse, Status> {
             match self {
-                Self::Grpc(client) => client.write(params, content.into()).await,
-                Self::Rest(client) => client.write(params, content.into()).await,
+                Self::Grpc(client) => client.write(params.into(), content.into()).await,
+                Self::Rest(client) => client.write(params.into(), content.into()).await,
             }
         }
 
-        pub async fn upload_part(&self, request: UploadPartRequest) -> Result<UploadPartResponse, Status> {
+        pub async fn upload_part(
+            &self,
+            request: impl Into<Request<UploadPartRequest>>,
+        ) -> Result<UploadPartResponse, Status> {
             match self {
-                Self::Grpc(client) => client.upload_part(request).await,
-                Self::Rest(client) => client.upload_part(request).await,
+                Self::Grpc(client) => client.upload_part(request.into()).await,
+                Self::Rest(client) => client.upload_part(request.into()).await,
             }
         }
 
         pub async fn complete_redirect_upload(
             &self,
-            request: CompleteRedirectUploadRequest,
+            request: impl Into<Request<CompleteRedirectUploadRequest>>,
         ) -> Result<CompleteRedirectUploadResponse, Status> {
             match self {
-                Self::Grpc(client) => client.complete_redirect_upload(request).await,
-                Self::Rest(client) => client.complete_redirect_upload(request).await,
+                Self::Grpc(client) => client.complete_redirect_upload(request.into()).await,
+                Self::Rest(client) => client.complete_redirect_upload(request.into()).await,
             }
         }
 
         pub async fn complete_multipart_upload(
             &self,
-            request: CompleteMultipartUploadRequest,
+            request: impl Into<Request<CompleteMultipartUploadRequest>>,
         ) -> Result<CompleteMultipartUploadResponse, Status> {
             match self {
-                Self::Grpc(client) => client.complete_multipart_upload(request).await,
-                Self::Rest(client) => client.complete_multipart_upload(request).await,
+                Self::Grpc(client) => client.complete_multipart_upload(request.into()).await,
+                Self::Rest(client) => client.complete_multipart_upload(request.into()).await,
             }
         }
 
@@ -188,10 +219,10 @@ pub mod v1alpha {
             }
         }
 
-        pub async fn delete(&self, request: DeleteRequest) -> Result<DeleteResponse, Status> {
+        pub async fn delete(&self, request: impl Into<Request<DeleteRequest>>) -> Result<DeleteResponse, Status> {
             match self {
-                Self::Grpc(client) => client.delete(request).await,
-                Self::Rest(client) => client.delete(request).await,
+                Self::Grpc(client) => client.delete(request.into()).await,
+                Self::Rest(client) => client.delete(request.into()).await,
             }
         }
 
@@ -205,17 +236,17 @@ pub mod v1alpha {
             }
         }
 
-        pub async fn copy(&self, request: CopyRequest) -> Result<CopyResponse, Status> {
+        pub async fn copy(&self, request: impl Into<Request<CopyRequest>>) -> Result<CopyResponse, Status> {
             match self {
-                Self::Grpc(client) => client.copy(request).await,
-                Self::Rest(client) => client.copy(request).await,
+                Self::Grpc(client) => client.copy(request.into()).await,
+                Self::Rest(client) => client.copy(request.into()).await,
             }
         }
 
-        pub async fn move_object(&self, request: MoveRequest) -> Result<MoveResponse, Status> {
+        pub async fn move_object(&self, request: impl Into<Request<MoveRequest>>) -> Result<MoveResponse, Status> {
             match self {
-                Self::Grpc(client) => client.move_object(request).await,
-                Self::Rest(client) => client.move_object(request).await,
+                Self::Grpc(client) => client.move_object(request.into()).await,
+                Self::Rest(client) => client.move_object(request.into()).await,
             }
         }
 
@@ -285,21 +316,24 @@ pub mod v1alpha {
 
         pub async fn write_object(
             &self,
-            params: WriteParameters,
+            params: impl Into<Request<WriteParameters>>,
             content: impl Into<Bytes>,
         ) -> Result<(ResourceInfo, UploadPreference), Status> {
             let content = content.into();
+            let (params, headers) = params.into().into_parts();
             let address = params.destination_resource_address.clone();
-            let write_response = self.write(params, content.clone()).await?;
+            let write_response = self
+                .write(Request::from_parts(params, headers.clone()), content.clone())
+                .await?;
 
             match write_response {
                 WriteResponse::Direct(resource_info) => Ok((resource_info, UploadPreference::Body)),
                 WriteResponse::Redirect(params) => Ok((
-                    self.write_via_redirect(address, content, params).await?,
+                    self.write_via_redirect(address, content, params, headers).await?,
                     UploadPreference::Redirect,
                 )),
                 WriteResponse::Multipart(params) => Ok((
-                    self.write_via_multipart(address, content, params).await?,
+                    self.write_via_multipart(address, content, params, headers).await?,
                     UploadPreference::Multipart,
                 )),
             }
@@ -310,13 +344,17 @@ pub mod v1alpha {
             address: impl Into<String>,
             content: impl Into<Bytes>,
             params: WriteRedirectProperties,
+            headers: HeaderMap,
         ) -> Result<ResourceInfo, Status> {
             let completion_headers = follow_write_redirect(&reqwest::Client::new(), content, params).await?;
             let complete_response = self
-                .complete_redirect_upload(CompleteRedirectUploadRequest {
-                    destination_resource_address: address.into(),
-                    additional_headers: completion_headers,
-                })
+                .complete_redirect_upload(Request::from_parts(
+                    CompleteRedirectUploadRequest {
+                        destination_resource_address: address.into(),
+                        additional_headers: completion_headers,
+                    },
+                    headers,
+                ))
                 .await?;
 
             Ok(complete_response
@@ -329,6 +367,7 @@ pub mod v1alpha {
             address: impl Into<String>,
             content: impl Into<Bytes>,
             params: CreateMultipartUploadResponse,
+            headers: HeaderMap,
         ) -> Result<ResourceInfo, Status> {
             let mut content = content.into();
             let address = address.into();
@@ -342,12 +381,15 @@ pub mod v1alpha {
             );
             for (idx, part_size) in part_sizes.into_iter().enumerate() {
                 let params = self
-                    .upload_part(UploadPartRequest {
-                        upload_id: params.upload_id.clone(),
-                        destination_resource_address: address.clone(),
-                        part_number: idx as u32,
-                        part_count: None,
-                    })
+                    .upload_part(Request::from_parts(
+                        UploadPartRequest {
+                            upload_id: params.upload_id.clone(),
+                            destination_resource_address: address.clone(),
+                            part_number: idx as u32,
+                            part_count: None,
+                        },
+                        headers.clone(),
+                    ))
                     .await?;
 
                 let chunk = content.split_to(part_size);
@@ -368,11 +410,14 @@ pub mod v1alpha {
             }
 
             let complete_response = self
-                .complete_multipart_upload(CompleteMultipartUploadRequest {
-                    upload_id: params.upload_id,
-                    destination_resource_address: address,
-                    parts: completed_part_infos,
-                })
+                .complete_multipart_upload(Request::from_parts(
+                    CompleteMultipartUploadRequest {
+                        upload_id: params.upload_id,
+                        destination_resource_address: address,
+                        parts: completed_part_infos,
+                    },
+                    headers,
+                ))
                 .await?;
 
             Ok(complete_response.resource_info.expect("resource info is missing"))
@@ -452,6 +497,7 @@ pub mod v1alpha {
 }
 
 pub mod v1beta {
+    use axum::http::HeaderMap;
     use bytes::Bytes;
     use futures::{stream::BoxStream, TryStreamExt};
     use reqwest::StatusCode;
@@ -495,37 +541,44 @@ pub mod v1beta {
             }
         }
 
-        pub async fn write(&self, params: WriteParameters, content: impl Into<Bytes>) -> Result<WriteResponse, Status> {
+        pub async fn write(
+            &self,
+            params: impl Into<Request<WriteParameters>>,
+            content: impl Into<Bytes>,
+        ) -> Result<WriteResponse, Status> {
             match self {
-                Self::Grpc(client) => client.write(params, content.into()).await,
-                Self::Rest(client) => client.write(params, content.into()).await,
+                Self::Grpc(client) => client.write(params.into(), content.into()).await,
+                Self::Rest(client) => client.write(params.into(), content.into()).await,
             }
         }
 
-        pub async fn upload_part(&self, request: UploadPartRequest) -> Result<UploadPartResponse, Status> {
+        pub async fn upload_part(
+            &self,
+            request: impl Into<Request<UploadPartRequest>>,
+        ) -> Result<UploadPartResponse, Status> {
             match self {
-                Self::Grpc(client) => client.upload_part(request).await,
-                Self::Rest(client) => client.upload_part(request).await,
+                Self::Grpc(client) => client.upload_part(request.into()).await,
+                Self::Rest(client) => client.upload_part(request.into()).await,
             }
         }
 
         pub async fn complete_redirect_upload(
             &self,
-            request: CompleteRedirectUploadRequest,
+            request: impl Into<Request<CompleteRedirectUploadRequest>>,
         ) -> Result<CompleteRedirectUploadResponse, Status> {
             match self {
-                Self::Grpc(client) => client.complete_redirect_upload(request).await,
-                Self::Rest(client) => client.complete_redirect_upload(request).await,
+                Self::Grpc(client) => client.complete_redirect_upload(request.into()).await,
+                Self::Rest(client) => client.complete_redirect_upload(request.into()).await,
             }
         }
 
         pub async fn complete_multipart_upload(
             &self,
-            request: CompleteMultipartUploadRequest,
+            request: impl Into<Request<CompleteMultipartUploadRequest>>,
         ) -> Result<CompleteMultipartUploadResponse, Status> {
             match self {
-                Self::Grpc(client) => client.complete_multipart_upload(request).await,
-                Self::Rest(client) => client.complete_multipart_upload(request).await,
+                Self::Grpc(client) => client.complete_multipart_upload(request.into()).await,
+                Self::Rest(client) => client.complete_multipart_upload(request.into()).await,
             }
         }
 
@@ -539,10 +592,10 @@ pub mod v1beta {
             }
         }
 
-        pub async fn delete(&self, request: DeleteRequest) -> Result<DeleteResponse, Status> {
+        pub async fn delete(&self, request: impl Into<Request<DeleteRequest>>) -> Result<DeleteResponse, Status> {
             match self {
-                Self::Grpc(client) => client.delete(request).await,
-                Self::Rest(client) => client.delete(request).await,
+                Self::Grpc(client) => client.delete(request.into()).await,
+                Self::Rest(client) => client.delete(request.into()).await,
             }
         }
 
@@ -622,21 +675,24 @@ pub mod v1beta {
 
         pub async fn write_object(
             &self,
-            params: WriteParameters,
+            params: impl Into<Request<WriteParameters>>,
             content: impl Into<Bytes>,
         ) -> Result<(ResourceInfo, UploadPreference), Status> {
             let content = content.into();
+            let (params, headers) = params.into().into_parts();
             let address = params.destination_resource_address.clone();
-            let write_response = self.write(params, content.clone()).await?;
+            let write_response = self
+                .write(Request::from_parts(params, headers.clone()), content.clone())
+                .await?;
 
             match write_response {
                 WriteResponse::Direct(resource_info) => Ok((resource_info, UploadPreference::Body)),
                 WriteResponse::Redirect(params) => Ok((
-                    self.write_via_redirect(address, content, params).await?,
+                    self.write_via_redirect(address, content, params, headers).await?,
                     UploadPreference::Redirect,
                 )),
                 WriteResponse::Multipart(params) => Ok((
-                    self.write_via_multipart(address, content, params).await?,
+                    self.write_via_multipart(address, content, params, headers).await?,
                     UploadPreference::Multipart,
                 )),
             }
@@ -647,13 +703,17 @@ pub mod v1beta {
             address: impl Into<String>,
             content: impl Into<Bytes>,
             params: WriteRedirectProperties,
+            headers: HeaderMap,
         ) -> Result<ResourceInfo, Status> {
             let completion_headers = follow_write_redirect(&reqwest::Client::new(), content, params).await?;
             let complete_response = self
-                .complete_redirect_upload(CompleteRedirectUploadRequest {
-                    destination_resource_address: address.into(),
-                    additional_headers: completion_headers,
-                })
+                .complete_redirect_upload(Request::from_parts(
+                    CompleteRedirectUploadRequest {
+                        destination_resource_address: address.into(),
+                        additional_headers: completion_headers,
+                    },
+                    headers,
+                ))
                 .await?;
 
             Ok(complete_response
@@ -666,6 +726,7 @@ pub mod v1beta {
             address: impl Into<String>,
             content: impl Into<Bytes>,
             params: CreateMultipartUploadResponse,
+            headers: HeaderMap,
         ) -> Result<ResourceInfo, Status> {
             let mut content = content.into();
             let address = address.into();
@@ -679,12 +740,15 @@ pub mod v1beta {
             );
             for (idx, part_size) in part_sizes.into_iter().enumerate() {
                 let params = self
-                    .upload_part(UploadPartRequest {
-                        upload_id: params.upload_id.clone(),
-                        destination_resource_address: address.clone(),
-                        part_number: idx as u32,
-                        part_count: None,
-                    })
+                    .upload_part(Request::from_parts(
+                        UploadPartRequest {
+                            upload_id: params.upload_id.clone(),
+                            destination_resource_address: address.clone(),
+                            part_number: idx as u32,
+                            part_count: None,
+                        },
+                        headers.clone(),
+                    ))
                     .await?;
 
                 let chunk = content.split_to(part_size);
@@ -705,11 +769,14 @@ pub mod v1beta {
             }
 
             let complete_response = self
-                .complete_multipart_upload(CompleteMultipartUploadRequest {
-                    upload_id: params.upload_id,
-                    destination_resource_address: address,
-                    parts: completed_part_infos,
-                })
+                .complete_multipart_upload(Request::from_parts(
+                    CompleteMultipartUploadRequest {
+                        upload_id: params.upload_id,
+                        destination_resource_address: address,
+                        parts: completed_part_infos,
+                    },
+                    headers,
+                ))
                 .await?;
 
             Ok(complete_response.resource_info.expect("resource info is missing"))

@@ -8,6 +8,19 @@ class NotificationBaseException(Exception):
     We want to be able to have a user-friendly message
     as well as an internal message that will only be logged
 
+    **Telemetry contract.** This class is message-safe (see
+    ``notification_common.observability.safe_exceptions``): nc's log records
+    and span exception events render ``str()`` of it, which holds both
+    messages, and the gRPC access record of a call that ``ExceptionInterceptor``
+    converted from it, like the REST combined or call-level access record of a
+    request that the error-handling middleware converted from it, carries the
+    client message only (``ErrorDetails``'s ``telemetry_message``). The
+    raising code therefore keeps both
+    telemetry-safe: neither message may carry a name, an email address, a
+    display name, profile data, a token or other credential, an event payload,
+    or a storage path that names a user (such as ``/users/<name>/...``). An
+    opaque IdP user id (``sub`` or object id) may appear.
+
     :param client_message: The user-friendly message.
     :param internal_message: A message that will only be logged.
     """

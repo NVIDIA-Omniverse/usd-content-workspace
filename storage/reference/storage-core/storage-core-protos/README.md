@@ -37,6 +37,31 @@ The core file object operations service providing:
 - **CompleteMultipartUpload**: Complete multipart uploads
 - **AbortMultipartUpload**: Abort in-progress multipart uploads
 
+### FileObject, FileFolder and Versioning Services (v1beta2, unreleased)
+Vendored from storage-protos trunk (the merge of !296) ahead of its release; see `proto/storage-protos/VERSION`.
+v1beta2 is v1beta with the resource identity replaced by addresses and a strong ETag, and with plainly named
+operations:
+
+- **ResourceInfo** reports `resource_address`, `versioned_resource_address` and `etag`, a strong, quoted
+  entity-tag (RFC 9110 section 8.8.3) that is always present; there is no `ResourceIdentity`
+- **Read** (by address), **Write** and **Delete** take an optional `if_match_etag`, the only optimistic-locking
+  token; there is no `previous_version`. A versioned address reads an exact instance
+- **Copy**: Copy a file named by address, optionally pinning the source etag and guarding the destination
+- **Move**: Move a file named by address, with the same preconditions
+- **Enumerate** reports ResourceInfo entries
+- **EnumerateVersions** reports each version's addresses and etag in its ResourceInfo
+- **ListStat** entries carry the v1beta2 ResourceInfo, with the same address and etag a Stat reports
+- **CreateFolder** and **GetFolderMode** join List, ListStat and DeleteFolder in the FileFolder service
+- REST routes are `/<api>/{address}/<sub-operation>`, with the address one percent-encoded path segment:
+  `/v1beta2/fileobject/{resource_address}` with `/copy`, `/move`, `/enumerate`, `/upload-options`,
+  `/redirect/complete` and `/multipart/*`; `/v1beta2/filefolder/{folder_address}` with `/list`, `/liststat` and
+  `/folder-mode`; and `/v1beta2/versioning/{resource_address}/versions`
+- REST conditions are the query parameters `if_match_etag`, `if_match_source_etag`, `if_match_destination_etag`
+  and `fail_if_exists`, and responses carry the etag in `x-nvidia-omniverse-storage-etag`; the standard
+  `If-Match` and `ETag` headers are not used
+
+The resource identity surface of v1alpha and v1beta is marked deprecated, without wire or behaviour changes.
+
 ### FileFolder Service (v1alpha)
 Folder and directory operations:
 
@@ -75,10 +100,12 @@ pub mod nvidia {
             pub mod fileobject {
                 pub mod v1alpha { /* FileObject service */ }
                 pub mod v1beta { /* FileObject service */ }
+                pub mod v1beta2 { /* FileObject service */ }
             }
             pub mod filefolder {
                 pub mod v1alpha { /* FileFolder service */ }
                 pub mod v1beta { /* FileFolder service */ }
+                pub mod v1beta2 { /* FileFolder service */ }
             }
             pub mod capabilities {
                 pub mod v1alpha { /* Capabilities service */ }
@@ -87,6 +114,7 @@ pub mod nvidia {
             pub mod versioning {
                 pub mod v1alpha { /* Versioning service */ }
                 pub mod v1beta { /* Versioning service */ }
+                pub mod v1beta2 { /* Versioning service */ }
             }
             pub mod metadata {
                 pub mod v1alpha { /* Metadata service */ }

@@ -21,7 +21,7 @@ import { PageLoader } from "@/components/PageLoader";
 import { useAddConnection } from "@/hooks/useAddConnection";
 import { useServiceApi } from "@/hooks/useServiceApi";
 import { ApiOptions } from "@/services/api";
-import { decodeState, exchangeCode, getAuthConfig } from "@/services/auth";
+import { exchangeCode, getAuthConfig, takeAuthTransaction } from "@/services/auth";
 
 export function OpenId() {
   const addConnection = useAddConnection();
@@ -47,16 +47,17 @@ export function OpenId() {
         throw new Error("`state` must be specified.", { cause: "auth callback" });
       }
 
-      const decodedState = decodeState(state);
+      const transaction = takeAuthTransaction(state);
+      const { discovery } = transaction.state.urls;
 
-      const config = await getAuthConfig(decodedState.urls.discovery);
+      const config = await getAuthConfig(discovery);
       if (!config) {
         throw new Error("Failed to finish authentication -- authentication configuration is not available.");
       }
 
-      const auth = await exchangeCode(code, config);
+      const auth = await exchangeCode(code, transaction.codeVerifier, config);
       const options: ApiOptions = {
-        discovery: decodedState.urls.discovery,
+        discovery,
         auth: {
           get: () => auth,
           set: () => {
@@ -65,8 +66,8 @@ export function OpenId() {
         },
       };
       try {
-        const storage = await getApi(decodedState.urls.discovery, "filefolder", options);
-        addConnection(decodedState.urls.discovery, storage ? [storage.baseUrl] : [], auth);
+        const storage = await getApi(discovery, "filefolder", options);
+        addConnection(discovery, storage ? [storage.baseUrl] : [], auth);
       } catch (error) {
         if (error instanceof Error) {
           throw new Error(error.message, { cause: "getStackInfo" });

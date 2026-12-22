@@ -173,8 +173,11 @@ StorageEventQueue's id is derived at runtime from resource prefixes.
 {{- if not .Values.storage.endpoint }}
 {{- fail "storage.endpoint is required: both the orchestrator and worker talk to storage over this endpoint" }}
 {{- end }}
-{{- if and .Values.notifications.eventConsumer.storageEventQueue.enabled (include "chart.resourcePrefixesEmpty" .) }}
+{{- if and (not .Values.synchronousMode) .Values.notifications.eventConsumer.storageEventQueue.enabled (include "chart.resourcePrefixesEmpty" .) }}
 {{- fail "notifications.eventConsumer.resourcePrefixes is required when notifications.eventConsumer.storageEventQueue.enabled=true: an empty resource-prefix filter binds a queue that receives nothing while every call still reports success" }}
+{{- end }}
+{{- if .Values.synchronousMode }}
+{{- include "chart.validateGenerationMemoryLimit" (dict "root" . "component" "thumbnailService") }}
 {{- end }}
 {{- end }}
 
@@ -263,6 +266,16 @@ Shared env vars used by the orchestrator HTTP/gRPC process.
 - name: THUMBNAIL_PRESERVE_ASPECT_RATIO
   value: {{ required "thumbnailConfig.preserveAspectRatio is required (true/false)" .Values.thumbnailConfig.preserveAspectRatio | quote }}
 {{- include "service.serviceIdentityEnv" . }}
+- name: FORWARD_HEADERS
+  value: {{ .Values.observability.headers.forward | join "," | quote }}
+- name: FORWARD_HEADERS_TO_WORKER
+  value: {{ .Values.observability.headers.forwardToWorker | join "," | quote }}
+- name: ACCESS_LOG_ENABLED
+  value: {{ .Values.observability.logging.access.enabled | quote }}
+{{- if .Values.observability.logging.access.enabled }}
+- name: ACCESS_LOG_HEADERS
+  value: {{ .Values.observability.logging.access.headers | toJson | quote }}
+{{- end }}
 - name: RUST_LOG
   value: {{ .Values.observability.logging.level | quote }}
 - name: OTEL_LOGS_EXPORTER
@@ -359,7 +372,7 @@ Usage: include "service.eventConsumerEnvForServer" (dict "Values" .Values)
 */}}
 {{- define "service.eventConsumerEnvForServer" -}}
 {{- $values := .Values -}}
-{{- if $values.notifications.eventConsumer.storageEventQueue.enabled }}
+{{- if and (not $values.synchronousMode) $values.notifications.eventConsumer.storageEventQueue.enabled }}
 - name: NOTIFICATIONS_EVENT_CONSUMER_ENDPOINT
   value: {{ required "notifications.eventConsumer.endpoint must be set when the orchestrator's event consumer is enabled" $values.notifications.eventConsumer.endpoint | quote }}
 - name: NOTIFICATIONS_QUEUE_RESOURCE_PREFIXES
@@ -496,7 +509,7 @@ Outbound auth is validated once via `service.validateServiceIdentity` (root-leve
 {{- if not .Values.storage.endpoint }}
 {{- fail "storage.endpoint is required: the worker reads sources and writes thumbnails over storage" }}
 {{- end }}
-{{- include "worker.validateMemoryLimit" . }}
+{{- include "chart.validateGenerationMemoryLimit" (dict "root" . "component" "thumbnailWorker") }}
 {{- include "service.validateServiceIdentity" . }}
 {{- end }}
 
@@ -534,40 +547,37 @@ truncate.
 {{- end }}
 
 {{/*
-Refuse a worker memory limit that cannot hold the documented worst case.
+Apply the same render-time memory sizing heuristic to the component doing
+conversion: the worker in async mode, or the API service in sync mode.
 
-The binding figure is maxTransformPeakBytes, not the decode bound. A resample
-allocates a working buffer of source_width × new_height at 16 B/px on top of the
-source and the result, so the peak is set by the source and the request
-together — the earlier `maxDecodedPixels × 8` formula counted one buffer per
-conversion and understated it. maxDecodedPixels is still validated here because
-it bounds the decode that precedes the resample.
-
-Raising either knob without the limit is how 1536Mi went stale.
+Before the transform, JPEG alpha flattening can hold both the decoded image
+(up to 4 bytes per allowed pixel) and an RGBA8 copy (another 4).
 */}}
-{{- define "worker.validateMemoryLimit" -}}
-{{- $limit := dig "resources" "limits" "memory" "" .Values.thumbnailWorker }}
+{{- define "chart.validateGenerationMemoryLimit" -}}
+{{- $limitPath := printf "%s.resources.limits.memory" .component }}
+{{- $limit := dig "resources" "limits" "memory" "" (index .root.Values .component) }}
+{{- $runtime := .root.Values.workerRuntime }}
 {{- if not $limit }}
-{{- fail "thumbnailWorker.resources.limits.memory is required: the worker's worst-case flatten peak is sized in the chart and must fit under the limit" }}
+{{- fail (printf "%s is required: the configured conversion budget must fit under the limit" $limitPath) }}
 {{- end }}
 {{- $limitBytes := include "chart.k8sMemoryBytes" $limit | int64 }}
-{{- $conc := int64 .Values.workerRuntime.maxConcurrentConversions }}
-{{- $pixels := int64 .Values.workerRuntime.maxDecodedPixels }}
+{{- $conc := int64 $runtime.maxConcurrentConversions }}
+{{- $pixels := int64 $runtime.maxDecodedPixels }}
 {{- if le $conc 0 }}
 {{- fail (printf "workerRuntime.maxConcurrentConversions must be > 0 (got %d)" $conc) }}
 {{- end }}
 {{- if le $pixels 0 }}
 {{- fail (printf "workerRuntime.maxDecodedPixels must be > 0 (got %d)" $pixels) }}
 {{- end }}
-{{- $transformPeak := int64 .Values.workerRuntime.maxTransformPeakBytes }}
+{{- $transformPeak := int64 $runtime.maxTransformPeakBytes }}
 {{- if le $transformPeak 0 }}
 {{- fail (printf "workerRuntime.maxTransformPeakBytes must be > 0 (got %d)" $transformPeak) }}
 {{- end }}
-{{- $peak := mul $conc $transformPeak }}
 {{- $idle := 209715200 }}
-{{- $need := add $peak $idle }}
-{{- if gt $need $limitBytes }}
-{{- fail (printf "thumbnailWorker.resources.limits.memory %s (%d bytes) is below the worst-case conversion peak: maxConcurrentConversions (%d) × maxTransformPeakBytes (%d) + 200Mi idle = %d bytes. Raise the limit, or lower concurrency or the transform budget." $limit $limitBytes $conc $transformPeak $need) }}
+{{- /* Divide the available memory so large configured budgets cannot overflow the comparison. */}}
+{{- $perSlot := div (sub (max $limitBytes $idle) $idle) $conc }}
+{{- if or (gt $transformPeak $perSlot) (gt $pixels (div $perSlot 8)) }}
+{{- fail (printf "%s %s (%d bytes) is below the configured conversion budget: maxConcurrentConversions (%d) and 200Mi idle leave %d bytes per conversion. Each slot needs the larger of maxDecodedPixels (%d) × 8 bytes for JPEG alpha flattening and maxTransformPeakBytes (%d bytes)." $limitPath $limit $limitBytes $conc $perSlot $pixels $transformPeak) }}
 {{- end }}
 {{- end }}
 

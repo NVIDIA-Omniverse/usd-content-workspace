@@ -1,20 +1,19 @@
-/*
- * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
- * SPDX-License-Identifier: Apache-2.0
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-import { screen, waitFor } from "@testing-library/react";
+// SPDX-FileCopyrightText: Copyright 2026 NVIDIA CORPORATION & AFFILIATES
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { describe, expect, it } from "vitest";
@@ -169,21 +168,60 @@ describe("ServiceForm", () => {
     await user.type(serviceInput, "test-service");
 
     const actionInput = screen.getByPlaceholderText("New action name...");
-    await user.type(actionInput, "InvalidAction");
+    await user.type(actionInput, "invalid@action");
 
-    const addButton = screen.getByTitle("Add InvalidAction");
+    const addButton = screen.getByTitle("Add invalid@action");
     await user.click(addButton);
 
-    expect(await screen.findByText("InvalidAction")).toBeVisible();
+    expect(await screen.findByText("invalid@action")).toBeVisible();
 
     const submitButton = screen.getByRole("button", { name: "Submit" });
     await user.click(submitButton);
 
     expect(
       await screen.findByText(
-        "Action name must contain only lowercased alphanumeric characters, hyphens and underscores.",
+        "Action name must only contain alphanumeric characters, underscores, dots, colons, slashes, and dashes.",
       ),
     ).toBeVisible();
+  });
+
+  it("submits action names the permission service accepts", async () => {
+    let capturedBody: unknown;
+    server.use(
+      http.put(
+        "http://localhost:8080/v1beta/services/test-service/actions/",
+        async ({ request }) => {
+          capturedBody = await request.json();
+          return new HttpResponse(null, { status: 200 });
+        },
+      ),
+    );
+
+    const user = userEvent.setup();
+    render({
+      initialEntries: ["/services/new"],
+      children: <ServiceForm />,
+    });
+
+    await user.type(
+      screen.getByRole("textbox", { name: "Name" }),
+      "test-service",
+    );
+    const actionInput = screen.getByPlaceholderText("New action name...");
+    for (const action of ["Read", "meta:read", "v1/get"]) {
+      await user.type(actionInput, action);
+      await user.click(screen.getByTitle(`Add ${action}`));
+    }
+    await user.click(screen.getByRole("button", { name: "Submit" }));
+
+    expect(
+      await screen.findByText("Service test-service has been updated."),
+    ).toBeVisible();
+    expect(capturedBody).toEqual([
+      { service: "test-service", name: "Read" },
+      { service: "test-service", name: "meta:read" },
+      { service: "test-service", name: "v1/get" },
+    ]);
   });
 
   it("validates resource type format", async () => {
@@ -209,9 +247,184 @@ describe("ServiceForm", () => {
 
     expect(
       await screen.findByText(
-        "Resource type name must contain only alphanumeric characters.",
+        /^Resource type must be a Cedar entity type name/,
       ),
     ).toBeVisible();
+  });
+
+  it("rejects a resource type that starts with a digit", async () => {
+    const user = userEvent.setup();
+    render({
+      initialEntries: ["/services/new"],
+      children: <ServiceForm />,
+    });
+
+    await user.type(screen.getByRole("textbox", { name: "Name" }), "svc");
+    await user.type(
+      screen.getByPlaceholderText("New resource type..."),
+      "3DModel",
+    );
+    await user.click(screen.getByTitle("Add 3DModel"));
+    await user.click(screen.getByRole("button", { name: "Submit" }));
+
+    expect(
+      await screen.findByText(
+        /^Resource type must be a Cedar entity type name/,
+      ),
+    ).toBeVisible();
+  });
+
+  it("marks only the invalid resource types with their own errors", async () => {
+    const user = userEvent.setup();
+    render({
+      initialEntries: ["/services/new"],
+      children: <ServiceForm />,
+    });
+
+    await user.type(screen.getByRole("textbox", { name: "Name" }), "svc");
+    const resourceInput = screen.getByPlaceholderText("New resource type...");
+    for (const resourceType of ["3D", "true", "abcdef"]) {
+      await user.type(resourceInput, resourceType);
+      await user.click(screen.getByTitle(`Add ${resourceType}`));
+    }
+    await user.click(screen.getByRole("button", { name: "Submit" }));
+
+    expect(
+      await screen.findByText(
+        "Remove the invalid resource types highlighted above.",
+      ),
+    ).toBeVisible();
+
+    const rowOf = (resourceType: string) =>
+      screen.getByText(resourceType).closest("tr") as HTMLElement;
+    expect(
+      within(rowOf("3D")).getByText(
+        /^Resource type must be a Cedar entity type name/,
+      ),
+    ).toBeVisible();
+    expect(
+      within(rowOf("true")).getByText(
+        'Resource type must not use the Cedar reserved word "true".',
+      ),
+    ).toBeVisible();
+    expect(
+      within(rowOf("abcdef")).queryByText(/^Resource type must/),
+    ).not.toBeInTheDocument();
+
+    await user.click(screen.getByTitle("Remove 3D"));
+    await user.click(screen.getByTitle("Remove true"));
+
+    expect(
+      screen.queryByText(
+        "Remove the invalid resource types highlighted above.",
+      ),
+    ).not.toBeInTheDocument();
+  });
+
+  it("marks only the invalid action names with their own errors", async () => {
+    const user = userEvent.setup();
+    render({
+      initialEntries: ["/services/new"],
+      children: <ServiceForm />,
+    });
+
+    await user.type(screen.getByRole("textbox", { name: "Name" }), "svc");
+    const actionInput = screen.getByPlaceholderText("New action name...");
+    for (const action of ["read", "bad@name"]) {
+      await user.type(actionInput, action);
+      await user.click(screen.getByTitle(`Add ${action}`));
+    }
+    await user.click(screen.getByRole("button", { name: "Submit" }));
+
+    expect(
+      await screen.findByText(
+        "Remove the invalid action names highlighted above.",
+      ),
+    ).toBeVisible();
+    const rowOf = (action: string) =>
+      screen.getByText(action).closest("tr") as HTMLElement;
+    expect(
+      within(rowOf("bad@name")).getByText(/^Action name must only contain/),
+    ).toBeVisible();
+    expect(
+      within(rowOf("read")).queryByText(/^Action name must/),
+    ).not.toBeInTheDocument();
+  });
+
+  it("rejects a Cedar reserved word as a resource type", async () => {
+    const user = userEvent.setup();
+    render({
+      initialEntries: ["/services/new"],
+      children: <ServiceForm />,
+    });
+
+    await user.type(screen.getByRole("textbox", { name: "Name" }), "svc");
+    await user.type(screen.getByPlaceholderText("New resource type..."), "if");
+    await user.click(screen.getByTitle("Add if"));
+    await user.click(screen.getByRole("button", { name: "Submit" }));
+
+    expect(
+      await screen.findByText(
+        'Resource type must not use the Cedar reserved word "if".',
+      ),
+    ).toBeVisible();
+  });
+
+  it("submits a namespaced resource type", async () => {
+    let capturedBody: unknown;
+    server.use(
+      http.put(
+        "http://localhost:8080/v1beta/services/test-service/resource-types/",
+        async ({ request }) => {
+          capturedBody = await request.json();
+          return new HttpResponse(null, { status: 200 });
+        },
+      ),
+    );
+
+    const user = userEvent.setup();
+    render({
+      initialEntries: ["/services/new"],
+      children: <ServiceForm />,
+    });
+
+    await user.type(
+      screen.getByRole("textbox", { name: "Name" }),
+      "test-service",
+    );
+    await user.type(
+      screen.getByPlaceholderText("New resource type..."),
+      "Storage::My_Folder",
+    );
+    await user.click(screen.getByTitle("Add Storage::My_Folder"));
+    await user.click(screen.getByRole("button", { name: "Submit" }));
+
+    expect(
+      await screen.findByText("Service test-service has been updated."),
+    ).toBeVisible();
+    expect(capturedBody).toEqual([
+      {
+        service: "test-service",
+        type: "Storage::My_Folder",
+        evaluation_priority: "forbid",
+      },
+    ]);
+  });
+
+  it("ignores a resource type that is already listed", async () => {
+    const user = userEvent.setup();
+    render({
+      initialEntries: ["/services/new"],
+      children: <ServiceForm />,
+    });
+
+    const resourceInput = screen.getByPlaceholderText("New resource type...");
+    await user.type(resourceInput, "Document");
+    await user.click(screen.getByTitle("Add Document"));
+    await user.type(resourceInput, "Document");
+    await user.click(screen.getByTitle("Add Document"));
+
+    expect(screen.getAllByText("Document")).toHaveLength(1);
   });
 
   it("adds and removes actions", async () => {

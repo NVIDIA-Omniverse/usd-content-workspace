@@ -13,18 +13,23 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import React, { useEffect } from "react";
-import { IconFolderOff } from "@tabler/icons-react";
-import { Box, Progress } from "@mantine/core";
+import { IconFolderOff, IconSearchOff } from "@tabler/icons-react";
+import { Alert, Box, Button, Progress } from "@mantine/core";
 import { LoaderError } from "@/components/LoaderError";
 import { PathContentGrid } from "@/components/PathContentGrid";
 import { PathContentTable } from "@/components/PathContentTable";
 import { useCurrentFolderContextMenu } from "@/hooks/useCurrentFolderContextMenu";
 import { useFolderContentData, useFolderContentQuery } from "@/hooks/useFolderContentQuery";
 import { usePathSubscription } from "@/hooks/usePathSubscription";
+import { useSearchAvailable } from "@/hooks/useSearchAvailable";
+import { useSearchFiltersParam } from "@/hooks/useSearchFiltersParam";
+import { useSearchImage } from "@/hooks/useSearchImage";
+import { useSearchQuery, useSearchResultsData } from "@/hooks/useSearchQuery";
+import { useSearchQueryParam } from "@/hooks/useSearchQueryParam";
+import { useSelectionContext } from "@/hooks/useSelectionContext";
 import { useStorageSubscription } from "@/hooks/useStorageSubscription";
 import { useThumbnailSubscription } from "@/hooks/useThumbnailSubscription";
-import { isHttpError } from "@/services/api";
+import { hasActiveFilters } from "@/services/searchService";
 import { Connection, useActiveConnection, useAppStore } from "@/state/appStore";
 import { PathContentView } from "@/state/slices/applicationSlice";
 import { getPathName } from "@/util/url";
@@ -33,8 +38,14 @@ import styles from "./PathContent.module.css";
 
 export function PathContent() {
   const connection = useActiveConnection();
+  const searchAvailable = useSearchAvailable(connection);
+  const { isSearchActive } = useSelectionContext(connection, searchAvailable);
   if (!connection) {
     return <Box className={styles.root}>No active connection.</Box>;
+  }
+
+  if (isSearchActive) {
+    return <SearchResultsBody connection={connection} />;
   }
 
   return <PathContentBody connection={connection} />;
@@ -43,17 +54,13 @@ export function PathContent() {
 function PathContentBody({ connection }: { connection: Connection }) {
   const view = useAppStore((state) => state.viewType);
   const query = useFolderContentQuery(connection.endpoint, connection.currentFolder);
+  const { errorDetails } = query;
+  const folderNotFound = errorDetails?.reason === "not-found";
   const data = useFolderContentData(query);
   const pathSubscription = usePathSubscription(connection);
 
   useStorageSubscription(connection, pathSubscription);
   useThumbnailSubscription(connection, pathSubscription);
-
-  const setSelectedPaths = useAppStore((state) => state.setSelectedPaths);
-  useEffect(() => {
-    // Reset the current selection every time the current path changes
-    setSelectedPaths(connection.endpoint, []);
-  }, [connection.endpoint, connection.currentFolder, setSelectedPaths]);
 
   const folderName = getPathName(connection.currentFolder || connection.endpoint);
   const handleContextMenu = useCurrentFolderContextMenu(connection);
@@ -71,14 +78,87 @@ function PathContentBody({ connection }: { connection: Connection }) {
         animated
       />
 
-      {query.isError ? (
-        isHttpError(query.error) && query.error.response.status === 404 ? (
-          <LoaderError color="gray" icon={<IconFolderOff />} variant="default" title="Folder not found">
-            {folderName} no longer exists or has been removed.
-          </LoaderError>
-        ) : (
-          <LoaderError title={`Failed to load ${folderName} content`}>{query.error.toString()}</LoaderError>
-        )
+      {errorDetails ? (
+        <LoaderError
+          color={folderNotFound ? "gray" : undefined}
+          icon={folderNotFound ? <IconFolderOff /> : undefined}
+          title={errorDetails.title}
+          variant={folderNotFound ? "default" : undefined}
+        >
+          {errorDetails.message}
+        </LoaderError>
+      ) : view === PathContentView.Table ? (
+        <PathContentTable connection={connection} data={data} />
+      ) : (
+        <PathContentGrid connection={connection} data={data} />
+      )}
+
+      <PathContentBar itemCount={data.length} />
+    </Box>
+  );
+}
+
+function SearchResultsBody({ connection }: { connection: Connection }) {
+  const view = useAppStore((state) => state.viewType);
+  const query = useSearchQueryParam();
+  const { filters } = useSearchFiltersParam();
+  const { image } = useSearchImage();
+  const searchQuery = useSearchQuery(connection.endpoint);
+  const { errorDetails } = searchQuery;
+  const searchUnavailable = errorDetails?.reason === "unavailable";
+  const data = useSearchResultsData(searchQuery);
+  const isLoading = searchQuery.isFetching || (searchQuery.hasNextPage && !searchQuery.isError);
+  const hasLoadedPages = !!searchQuery.data?.pages.length;
+
+  return (
+    <Box aria-label="Search results content" className={styles.view}>
+      <Progress
+        aria-hidden={!isLoading}
+        aria-label="Loading search results"
+        className={`${styles.progress} ${isLoading ? styles.progressVisible : styles.progressHidden}`}
+        size="xs"
+        value={100}
+        animated
+      />
+
+      {searchQuery.isError && hasLoadedPages && (
+        <Alert color="yellow" title="Some search results could not be loaded" m="sm" style={{ flexShrink: 0 }}>
+          The results shown may be incomplete. Try again to load the remaining results.
+          <Box mt="xs">
+            <Button
+              size="xs"
+              loading={searchQuery.isFetching}
+              onClick={() =>
+                void (searchQuery.isFetchNextPageError ? searchQuery.fetchNextPage() : searchQuery.refetch())
+              }
+            >
+              Retry search
+            </Button>
+          </Box>
+        </Alert>
+      )}
+
+      {errorDetails && !hasLoadedPages ? (
+        <LoaderError
+          color={searchUnavailable ? "gray" : undefined}
+          icon={searchUnavailable ? <IconSearchOff /> : undefined}
+          title={errorDetails.title}
+          variant={searchUnavailable ? "default" : undefined}
+        >
+          {errorDetails.message}
+        </LoaderError>
+      ) : !isLoading && !searchQuery.isError && data.length === 0 ? (
+        <LoaderError color="gray" icon={<IconSearchOff />} variant="default" title="No results found">
+          {query.trim() ? (
+            <>No assets matched &ldquo;{query}&rdquo;.</>
+          ) : hasActiveFilters(filters) ? (
+            "No assets matched the active filters."
+          ) : image ? (
+            "No assets matched the image."
+          ) : (
+            "No assets found in this folder."
+          )}
+        </LoaderError>
       ) : view === PathContentView.Table ? (
         <PathContentTable connection={connection} data={data} />
       ) : (

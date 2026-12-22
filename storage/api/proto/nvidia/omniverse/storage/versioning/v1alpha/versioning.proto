@@ -79,10 +79,10 @@ enum VersionsOrder {
   // ORDER_UNSPECIFIED to detect unset or invalid values.
   VERSIONS_ORDER_UNSPECIFIED = 0;
 
-  // From latest to newest
+  // Newest version first, oldest last.
   VERSIONS_ORDER_NEWEST_FIRST = 1;
 
-  // From newest to latest
+  // Oldest version first, newest last.
   VERSIONS_ORDER_OLDEST_FIRST = 2;
 
   // Sort versions by sorting_key in ascending lexicographical order.

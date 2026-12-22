@@ -17,10 +17,26 @@ import { http, HttpResponse } from "msw";
 import { setupServer } from "msw/node";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, MockInstance, vi } from "vitest";
 import { ApiInstance, create } from "./api";
-import { DiscoveryStackInfo, fetchDiscoveryDocument, resolveDiscoveryUrls } from "./discoveryService";
+import {
+  DiscoveryStackInfo,
+  fetchDiscoveryDocument,
+  getDiscoveryDisplayName,
+  resolveDiscoveryUrls,
+} from "./discoveryService";
 
 describe("discoveryService", () => {
   const hostname = "discovery";
+
+  describe("getDiscoveryDisplayName", () => {
+    it.each([
+      ["dev.storage-api.example.com", "dev.storage-api.example.com"],
+      ["https://dev.storage-api.example.com/", "dev.storage-api.example.com"],
+      ["http://discovery", "discovery"],
+      ["https://discovery/basePath/", "discovery/basePath"],
+    ])("should name %s as %s", (discovery, name) => {
+      expect(getDiscoveryDisplayName(discovery)).toBe(name);
+    });
+  });
 
   describe("resolveDiscoveryUrls", () => {
     it("should create discovery URLs from the hostname", () => {
@@ -98,6 +114,16 @@ describe("discoveryService", () => {
 
       await expect(fetchDocument()).resolves.toEqual({ schemaVersion: 2, services: v2Info });
       expect(warn).not.toHaveBeenCalled();
+    });
+
+    it("should keep the service version from the v2 document", async () => {
+      const versionedInfo = {
+        ...v2Info,
+        services: [{ ...v2Info.services[0], version: "1.2.5-hf.6" }, { name: "unversioned-service" }],
+      };
+      respondWithV2(() => HttpResponse.json(versionedInfo));
+
+      await expect(fetchDocument()).resolves.toEqual({ schemaVersion: 2, services: versionedInfo });
     });
 
     it.each(v2ProbeFailures)("should fall back to v1 and log the failure when $reason", async ({ respond }) => {

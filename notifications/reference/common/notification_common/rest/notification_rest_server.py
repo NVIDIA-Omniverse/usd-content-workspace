@@ -10,28 +10,87 @@ from contextlib import asynccontextmanager, contextmanager
 from typing import Callable, Iterator, List, Optional, Dict, Any, Sequence
 
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.exception_handlers import (
+    http_exception_handler,
+    request_validation_exception_handler,
+)
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.responses import Response
+from starlette.types import ASGIApp
 
+from notification_common import header_forwarding
+from notification_common.access_log.hooks import resolve_access_log_hooks
 from notification_common.config.auth_settings import auth_settings
 from notification_common.config.common_settings import (
     common_settings,
     validate_cors_origins,
 )
 from notification_common.config.metadata import version_number
+from notification_common.rest.middleware.access_log_middleware import (
+    AccessLogMiddleware,
+    record_error_message,
+    record_rejection,
+)
 from notification_common.rest.middleware.auth_token_middleware import (
     create_auth_token_middleware,
 )
 from notification_common.rest.middleware.error_handling_middleware import (
     error_handling_middleware,
 )
+from notification_common.rest.middleware.header_forwarding_middleware import (
+    HeaderForwardingMiddleware,
+)
 from notification_common.rest.middleware.tracing_middleware import (
-    create_tracing_middleware,
+    TracingMiddleware,
 )
 from notification_common.servers.server_base import ServerBase
 
 logger = logging.getLogger(__name__)
+
+
+async def _record_validation_rejection(
+    request: Request, exc: RequestValidationError
+) -> Response:
+    """
+    Answer a request-validation failure exactly as FastAPI does, and record it.
+
+    ``build_middleware_stack`` installs this handler in place of FastAPI's
+    default ``RequestValidationError`` handler, and only while that default is
+    still the one registered, so a handler that a service registered itself is
+    never replaced. It marks the request as rejected before its handler, through
+    ``record_rejection``, so the access-log layer writes a call-level record for
+    the 422 rather than a combined one, and then returns the default handler's
+    response unchanged. Validation runs after routing, so this is the only
+    signal that tells a validation failure from a 422 that a handler raised.
+    """
+    record_rejection(request.scope, 422)
+    return await request_validation_exception_handler(request, exc)
+
+
+async def _record_http_exception_message(
+    request: Request, exc: StarletteHTTPException
+) -> Response:
+    """
+    Answer an ``HTTPException`` exactly as FastAPI does, and record its message.
+
+    ``build_middleware_stack`` installs this handler in place of FastAPI's
+    default ``HTTPException`` handler, and only while that default is still the
+    one registered, so a handler that a service registered itself is never
+    replaced. When the exception's ``detail`` is a non-empty ``str``, it is
+    recorded through ``record_error_message``, so the request's combined
+    access record carries it as ``response.detail.message`` when its status is
+    400 or more; any other ``detail`` is not recorded. The default handler's
+    response is then returned unchanged. An unknown route's 404 or 405 records
+    nothing, because ``record_error_message`` ignores a request that matched
+    no route.
+    """
+    if isinstance(exc.detail, str) and exc.detail:
+        record_error_message(request.scope, exc.detail)
+    return await http_exception_handler(request, exc)
 
 
 class ErrorResponse(BaseModel):
@@ -48,18 +107,21 @@ def _require_uvicorn_capture_signals(server_cls: type = uvicorn.Server) -> None:
     and SIGINT handlers by overriding ``Server.capture_signals()``. That method
     is undocumented, and the library declares no direct uvicorn bound, so a
     future uvicorn that renames it or installs handlers elsewhere would import
-    cleanly and silently restore the defect this override exists to fix (see
-    notification_common issue b.cpi, follow-up b.dvk). Raising here turns that
-    silent regression into a loud one at process start. The repository's own
-    tests additionally pin the observable behaviour (a delivered SIGTERM must
-    not stop the server), which is the check this guard cannot perform.
+    cleanly and silently restore the defect this override exists to fix: the
+    REST listener closing on SIGTERM before the library's drain sequence has
+    run. Raising here turns that silent regression into a loud one at process
+    start. The repository's own tests additionally pin the observable
+    behaviour (a delivered SIGTERM must not stop the server), which is the
+    check this guard cannot perform.
     """
     if "capture_signals" not in vars(server_cls):
         raise ImportError(
             "uvicorn.Server does not define capture_signals(); "
             "notification_common overrides it to keep uvicorn from installing "
-            "process signal handlers (b.cpi). This uvicorn version needs its "
-            "signal handling re-verified before it can be used."
+            "its own SIGTERM and SIGINT handlers, which would close the REST "
+            "listener before the graceful-shutdown drain runs. This uvicorn "
+            "version is not supported; install a uvicorn release whose Server "
+            "class defines capture_signals() (verified with 0.42.0)."
         )
 
 
@@ -103,12 +165,27 @@ class NotificationRestServer(ServerBase, FastAPI):
     This class provides a common implementation for REST servers across
     the notification service ecosystem. It handles:
     - Uvicorn server lifecycle
-    - Standard middleware setup (tracing, auth, error handling)
+    - Standard middleware setup (auth, error handling), registered by
+      ``create_app``
     - CORS configuration (explicit origins only; off unless configured)
+    - REST tracing and request-duration metrics, through ``TracingMiddleware``,
+      which ``build_middleware_stack`` installs around the whole middleware
+      stack, outside ``ServerErrorMiddleware`` and any middleware a service
+      adds after ``create_app``
+    - API access records, through ``AccessLogMiddleware``, which
+      ``build_middleware_stack`` installs just inside ``TracingMiddleware``,
+      with the hooks that the class's ``access_log_hooks()`` returns
+    - Header forwarding, through ``HeaderForwardingMiddleware``, which
+      ``build_middleware_stack`` installs just inside ``AccessLogMiddleware``
+      when ``OMNI_EVENTS_FORWARD_HEADERS`` lists a header that may be
+      forwarded (see ``notification_common.header_forwarding``)
     - Graceful shutdown
     """
 
     _app_instance: Optional["NotificationRestServer"] = None
+    # The exact paths TracingMiddleware leaves out of REST tracing and metrics.
+    # None means its defaults; create_app sets it per application.
+    _tracing_excluded_paths: Optional[Sequence[str]] = None
 
     @classmethod
     def create_app(
@@ -131,7 +208,11 @@ class NotificationRestServer(ServerBase, FastAPI):
             middleware is added only when this is true AND at least one origin
             is configured.
         :param auth_excluded_paths: Custom paths to exclude from auth
-        :param tracing_excluded_paths: Custom paths to exclude from tracing
+        :param tracing_excluded_paths: Exact paths left out of REST tracing and
+            of both REST duration histograms (http.server.request.duration
+            and http.server.stream.duration). A list replaces the defaults
+            (the health, docs, /openapi.json and /redoc paths); None keeps
+            them. Paths are matched exactly, not by prefix.
         :param cors_allow_origins: Browser origins admitted by CORS, each
             answered with Access-Control-Allow-Credentials: true. None (the
             default) uses ``common_settings.cors_allow_origins``
@@ -153,8 +234,16 @@ class NotificationRestServer(ServerBase, FastAPI):
             lifespan=lifespan,
         )
 
-        # Add middleware in the correct order (executed in reverse)
-        app.middleware("http")(create_tracing_middleware(tracing_excluded_paths))
+        # Read by build_middleware_stack, which wraps the whole stack in
+        # TracingMiddleware when Starlette builds it, on the application's
+        # first ASGI call.
+        app._tracing_excluded_paths = tracing_excluded_paths
+
+        # Add middleware in the correct order. Starlette runs the last one
+        # registered as the outermost, so a request passes through CORS, then
+        # error handling, then auth, then the route -- all of it inside the
+        # tracing, access-log and (when headers are listed) header-forwarding
+        # layers that build_middleware_stack adds.
 
         # Only add auth middleware if authentication is enabled
         if auth_settings.authentication_enabled():
@@ -175,6 +264,76 @@ class NotificationRestServer(ServerBase, FastAPI):
 
         cls._app_instance = app
         return app
+
+    def build_middleware_stack(self) -> ASGIApp:
+        """
+        Build Starlette's middleware stack and wrap it in the outer layers.
+
+        Starlette calls this once, lazily, on the application's first ASGI
+        call: the lifespan startup when a server such as uvicorn (or
+        ``with TestClient(app)``) runs the lifespan, or otherwise the first
+        request. Once the stack is built, ``add_middleware`` raises, so every
+        middleware registered by ``create_app`` or added by a service
+        afterwards is already in place, and the layers added here wrap
+        ``ServerErrorMiddleware``, all of that middleware, and the router.
+
+        This is the place to add any layer that must run **outside** the rest
+        of the stack. The layers, listed outermost first, are:
+
+        - ``TracingMiddleware``, which traces every REST request and records
+          its duration, with the excluded paths that ``create_app`` stored.
+        - ``AccessLogMiddleware``, which writes the access records of every
+          REST request, inside its span, with the hooks that the class's
+          ``access_log_hooks()`` returns. It sits outside
+          ``ServerErrorMiddleware``, so a request that ends in a 500 is
+          recorded too.
+        - ``HeaderForwardingMiddleware``, only when
+          ``OMNI_EVENTS_FORWARD_HEADERS`` lists a header that may be
+          forwarded, which captures each request's forwarded headers before
+          the authentication middleware runs (see
+          ``notification_common.header_forwarding``). Without it,
+          ``AccessLogMiddleware`` wraps ``ServerErrorMiddleware`` directly.
+
+        A new outer layer is added to this list at its position: one that must
+        see each request inside its span goes inside tracing, between it and
+        the Starlette stack.
+
+        Before the Starlette stack is built, FastAPI's default
+        ``RequestValidationError`` handler, when it is still the one
+        registered, is replaced by a wrapper that returns the same response and
+        marks the request as rejected for the access log (see
+        ``_record_validation_rejection``), and FastAPI's default
+        ``HTTPException`` handler, when it is still the one registered, by a
+        wrapper that returns the same response and records a ``str`` detail as
+        the access record's message (see ``_record_http_exception_message``).
+        A handler that a service registered itself is kept.
+
+        :return: The ASGI application that serves each request
+        :raises TypeError: If ``access_log_hooks()`` returns anything other
+            than an ``AccessLogHooks`` or ``None``
+        """
+        hooks = resolve_access_log_hooks(type(self).access_log_hooks())
+        if (
+            self.exception_handlers.get(RequestValidationError)
+            is request_validation_exception_handler
+        ):
+            self.exception_handlers[RequestValidationError] = (
+                _record_validation_rejection
+            )
+        if (
+            self.exception_handlers.get(StarletteHTTPException)
+            is http_exception_handler
+        ):
+            self.exception_handlers[StarletteHTTPException] = (
+                _record_http_exception_message
+            )
+        stack = super().build_middleware_stack()
+        if header_forwarding.forward_header_names():
+            stack = HeaderForwardingMiddleware(stack)
+        return TracingMiddleware(
+            AccessLogMiddleware(stack, hooks=hooks),
+            excluded_paths=self._tracing_excluded_paths,
+        )
 
     @staticmethod
     def _cors_origins(
@@ -309,6 +468,10 @@ class NotificationRestServer(ServerBase, FastAPI):
             port=common_settings.rest_port,
             log_level=common_settings.log_level.lower(),
             log_config=None,
+            # With access logs on, AccessLogMiddleware writes the access
+            # records, so uvicorn's own text access line is turned off. With
+            # them off, uvicorn's line stays exactly as it was.
+            access_log=not common_settings.access_log_enabled,
             loop="asyncio",
         )
         server = _NoSignalUvicornServer(config)

@@ -36,11 +36,18 @@ fi
 
 echo "PASS integrated v1/v2 endpoints use the external catch-all route"
 
+namespace_env() {
+  yq 'select(.kind == "Deployment") | .spec.template.spec.containers[0].env[] | select(.name == "KUBE_NAMESPACE") | .value' "$1"
+}
+
 helm template namespace-test "$CHART" --namespace current-namespace \
   >"$TMP_DIR/default-namespace.out"
-default_namespace_env=$(yq 'select(.kind == "Deployment") | .spec.template.spec.containers[0].env[] | select(.name == "KUBE_NAMESPACE")' "$TMP_DIR/default-namespace.out")
-printf '%s\n' "$default_namespace_env" | grep -q 'fieldPath: metadata.namespace'
-echo "PASS kubeNamespace defaults to the Pod namespace"
+default_namespace=$(namespace_env "$TMP_DIR/default-namespace.out")
+[ "$default_namespace" = "current-namespace" ] || {
+  echo "error: expected KUBE_NAMESPACE current-namespace, got $default_namespace" >&2
+  exit 1
+}
+echo "PASS kubeNamespace defaults to the release namespace"
 
 cat >"$TMP_DIR/override-namespace.yaml" <<'EOF'
 config:
@@ -54,10 +61,6 @@ override_namespace=$(yq 'select(.kind == "Deployment") | .spec.template.spec.con
   exit 1
 }
 echo "PASS kubeNamespace can explicitly override the Pod namespace"
-
-namespace_env() {
-  yq 'select(.kind == "Deployment") | .spec.template.spec.containers[0].env[] | select(.name == "KUBE_NAMESPACE") | .value' "$1"
-}
 
 cat >"$TMP_DIR/namespace-string.yaml" <<'EOF'
 config:
@@ -93,9 +96,12 @@ config:
 EOF
 helm template namespace-test "$CHART" --namespace current-namespace \
   --values "$TMP_DIR/namespace-empty-list.yaml" >"$TMP_DIR/namespace-empty-list.out"
-empty_list_env=$(yq 'select(.kind == "Deployment") | .spec.template.spec.containers[0].env[] | select(.name == "KUBE_NAMESPACE")' "$TMP_DIR/namespace-empty-list.out")
-printf '%s\n' "$empty_list_env" | grep -q 'fieldPath: metadata.namespace'
-echo "PASS an empty kubeNamespace list falls back to the Pod namespace"
+empty_list_namespace=$(namespace_env "$TMP_DIR/namespace-empty-list.out")
+[ "$empty_list_namespace" = "current-namespace" ] || {
+  echo "error: expected KUBE_NAMESPACE current-namespace for an empty list, got $empty_list_namespace" >&2
+  exit 1
+}
+echo "PASS an empty kubeNamespace list falls back to the release namespace"
 
 cat >"$TMP_DIR/default-fqdn.yaml" <<'EOF'
 httpProxy:
@@ -240,6 +246,7 @@ deploy_env=$(yq 'select(.kind == "Deployment") | .spec.template.spec.containers[
 printf '%s\n' "$deploy_env" | grep -q 'name: ROOT_REDIRECT_URL'
 printf '%s\n' "$deploy_env" | grep -q 'http://navigator.local/'
 printf '%s\n' "$deploy_env" | grep -q 'name: ROOT_REDIRECT_STATUS'
+printf '%s\n' "$deploy_env" | grep -A1 'name: ROOT_REDIRECT_PRESERVE_PATH' | grep -q 'value: "false"'
 echo "PASS rootRedirect proxies / to operator with auth disabled"
 
 cat >"$TMP_DIR/root-redirect-missing-fqdn.yaml" <<'EOF'
@@ -256,3 +263,128 @@ httpProxy:
       statusCode: 302
 EOF
 expect_failure root-redirect-missing-fqdn 'rootRedirect.target.fqdn is required' "$TMP_DIR/root-redirect-missing-fqdn.yaml"
+
+cat >"$TMP_DIR/root-redirect-preserve-path.yaml" <<'EOF'
+httpProxy:
+  enabled: true
+  authExtension:
+    enabled: true
+    extensionRef:
+      name: auth
+  endpoints:
+    - name: external
+      fqdn: discovery.local
+      port: 8081
+  rootRedirect:
+    enabled: true
+    preservePath: true
+    target:
+      fqdn: navigator.local
+EOF
+helm template routing-test "$CHART" --namespace discovery-routing-test \
+  --values "$TMP_DIR/root-redirect-preserve-path.yaml" >"$TMP_DIR/root-redirect-preserve-path.out"
+
+# Expected order: auth-config, exact /api and prefix /api/ with auth, catch-all to
+# the operator without auth. Prefix /api would also catch /api-docs.
+preserve_order=$(yq 'select(.kind == "HTTPProxy") | .spec.routes[] | (.conditions[0] | to_entries | .[0] | .key + " " + .value) + " " + .services[0].name + ":" + (.services[0].port | tostring) + " " + ((.authPolicy.disabled // false) | tostring)' "$TMP_DIR/root-redirect-preserve-path.out")
+expected_preserve_order='regex /api/v(1|1alpha|2|2beta)/auth-config$ auto-discovery-service:8081 true
+exact /api auto-discovery-service:8081 false
+prefix /api/ auto-discovery-service:8081 false
+prefix / auto-discovery-service:8081 true'
+[ "$preserve_order" = "$expected_preserve_order" ] || {
+  printf 'error: unexpected rootRedirect.preservePath routes:\n%s\n' "$preserve_order" >&2
+  exit 1
+}
+preserve_env=$(yq 'select(.kind == "Deployment") | .spec.template.spec.containers[0].env[] | select(.name == "ROOT_REDIRECT_PRESERVE_PATH") | .value' "$TMP_DIR/root-redirect-preserve-path.out")
+[ "$preserve_env" = "true" ] || {
+  echo "error: expected ROOT_REDIRECT_PRESERVE_PATH true, got $preserve_env" >&2
+  exit 1
+}
+echo "PASS rootRedirect.preservePath sends non-API paths to the operator with auth disabled"
+
+cat >"$TMP_DIR/root-redirect-preserve-path-fragment.yaml" <<'EOF'
+httpProxy:
+  enabled: true
+  endpoints:
+    - name: external
+      fqdn: discovery.local
+      port: 8081
+  rootRedirect:
+    enabled: true
+    preservePath: true
+    target:
+      fqdn: navigator.local
+      path: /x#y
+EOF
+expect_failure root-redirect-preserve-path-fragment 'must not contain ? or #' "$TMP_DIR/root-redirect-preserve-path-fragment.yaml"
+
+cat >"$TMP_DIR/root-service.yaml" <<'EOF2'
+httpProxy:
+  enabled: true
+  authExtension:
+    enabled: true
+    extensionRef:
+      name: auth
+  endpoints:
+    - name: external
+      fqdn: discovery.local
+      port: 8081
+  rootService:
+    enabled: true
+EOF2
+
+helm template routing-test "$CHART" --namespace discovery-routing-test \
+  --values "$TMP_DIR/root-service.yaml" >"$TMP_DIR/root-service.out"
+
+# Expected order: auth-config, exact /api, prefix /api/, catch-all to storage-navigator.
+service_order=$(yq 'select(.kind == "HTTPProxy") | .spec.routes[] | (.conditions[0] | to_entries | .[0] | .key + " " + .value) + " " + .services[0].name + ":" + (.services[0].port | tostring) + " " + ((.authPolicy.disabled // false) | tostring)' "$TMP_DIR/root-service.out")
+expected_order='regex /api/v(1|1alpha|2|2beta)/auth-config$ auto-discovery-service:8081 true
+exact /api auto-discovery-service:8081 false
+prefix /api/ auto-discovery-service:8081 false
+prefix / storage-navigator:8080 true'
+[ "$service_order" = "$expected_order" ] || {
+  printf 'error: unexpected rootService routes:\n%s\n' "$service_order" >&2
+  exit 1
+}
+echo "PASS rootService routes /api to discovery before the root catch-all"
+
+cat >"$TMP_DIR/root-service-auth.yaml" <<'EOF2'
+httpProxy:
+  enabled: true
+  authExtension:
+    enabled: true
+    extensionRef:
+      name: auth
+  endpoints:
+    - name: external
+      fqdn: discovery.local
+      port: 8081
+  rootService:
+    enabled: true
+    auth:
+      enabled: true
+EOF2
+helm template routing-test "$CHART" --namespace discovery-routing-test \
+  --values "$TMP_DIR/root-service-auth.yaml" >"$TMP_DIR/root-service-auth.out"
+root_auth_disabled=$(yq 'select(.kind == "HTTPProxy") | .spec.routes[-1].authPolicy.disabled // false' "$TMP_DIR/root-service-auth.out")
+[ "$root_auth_disabled" = "false" ] || {
+  echo "error: rootService.auth.enabled must not disable auth on the root route" >&2
+  exit 1
+}
+echo "PASS rootService.auth.enabled enforces auth on the root route"
+
+cat >"$TMP_DIR/root-service-and-redirect.yaml" <<'EOF2'
+httpProxy:
+  enabled: true
+  endpoints:
+    - name: external
+      fqdn: discovery.local
+      port: 8081
+  rootService:
+    enabled: true
+  rootRedirect:
+    enabled: true
+    target:
+      fqdn: navigator.local
+EOF2
+expect_failure root-service-and-redirect 'mutually exclusive' "$TMP_DIR/root-service-and-redirect.yaml"

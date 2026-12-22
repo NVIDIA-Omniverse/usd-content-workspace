@@ -1,0 +1,863 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+openapi: 3.0.0
+info:
+  description: NVIDIA Omniverse Storage API File Object service.
+  title: nvidia.omniverse.storage.fileobject.v1beta2
+  version: 1.0.0-beta.11
+security:
+  - bearerAuth: []
+paths:
+  /fileobject/{resource_address}:
+    head:
+      operationId: stat
+      summary: Get data object metadata at the given resource address.
+      description: Retrieves the resource address, versioned resource address, etag and other metadata of a data object at the specified resource address.
+      parameters:
+        - $ref: '#/components/parameters/resource_address'
+      responses:
+        '204':
+          description: A successful stat operation will return 204 and the metadata in the response headers.
+          headers:
+            x-nvidia-omniverse-storage-metadata:
+              description: A metadata record, encoded in JSON.
+              required: true
+              schema:
+                type: string
+                format: json-metadata
+                maxLength: 4096
+            x-nvidia-omniverse-storage-resource-address:
+              description: |
+                The plain, unversioned address of the referenced file object. This is the form a subsequent Write, Delete or Move must be given, since none of those accept a versioned address. Always present. Percent-encoded (RFC 3986, UTF-8), because an HTTP header value cannot carry non-ASCII bytes; the reserved delimiters of the address are left unescaped. Clients must percent-decode before using it as an address.
+              required: true
+              schema:
+                type: string
+                maxLength: 4096
+                format: resource_address
+            x-nvidia-omniverse-storage-versioned-resource-address:
+              description: |
+                The versioned address of the exact instance described, where the backend has one. Read it back through read to get these bytes whatever has since been written to the plain address. Absent on a backend without versions, so its presence is also the signal that a client can pin at all. Percent-encoded exactly as x-nvidia-omniverse-storage-resource-address is.
+              required: false
+              schema:
+                type: string
+                maxLength: 4096
+                format: resource_address
+            x-nvidia-omniverse-storage-etag:
+              description: |
+                The etag of the referenced file object, a strong entity-tag in RFC 9110 syntax (section 8.8.3), quoted, never weak. Always present. Send it unchanged in the if_match_etag, if_match_source_etag or if_match_destination_etag query parameter; the JSON body etag fields carry exactly the same quoted value. v1beta2 does not use the standard HTTP ETag header: an HTTP ETag validates a representation, which differs between a body and a redirect answer for the same instance, while this etag validates the stored instance. A standard ETag header, if an HTTP layer adds one, is unrelated to it.
+              required: true
+              schema:
+                type: string
+                maxLength: 4096
+    get:
+      operationId: read
+      summary: Download data object stored at the given address
+      description: |
+        Download data object, either via 200/Body octet stream or by a 300 redirect response. Pass a versioned resource address to read that exact instance; optionally make the read conditional with the if_match_etag query parameter. An empty if_match_etag is 400; an if_match_etag that does not match the etag currently at the address, or no object there, is 412.
+      parameters:
+        - $ref: '#/components/parameters/resource_address'
+        - $ref: '#/components/parameters/download_preference'
+        - $ref: '#/components/parameters/if_match_etag'
+      responses:
+        '200':
+          description: Successful Response, data in body.
+          headers:
+            x-nvidia-omniverse-storage-metadata:
+              description: A metadata record, encoded in JSON.
+              required: true
+              schema:
+                type: string
+                format: json-metadata
+                maxLength: 4096
+            x-nvidia-omniverse-storage-resource-address:
+              description: |
+                The plain, unversioned address of the referenced file object. This is the form a subsequent Write, Delete or Move must be given, since none of those accept a versioned address. Always present. Percent-encoded (RFC 3986, UTF-8), because an HTTP header value cannot carry non-ASCII bytes; the reserved delimiters of the address are left unescaped. Clients must percent-decode before using it as an address.
+              required: true
+              schema:
+                type: string
+                maxLength: 4096
+                format: resource_address
+            x-nvidia-omniverse-storage-versioned-resource-address:
+              description: |
+                The versioned address of the exact instance described, where the backend has one. Read it back through read to get these bytes whatever has since been written to the plain address. Absent on a backend without versions, so its presence is also the signal that a client can pin at all. Percent-encoded exactly as x-nvidia-omniverse-storage-resource-address is.
+              required: false
+              schema:
+                type: string
+                maxLength: 4096
+                format: resource_address
+            x-nvidia-omniverse-storage-etag:
+              description: |
+                The etag of the referenced file object, a strong entity-tag in RFC 9110 syntax (section 8.8.3), quoted, never weak. Always present. Send it unchanged in the if_match_etag, if_match_source_etag or if_match_destination_etag query parameter; the JSON body etag fields carry exactly the same quoted value. v1beta2 does not use the standard HTTP ETag header: an HTTP ETag validates a representation, which differs between a body and a redirect answer for the same instance, while this etag validates the stored instance. A standard ETag header, if an HTTP layer adds one, is unrelated to it.
+              required: true
+              schema:
+                type: string
+                maxLength: 4096
+          content:
+            application/octet-stream:
+              schema: {}
+        '300':
+          description: Redirect to an HTTP server via pre-signed URL, returns redirection information as JSON data.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReadRedirectProperties'
+        '400':
+          description: Bad request.
+        '412':
+          description: Precondition failed.
+    put:
+      summary: Upload new data to the given resource address.
+      operationId: write
+      description: |
+        Upload new data provided in the body to the given resource address returning the metadata for an uploaded object.
+        For large uploads, it's recommended that clients include the `Expect: 100-continue` header with their request.
+        This allows the client to wait before streaming the request body until the storage API confirms it will accept
+        the data.
+        The optimistic-locking precondition is the if_match_etag query parameter: a mismatching etag,
+        or no object at the address, is 412, and an empty value or combining it with fail_if_exists=true is 400.
+        fail_if_exists=true on an address that already holds an object is 409. v1beta2 has no previous_version query
+        parameter: like any query parameter the operation does not declare, it is ignored, so it does not make the
+        write conditional.
+      parameters:
+        - $ref: '#/components/parameters/resource_address'
+        - $ref: '#/components/parameters/if_match_etag'
+        - $ref: '#/components/parameters/fail_if_exists'
+        - $ref: '#/components/parameters/upload_preference'
+        - $ref: '#/components/parameters/data_object_size'
+      requestBody:
+        content:
+          application/octet-stream:
+            schema:
+              format: binary
+              title: Body
+              type: string
+              maxLength: 5497558138880
+        required: false
+      responses:
+        '201':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResourceInfo'
+        '300':
+          description: Either a redirect to a different upload location or multipart request properties.
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - $ref: '#/components/schemas/WriteRedirectResponse'
+                  - $ref: '#/components/schemas/MultipartUploadResponse'
+        '400':
+          description: Bad request.
+        '409':
+          description: Conflict.
+        '412':
+          description: Precondition failed. currently at the destination resource address, or when no object is found there.
+    delete:
+      operationId: delete
+      summary: Delete a file object on storage. Deletes the object and all versions on storage.
+      description: |
+        Deleting an address that holds nothing is an idempotent no-op - unless the if_match_etag query parameter is supplied, in which case the caller asked whether the address still holds exactly that version and the answer is no, so it is 412 Precondition Failed. Request validation is evaluated before the address is looked at, so a malformed request (an empty if_match_etag, or an address that is not a deletable object) always answers 400 whatever the address currently holds. The precondition is the if_match_etag query parameter. v1beta2 has no previous_version query parameter: like any query parameter the operation does not declare, it is ignored, so it does not make the delete conditional.
+      parameters:
+        - $ref: '#/components/parameters/resource_address'
+        - $ref: '#/components/parameters/if_match_etag'
+      responses:
+        '204':
+          description: Successful Response
+        '400':
+          description: Bad request.
+        '412':
+          description: Precondition failed. currently at the resource address, or when no object is found there.
+  /fileobject/{resource_address}/copy:
+    post:
+      operationId: copy
+      description: |
+        The source is the path resource_address. An if_match_source_etag or if_match_destination_etag that does not match the etag currently there is 412; fail_if_exists=true on an existing destination is 409; an empty etag, or fail_if_exists=true combined with if_match_destination_etag, is 400.
+      summary: Copy a data object identified by a resource address to a destination resource address.
+      parameters:
+        - $ref: '#/components/parameters/resource_address'
+        - $ref: '#/components/parameters/if_match_source_etag'
+        - $ref: '#/components/parameters/if_match_destination_etag'
+        - $ref: '#/components/parameters/fail_if_exists'
+      requestBody:
+        required: true
+        description: Parameters of a copy operation. The source is the path resource_address.
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CopyRequest'
+      responses:
+        '201':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CopyResponse'
+        '400':
+          description: Bad request.
+        '409':
+          description: Conflict.
+        '412':
+          description: Precondition failed.
+  /fileobject/{resource_address}/move:
+    post:
+      operationId: move
+      description: |
+        The source is the path resource_address. An if_match_source_etag or if_match_destination_etag that does not match the etag currently there is 412; fail_if_exists=true on an existing destination is 409; an empty etag, or fail_if_exists=true combined with if_match_destination_etag, is 400.
+      summary: Move a data object identified by a source resource address to a destination resource address.
+      parameters:
+        - $ref: '#/components/parameters/resource_address'
+        - $ref: '#/components/parameters/if_match_source_etag'
+        - $ref: '#/components/parameters/if_match_destination_etag'
+        - $ref: '#/components/parameters/fail_if_exists'
+      requestBody:
+        required: true
+        description: Parameters of a move operation. The source is the path resource_address.
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MoveRequest'
+      responses:
+        '201':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MoveResponse'
+        '400':
+          description: Bad request.
+        '409':
+          description: Conflict.
+        '412':
+          description: Precondition failed.
+  /fileobject/{resource_address}/redirect/complete:
+    post:
+      summary: Complete a redirect upload request
+      description: Completes a multipart upload by assembling previously uploaded parts. The response will be a ResourceInfo struct containing information about the assembled data object.
+      operationId: complete_redirect_upload
+      parameters:
+        - $ref: '#/components/parameters/resource_address'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CompleteUploadRequest'
+        required: true
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResourceInfo'
+  /fileobject/{resource_address}/enumerate:
+    get:
+      operationId: enumerate
+      summary: Enumerate data objects at resource address.
+      description: |
+        Recursively enumerate all data objects below the given location when the resource address points to an enumerable address. The result includes direct children and descendants at any depth.
+      parameters:
+        - $ref: '#/components/parameters/resource_address'
+        - $ref: '#/components/parameters/max_page_size'
+        - $ref: '#/components/parameters/continuation_handle'
+      responses:
+        '200':
+          description: Successful Response, enumeration result in body in JSON format.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EnumerateResult'
+  /fileobject/{resource_address}/upload-options:
+    get:
+      summary: Retrieve a list of the preferred upload methods for the file object at the specified address.
+      parameters:
+        - $ref: '#/components/parameters/resource_address'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UploadOptionsResponse'
+  /fileobject/{resource_address}/multipart/prepare:
+    post:
+      summary: Prepare a multipart upload request
+      description: Get the presigned URL that allows one to upload a single part of the multipart upload. The response will be a UploadPartResponse struct containing the information required to start an HTTP upload of the data part.
+      operationId: upload_part
+      parameters:
+        - $ref: '#/components/parameters/resource_address'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UploadPartRequest'
+        required: true
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UploadPartResponse'
+  /fileobject/{resource_address}/multipart/complete:
+    post:
+      summary: Complete a multipart upload request
+      description: Completes a multipart upload by assembling previously uploaded parts. The response will be a ResourceInfo struct containing information about the assembled data object.
+      operationId: complete_multipart_upload
+      parameters:
+        - $ref: '#/components/parameters/resource_address'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CompleteMultipartUploadRequest'
+        required: true
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResourceInfo'
+  /fileobject/{resource_address}/multipart/abort:
+    post:
+      summary: Abort a multipart upload request
+      description: Aborts a multipart upload and attempts to free any uploaded blocks.
+      operationId: abort_multipart_upload
+      parameters:
+        - $ref: '#/components/parameters/resource_address'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AbortMultipartUploadRequest'
+        required: true
+      responses:
+        '204':
+          description: Successful Response
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+  schemas:
+    EnumerateResult:
+      properties:
+        next_continuation_handle:
+          type: string
+          maxLength: 512
+          format: page_handle
+          nullable: true
+          title: A handle by which enumerating can be continued.
+          description: 'Opaque handle for the next page: pass it as the continuation_handle query parameter of the next request. Null or absent on the last page.'
+        items:
+          type: array
+          title: A single page of entries.
+          description: One page of the data objects below the enumerated address, at any depth, each with its resource address, ETag, metadata and, where the backend has one, versioned resource address.
+          maxItems: 65536
+          items:
+            $ref: '#/components/schemas/ResourceInfo'
+      type: object
+      required:
+        - items
+      title: EnumerateResult
+      description: A enumerate operation result.
+    ReadRedirectProperties:
+      properties:
+        redirect_target_url:
+          type: string
+          maxLength: 4096
+          format: uri
+          title: The request URL.
+          description: URL from which the client downloads the data object.
+        additional_headers:
+          additionalProperties:
+            type: string
+            maxLength: 4096
+            format: http_header
+          type: object
+          title: The associated request headers.
+          description: HTTP headers, as a map of header name to value, that the client should send with its request to redirect_target_url. May be empty.
+      type: object
+      required:
+        - redirect_target_url
+        - additional_headers
+      title: RequestProperties
+      description: Properties of an HTTP request.
+    UploadOptionsResponse:
+      title: UploadOptionsResponse
+      description: Upload options.
+      type: object
+      properties:
+        write_type_intervals:
+          title: A list of limits for upload methods.
+          description: A non-empty list of data object size intervals, each with the upload method the service prefers for objects of that size.
+          type: array
+          maxItems: 32
+          items:
+            $ref: '#/components/schemas/WriteTypeInterval'
+      required:
+        - write_type_intervals
+    WriteTypeInterval:
+      title: WriteTypeInterval
+      description: Preferences for an upload method.
+      type: object
+      properties:
+        minimum_data_object_size:
+          title: The minimum data object size for which this upload method is recommended.
+          description: Lower bound of the data object sizes this interval covers, in bytes, inclusive.
+          type: integer
+          format: int64
+          minimum: 0
+          maximum: 9007199254740991
+        maximum_data_object_size:
+          title: The maximum data object size, it must be smaller than the maximum size for this upload method to be recommended
+          description: 'Upper bound of the data object sizes this interval covers, in bytes, exclusive: the data object must be smaller than this for the method to be recommended.'
+          type: integer
+          format: int64
+          minimum: 0
+          maximum: 9007199254740991
+        preferred_upload_method:
+          title: Preferred upload method.
+          description: The upload method preferred for data objects in this size interval. The service selects it on its own from the size, so a client only sets upload_preference on a write to deviate from it.
+          allOf:
+            - $ref: '#/components/schemas/UploadPreference'
+      required:
+        - minimum_data_object_size
+        - maximum_data_object_size
+        - preferred_upload_method
+    WriteRedirectProperties:
+      properties:
+        redirect_target_url:
+          type: string
+          maxLength: 4096
+          format: uri
+          title: The request URL.
+          description: Presigned URL to upload the data to.
+        method:
+          title: The request method.
+          description: The HTTP method to use for the upload to redirect_target_url.
+          type: string
+          enum:
+            - post
+            - put
+        additional_headers:
+          type: array
+          title: List of HTTP headers to be used alongside the redirect_target_url to upload the data.
+          description: Additional HTTP headers to send with the upload request to redirect_target_url.
+          maxItems: 100
+          items:
+            $ref: '#/components/schemas/HttpHeader'
+        completion_header_names:
+          type: array
+          maxItems: 100
+          items:
+            type: string
+            maxLength: 4096
+          description: List of names from the HTTP headers returned upload required to be used as parameter to .../redirect/complete
+      type: object
+      required:
+        - redirect_target_url
+        - method
+        - additional_headers
+        - completion_header_names
+      title: RequestProperties
+      description: Properties of an HTTP request.
+    WriteRedirectResponse:
+      title: WriteRedirectResponse
+      description: Redirect to a different write location.
+      type: object
+      properties:
+        redirect:
+          $ref: '#/components/schemas/WriteRedirectProperties'
+      required:
+        - redirect
+    CompleteUploadRequest:
+      properties:
+        additional_headers:
+          type: array
+          title: List of HTTP headers gathered from the redirected upload operation.
+          description: The HTTP headers named in completion_header_names of the write redirect, taken from the response of the upload to redirect_target_url.
+          maxItems: 100
+          items:
+            $ref: '#/components/schemas/HttpHeader'
+      required:
+        - additional_headers
+      type: object
+      title: CompleteUploadRequest
+      description: Optionally, complete the write operation after a write redirect to obtain the ResourceInfo
+    MultipartUploadResponse:
+      title: MultipartUploadResponse
+      description: Properties of a newly initiated multipart upload for a file object.
+      type: object
+      properties:
+        multipart:
+          $ref: '#/components/schemas/MultipartUploadProperties'
+      required:
+        - multipart
+    MultipartUploadProperties:
+      title: MultipartUploadProperties
+      description: Properties of a multipart upload.
+      type: object
+      properties:
+        upload_id:
+          type: string
+          maxLength: 128
+          format: upload_id
+          title: ID that identifies this multipart upload operation.
+          description: ID of this multipart upload. Pass it to the multipart prepare, complete and abort operations.
+        first_part_write_redirect:
+          $ref: '#/components/schemas/WriteRedirectProperties'
+        minimum_size_per_part:
+          description: The minimum size of the part, bytes. A null or missing value means no limit is specified.
+          type: integer
+          format: int64
+          minimum: 0
+          maximum: 9007199254740991
+          nullable: true
+        maximum_size_per_part:
+          description: The maximum size of the part, bytes. A null or missing value means no limit is specified.
+          type: integer
+          format: int64
+          minimum: 0
+          maximum: 9007199254740991
+          nullable: true
+        maximum_parts_number:
+          description: The maximum number of parts per upload. A null or missing value means no limit is specified.
+          type: integer
+          format: int32
+          minimum: 0
+          maximum: 2147483647
+          nullable: true
+      required:
+        - upload_id
+        - first_part_write_redirect
+    UploadPartRequest:
+      properties:
+        upload_id:
+          type: string
+          maxLength: 128
+          format: upload_id
+          title: ID that identifies this multipart upload operation.
+          description: ID of the multipart upload the parts belong to, as returned in the multipart properties when the upload was started.
+        part_number:
+          type: integer
+          minimum: 0
+          maximum: 65535
+          title: Sequential part number.
+          description: Number of the part to upload, starting from 0; with part_count, the first of the consecutive parts requested. Parts are assembled in part-number order when the upload is completed.
+        part_count:
+          type: integer
+          format: int32
+          minimum: 0
+          maximum: 65536
+          nullable: true
+          description: To get more than one part per call, supply the count of parts that will be uploaded. Part number starts with part_number.
+      required:
+        - upload_id
+        - part_number
+      type: object
+      title: UploadPartRequest
+      description: Upload part request.
+    UploadPartResponse:
+      properties:
+        part_write_redirects:
+          description: One write redirect per requested part, in consecutive part-number order starting with part_number. Upload each part to its redirect_target_url with the given method and headers.
+          type: array
+          maxItems: 65536
+          items:
+            $ref: '#/components/schemas/WriteRedirectProperties'
+      required:
+        - part_write_redirects
+      type: object
+      title: UploadPartResponse
+      description: Upload part response.
+    CompleteMultipartUploadRequest:
+      properties:
+        upload_id:
+          type: string
+          maxLength: 128
+          format: upload_id
+          title: ID that identifies this multipart upload operation.
+          description: ID of the multipart upload to complete, as returned in the multipart properties when the upload was started.
+        parts:
+          type: array
+          title: List of all CompletedUploadPart parts needed to assemble the data object.
+          description: Every uploaded part needed to assemble the data object, each with its part number and the HTTP headers named in completion_header_names of its redirect, taken from the response of its upload.
+          maxItems: 2147483647
+          items:
+            $ref: '#/components/schemas/CompletedUploadPart'
+      required:
+        - upload_id
+        - parts
+      type: object
+      title: CompleteMultipartUploadRequest
+      description: Complete multipart upload request.
+    CompletedUploadPart:
+      properties:
+        part_number:
+          type: integer
+          minimum: 0
+          maximum: 2147483647
+          title: Sequential part number.
+          description: Number of the uploaded part, as given when the part was prepared. Parts are assembled in part-number order.
+        additional_headers:
+          type: array
+          title: List of HTTP headers gathered from the HTTP operation on the presigned URL.
+          description: The HTTP headers named in completion_header_names of this part's redirect, taken from the response of the upload of this part to its redirect URL and passed back as-is. A list rather than a map, because a header name may repeat and the order of repeated headers is significant.
+          maxItems: 100
+          items:
+            $ref: '#/components/schemas/HttpHeader'
+      required:
+        - part_number
+        - additional_headers
+      type: object
+      title: CompletedUploadPart
+      description: Completed upload part.
+    CopyRequest:
+      title: Copy Request
+      description: The JSON body of a copy; its conditions are query parameters. The source is the path resource_address.
+      type: object
+      properties:
+        destination_resource_address:
+          type: string
+          maxLength: 4096
+          format: resource_address
+          title: The address of the destination file object.
+          description: 'The resource address to copy to. Must be a plain, unversioned address: a copy creates a new instance.'
+      required:
+        - destination_resource_address
+    CopyResponse:
+      title: Copy Response
+      description: The result of a copy operation.
+      type: object
+      properties:
+        resource_info:
+          $ref: '#/components/schemas/ResourceInfo'
+      required:
+        - resource_info
+    MoveRequest:
+      title: Move Request
+      description: The JSON body of a move; its conditions are query parameters. The source is the path resource_address.
+      type: object
+      properties:
+        destination_resource_address:
+          type: string
+          maxLength: 4096
+          format: resource_address
+          title: The address of the destination file object.
+          description: The resource address to move to. Must be a plain, unversioned address.
+      required:
+        - destination_resource_address
+    MoveResponse:
+      title: Move Response
+      description: The result of a move operation.
+      type: object
+      properties:
+        resource_info:
+          $ref: '#/components/schemas/ResourceInfo'
+      required:
+        - resource_info
+    AbortMultipartUploadRequest:
+      properties:
+        upload_id:
+          type: string
+          maxLength: 128
+          format: upload_id
+          title: ID that identifies this multipart upload operation.
+          description: ID of the multipart upload to abort, as returned in the multipart properties when the upload was started.
+      required:
+        - upload_id
+      type: object
+      title: AbortMultipartUploadRequest
+      description: Abort a pending multipart upload request.
+    UploadPreference:
+      type: string
+      enum:
+        - body
+        - redirect
+        - multipart
+    Metadata:
+      properties:
+        data_object_size:
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
+          title: The size of the asset, in bytes.
+          description: Total size of the data object, in bytes.
+          format: int64
+        last_modified_timestamp:
+          type: string
+          format: date-time
+          maxLength: 32
+          title: Timestamp (ISO-8601 UTC) of the last modification of the object. Exact semantics and precision are storage-type specific. This field may be omitted.
+          description: Time of the last modification of the data object, an ISO 8601 date-time in UTC. Exact semantics and precision are storage-type specific, and the field may be omitted.
+      type: object
+      required:
+        - data_object_size
+      title: Metadata
+      description: A single resource metadata.
+    ETag:
+      type: string
+      minLength: 2
+      maxLength: 4096
+      pattern: ^"[\x21\x23-\x7E\x80-\xFF]*"$
+      title: ETag
+      description: |
+        Strong entity-tag of the exact instance, as defined by RFC 9110 section 8.8.3: always present, the opaque-tag including its surrounding double quotes (for example "0x8DC1A2B3C4D5E6F", quotes included), containing only etagc characters, and never weak - a W/ prefix is not allowed. The value is identical to the x-nvidia-omniverse-storage-etag response header. It is a service-issued validator: clients compare it only for byte-wise equality - in the if_match_etag, if_match_source_etag and if_match_destination_etag parameters of conditional operations, or for change detection - and must not parse it or derive anything from its format. It validates an instance's content; it does not name a version. The version itself, including backend-native forms such as an S3 versionId or a Cloud Storage object generation, is carried by versioned_resource_address.
+    ResourceInfo:
+      properties:
+        resource_address:
+          type: string
+          maxLength: 4096
+          format: resource_address
+          title: The plain, unversioned address of the object. Pass this to a later write, delete or move, none of which accept a versioned address.
+          description: The plain, unversioned address of the object, the one to pass to a later write, delete or move, none of which accept a versioned address. Always present, and always the plain form, even when the request named a versioned address.
+        metadata:
+          $ref: '#/components/schemas/Metadata'
+        etag:
+          $ref: '#/components/schemas/ETag'
+        versioned_resource_address:
+          type: string
+          maxLength: 4096
+          format: resource_address
+          nullable: true
+          title: The versioned address of this exact instance, where the backend has one. Read it back via Read, or copy from it via copy, to get exactly these bytes for as long as the version is retained, whatever has since been written to resource_address. Unset on a backend without versions.
+          description: The versioned address of this exact instance, where the backend has one. Read or copy from it to get exactly these bytes for as long as the version is retained, whatever has since been written to resource_address. Null or absent on a backend without versions.
+      type: object
+      required:
+        - resource_address
+        - metadata
+        - etag
+      title: ResourceInfo
+      description: Information describing a single resource instance - its addresses, ETag and metadata.
+    HttpHeader:
+      properties:
+        name:
+          type: string
+          maxLength: 4096
+          format: http_header
+          title: HTTP header name.
+          description: The HTTP header name. Header names are case-insensitive.
+        value:
+          type: string
+          maxLength: 4096
+          format: http_header
+          title: HTTP header value.
+          description: The HTTP header value.
+      required:
+        - name
+        - value
+      type: object
+      title: HttpHeader
+      description: A single HTTP header.
+  parameters:
+    resource_address:
+      required: true
+      description: |
+        A Resource Address, the concrete format and semantics are storage-backend specific. It is sent as a single path segment, percent-encoded as RFC 3986 requires for a segment, including every "/" (as %2F), so that the sub-operation that may follow it (/copy, /enumerate, ...) cannot be read as part of the address. Services route on the encoded path.
+      schema:
+        type: string
+        maxLength: 4096
+        format: resource_address
+      name: resource_address
+      in: path
+    download_preference:
+      in: query
+      name: download_preference
+      description: Preferred download method, either not specified to allow the server to decide, or one of the allowed enum values.
+      required: false
+      schema:
+        type: string
+        enum:
+          - redirect
+          - body
+        nullable: true
+    if_match_etag:
+      name: if_match_etag
+      in: query
+      description: |
+        Optimistic-locking etag. The operation succeeds only when the etag currently at the resource address is exactly this value, otherwise it fails with 412 Precondition Failed - including when no object is found at the address at all, since the answer to "does this address still hold exactly this version" is then no. Mutually exclusive with fail_if_exists; combining them is 400 Bad Request. Omit it to perform the operation unconditionally; an empty value is 400 Bad Request, not an unconditional operation. The value is one etag exactly as the service reported it - a quoted strong entity-tag, quotes included - percent-encoded as a query value (the quotes as %22), and it is compared byte-for-byte: there are no list, "*" or weak forms. The standard HTTP If-Match header is not used.
+      required: false
+      schema:
+        type: string
+        maxLength: 4096
+    fail_if_exists:
+      name: fail_if_exists
+      in: query
+      description: |
+        Create-only flag. When true, the operation fails with 409 Conflict if a resource already exists at the destination address. Mutually exclusive with if_match_etag (write) and if_match_destination_etag (copy, move): setting both on the same request is rejected with 400 Bad Request. Unset or false preserves the pre-feature behavior.
+      required: false
+      schema:
+        type: boolean
+        nullable: true
+    upload_preference:
+      name: upload_preference
+      description: The desired way of the service reacting to the Write request.
+      required: false
+      in: query
+      schema:
+        $ref: '#/components/schemas/UploadPreference'
+    data_object_size:
+      name: data_object_size
+      description: The size of the data object, bytes.
+      required: true
+      in: query
+      schema:
+        type: integer
+        format: int64
+        minimum: 0
+        maximum: 9007199254740991
+    if_match_source_etag:
+      name: if_match_source_etag
+      in: query
+      description: |
+        Optional precondition on the source of a copy or move: it proceeds only when the etag currently at the source address is exactly this value, otherwise 412 Precondition Failed. On a copy it also pins the instance copied. Omit it for no precondition; an empty value is 400 Bad Request. The value is one etag exactly as the service reported it - a quoted strong entity-tag, quotes included - percent-encoded as a query value (the quotes as %22), and it is compared byte-for-byte: there are no list, "*" or weak forms. The standard HTTP If-Match header is not used.
+      required: false
+      schema:
+        type: string
+        maxLength: 4096
+    if_match_destination_etag:
+      name: if_match_destination_etag
+      in: query
+      description: |
+        Optimistic-locking etag on the destination of a copy or move: it succeeds only when the etag currently at the destination address is exactly this value, otherwise 412 Precondition Failed. Mutually exclusive with fail_if_exists; combining them is 400 Bad Request. Omit it to impose no destination precondition; an empty value is 400 Bad Request. The value is one etag exactly as the service reported it - a quoted strong entity-tag, quotes included - percent-encoded as a query value (the quotes as %22), and it is compared byte-for-byte: there are no list, "*" or weak forms. The standard HTTP If-Match header is not used.
+      required: false
+      schema:
+        type: string
+        maxLength: 4096
+    max_page_size:
+      in: query
+      name: max_page_size
+      description: The maximum size of the page to be returned by the server.
+      required: false
+      schema:
+        type: integer
+        format: int32
+        minimum: 0
+        maximum: 65536
+        nullable: true
+    continuation_handle:
+      name: continuation_handle
+      description: The continuation handle to fetch the next page of results.
+      in: query
+      required: false
+      schema:
+        type: string
+        maxLength: 512
+        format: page_handle
+        nullable: true

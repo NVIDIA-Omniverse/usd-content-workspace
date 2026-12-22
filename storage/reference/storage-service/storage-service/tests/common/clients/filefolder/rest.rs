@@ -13,6 +13,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// v1alpha and v1beta keep the resource identity surface, deprecated in favour of v1beta2.
+#![allow(deprecated)]
+
 pub mod v1alpha {
     use async_stream::try_stream;
     use futures::stream::BoxStream;
@@ -24,6 +27,7 @@ pub mod v1alpha {
         utils::{
             get_headers,
             rest::{encode_path_segment, encode_query_params, RequestBuilderExt, ResponseExt},
+            Request,
         },
     };
 
@@ -165,7 +169,11 @@ pub mod v1alpha {
             })
         }
 
-        pub async fn delete_folder(&self, request: DeleteFolderRequest) -> Result<DeleteFolderResponse, Status> {
+        pub async fn delete_folder(
+            &self,
+            request: impl Into<Request<DeleteFolderRequest>>,
+        ) -> Result<DeleteFolderResponse, Status> {
+            let (request, headers) = request.into().with_default_headers().into_parts();
             let response = self
                 .client
                 .delete(format!(
@@ -173,7 +181,7 @@ pub mod v1alpha {
                     self.base_url,
                     encode_path_segment(&request.folder.expect("foled address is missing").uri)
                 ))
-                .headers(get_headers())
+                .headers(headers)
                 .send_with_retry()
                 .await
                 .expect("delete request failed");
@@ -185,7 +193,11 @@ pub mod v1alpha {
             Ok(Default::default())
         }
 
-        pub async fn create_folder(&self, request: CreateFolderRequest) -> Result<CreateFolderResponse, Status> {
+        pub async fn create_folder(
+            &self,
+            request: impl Into<Request<CreateFolderRequest>>,
+        ) -> Result<CreateFolderResponse, Status> {
+            let (request, headers) = request.into().with_default_headers().into_parts();
             let response = self
                 .client
                 .put(format!(
@@ -193,7 +205,7 @@ pub mod v1alpha {
                     self.base_url,
                     encode_path_segment(&request.folder.expect("foled address is missing").uri)
                 ))
-                .headers(get_headers())
+                .headers(headers)
                 .send_with_retry()
                 .await
                 .expect("create folder request failed");
@@ -314,6 +326,7 @@ pub mod v1beta {
         utils::{
             get_headers,
             rest::{encode_path_segment, encode_query_params, RequestBuilderExt, ResponseExt},
+            Request,
         },
     };
 
@@ -452,7 +465,11 @@ pub mod v1beta {
             })
         }
 
-        pub async fn delete_folder(&self, request: DeleteFolderRequest) -> Result<DeleteFolderResponse, Status> {
+        pub async fn delete_folder(
+            &self,
+            request: impl Into<Request<DeleteFolderRequest>>,
+        ) -> Result<DeleteFolderResponse, Status> {
+            let (request, headers) = request.into().with_default_headers().into_parts();
             let response = self
                 .client
                 .delete(format!(
@@ -460,7 +477,7 @@ pub mod v1beta {
                     self.base_url,
                     encode_path_segment(&request.folder.expect("foled address is missing").uri)
                 ))
-                .headers(get_headers())
+                .headers(headers)
                 .send_with_retry()
                 .await
                 .expect("delete request failed");

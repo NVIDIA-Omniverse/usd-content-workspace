@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from notification_common.config import metadata
+from notification_common.config.common_settings import CommonSettings
 
 # noinspection PyProtectedMember
 from notification_common.config.metadata import _pyproject_path, _read_pyproject_field
@@ -28,6 +29,27 @@ class TestProjectName:
         )
         assert metadata.project_name() == "p-name"
         spy.assert_called_once_with("name")
+
+
+class TestTelemetryServiceName:
+    def test_returns_the_project_name_when_no_override_is_set(self, mocker):
+        mocker.patch.object(metadata.common_settings, "service_name", None)
+        mocker.patch.object(metadata, "project_name", return_value="svc-x")
+
+        assert metadata.telemetry_service_name() == "svc-x"
+
+    def test_returns_the_override_when_set(self, mocker):
+        mocker.patch.object(metadata.common_settings, "service_name", "svc-override")
+
+        assert metadata.telemetry_service_name() == "svc-override"
+
+    def test_whitespace_override_falls_back_to_the_project_name(
+        self, mocker, monkeypatch
+    ):
+        monkeypatch.setenv("OMNI_EVENTS_SERVICE_NAME", "   ")
+        mocker.patch.object(metadata, "common_settings", CommonSettings())
+
+        assert metadata.telemetry_service_name() == "notification-common"
 
 
 class TestReadPyProjectField:

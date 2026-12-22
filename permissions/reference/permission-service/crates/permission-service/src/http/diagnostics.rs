@@ -16,9 +16,9 @@
 use crate::http::middlewares::access_log::AccessLog;
 use crate::http::ErrorString;
 use crate::service::authorization::{
-    access_params_batch, access_params_single, AuthorizationBatch, AuthorizationBatchRequest,
-    AuthorizationPayload, DiagnosticsAuthorizeBatchResponse, DiagnosticsAuthorizeResponse,
-    DiagnosticsBatchResult,
+    access_params_single, record_access_params_batch, AuthorizationBatch,
+    AuthorizationBatchRequest, AuthorizationPayload, DiagnosticsAuthorizeBatchResponse,
+    DiagnosticsAuthorizeResponse, DiagnosticsBatchResult,
 };
 use crate::state::AppState;
 use axum::extract::State;
@@ -44,11 +44,14 @@ const DIAGNOSTICS_TAG: &str = "diagnostics";
             body = DiagnosticsAuthorizeResponse,
             description = "Returned when the diagnostics information is returned successfully."
         ),
-        (status = BAD_REQUEST, body = ErrorString, description = "The payload was parsed correctly but the operation failed due to invalid information being provided."),
-        (status = UNAUTHORIZED, body = ErrorString, description = "Returned if the user lacks valid authentication credentials to call this API."),
-        (status = FORBIDDEN, body = ErrorString, description = "Returned when the user does not have the permissions:diagnostics permission."),
-        (status = UNPROCESSABLE_ENTITY, body = ErrorString, description = "Returned when the request payload fails validation."),
-        (status = INTERNAL_SERVER_ERROR, body = ErrorString, description = "Returned when an unexpected server error occurs."),
+        (status = BAD_REQUEST, body = ErrorString, content_type = "text/plain", description = "Returned when the request body is not valid JSON, or when the payload is valid but cannot be processed, for example a resource id that cannot be encoded."),
+        (status = UNAUTHORIZED, body = ErrorString, content_type = "text/plain", description = "Returned if the user lacks valid authentication credentials to call this API."),
+        (status = FORBIDDEN, body = ErrorString, content_type = "text/plain", description = "Returned when the user does not have the permissions:diagnostics permission."),
+        (status = PAYLOAD_TOO_LARGE, body = ErrorString, content_type = "text/plain", description = "Returned when the request body is larger than the maximum allowed size (2 MB)."),
+        (status = UNSUPPORTED_MEDIA_TYPE, body = ErrorString, content_type = "text/plain", description = "Returned when the `Content-Type` header is missing or is not a JSON media type."),
+        (status = UNPROCESSABLE_ENTITY, body = ErrorString, content_type = "text/plain", description = "Returned when the request payload fails validation."),
+        (status = INTERNAL_SERVER_ERROR, body = ErrorString, content_type = "text/plain", description = "Returned when an unexpected server error occurs."),
+        (status = SERVICE_UNAVAILABLE, body = ErrorString, content_type = "text/plain", description = "Returned when the authentication credentials cannot be verified right now, for example because the identity provider is unavailable."),
     )
 )]
 #[tracing::instrument(level = "info", skip(requester, access, state, payload))]
@@ -89,11 +92,14 @@ pub async fn diagnostics_authorize(
             body = DiagnosticsAuthorizeBatchResponse,
             description = "Returned when the diagnostics information is returned successfully."
         ),
-        (status = BAD_REQUEST, body = ErrorString, description = "The payload was parsed correctly but the operation failed due to invalid information being provided."),
-        (status = UNAUTHORIZED, body = ErrorString, description = "Returned if the user lacks valid authentication credentials to call this API."),
-        (status = FORBIDDEN, body = ErrorString, description = "Returned when the user does not have the permissions:diagnostics permission."),
-        (status = UNPROCESSABLE_ENTITY, body = ErrorString, description = "Returned when the request payload fails validation."),
-        (status = INTERNAL_SERVER_ERROR, body = ErrorString, description = "Returned when an unexpected server error occurs."),
+        (status = BAD_REQUEST, body = ErrorString, content_type = "text/plain", description = "Returned when the request body is not valid JSON, or when the payload is valid but cannot be processed, for example a resource id that cannot be encoded."),
+        (status = UNAUTHORIZED, body = ErrorString, content_type = "text/plain", description = "Returned if the user lacks valid authentication credentials to call this API."),
+        (status = FORBIDDEN, body = ErrorString, content_type = "text/plain", description = "Returned when the user does not have the permissions:diagnostics permission."),
+        (status = PAYLOAD_TOO_LARGE, body = ErrorString, content_type = "text/plain", description = "Returned when the request body is larger than the maximum allowed size (2 MB)."),
+        (status = UNSUPPORTED_MEDIA_TYPE, body = ErrorString, content_type = "text/plain", description = "Returned when the `Content-Type` header is missing or is not a JSON media type."),
+        (status = UNPROCESSABLE_ENTITY, body = ErrorString, content_type = "text/plain", description = "Returned when the request payload fails validation."),
+        (status = INTERNAL_SERVER_ERROR, body = ErrorString, content_type = "text/plain", description = "Returned when an unexpected server error occurs."),
+        (status = SERVICE_UNAVAILABLE, body = ErrorString, content_type = "text/plain", description = "Returned when the authentication credentials cannot be verified right now, for example because the identity provider is unavailable."),
     )
 )]
 #[tracing::instrument(level = "info", skip(requester, access, state, request))]
@@ -103,15 +109,12 @@ pub async fn diagnostics_authorize_batch(
     State(state): State<AppState>,
     Json(request): Json<AuthorizationBatchRequest>,
 ) -> Result<Json<DiagnosticsAuthorizeBatchResponse>, (StatusCode, String)> {
-    if access.is_enabled() {
-        access.items(access_params_batch(request.condition, &request.batches));
-    }
+    let batches = record_access_params_batch(&access, &request);
 
     request
         .validate()
         .map_err(|e| access.fail(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))?;
 
-    let batches = access.is_enabled().then(|| request.batches.clone());
     match crate::service::authorization::diagnostics_authorize_batch(request, state, &requester)
         .await
     {
@@ -126,8 +129,10 @@ pub async fn diagnostics_authorize_batch(
 }
 
 /// Per-line success `detail` for a diagnostics batch response, aligned with the
-/// order produced by [`access_params_batch`]: `evaluation_priority` and the
-/// number of policies that would be evaluated (never the policy text itself).
+/// order produced by
+/// [`access_params_batch`](crate::service::authorization::access_params_batch):
+/// `evaluation_priority` and the number of policies that would be evaluated
+/// (never the policy text itself).
 fn diagnostics_batch_details(
     batches: &[AuthorizationBatch],
     results: &[DiagnosticsBatchResult],
@@ -139,14 +144,10 @@ fn diagnostics_batch_details(
         }
         let result = results.get(index);
         for action_index in 0..batch.actions.len() {
-            let detail = match result {
-                Some(result) => json!({
-                    "evaluation_priority": result.evaluation_priority,
-                    "policy_count": result
-                        .actions
-                        .get(action_index)
-                        .map(|action| action.policies.len())
-                        .unwrap_or(0),
+            let detail = match result.and_then(|result| result.actions.get(action_index)) {
+                Some(action) => json!({
+                    "evaluation_priority": action.evaluation_priority,
+                    "policy_count": action.policies.len(),
                 }),
                 None => Value::Object(serde_json::Map::new()),
             };

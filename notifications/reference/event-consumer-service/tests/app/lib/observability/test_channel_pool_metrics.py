@@ -4,10 +4,12 @@
 import logging
 from unittest.mock import MagicMock
 
+import pytest
 from notification_common.rabbitmq.rabbitmq_connector import RabbitMQConnector
 
 from app.lib.observability.channel_pool_metrics import ChannelPoolMetrics
 from app.lib.rabbitmq.rabbitmq_base import rabbitmq_connector
+from tests.fixtures.exception_text import SENTINEL_EXCEPTION_TEXT, record_text
 
 NON_DURABLE = RabbitMQConnector.NON_DURABLE_POOL_NAME
 DURABLE = RabbitMQConnector.DURABLE_POOL_NAME
@@ -186,3 +188,45 @@ class TestCallbackIsDefensive:
             assert _observations("total_channel_count") == []
 
         assert any(record.levelno == logging.DEBUG for record in caplog.records)
+
+
+class TestCallbackSkipLog:
+    """
+    A skipped scrape is logged at DEBUG naming the gauge, with the traceback's
+    frames and the exception's class, never its text.
+    """
+
+    @pytest.fixture
+    def skip_record(self, mocker, caplog):
+        mocker.patch.object(
+            rabbitmq_connector,
+            "pool_stats_by_pool",
+            side_effect=RuntimeError(SENTINEL_EXCEPTION_TEXT),
+        )
+
+        with caplog.at_level(logging.DEBUG):
+            _observations("total_channel_count")
+
+        (record,) = [
+            r
+            for r in caplog.records
+            if r.getMessage().endswith("scrape skipped after error")
+        ]
+        return record
+
+    def test_names_the_gauge(self, skip_record):
+        assert skip_record.getMessage() == (
+            "channel_pool.total_channel_count gauge scrape skipped after error"
+        )
+
+    def test_is_logged_at_debug(self, skip_record):
+        assert skip_record.levelno == logging.DEBUG
+
+    def test_keeps_the_frames(self, skip_record):
+        assert "in _observe" in skip_record.exc_text
+
+    def test_names_the_exception_class(self, skip_record):
+        assert skip_record.exc_text.endswith("RuntimeError")
+
+    def test_holds_no_exception_text(self, skip_record):
+        assert SENTINEL_EXCEPTION_TEXT not in record_text(skip_record)

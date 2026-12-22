@@ -13,21 +13,24 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::access_log::AccessLog;
 use crate::cache::{
-    context_key, ContextKey, EvaluationCacheKey, EvaluationCacheValue, EvaluationKeyBuilder,
+    context_key, ContextKey, EvaluationCacheKey, EvaluationCacheValue, EvaluationGeneration,
+    EvaluationKeyBuilder,
 };
 use crate::config::{DatabaseType, ServiceConfig};
 use crate::metrics::Metrics;
 use crate::state::AppState;
-use crate::url_remapper::{load_url_remapper_config, UrlRemapper};
+use crate::url_remapper::UrlRemapper;
 use axum::http::StatusCode;
 use garde::Validate;
 use opentelemetry::KeyValue;
 use permission_core::util::encoding::encode_resource_url;
 use permission_core::{
     build_resource_parents, evaluate_policy_set_with_principal, prepare_principal,
-    principal_groups, process_policy, resource_hierarchy_ancestors, Action, Group, PolicyDecision,
-    PolicyErr, PolicyErrKind, PolicyId, PreparedPrincipal, Principal, ProcessedPolicy, Resource,
+    principal_groups, process_policy, resource_hierarchy_ancestors,
+    visit_resource_hierarchy_ancestor_ids, Action, Group, PolicyDecision, PolicyErr, PolicyErrKind,
+    PolicyId, PreparedPrincipal, Principal, ProcessedPolicy, Resource,
 };
 use permission_db::config_file::PolicyConfig;
 use permission_db::{
@@ -38,7 +41,9 @@ use permission_db::{
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::borrow::Borrow;
 use std::collections::{hash_map, BTreeMap, BTreeSet, HashMap};
+use std::fmt::Debug;
 use std::sync::{Arc, OnceLock};
 use tokio::sync::OnceCell;
 use tonic::Status;
@@ -73,7 +78,7 @@ pub struct AuthorizationResponse {
     #[schema(max_length = 2048, pattern = "^[\\x20-\\x7E]+$")]
     pub reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[schema(max_length = 256, pattern = "^[a-zA-Z0-9_.:/-]+$")]
+    #[schema(max_length = 256, pattern = "^[a-zA-Z0-9_./-]+$")]
     pub service: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(max_length = 256, pattern = "^[a-zA-Z0-9_.:/-]+$")]
@@ -232,6 +237,42 @@ pub fn access_detail_single(response: &AuthorizationResponse) -> Value {
     Value::Object(detail)
 }
 
+/// Records the access lines of a batch request with [`access_params_batch`]
+/// deferred until the lines are needed, and returns the logged copies of the
+/// batches (see [`access_log_batch`]) for the per-line details. `None` when access
+/// logging is disabled.
+pub fn record_access_params_batch(
+    access: &AccessLog,
+    request: &AuthorizationBatchRequest,
+) -> Option<Arc<[AuthorizationBatch]>> {
+    if !access.is_enabled() {
+        return None;
+    }
+    let batches: Arc<[AuthorizationBatch]> = request.batches.iter().map(access_log_batch).collect();
+    let condition = request.condition;
+    let logged = Arc::clone(&batches);
+    access.deferred_items(move || access_params_batch(condition, &logged));
+    Some(batches)
+}
+
+/// Copies only the batch fields the access lines and per-line details read: the
+/// principal `sub`, the actions, and the resource id and type.
+fn access_log_batch(batch: &AuthorizationBatch) -> AuthorizationBatch {
+    AuthorizationBatch {
+        principal: batch.principal.as_ref().map(|principal| Principal {
+            id: principal.id.clone(),
+            info: None,
+        }),
+        actions: batch.actions.clone(),
+        resource: batch.resource.as_ref().map(|resource| Resource {
+            id: resource.id.clone(),
+            kind: resource.kind.clone(),
+            data: None,
+        }),
+        context: None,
+    }
+}
+
 /// Unwinds a batch request into one access-log `params` object per action, in
 /// evaluation order (batch order, then action order). Batches with no actions
 /// are skipped; a wholly empty `batches` array yields a single `{ condition? }`
@@ -372,6 +413,23 @@ pub struct DiagnosticsPolicy {
     pub action: Option<Action>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resource: Option<Resource>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resource_prefix: Option<Resource>,
+}
+
+impl From<Policy> for DiagnosticsPolicy {
+    fn from(policy: Policy) -> Self {
+        Self {
+            id: policy.id,
+            order: policy.order,
+            policy: policy.text,
+            principal: policy.principal,
+            group: policy.group,
+            action: policy.action,
+            resource: policy.resource,
+            resource_prefix: policy.resource_prefix,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
@@ -383,6 +441,10 @@ pub struct DiagnosticsAuthorizeBatchResponse {
 pub struct DiagnosticsBatchResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resource: Option<Resource>,
+    /// Deprecated: the evaluation priority of the batch entry's last action
+    /// (`forbid` when it has no actions). Use the per-action
+    /// `evaluation_priority` instead.
+    #[schema(deprecated)]
     pub evaluation_priority: EvaluationPriority,
     pub actions: Vec<DiagnosticsActionPolicies>,
 }
@@ -391,6 +453,7 @@ pub struct DiagnosticsBatchResult {
 pub struct DiagnosticsActionPolicies {
     pub service: String,
     pub action: String,
+    pub evaluation_priority: EvaluationPriority,
     pub policies: Vec<DiagnosticsPolicy>,
 }
 
@@ -407,6 +470,7 @@ pub async fn authorize(
     };
     let resource = encode_resource_id(&payload_resource).map_err(AuthorizationErr::BadRequest)?;
 
+    let generation = state.evaluation_cache.generation();
     let meta = get_meta(&state, &action, resource.as_ref()).await?;
     let (principal, lookup_kind) = resolve_request_principal(
         payload.principal,
@@ -424,7 +488,6 @@ pub async fn authorize(
                 principal: Some(&principal),
                 action: Some(&action),
                 resource: resource.as_ref(),
-                context: payload.context.clone(),
             },
         )
         .await
@@ -476,10 +539,11 @@ pub async fn authorize(
             &resource_prefixes,
         )?;
 
-        state
+        let write = state
             .evaluation_cache
-            .set(eval_cache_key, result.clone())
+            .set(eval_cache_key, result.clone(), generation)
             .await;
+        state.metrics.record_evaluation_cache_write(write);
         result
     };
     tracing::debug!(
@@ -574,22 +638,46 @@ fn resolve_principal_id(
     sub_fallback.to_string()
 }
 
-type PrincipalMap = BTreeMap<String, Principal>;
 type IndexedBatches<'a> = Vec<(usize, &'a AuthorizationBatch)>;
-type PrincipalGroups<'a> = BTreeMap<String, IndexedBatches<'a>>;
 type MetaCache = HashMap<(String, Option<String>), Meta>;
-type PolicyCache = HashMap<(String, String), Arc<ServicePolicyIndex>>;
 type EvaluationMap = HashMap<EvaluationCacheKey, EvaluationCacheValue>;
 /// Per-principal-group memoization of resource hierarchy ancestor prefixes,
-/// keyed by `(parent_kind, resource id)`. Populated while assembling the
+/// keyed by `parent_kind`. Populated while assembling the
 /// policy-fetch prefix filter and reused during evaluation so a resource's URL
 /// is parsed into ancestors once per principal group instead of once per phase.
-type AncestorCache = HashMap<(String, String), Arc<Vec<Resource>>>;
+type AncestorCache = HashMap<String, KindAncestors>;
+/// Hierarchy ancestors of one resource; each ancestor is shared with the other
+/// resources of the same folders.
+type Ancestors = Arc<[Arc<Resource>]>;
 /// Result of evaluating one parallel work unit: its batch index, action,
 /// evaluation-cache key, and the decision/reason to cache and return.
 type ParallelEvalResult = (usize, Action, EvaluationCacheKey, EvaluationCacheValue);
 
-/// Per-`(service, principal)` policy set fetched once via `get_policies_batched`
+/// Ancestors of one parent kind: per-resource ancestor lists keyed by resource
+/// id, and every distinct ancestor kept once so a batch of resources in the
+/// same folders does not copy the folder chain for each resource.
+#[derive(Default)]
+struct KindAncestors {
+    by_resource: HashMap<String, Ancestors>,
+    interned: HashMap<String, Arc<Resource>>,
+}
+
+/// Batches that target one principal: the batch's own principal, or the
+/// requester when the batch has none. Principals are compared by `sub` and
+/// `info`, so batches with the same `sub` but different claims form separate
+/// groups.
+struct PrincipalGroup<'a> {
+    principal: &'a Principal,
+    batches: IndexedBatches<'a>,
+}
+
+/// Principal groups in order of first use, and the group index of every batch.
+struct PrincipalGroups<'a> {
+    groups: Vec<PrincipalGroup<'a>>,
+    batch_groups: Vec<usize>,
+}
+
+/// Per-`(principal group, service)` policy set fetched once via `get_policies_batched`
 /// and indexed so each resource in a batch resolves its applicable policies in
 /// O(hierarchy depth) instead of rescanning and cloning the whole set. Index
 /// entries are positions into `policies`, which stays in the fetched
@@ -641,7 +729,7 @@ impl ServicePolicyIndex {
         &self,
         action: &Action,
         resource: Option<&Resource>,
-        ancestors: &[Resource],
+        ancestors: &[Arc<Resource>],
     ) -> Vec<&Policy> {
         let mut positions: BTreeSet<usize> = self.unscoped.iter().copied().collect();
         if let Some(resource) = resource {
@@ -674,15 +762,7 @@ impl ServicePolicyIndex {
 struct RequestCtx<'a> {
     state: &'a AppState,
     requester: &'a Principal,
-}
-
-/// Mutable in-memory caches scoped to a single `authorize_batch` invocation.
-/// Passed by `&mut` through the per-principal-group loop; inner helpers
-/// reborrow the fields they need. Unrelated to `permission_db` storage backends.
-struct BatchCaches<'a> {
-    principals: &'a mut PrincipalMap,
-    meta: &'a MetaCache,
-    policies: &'a mut PolicyCache,
+    generation: EvaluationGeneration,
 }
 
 /// Read-only borrow bundle consumed by `evaluate_action` for a single
@@ -690,13 +770,12 @@ struct BatchCaches<'a> {
 /// reducing argument-register pressure at the `Box::pin` boundary.
 struct ActionCaches<'a> {
     evaluations: &'a EvaluationMap,
-    policies: &'a PolicyCache,
     meta: &'a MetaCache,
     ancestors: &'a AncestorCache,
 }
 
 /// Per-service principal resolution, computed once per `(principal group, service)`
-/// in [`evaluate_principal_group`] and shared by every action that targets the
+/// in [`prepare_principal_group`] and shared by every action that targets the
 /// service. Resolution is service-determined (the `id_claim` lives on the service
 /// `Meta`, not the resource kind), so a single entry is reused for the whole
 /// service. Holding a prebuilt [`EvaluationKeyBuilder`] lets the claims tree be
@@ -705,12 +784,103 @@ struct ResolvedPrincipal {
     principal: Principal,
     lookup_kind: PrincipalLookup,
     key_builder: EvaluationKeyBuilder,
+    /// Policies for this principal group's queries to the service, fetched when
+    /// the first query reaches policy evaluation. Never shared with another
+    /// group: the fetch covers only this group's actions, resources, and
+    /// principal groups claim.
+    policies: ServicePolicies,
     /// Lazily-built principal Cedar entity (with `Group` parents) reused across
     /// every action and policy for this `(principal group, service)`. Built on
     /// first evaluation that misses the decision cache, so a fully-cached
     /// service never pays the group-parent construction cost. Held in `Arc` so
     /// parallel per-resource workers can share one prepared principal.
     prepared: OnceCell<Arc<PreparedPrincipal>>,
+}
+
+/// Lazily fetched policy set of one `(principal group, service)`. The batched
+/// query is planned in [`prepare_principal_group`] from every query the
+/// evaluation cache did not answer, but runs only when the first of them
+/// reaches policy evaluation, and at most once.
+struct ServicePolicies {
+    queries: Vec<PolicyQueryBatch>,
+    groups: Vec<String>,
+    resource_prefixes: Vec<Resource>,
+    index: OnceCell<Arc<ServicePolicyIndex>>,
+}
+
+impl ServicePolicies {
+    /// Plans the policy query for `query_batches`, seeding `ancestor_cache`
+    /// with each resource's hierarchy prefixes.
+    async fn plan(
+        state: &AppState,
+        ancestor_cache: &mut AncestorCache,
+        principal: &Principal,
+        query_batches: &[ScannedQuery],
+    ) -> Result<Self, AuthorizationErr> {
+        let queries = query_batches.iter().map(|q| q.query.clone()).collect();
+        let groups = principal_groups(principal, &state.config.auth.principal_groups_claim);
+
+        let mut resource_prefixes: Vec<Resource> = Vec::new();
+        for query in query_batches {
+            let Some(resource) = query.query.resource.as_ref() else {
+                continue;
+            };
+            let meta = get_meta(state, &query.query.action, Some(resource)).await?;
+            for ancestor in cached_hierarchy_prefixes(ancestor_cache, &meta, Some(resource)).iter()
+            {
+                if !resource_prefixes.contains(ancestor) {
+                    resource_prefixes.push(Resource::clone(ancestor));
+                }
+            }
+        }
+
+        Ok(Self {
+            queries,
+            groups,
+            resource_prefixes,
+            index: OnceCell::new(),
+        })
+    }
+
+    /// Returns the indexed policies, running the planned query on first use.
+    async fn get(
+        &self,
+        state: &AppState,
+        service: &str,
+        principal: &Principal,
+    ) -> Result<&Arc<ServicePolicyIndex>, AuthorizationErr> {
+        self.index
+            .get_or_try_init(|| self.fetch(state, service, principal))
+            .await
+    }
+
+    async fn fetch(
+        &self,
+        state: &AppState,
+        service: &str,
+        principal: &Principal,
+    ) -> Result<Arc<ServicePolicyIndex>, AuthorizationErr> {
+        let policies = state
+            .policies
+            .get_policies_batched(
+                Some(principal),
+                &self.groups,
+                &self.queries,
+                &self.resource_prefixes,
+            )
+            .await
+            .map_err(|err| {
+                AuthorizationErr::Internal(format!("Failed to get policies from database: {}", err))
+            })?;
+        state.metrics.policy_fetch_size.record(
+            policies.len() as u64,
+            &[
+                KeyValue::new("service", service.to_owned()),
+                KeyValue::new("source", "batch"),
+            ],
+        );
+        Ok(Arc::new(ServicePolicyIndex::build(policies)))
+    }
 }
 
 /// One independent Cedar evaluation for the parallel `condition: None` path.
@@ -725,7 +895,7 @@ struct ParallelEvalWork {
     index: Arc<ServicePolicyIndex>,
     prepared: Arc<PreparedPrincipal>,
     meta: Meta,
-    ancestors: Arc<Vec<Resource>>,
+    ancestors: Ancestors,
 }
 
 enum ParallelEvalPrep {
@@ -735,6 +905,24 @@ enum ParallelEvalPrep {
 
 type ResolvedPrincipals = HashMap<String, ResolvedPrincipal>;
 
+/// Per-principal-group state built by [`prepare_principal_group`]: cached
+/// decisions, per-service resolved principals, and resource ancestor prefixes.
+struct PreparedGroup {
+    evaluations: EvaluationMap,
+    resolved_principals: ResolvedPrincipals,
+    ancestors: AncestorCache,
+}
+
+impl PreparedGroup {
+    fn action_caches<'a>(&'a self, meta: &'a MetaCache) -> ActionCaches<'a> {
+        ActionCaches {
+            evaluations: &self.evaluations,
+            meta,
+            ancestors: &self.ancestors,
+        }
+    }
+}
+
 /// Per-action inputs resolved once in [`evaluate_action`] and reused by
 /// [`evaluate_uncached_action`]: the target service `Meta`, the request principal
 /// in that service's id space (borrowed from the per-service [`ResolvedPrincipal`]),
@@ -742,20 +930,10 @@ type ResolvedPrincipals = HashMap<String, ResolvedPrincipal>;
 struct ResolvedAction<'a> {
     meta: &'a Meta,
     principal: &'a Principal,
+    policies: &'a ServicePolicies,
     prepared: &'a PreparedPrincipal,
     lookup_kind: PrincipalLookup,
     key: EvaluationCacheKey,
-}
-
-/// Outcome of scanning the evaluation cache for a per-service query list.
-enum ScanOutcome {
-    /// A cached decision in a pure-cached prefix satisfies the batch short-circuit
-    /// condition. `query_batches` has been cleared; the DB policy fetch may be
-    /// skipped for this service.
-    ShortCircuit,
-    /// No short-circuit reached; `query_batches` has been filtered to contain
-    /// only entries that are NOT already in the evaluation cache.
-    Proceed,
 }
 
 /// Per-action query collected from a batch request, carrying both the
@@ -788,32 +966,35 @@ pub async fn authorize_batch(
         decisions: vec![HashMap::new(); request.batches.len()],
     };
 
-    let (mut principal_map, principal_groups) =
-        group_batches_by_principal(&request.batches, requester);
+    let principal_groups = group_batches_by_principal(&request.batches, requester);
+    let generation = state.evaluation_cache.generation();
     let meta_cache = prefetch_meta_cache(&state, &request.batches).await?;
-    let mut policy_cache: PolicyCache = HashMap::new();
-    let mut skip_remaining = false;
 
     let ctx = RequestCtx {
         state: &state,
         requester,
-    };
-    let mut caches = BatchCaches {
-        principals: &mut principal_map,
-        meta: &meta_cache,
-        policies: &mut policy_cache,
+        generation,
     };
 
-    for (sub, indexed_batches) in principal_groups {
-        if skip_remaining {
-            fill_skip_decisions(&mut response, &indexed_batches);
-            continue;
+    if condition == AuthorizationBatchCondition::None {
+        for principal_group in &principal_groups.groups {
+            let group =
+                prepare_principal_group(ctx, &meta_cache, principal_group, condition).await?;
+            evaluate_batches_parallel(
+                ctx,
+                &principal_group.batches,
+                &group.action_caches(&meta_cache),
+                &group.resolved_principals,
+                &mut response,
+            )
+            .await?;
         }
-        skip_remaining = evaluate_principal_group(
+    } else {
+        evaluate_batches_in_request_order(
             ctx,
-            &mut caches,
-            &sub,
-            indexed_batches,
+            &meta_cache,
+            &request.batches,
+            &principal_groups,
             condition,
             &mut response,
         )
@@ -843,37 +1024,35 @@ fn initial_batch_summary(condition: AuthorizationBatchCondition) -> Option<Autho
     }
 }
 
-/// Groups request batches by principal id and deduplicates principals in
-/// `principal_map`. Uses `BTreeMap` for deterministic iteration order, which
-/// `And`/`Or` short-circuit semantics rely on.
-///
-/// Clones the full `Principal` only when the sub is first seen, saving one
-/// `Principal` clone per duplicate sub compared to the prior implementation.
+/// Groups request batches by the principal they target, in order of first use.
+/// Batches within a group keep their request order. Groups only drive policy
+/// prefetching; `And`/`Or` decisions are still evaluated in request order
+/// across groups.
 fn group_batches_by_principal<'a>(
     batches: &'a [AuthorizationBatch],
-    requester: &Principal,
-) -> (PrincipalMap, PrincipalGroups<'a>) {
-    let mut principal_map: PrincipalMap = BTreeMap::new();
-    let mut principal_groups: PrincipalGroups<'a> = BTreeMap::new();
+    requester: &'a Principal,
+) -> PrincipalGroups<'a> {
+    let mut group_indexes: HashMap<&Principal, usize> = HashMap::new();
+    let mut groups: Vec<PrincipalGroup<'a>> = Vec::new();
+    let mut batch_groups = Vec::with_capacity(batches.len());
 
     for (index, batch) in batches.iter().enumerate() {
-        let sub = batch
-            .principal
-            .as_ref()
-            .map(|p| p.id.clone())
-            .unwrap_or_else(|| requester.id.clone());
-
-        principal_groups
-            .entry(sub.clone())
-            .or_default()
-            .push((index, batch));
-
-        principal_map
-            .entry(sub)
-            .or_insert_with(|| batch.principal.clone().unwrap_or_else(|| requester.clone()));
+        let principal = batch.principal.as_ref().unwrap_or(requester);
+        let group_index = *group_indexes.entry(principal).or_insert_with(|| {
+            groups.push(PrincipalGroup {
+                principal,
+                batches: Vec::new(),
+            });
+            groups.len() - 1
+        });
+        groups[group_index].batches.push((index, batch));
+        batch_groups.push(group_index);
     }
 
-    (principal_map, principal_groups)
+    PrincipalGroups {
+        groups,
+        batch_groups,
+    }
 }
 
 /// Pre-populates metadata per `(service, resource_kind)` so that per-action evaluation
@@ -898,44 +1077,22 @@ async fn prefetch_meta_cache(
     Ok(meta_cache)
 }
 
-fn fill_skip_decisions(
-    response: &mut AuthorizationBatchResponse,
-    indexed_batches: &[(usize, &AuthorizationBatch)],
-) {
-    for (index, batch) in indexed_batches {
-        response.decisions[*index] = skip_all_actions(batch);
-    }
-}
-
-/// Processes all batches belonging to a single principal group:
-/// 1. groups actions by service,
-/// 2. prefetches cached evaluations and fetches policies per service,
-/// 3. evaluates each action in each batch and updates `response`.
-///
-/// Returns the new `skip_remaining` state for the caller.
-async fn evaluate_principal_group(
+/// Prepares all batches belonging to a single principal group for evaluation:
+/// groups actions by service, prefetches cached evaluations, plans the policy
+/// fetch, and resolves the principal per service.
+async fn prepare_principal_group(
     ctx: RequestCtx<'_>,
-    caches: &mut BatchCaches<'_>,
-    sub: &str,
-    indexed_batches: IndexedBatches<'_>,
+    meta_cache: &MetaCache,
+    principal_group: &PrincipalGroup<'_>,
     condition: AuthorizationBatchCondition,
-    response: &mut AuthorizationBatchResponse,
-) -> Result<bool, AuthorizationErr> {
-    let mut service_batches = collect_service_query_batches(&indexed_batches);
+) -> Result<PreparedGroup, AuthorizationErr> {
+    let mut service_batches = collect_service_query_batches(&principal_group.batches);
     let mut evaluations: EvaluationMap = HashMap::new();
     let mut resolved_principals: ResolvedPrincipals = HashMap::new();
     let mut ancestor_cache: AncestorCache = HashMap::new();
 
     for (service, query_batches) in service_batches.iter_mut() {
-        let group_principal = match caches.principals.get(sub) {
-            Some(principal) => principal.clone(),
-            None => {
-                return Err(AuthorizationErr::Internal(format!(
-                    "Failed to get information about \"{}\" principal.",
-                    sub
-                )));
-            }
-        };
+        let group_principal = principal_group.principal.clone();
 
         let meta_key = (
             service.clone(),
@@ -944,7 +1101,7 @@ async fn evaluate_principal_group(
                 .and_then(|b| b.query.resource.as_ref())
                 .map(|r| r.kind.clone()),
         );
-        let (principal, lookup_kind) = match caches.meta.get(&meta_key) {
+        let (principal, lookup_kind) = match meta_cache.get(&meta_key) {
             Some(meta) => resolve_request_principal(
                 Some(group_principal),
                 ctx.requester,
@@ -963,15 +1120,9 @@ async fn evaluate_principal_group(
             condition,
         )
         .await;
-        ensure_service_policies(
-            ctx.state,
-            caches.policies,
-            &mut ancestor_cache,
-            service,
-            &principal,
-            query_batches,
-        )
-        .await?;
+        let policies =
+            ServicePolicies::plan(ctx.state, &mut ancestor_cache, &principal, query_batches)
+                .await?;
 
         resolved_principals.insert(
             service.clone(),
@@ -979,50 +1130,17 @@ async fn evaluate_principal_group(
                 principal,
                 lookup_kind,
                 key_builder,
+                policies,
                 prepared: OnceCell::new(),
             },
         );
     }
 
-    let action_caches = ActionCaches {
-        evaluations: &evaluations,
-        policies: caches.policies,
-        meta: caches.meta,
-        ancestors: &ancestor_cache,
-    };
-
-    if condition == AuthorizationBatchCondition::None {
-        evaluate_batches_parallel(
-            ctx,
-            &indexed_batches,
-            &action_caches,
-            &resolved_principals,
-            response,
-        )
-        .await?;
-        return Ok(false);
-    }
-
-    let mut skip_remaining = false;
-    for (index, batch) in indexed_batches {
-        if skip_remaining {
-            response.decisions[index] = skip_all_actions(batch);
-            continue;
-        }
-        let response_item = evaluate_batch_actions(
-            ctx,
-            batch,
-            &action_caches,
-            &resolved_principals,
-            condition,
-            response,
-            &mut skip_remaining,
-        )
-        .await?;
-        response.decisions[index] = response_item;
-    }
-
-    Ok(skip_remaining)
+    Ok(PreparedGroup {
+        evaluations,
+        resolved_principals,
+        ancestors: ancestor_cache,
+    })
 }
 
 /// Builds per-service `ScannedQuery` lists for a single principal group.
@@ -1055,21 +1173,22 @@ fn collect_service_query_batches(
 
 /// Scans the evaluation cache for each query in `query_batches`:
 /// - populates `evaluations` with cached decisions;
-/// - short-circuits when a pure-cached prefix already satisfies the batch's
-///   short-circuit condition (matches legacy behavior - once any uncached entry
-///   is encountered, cache short-circuit is disabled for the remainder);
-/// - otherwise retains only uncached entries in `query_batches`, so the DB
-///   fetch never re-asks for decisions the evaluation cache already has.
+/// - stops scanning when a pure-cached prefix already satisfies the batch's
+///   short-circuit condition (once any uncached entry is encountered, the
+///   short-circuit is disabled for the remainder);
+/// - retains in `query_batches` every query not found cached, including the
+///   unscanned ones after a short-circuit. A cross-principal cached decision
+///   can still be denied by the `permissions:view` gate, and the remaining
+///   queries are then evaluated, so the policy fetch must cover them.
 async fn scan_eval_cache(
     state: &AppState,
     key_builder: &EvaluationKeyBuilder,
     query_batches: &mut Vec<ScannedQuery>,
     evaluations: &mut EvaluationMap,
     condition: AuthorizationBatchCondition,
-) -> ScanOutcome {
+) {
     let mut cached_flags: Vec<bool> = Vec::with_capacity(query_batches.len());
     let mut has_uncached = false;
-    let mut short_circuit = false;
 
     for batch in query_batches.iter() {
         let key = key_builder.key(
@@ -1085,7 +1204,6 @@ async fn scan_eval_cache(
                 evaluations.insert(key, value);
                 cached_flags.push(true);
                 if can_short_circuit {
-                    short_circuit = true;
                     break;
                 }
             }
@@ -1096,19 +1214,12 @@ async fn scan_eval_cache(
         }
     }
 
-    if short_circuit {
-        query_batches.clear();
-        return ScanOutcome::ShortCircuit;
-    }
-
     let mut idx = 0;
     query_batches.retain(|_| {
-        let keep = !cached_flags[idx];
+        let keep = cached_flags.get(idx) != Some(&true);
         idx += 1;
         keep
     });
-
-    ScanOutcome::Proceed
 }
 
 /// Returns `true` when the given decision satisfies the short-circuit condition for
@@ -1129,66 +1240,58 @@ fn short_circuit_reached(
     )
 }
 
-/// Populates `policy_cache` for `(service, principal.id)` if not already present.
-/// Skips the DB call entirely when `query_batches` is empty (every decision was
-/// served from the evaluation cache).
-async fn ensure_service_policies(
-    state: &AppState,
-    policy_cache: &mut PolicyCache,
-    ancestor_cache: &mut AncestorCache,
-    service: &str,
-    principal: &Principal,
-    query_batches: &[ScannedQuery],
+/// Evaluates `And`/`Or` batches in request order so the short-circuit marks
+/// only later batches as `Skip`. A principal group is prepared on first use, so
+/// groups whose batches are all skipped are never prepared, and policies are
+/// fetched only for a service whose query reaches policy evaluation.
+async fn evaluate_batches_in_request_order(
+    ctx: RequestCtx<'_>,
+    meta_cache: &MetaCache,
+    batches: &[AuthorizationBatch],
+    principal_groups: &PrincipalGroups<'_>,
+    condition: AuthorizationBatchCondition,
+    response: &mut AuthorizationBatchResponse,
 ) -> Result<(), AuthorizationErr> {
-    let key = (service.to_owned(), principal.id.clone());
-    let hash_map::Entry::Vacant(entry) = policy_cache.entry(key) else {
-        return Ok(());
-    };
+    let mut prepared_groups: HashMap<usize, PreparedGroup> = HashMap::new();
+    let mut skip_remaining = false;
 
-    if query_batches.is_empty() {
-        entry.insert(Arc::new(ServicePolicyIndex::build(vec![])));
-        return Ok(());
-    }
-
-    let db_queries: Vec<PolicyQueryBatch> = query_batches.iter().map(|q| q.query.clone()).collect();
-    let groups = principal_groups(principal, &state.config.auth.principal_groups_claim);
-
-    let mut resource_prefixes: Vec<Resource> = Vec::new();
-    for query in query_batches {
-        let Some(resource) = query.query.resource.as_ref() else {
+    for (index, batch) in batches.iter().enumerate() {
+        if skip_remaining {
+            response.decisions[index] = skip_all_actions(batch);
             continue;
-        };
-        let meta = get_meta(state, &query.query.action, Some(resource)).await?;
-        for ancestor in cached_hierarchy_prefixes(ancestor_cache, &meta, Some(resource)).iter() {
-            if !resource_prefixes.contains(ancestor) {
-                resource_prefixes.push(ancestor.clone());
-            }
         }
+
+        let group_index = principal_groups.batch_groups[index];
+        let group = match prepared_groups.entry(group_index) {
+            hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            hash_map::Entry::Vacant(entry) => {
+                let principal_group = &principal_groups.groups[group_index];
+                let group =
+                    prepare_principal_group(ctx, meta_cache, principal_group, condition).await?;
+                entry.insert(group)
+            }
+        };
+
+        response.decisions[index] = evaluate_batch_actions(
+            ctx,
+            batch,
+            &group.action_caches(meta_cache),
+            &group.resolved_principals,
+            condition,
+            response,
+            &mut skip_remaining,
+        )
+        .await?;
     }
 
-    let policies = state
-        .policies
-        .get_policies_batched(Some(principal), &groups, &db_queries, &resource_prefixes)
-        .await
-        .map_err(|err| {
-            AuthorizationErr::Internal(format!("Failed to get policies from database: {}", err))
-        })?;
-    state.metrics.policy_fetch_size.record(
-        policies.len() as u64,
-        &[
-            KeyValue::new("service", service.to_owned()),
-            KeyValue::new("source", "batch"),
-        ],
-    );
-    entry.insert(Arc::new(ServicePolicyIndex::build(policies)));
     Ok(())
 }
 
 /// Evaluates all actions of a single batch, updating `response.summary` and
 /// flipping `skip_remaining` the moment a decision satisfies the batch
 /// short-circuit condition. Any actions after the short-circuit trigger are
-/// filled with `Skip` responses; the triggering action itself keeps its real
-/// decision.
+/// filled with `Skip` responses; the triggering action itself, and any later
+/// copy of an already evaluated action, keeps its real decision.
 async fn evaluate_batch_actions(
     ctx: RequestCtx<'_>,
     batch: &AuthorizationBatch,
@@ -1230,7 +1333,9 @@ async fn evaluate_batch_actions(
     }
 
     for action in actions_iter {
-        response_item.insert(action.entity_id(), AuthorizationResponse::skip(action));
+        response_item
+            .entry(action.entity_id())
+            .or_insert_with(|| AuthorizationResponse::skip(action));
     }
 
     Ok(response_item)
@@ -1240,7 +1345,7 @@ async fn evaluate_batch_actions(
 /// Cedar work fanned out across Rayon inside `spawn_blocking`. Cache hits and
 /// cross-principal gates stay on the async path; only CPU-bound policy
 /// evaluation runs in parallel, sharing one `Arc<ServicePolicyIndex>` /
-/// `Arc<PreparedPrincipal>` per `(service, principal)`.
+/// `Arc<PreparedPrincipal>` per `(principal group, service)`.
 async fn evaluate_batches_parallel(
     ctx: RequestCtx<'_>,
     indexed_batches: &[(usize, &AuthorizationBatch)],
@@ -1306,7 +1411,12 @@ async fn evaluate_batches_parallel(
     };
 
     for (batch_index, action, key, result) in results {
-        ctx.state.evaluation_cache.set(key, result.clone()).await;
+        let write = ctx
+            .state
+            .evaluation_cache
+            .set(key, result.clone(), ctx.generation)
+            .await;
+        ctx.state.metrics.record_evaluation_cache_write(write);
         response.decisions[batch_index].insert(
             action.entity_id(),
             AuthorizationResponse::for_action(result.0, result.1, &action),
@@ -1410,7 +1520,6 @@ async fn prepare_parallel_eval(
                 principal: Some(&resolved_principal.principal),
                 action: Some(action),
                 resource: batch.resource.as_ref(),
-                context: batch.context.clone(),
             },
         )
         .await
@@ -1448,17 +1557,10 @@ async fn prepare_parallel_eval(
         })
         .await?;
 
-    let policy_cache_key = (
-        action.service.clone(),
-        resolved_principal.principal.id.clone(),
-    );
-    let Some(index) = caches.policies.get(&policy_cache_key) else {
-        return Err(AuthorizationErr::Internal(format!(
-            "Failed to get policies for evaluating \"{}\" action.",
-            action
-        )));
-    };
-
+    let index = resolved_principal
+        .policies
+        .get(ctx.state, &action.service, &resolved_principal.principal)
+        .await?;
     let ancestors = lookup_or_build_ancestors(caches.ancestors, meta, batch.resource.as_ref());
 
     Ok(ParallelEvalPrep::NeedsEval(Box::new(ParallelEvalWork {
@@ -1476,7 +1578,7 @@ async fn prepare_parallel_eval(
 
 /// Builds `action`'s evaluation-cache key from the per-service
 /// [`ResolvedPrincipal`] (resolved once per `(principal group, service)` in
-/// [`evaluate_principal_group`]) and the batch-level `context_key`, then serves a
+/// [`prepare_principal_group`]) and the batch-level `context_key`, then serves a
 /// self-principal cache hit without allocating the heavier evaluation future.
 /// Cross-principal lookups and cache misses fall through to
 /// [`evaluate_uncached_action`].
@@ -1535,6 +1637,7 @@ async fn evaluate_action(
     let resolved = ResolvedAction {
         meta,
         principal: &resolved_principal.principal,
+        policies: &resolved_principal.policies,
         prepared: prepared.as_ref(),
         lookup_kind: resolved_principal.lookup_kind,
         key,
@@ -1556,6 +1659,7 @@ async fn evaluate_uncached_action(
     let ResolvedAction {
         meta,
         principal,
+        policies,
         prepared,
         lookup_kind,
         key,
@@ -1569,7 +1673,6 @@ async fn evaluate_uncached_action(
                 principal: Some(principal),
                 action: Some(action),
                 resource: batch.resource.as_ref(),
-                context: batch.context.clone(),
             },
         )
         .await
@@ -1590,13 +1693,9 @@ async fn evaluate_uncached_action(
         }
     }
 
-    let policy_cache_key = (action.service.clone(), principal.id.clone());
+    let policies = policies.get(ctx.state, &action.service, principal).await?;
     let ancestors = lookup_or_build_ancestors(caches.ancestors, meta, batch.resource.as_ref());
-    let action_policies: Vec<&Policy> = caches
-        .policies
-        .get(&policy_cache_key)
-        .map(|index| index.policies_for(action, batch.resource.as_ref(), &ancestors))
-        .unwrap_or_default();
+    let action_policies = policies.policies_for(action, batch.resource.as_ref(), &ancestors);
 
     let attrs = get_authorization_metric_attrs(action);
     let result = match evaluate_default_sync(
@@ -1624,7 +1723,12 @@ async fn evaluate_uncached_action(
         }
     };
 
-    ctx.state.evaluation_cache.set(key, result.clone()).await;
+    let write = ctx
+        .state
+        .evaluation_cache
+        .set(key, result.clone(), ctx.generation)
+        .await;
+    ctx.state.metrics.record_evaluation_cache_write(write);
     Ok(result)
 }
 
@@ -1664,22 +1768,9 @@ pub async fn diagnostics_authorize(
     )
     .await?;
 
-    let diagnostics_policies = policies
-        .into_iter()
-        .map(|p| DiagnosticsPolicy {
-            id: p.id,
-            order: p.order,
-            policy: p.text,
-            principal: p.principal,
-            group: p.group,
-            action: p.action,
-            resource: p.resource,
-        })
-        .collect();
-
     Ok(DiagnosticsAuthorizeResponse {
         evaluation_priority: meta.resource.evaluation_priority,
-        policies: diagnostics_policies,
+        policies: policies.into_iter().map(DiagnosticsPolicy::from).collect(),
     })
 }
 
@@ -1725,20 +1816,13 @@ pub async fn diagnostics_authorize_batch(
             )
             .await?
             .into_iter()
-            .map(|p| DiagnosticsPolicy {
-                id: p.id,
-                order: p.order,
-                policy: p.text,
-                principal: p.principal,
-                group: p.group,
-                action: p.action,
-                resource: p.resource,
-            })
+            .map(DiagnosticsPolicy::from)
             .collect();
 
             actions.push(DiagnosticsActionPolicies {
                 service: action.service.clone(),
                 action: action.name.clone(),
+                evaluation_priority: meta.resource.evaluation_priority.clone(),
                 policies,
             });
         }
@@ -1809,7 +1893,7 @@ fn record_denied(state: &AppState, attrs: &[KeyValue], category: DenyReasonCateg
 /// Once any policy in a group matches, that group's result is final.
 /// Sync so Rayon workers can call it from `spawn_blocking` without an async runtime.
 #[allow(clippy::too_many_arguments)]
-fn evaluate_default_sync(
+fn evaluate_default_sync<R: Borrow<Resource> + Debug>(
     policies: &[&Policy],
     state: &AppState,
     action: &Action,
@@ -1818,7 +1902,7 @@ fn evaluate_default_sync(
     meta: &Meta,
     context: Option<Value>,
     attrs: &[KeyValue],
-    ancestors: &[Resource],
+    ancestors: &[R],
 ) -> Result<(AuthorizationDecision, Option<String>), AuthorizationErr> {
     let service_attr = [KeyValue::new("service", action.service.clone())];
     state
@@ -1991,7 +2075,7 @@ fn evaluate_default_sync(
 }
 
 #[tracing::instrument(level = "debug", skip(state))]
-async fn get_meta(
+pub(crate) async fn get_meta(
     state: &AppState,
     action: &Action,
     resource: Option<&Resource>,
@@ -2012,13 +2096,17 @@ async fn get_meta(
         return Ok(meta);
     }
 
+    let generation = state.metadata_cache.generation();
     let meta = state
         .metadata
         .get_meta(action, resource)
         .await
         .map_err(|err| AuthorizationErr::Internal(err.to_string()))?;
 
-    state.metadata_cache.set(cache_key, meta.clone()).await;
+    state
+        .metadata_cache
+        .set(cache_key, meta.clone(), generation)
+        .await;
     Ok(meta)
 }
 
@@ -2091,13 +2179,15 @@ pub fn permission_service_metadata() -> MetadataConfig {
 
 /// Builds the Cedar `context` describing the policy being added or deleted, so
 /// `permissions:edit` policies can be scoped to the changed policy's principal,
-/// group, or action via `context.principal`, `context.group`, `context.action`.
+/// group, action, or order via `context.principal`, `context.group`,
+/// `context.action`, and `context.order`.
 /// The `resource` scope is evaluated directly against the real resource head
 /// (`resource == <Kind>::"..."` / `resource in <ParentType>::"..."`).
 pub fn build_edit_context(
     principal: Option<&Principal>,
     group: Option<&Group>,
     action: Option<&Action>,
+    order: i32,
 ) -> Value {
     json!({
         "principal": principal.map_or_else(|| json!({}), |principal| json!({ "id": principal.id })),
@@ -2106,6 +2196,7 @@ pub fn build_edit_context(
             "name": action.name,
             "service": action.service,
         })),
+        "order": order,
     })
 }
 
@@ -2190,7 +2281,6 @@ pub struct AuthorizationRequest<'a> {
     pub principal: Option<&'a Principal>,
     pub action: Option<&'a Action>,
     pub resource: Option<&'a Resource>,
-    pub context: Option<Value>,
 }
 
 #[tracing::instrument(level = "debug", skip(state, payload))]
@@ -2201,13 +2291,6 @@ pub async fn ensure_permissions_can_be_viewed(
 ) -> Result<(), AuthorizationErr> {
     if !state.config.auth.enabled {
         return Ok(());
-    }
-
-    if let Some(payload_principal) = payload.principal {
-        if principal.id == payload_principal.id {
-            // Users can see their own permissions by design
-            return Ok(());
-        }
     }
 
     let action = get_view_permissions_action();
@@ -2253,6 +2336,7 @@ async fn meta_hierarchy_for_resource(
         return Ok(meta);
     }
 
+    let generation = state.metadata_cache.generation();
     let parent_type = match resource {
         Some(r) => state
             .metadata
@@ -2273,7 +2357,10 @@ async fn meta_hierarchy_for_resource(
         },
     };
 
-    state.metadata_cache.set(cache_key, meta.clone()).await;
+    state
+        .metadata_cache
+        .set(cache_key, meta.clone(), generation)
+        .await;
     Ok(meta)
 }
 
@@ -2292,6 +2379,7 @@ async fn evaluate_meta_decision(
     context: Option<Value>,
 ) -> Result<(AuthorizationDecision, Option<String>), AuthorizationErr> {
     let groups_claim = &state.config.auth.principal_groups_claim;
+    let generation = state.evaluation_cache.generation();
     let meta = meta_hierarchy_for_resource(state, resource).await?;
 
     let eval_cache_key = EvaluationCacheKey::new(
@@ -2337,50 +2425,44 @@ async fn evaluate_meta_decision(
         &resource_prefixes,
     )?;
 
-    state
+    let write = state
         .evaluation_cache
-        .set(eval_cache_key, result.clone())
+        .set(eval_cache_key, result.clone(), generation)
         .await;
+    state.metrics.record_evaluation_cache_write(write);
     Ok(result)
 }
 
-#[tracing::instrument(level = "info", skip(storage, config))]
-pub async fn set_system_policies(storage: &mut impl PolicyStorage, config: &ServiceConfig) {
+#[tracing::instrument(level = "info", skip_all)]
+pub async fn set_system_policies(
+    storage: &mut impl PolicyStorage,
+    config: &ServiceConfig,
+    url_remapper: Option<&UrlRemapper>,
+) -> Result<(), String> {
     if config.database.init.policies_file.is_empty() {
-        return;
+        return Ok(());
     }
 
-    let content =
-        std::fs::read_to_string(&config.database.init.policies_file).unwrap_or_else(|e| {
-            panic!(
-                "Unable to read init policies file '{}': {}",
-                config.database.init.policies_file, e
-            )
-        });
+    let path = &config.database.init.policies_file;
+    let content = std::fs::read_to_string(path)
+        .map_err(|e| format!("Unable to read init policies file '{path}': {e}"))?;
 
-    let parsed: PolicyConfig = serde_norway::from_str(&content)
-        .expect("Unable to parse system policies: must be valid YAML in the policy configuration file format");
+    let parsed: PolicyConfig = serde_norway::from_str(&content).map_err(|e| {
+        format!(
+            "Unable to parse system policies: must be valid YAML in the policy configuration file format: {e}"
+        )
+    })?;
 
-    let url_remapper = if config.url_remapper.enabled {
-        let remapper_config = load_url_remapper_config(&config.url_remapper.file);
-        UrlRemapper::from_config(remapper_config).unwrap_or_else(|e| {
-            tracing::error!("Invalid URL remapper configuration: {}", e);
-            std::process::exit(1);
-        })
-    } else {
-        None
-    };
-
-    let policies: Vec<PolicyDbBatch> = parsed
+    let policies = parsed
         .policies
         .into_iter()
         .map(|entry| {
             let comment = entry.comment;
             let mut policy = entry.policy;
-            if let Some(remapper) = url_remapper.as_ref() {
+            if let Some(remapper) = url_remapper {
                 policy = remapper
                     .rewrite_policy_text(&policy)
-                    .expect("Unable to apply URL remapping to system policy");
+                    .map_err(|e| format!("Unable to apply URL remapping to system policy: {e}"))?;
             }
             // System policies always validate scopes - matches the previous
             // two-step "infer then validate" flow but in a single Cedar parse.
@@ -2389,8 +2471,8 @@ pub async fn set_system_policies(storage: &mut impl PolicyStorage, config: &Serv
                 scopes,
                 canonical_hash,
             } = process_policy(&policy, true)
-                .expect("Unable to process system policy through Cedar");
-            PolicyDbBatch {
+                .map_err(|e| format!("Unable to process system policy through Cedar: {e}"))?;
+            Ok(PolicyDbBatch {
                 policy: text,
                 action: scopes.action,
                 principal: scopes.principal,
@@ -2402,16 +2484,23 @@ pub async fn set_system_policies(storage: &mut impl PolicyStorage, config: &Serv
                 created_by: "SYSTEM".to_string(),
                 comment,
                 canonical_hash,
-            }
+            })
         })
-        .collect();
+        .collect::<Result<Vec<PolicyDbBatch>, String>>()?;
 
     tracing::info!("Assigning system policies: {:#?}", policies);
-    storage.set_system_policies(policies).await.unwrap();
+    storage
+        .set_system_policies(policies)
+        .await
+        .map(|_| ())
+        .map_err(|err| format!("Failed to assign system policies: {err}"))
 }
 
 #[tracing::instrument(level = "info", skip(storage, config))]
-pub async fn set_system_metadata(storage: &impl MetadataStorage, config: &ServiceConfig) {
+pub async fn set_system_metadata(
+    storage: &impl MetadataStorage,
+    config: &ServiceConfig,
+) -> Result<(), String> {
     let mut parsed = match config.database.database_type {
         // The config-file backend already loads the metadata file directly;
         // we only need to layer the permission-service's intrinsic entries
@@ -2426,17 +2515,15 @@ pub async fn set_system_metadata(storage: &impl MetadataStorage, config: &Servic
                     services: Vec::new(),
                 }
             } else {
-                let content = std::fs::read_to_string(&config.database.init.metadata_file)
-                    .unwrap_or_else(|e| {
-                        panic!(
-                            "Unable to read init metadata file '{}': {}",
-                            config.database.init.metadata_file, e
-                        )
-                    });
+                let path = &config.database.init.metadata_file;
+                let content = std::fs::read_to_string(path)
+                    .map_err(|e| format!("Unable to read init metadata file '{path}': {e}"))?;
 
-                serde_norway::from_str(&content).expect(
-                    "Unable to parse system metadata: must be valid YAML in the metadata configuration file format",
-                )
+                serde_norway::from_str(&content).map_err(|e| {
+                    format!(
+                        "Unable to parse system metadata: must be valid YAML in the metadata configuration file format: {e}"
+                    )
+                })?
             }
         }
     };
@@ -2444,11 +2531,14 @@ pub async fn set_system_metadata(storage: &impl MetadataStorage, config: &Servic
     parsed.merge(&permission_service_metadata());
 
     parsed
-        .validate_unique_resource_types()
-        .unwrap_or_else(|msg| panic!("Invalid system metadata: {}", msg));
+        .validate()
+        .map_err(|msg| format!("Invalid system metadata: {msg}"))?;
 
     tracing::info!("Assigning system metadata: {:#?}", parsed);
-    storage.set_system_metadata(parsed).await.unwrap();
+    storage
+        .set_system_metadata(parsed)
+        .await
+        .map_err(|err| format!("Unable to assign system metadata: {err}"))
 }
 
 /// Computes the folder-hierarchy ancestor prefixes for `resource`, typing each
@@ -2462,41 +2552,69 @@ pub fn hierarchy_prefixes(meta: &Meta, resource: Option<&Resource>) -> Vec<Resou
     }
 }
 
-/// [`hierarchy_prefixes`] memoized in `cache`, inserting on a miss. Used by the
-/// policy-fetch phase to seed the cache so the subsequent evaluation phase can
+/// [`hierarchy_prefixes`] memoized in `cache`, inserting on a miss. Used while
+/// planning the policy fetch to seed the cache so the evaluation phase can
 /// reuse the ancestors via [`lookup_or_build_ancestors`] without re-parsing the
 /// resource URL.
 fn cached_hierarchy_prefixes(
     cache: &mut AncestorCache,
     meta: &Meta,
     resource: Option<&Resource>,
-) -> Arc<Vec<Resource>> {
+) -> Ancestors {
     let Some(r) = resource else {
-        return Arc::new(Vec::new());
+        return Ancestors::default();
     };
     let parent_kind = meta.resource.parent_kind();
-    cache
-        .entry((parent_kind.to_string(), r.id.clone()))
-        .or_insert_with(|| Arc::new(resource_hierarchy_ancestors(parent_kind, &r.id)))
-        .clone()
+    let kind_ancestors = cache.entry(parent_kind.to_string()).or_default();
+    if let Some(ancestors) = kind_ancestors.by_resource.get(&r.id) {
+        return Arc::clone(ancestors);
+    }
+
+    let interned = &mut kind_ancestors.interned;
+    let mut ancestors = Vec::new();
+    visit_resource_hierarchy_ancestor_ids(&r.id, |id| {
+        let ancestor = match interned.get(id) {
+            Some(ancestor) => Arc::clone(ancestor),
+            None => {
+                let ancestor = Arc::new(Resource {
+                    id: id.to_string(),
+                    kind: parent_kind.to_string(),
+                    data: None,
+                });
+                interned.insert(id.to_string(), Arc::clone(&ancestor));
+                ancestor
+            }
+        };
+        ancestors.push(ancestor);
+    });
+    let ancestors = Ancestors::from(ancestors);
+    kind_ancestors
+        .by_resource
+        .insert(r.id.clone(), Arc::clone(&ancestors));
+    ancestors
 }
 
 /// Read-only counterpart of [`cached_hierarchy_prefixes`] for the evaluation
-/// phase: returns the ancestors memoized during policy fetch, falling back to a
-/// fresh computation on the rare miss (e.g. a policy set already cached from an
-/// earlier request whose prefixes were never seeded this call).
+/// phase: returns the ancestors memoized while planning the policy fetch,
+/// falling back to a fresh computation on the rare miss.
 fn lookup_or_build_ancestors(
     cache: &AncestorCache,
     meta: &Meta,
     resource: Option<&Resource>,
-) -> Arc<Vec<Resource>> {
+) -> Ancestors {
     let Some(r) = resource else {
-        return Arc::new(Vec::new());
+        return Ancestors::default();
     };
     let parent_kind = meta.resource.parent_kind();
-    match cache.get(&(parent_kind.to_string(), r.id.clone())) {
+    match cache
+        .get(parent_kind)
+        .and_then(|kind_ancestors| kind_ancestors.by_resource.get(&r.id))
+    {
         Some(ancestors) => Arc::clone(ancestors),
-        None => Arc::new(resource_hierarchy_ancestors(parent_kind, &r.id)),
+        None => resource_hierarchy_ancestors(parent_kind, &r.id)
+            .into_iter()
+            .map(Arc::new)
+            .collect(),
     }
 }
 
@@ -2582,4 +2700,177 @@ pub fn encode_resource_id_prefix(resource: &Option<Resource>) -> Result<Option<R
             })
         })
         .transpose()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::access_log::{recorded_access_objects, AccessLog};
+
+    #[test]
+    fn batch_access_lines_keep_only_logged_fields() {
+        let request = AuthorizationBatchRequest {
+            batches: vec![
+                AuthorizationBatch {
+                    principal: Some(Principal {
+                        id: "user-1".to_string(),
+                        info: Some(json!({ "groups": ["editors"] })),
+                    }),
+                    actions: vec![
+                        Action {
+                            name: "read".to_string(),
+                            service: "storage".to_string(),
+                        },
+                        Action {
+                            name: "write".to_string(),
+                            service: "storage".to_string(),
+                        },
+                    ],
+                    resource: Some(Resource {
+                        id: "/Projects/Scene.usd".to_string(),
+                        kind: "File".to_string(),
+                        data: Some(json!({ "owner": "user-2" })),
+                    }),
+                    context: Some(json!({ "ip": "203.0.113.10" })),
+                },
+                AuthorizationBatch {
+                    principal: None,
+                    actions: Vec::new(),
+                    resource: None,
+                    context: None,
+                },
+            ],
+            condition: Some(AuthorizationBatchCondition::Or),
+        };
+        let decisions = vec![HashMap::from([
+            (
+                "storage:read".to_string(),
+                AuthorizationResponse {
+                    decision: AuthorizationDecision::Allow,
+                    ..Default::default()
+                },
+            ),
+            (
+                "storage:write".to_string(),
+                AuthorizationResponse {
+                    decision: AuthorizationDecision::Deny,
+                    reason: Some("Explicit deny.".to_string()),
+                    ..Default::default()
+                },
+            ),
+        ])];
+
+        let mut logged = None;
+        let objects = recorded_access_objects(200, || {
+            let batches = record_access_params_batch(&AccessLog, &request).unwrap();
+            AccessLog.zip_details(access_details_batch(&batches, &decisions));
+            logged = Some(batches);
+        });
+
+        let params = |action: &str| {
+            json!({
+                "condition": "or",
+                "principal": { "sub": "user-1" },
+                "action": { "name": action, "service": "storage" },
+                "resource": { "id": "/Projects/Scene.usd", "type": "File" },
+            })
+        };
+        let requests: Vec<&Value> = objects.iter().map(|object| &object["request"]).collect();
+        assert_eq!(
+            requests,
+            [
+                &json!({ "index": 0, "params": params("read") }),
+                &json!({ "index": 1, "params": params("write") }),
+            ]
+        );
+        let details: Vec<&Value> = objects
+            .iter()
+            .map(|object| &object["response"]["detail"])
+            .collect();
+        assert_eq!(
+            details,
+            [
+                &json!({ "decision": "allow" }),
+                &json!({ "decision": "deny", "reason": "Explicit deny." }),
+            ]
+        );
+
+        let logged = logged.unwrap();
+        assert_eq!(logged.len(), 2);
+        assert!(logged[0].principal.as_ref().unwrap().info.is_none());
+        assert!(logged[0].resource.as_ref().unwrap().data.is_none());
+        assert!(logged[0].context.is_none());
+    }
+
+    #[test]
+    fn group_batches_by_principal_compares_sub_and_info() {
+        let requester = Principal {
+            id: "test-user".to_string(),
+            info: Some(json!({ "sub": "test-user" })),
+        };
+        let batches = [
+            principal_batch(None),
+            principal_batch(Some(
+                json!({ "sub": "test-user", "info": { "sub": "test-user" } }),
+            )),
+            principal_batch(Some(
+                json!({ "sub": "test-user", "info": { "groups": ["editors"], "team": "assets" } }),
+            )),
+            principal_batch(Some(
+                json!({ "sub": "test-user", "info": { "team": "assets", "groups": ["editors"] } }),
+            )),
+            principal_batch(Some(json!({ "sub": "test-user" }))),
+        ];
+
+        let principal_groups = group_batches_by_principal(&batches, &requester);
+
+        assert_eq!(principal_groups.batch_groups, vec![0, 0, 1, 1, 2]);
+        assert_eq!(principal_groups.groups[0].principal, &requester);
+    }
+
+    fn principal_batch(principal: Option<Value>) -> AuthorizationBatch {
+        AuthorizationBatch {
+            principal: principal.map(|p| serde_json::from_value(p).unwrap()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn cached_hierarchy_prefixes_share_ancestors_between_resources() {
+        let meta = Meta {
+            service: ServiceMeta::new("storage-service"),
+            resource: ResourceTypeMeta {
+                parent_type: Some("folder".to_string()),
+                ..ResourceTypeMeta::new("storage-service", "object")
+            },
+        };
+        let first = object("https://main/docs/reports/q1.pdf");
+        let sibling = object("https://main/docs/reports/q2.pdf");
+        let mut cache = AncestorCache::new();
+
+        let first_ancestors = cached_hierarchy_prefixes(&mut cache, &meta, Some(&first));
+        let sibling_ancestors = cached_hierarchy_prefixes(&mut cache, &meta, Some(&sibling));
+
+        let expected = hierarchy_prefixes(&meta, Some(&first));
+        let first_values: Vec<Resource> =
+            first_ancestors.iter().map(|a| Resource::clone(a)).collect();
+        assert_eq!(first_values, expected);
+        assert!(first_ancestors
+            .iter()
+            .zip(sibling_ancestors.iter())
+            .all(|(a, b)| Arc::ptr_eq(a, b)));
+        assert!(Arc::ptr_eq(
+            &first_ancestors,
+            &lookup_or_build_ancestors(&cache, &meta, Some(&first))
+        ));
+        assert!(cached_hierarchy_prefixes(&mut cache, &meta, None).is_empty());
+    }
+
+    fn object(id: &str) -> Resource {
+        Resource {
+            id: id.to_string(),
+            kind: "object".to_string(),
+            data: None,
+        }
+    }
 }

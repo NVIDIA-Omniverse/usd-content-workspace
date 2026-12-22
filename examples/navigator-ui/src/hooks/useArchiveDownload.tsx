@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef } from "react";
 import { IconCancel, IconCheck, IconExclamationCircleFilled } from "@tabler/icons-react";
 import { ActionIcon, Anchor, Text } from "@mantine/core";
 import { NotificationMessage } from "@/components/NotificationMessage";
@@ -23,8 +23,9 @@ import { Connection } from "@/state/appStore";
 import { Path } from "@/state/path";
 import { join } from "@/util/url";
 import { useAppConfig } from "./useAppConfig";
+import { useFeatureFlag } from "./useFeatureFlag";
 import { useNotification } from "./useNotification";
-import { DiscoveredApi, useServiceApi } from "./useServiceApi";
+import { useServiceApiQuery } from "./useServiceApiQuery";
 
 export interface ArchiveDownload {
   available: boolean;
@@ -33,43 +34,32 @@ export interface ArchiveDownload {
 
 /**
  * Downloads paths as a single ZIP via the archive service instead of the client-side FileSystem
- * Access flow. `available` is false unless discovery advertises a same-site archive service, so
+ * Access flow. `available` is false unless the flag is enabled and discovery advertises a usable archive service, so
  * callers can fall back to the FileSystem Access download.
  */
 export function useArchiveDownload(connection: Connection | undefined): ArchiveDownload {
   const notifications = useNotification();
-  const { getApi } = useServiceApi();
   const { requestTimeout } = useAppConfig();
-  const [archiveApi, setArchiveApi] = useState<DiscoveredApi | null>(null);
+  const archiveEnabled = useFeatureFlag("archiveService");
+  const pendingPreparations = useRef(new Set<() => void>());
 
   useEffect(() => {
-    if (!connection) {
-      setArchiveApi(null);
-      return;
+    if (!archiveEnabled) {
+      for (const cancel of pendingPreparations.current) {
+        cancel();
+      }
     }
+  }, [archiveEnabled]);
 
-    let cancelled = false;
-    const options = getApiOptions(connection, { requestTimeout });
-    void getApi(connection.info.discovery, "archive", options)
-      .then((api) => {
-        if (!cancelled) {
-          setArchiveApi(api && isArchiveServiceUsable(api.baseUrl) ? api : null);
-        }
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setArchiveApi(null);
-        }
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [connection, getApi, requestTimeout]);
+  const { data: discoveredApi } = useServiceApiQuery(archiveEnabled ? connection : undefined, "archive");
+  const archiveApi = useMemo(
+    () => (discoveredApi && isArchiveServiceUsable(discoveredApi.baseUrl) ? discoveredApi : null),
+    [discoveredApi]
+  );
 
   const download = useCallback(
     (paths: Path[]) => {
-      if (!archiveApi || !connection) {
+      if (!archiveEnabled || !archiveApi || !connection) {
         return;
       }
 
@@ -80,19 +70,22 @@ export function useArchiveDownload(connection: Connection | undefined): ArchiveD
 
       const abortController = new AbortController();
 
-      function handleCancel() {
+      function cancel(message: string) {
         abortController.abort();
+        pendingPreparations.current.delete(cancelWhenDisabled);
         notifications.update({
           id,
           title,
           loading: false,
           color: "dark",
           icon: <IconCancel size={22} />,
-          message: "Cancelled.",
+          message,
           autoClose: 5000,
           withCloseButton: true,
         });
       }
+      const handleCancel = () => cancel("Cancelled.");
+      const cancelWhenDisabled = () => cancel("Cancelled because Archive service downloads were turned off.");
 
       const id = notifications.show({
         title,
@@ -123,7 +116,11 @@ export function useArchiveDownload(connection: Connection | undefined): ArchiveD
                 component="button"
                 type="button"
                 size="xs"
-                onClick={() => triggerFormDownload({ action, items, archiveName })}
+                onClick={() => {
+                  if (archiveEnabled) {
+                    triggerFormDownload({ action, items, archiveName });
+                  }
+                }}
               >
                 click here
               </Anchor>{" "}
@@ -135,6 +132,7 @@ export function useArchiveDownload(connection: Connection | undefined): ArchiveD
         });
       };
 
+      pendingPreparations.current.add(cancelWhenDisabled);
       void (async () => {
         try {
           const { downloadAction } = await archiveService(api).prepare(items, archiveName, abortController.signal);
@@ -161,13 +159,18 @@ export function useArchiveDownload(connection: Connection | undefined): ArchiveD
             autoClose: DOWNLOAD_NOTIFICATION_AUTO_CLOSE_MS,
             withCloseButton: true,
           });
+        } finally {
+          pendingPreparations.current.delete(cancelWhenDisabled);
         }
       })();
     },
-    [archiveApi, connection, requestTimeout, notifications]
+    [archiveApi, connection, requestTimeout, notifications, archiveEnabled]
   );
 
-  return useMemo(() => ({ available: archiveApi != null, download }), [archiveApi, download]);
+  return useMemo(
+    () => ({ available: archiveEnabled && archiveApi != null, download }),
+    [archiveApi, archiveEnabled, download]
+  );
 }
 
 const DOWNLOAD_NOTIFICATION_AUTO_CLOSE_MS = 15_000;

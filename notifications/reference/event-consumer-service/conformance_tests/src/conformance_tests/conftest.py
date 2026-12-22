@@ -12,6 +12,13 @@ container can be aimed at any running service instance:
   CONFORMANCE_AUTH_TOKEN      - Bearer token to include (default: empty = no auth header)
   CONFORMANCE_AUTH_REQUIRED   - set to "true" to run auth-error tests
                                 (requires the service to have auth enabled)
+  CONFORMANCE_MANAGEMENT_API_ENABLED
+                              - set to "true" when the service runs with its
+                                RabbitMQ management API switch on
+                                (OMNI_EVENTS_RABBITMQ_MANAGEMENT_ENABLED);
+                                UpdateDurableQueue answers some requests
+                                differently in the two modes, and the tests
+                                for the mode named here run (default: false)
   CONFORMANCE_STREAM_TIMEOUT  - seconds to wait for the first SSE event (default: 10.0)
   CONFORMANCE_REQUEST_TIMEOUT - seconds for non-streaming HTTP requests (default: 30.0)
 """
@@ -39,6 +46,9 @@ REST_ENDPOINT: str = os.environ.get(
 AUTH_TOKEN: str = os.environ.get("CONFORMANCE_AUTH_TOKEN", "")
 AUTH_REQUIRED: bool = (
     os.environ.get("CONFORMANCE_AUTH_REQUIRED", "false").lower() == "true"
+)
+MANAGEMENT_API_ENABLED: bool = (
+    os.environ.get("CONFORMANCE_MANAGEMENT_API_ENABLED", "false").lower() == "true"
 )
 STREAM_TIMEOUT: float = float(os.environ.get("CONFORMANCE_STREAM_TIMEOUT", "10.0"))
 REQUEST_TIMEOUT: float = float(os.environ.get("CONFORMANCE_REQUEST_TIMEOUT", "30.0"))

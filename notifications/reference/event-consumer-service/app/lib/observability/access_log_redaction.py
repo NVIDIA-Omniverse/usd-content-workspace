@@ -15,8 +15,11 @@ principal by the permissions policy. It is the queue's identifier, so an
 authorized principal that obtains it could attach to the same stream and take
 a share of its events; it is kept out of telemetry as defense in depth. That
 is also why the header form is the one to prefer, precisely because a header
-never reaches an access log. The query form cannot be withdrawn: it is a
-published part of the API, and clients that can only put it in a URL exist.
+never reaches uvicorn's access line, and the service refuses at startup to
+copy ``Last-Event-ID`` into its own access records (see
+``Settings.validate_access_log_headers``). The query form cannot be
+withdrawn: it is a published part of the API, and clients that can only put
+it in a URL exist.
 
 This service's own handlers never write a token down -- every id they report
 goes through :mod:`app.lib.queue_names` first. What they do not control is
@@ -46,6 +49,14 @@ Filtering rather than ``access_log=False`` is deliberate: the access log is
 worth keeping. Filtering rather than a URL-rewriting middleware is likewise
 deliberate -- uvicorn logs from the ASGI scope, which no middleware can edit
 on the way back out, and the request's own handlers need the real token.
+
+While the service's own access records are on (OMNI_EVENTS_ACCESS_LOG_ENABLED),
+notification-common turns uvicorn's access line off, so this filter matters
+only while they are off. Those records follow their own rules, set in
+:mod:`app.lib.observability.access_log_hooks`: they never carry the reconnect
+token or ``previous_filter_groups``, but they do list the stream's
+``filter_groups``, bounded, because a record describes what the stream
+subscribes to. This filter still redacts all three from the access line.
 """
 
 import logging

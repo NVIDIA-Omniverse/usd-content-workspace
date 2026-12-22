@@ -21,7 +21,7 @@ pub mod v1alpha {
         http::{header::ETAG, HeaderMap, StatusCode},
         response::Response,
         routing::{post, put},
-        Json, Router,
+        Router,
     };
     use futures::TryStreamExt;
     use serde::{Deserialize, Serialize};
@@ -37,10 +37,13 @@ pub mod v1alpha {
     use crate::{
         api::{
             metadata::{
-                adapters::{invoke_delete_metadata, invoke_get_metadata, invoke_update_metadata},
+                adapters::{
+                    delete_metadata_batch_request, get_metadata_batch_request, invoke_delete_metadata,
+                    invoke_get_metadata, invoke_update_metadata, query_metadata_request, update_metadata_batch_request,
+                },
                 v1alpha::Metadata,
             },
-            rest_utils::ResponseBuilder,
+            rest_utils::{JsonRequest, RequestParts, ResponseBuilder},
         },
         backend::metadata::Metadata as MetadataTrait,
         common::request::RequestExt,
@@ -110,16 +113,18 @@ pub mod v1alpha {
         tag = "v1alpha",
     )]
     async fn get_metadata<T: MetadataTrait>(
-        headers: HeaderMap,
         State(state): State<Metadata<T>>,
         Path(uri): Path<String>,
-        Json(user_metadata_keys): Json<GetMetadataRequestBody>,
+        JsonRequest {
+            parts,
+            body: user_metadata_keys,
+        }: JsonRequest<GetMetadataRequestBody>,
     ) -> Result<Response, StatusCode> {
         invoke_get_metadata(
             &*state.inner,
             Request::from_parts(
-                MetadataMap::from_headers(headers),
-                Default::default(),
+                MetadataMap::from_headers(parts.headers),
+                parts.extensions,
                 GetMetadataRequest {
                     uri,
                     user_metadata_keys,
@@ -139,6 +144,7 @@ pub mod v1alpha {
     #[utoipa::path(
         put,
         path = "/v1alpha/metadata/{uri}/{user_metadata_key}",
+        request_body = serde_json::Value,
         params(
             ("uri" = String, Path, description = "A resource URI."),
             ("user_metadata_key" = String, Path, description = "A metadata entry key."),
@@ -149,18 +155,17 @@ pub mod v1alpha {
         tag = "v1alpha",
     )]
     async fn update_metadata<T: MetadataTrait>(
-        headers: HeaderMap,
         State(state): State<Metadata<T>>,
         Path((uri, user_metadata_key)): Path<(String, String)>,
-        Json(value): Json<UpdateMetadataRequestBody>,
+        JsonRequest { parts, body: value }: JsonRequest<UpdateMetadataRequestBody>,
     ) -> Result<Response, StatusCode> {
-        let expected_etag = get_if_match_header_value(&headers)?;
+        let expected_etag = get_if_match_header_value(&parts.headers)?;
 
         invoke_update_metadata(
             &*state.inner,
             Request::from_parts(
-                MetadataMap::from_headers(headers),
-                Default::default(),
+                MetadataMap::from_headers(parts.headers),
+                parts.extensions,
                 UpdateMetadataRequest {
                     expected_etag,
                     uri,
@@ -193,17 +198,17 @@ pub mod v1alpha {
         tag = "v1alpha",
     )]
     async fn delete_metadata<T: MetadataTrait>(
-        headers: HeaderMap,
         State(state): State<Metadata<T>>,
         Path((uri, user_metadata_key)): Path<(String, String)>,
+        RequestParts(parts): RequestParts,
     ) -> Result<Response, StatusCode> {
-        let expected_etag = get_if_match_header_value(&headers)?;
+        let expected_etag = get_if_match_header_value(&parts.headers)?;
 
         invoke_delete_metadata(
             &*state.inner,
             Request::from_parts(
-                MetadataMap::from_headers(headers),
-                Default::default(),
+                MetadataMap::from_headers(parts.headers),
+                parts.extensions,
                 DeleteMetadataRequest {
                     expected_etag,
                     uri,
@@ -220,22 +225,24 @@ pub mod v1alpha {
     #[utoipa::path(
         post,
         path = "/v1alpha/metadata/get",
+        request_body = GetMetadataBatchRequest,
         responses(
             (status = 200, description = "Successful response.", body = GetMetadataBatchResponse),
         ),
         tag = "v1alpha",
     )]
     async fn get_metadata_batch<T: MetadataTrait>(
-        headers: HeaderMap,
         State(state): State<Metadata<T>>,
-        Json(body): Json<GetMetadataBatchRequest>,
+        JsonRequest { parts, body }: JsonRequest<GetMetadataBatchRequest>,
     ) -> Result<Response, StatusCode> {
         let response = state
             .inner
             .get_metadata_batch(Request::from_parts(
-                MetadataMap::from_headers(headers),
-                Default::default(),
-                body,
+                MetadataMap::from_headers(parts.headers),
+                parts.extensions,
+                get_metadata_batch_request(body)
+                    .map_err(|error| error.http_status())
+                    .inspect_err(|status| error!(?status, "get metadata batch failed"))?,
             ))
             .await
             .map_err(|error| error.http_status())
@@ -247,20 +254,26 @@ pub mod v1alpha {
     #[utoipa::path(
         post,
         path = "/v1alpha/metadata/query",
+        request_body = QueryMetadataRequestBody,
         responses(
             (status = 200, description = "Successful response.", body = QueryMetadataResponseBody),
         ),
         tag = "v1alpha",
     )]
     async fn query_metadata<T: MetadataTrait>(
-        headers: HeaderMap,
         State(state): State<Metadata<T>>,
-        Json(body): Json<QueryMetadataRequestBody>,
+        JsonRequest { parts, body }: JsonRequest<QueryMetadataRequestBody>,
     ) -> Result<Response, StatusCode> {
         let mut responses = state
             .inner
             .query_metadata(
-                Request::from_parts(MetadataMap::from_headers(headers), Default::default(), body.request),
+                Request::from_parts(
+                    MetadataMap::from_headers(parts.headers),
+                    parts.extensions,
+                    query_metadata_request(body.request)
+                        .map_err(|error| error.http_status())
+                        .inspect_err(|status| error!(?status, "query metadata failed"))?,
+                ),
                 StreamingOptions::Paginated(Pagination {
                     continuation_handle: body.continuation_handle,
                     max_page_size: body.max_page_size,
@@ -294,11 +307,16 @@ pub mod v1alpha {
         tag = "v1alpha",
     )]
     async fn update_metadata_batch<T: MetadataTrait>(
-        headers: HeaderMap,
         State(state): State<Metadata<T>>,
-        Json(body): Json<UpdateMetadataBatchRequest>,
+        JsonRequest { parts, body }: JsonRequest<UpdateMetadataBatchRequest>,
     ) -> Result<Response, StatusCode> {
-        let request = Request::from_parts(MetadataMap::from_headers(headers), Default::default(), body);
+        let request = Request::from_parts(
+            MetadataMap::from_headers(parts.headers),
+            parts.extensions,
+            update_metadata_batch_request(body)
+                .map_err(|error| error.http_status())
+                .inspect_err(|status| error!(?status, "update metadata batch request failed"))?,
+        );
 
         let response = state
             .inner
@@ -313,22 +331,24 @@ pub mod v1alpha {
     #[utoipa::path(
         delete,
         path = "/v1alpha/metadata",
+        request_body = DeleteMetadataBatchRequest,
         responses(
             (status = 200, description = "Successful response.", body = DeleteMetadataBatchResponse),
         ),
         tag = "v1alpha",
     )]
     async fn delete_metadata_batch<T: MetadataTrait>(
-        headers: HeaderMap,
         State(state): State<Metadata<T>>,
-        Json(body): Json<DeleteMetadataBatchRequest>,
+        JsonRequest { parts, body }: JsonRequest<DeleteMetadataBatchRequest>,
     ) -> Result<Response, StatusCode> {
         let response = state
             .inner
             .delete_metadata_batch(Request::from_parts(
-                MetadataMap::from_headers(headers),
-                Default::default(),
-                body,
+                MetadataMap::from_headers(parts.headers),
+                parts.extensions,
+                delete_metadata_batch_request(body)
+                    .map_err(|error| error.http_status())
+                    .inspect_err(|status| error!(?status, "delete metadata batch failed"))?,
             ))
             .await
             .map_err(|error| error.http_status())

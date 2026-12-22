@@ -72,9 +72,10 @@ tolerations: []
 
 affinity: {}
 
-## Observability is not required for this chart: the conformance test is a short-lived
-## test Job that reports its results on stdout and emits no logs, metrics, or traces to
-## configure, so the chart intentionally has no `observability` section.
+## Exception: observability.logging.structured is removed for this chart only. The
+## conformance test is a short-lived test Job that reports its results on stdout and
+## has no logging framework, metrics, or traces to configure, so the chart has no
+## `observability` section.
 
 openId:
   openIdConfigurationUri: ""

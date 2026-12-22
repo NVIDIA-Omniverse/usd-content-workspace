@@ -13,20 +13,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use axum::extract::{Path, Query, State};
+use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 
 use crate::api::AppState;
 use crate::api::errors::ApiError;
+use crate::api::extract::{ApiPath, ApiQuery};
 use crate::models::{Group, GroupQuery, User, UserQuery};
 use crate::permission::Action;
 
 pub async fn list_users(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Query(params): Query<UserQuery>,
+    ApiQuery(params): ApiQuery<UserQuery>,
 ) -> Result<Response, ApiError> {
     let page = state.provider.list_users(&params).await?;
     let page = super::filter_page(&state, &headers, Action::GetUser, page).await?;
@@ -36,7 +37,7 @@ pub async fn list_users(
 
 pub async fn get_user(
     State(state): State<AppState>,
-    Path(user_id): Path<String>,
+    ApiPath(user_id): ApiPath<String>,
 ) -> Result<Json<User>, ApiError> {
     let user = state.provider.get_user(&user_id).await?;
     Ok(Json(user))
@@ -56,8 +57,8 @@ pub async fn get_current_user(
 pub async fn list_user_groups(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Path(user_id): Path<String>,
-    Query(params): Query<GroupQuery>,
+    ApiPath(user_id): ApiPath<String>,
+    ApiQuery(params): ApiQuery<GroupQuery>,
 ) -> Result<Response, ApiError> {
     let page = state.provider.list_user_groups(&user_id, &params).await?;
     let page = super::filter_page(&state, &headers, Action::GetGroup, page).await?;
@@ -67,7 +68,7 @@ pub async fn list_user_groups(
 
 pub async fn get_user_group(
     State(state): State<AppState>,
-    Path((user_id, group_id)): Path<(String, String)>,
+    ApiPath((user_id, group_id)): ApiPath<(String, String)>,
 ) -> Result<Json<Group>, ApiError> {
     let group = state.provider.get_user_group(&user_id, &group_id).await?;
     Ok(Json(group))

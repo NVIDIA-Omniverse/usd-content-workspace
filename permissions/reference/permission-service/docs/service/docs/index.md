@@ -20,6 +20,7 @@ behavior.
 ## Table of Contents
 
 - {ref}`Permission Service Configuration <permission-service-deployment-permission-service-configuration>`
+- {ref}`gRPC Traffic Routing <permission-service-grpc-load-balancing-grpc-traffic-routing>`
 - {ref}`Database Configuration <permission-service-database-configuration-database-configuration>`
 - {ref}`Authenticating with an OpenID Connect Identity Provider <permission-service-authentication-authenticating-with-an-openid-connect-identity-provider>`
 - {ref}`Writing Cedar policies for Permission Service <permission-service-policy-language-writing-cedar-policies-for-permission-service>`
@@ -129,6 +130,7 @@ For the Helm values that configure the IdP integration, the three token verifica
 :maxdepth: 1
 :caption: Contents:
 deployment
+grpc-load-balancing
 database-configuration
 authentication
 policy-language

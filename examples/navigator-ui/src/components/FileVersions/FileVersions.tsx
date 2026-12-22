@@ -24,15 +24,15 @@ import { useServiceApi } from "@/hooks/useServiceApi";
 import { getApiOptions } from "@/services/api";
 import { versioningService, type VersionPage } from "@/services/storage/versioningService";
 import { Connection } from "@/state/appStore";
-import { FileListItem } from "@/state/path";
+import { FileListItem, SearchResultItem } from "@/state/path";
 import { parseStorageTimestamp } from "@/util/date";
 
 export interface FileVersionsProps {
-  file: FileListItem;
   connection: Connection;
+  file: FileListItem | SearchResultItem;
 }
 
-export function FileVersions({ file, connection }: FileVersionsProps) {
+export function FileVersions({ connection, file }: FileVersionsProps) {
   const { requestTimeout } = useAppConfig();
   const { createServiceApi } = useServiceApi();
   const query = useQuery({

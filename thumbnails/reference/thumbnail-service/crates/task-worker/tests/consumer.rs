@@ -763,7 +763,7 @@ async fn sustained_concurrent_failures_do_not_wedge_the_loop() {
     // deliveries arrive, which is what puts the handoff under pressure.
     let (processor, _calls, _) = scripted(true, Duration::from_millis(40));
     let (consumer, metrics) = consumer(addr, processor, |a| {
-        a.max_concurrent_conversions = 4;
+        a.processing.max_concurrent_conversions = 4;
         // Short so the deferred NACKs come due inside the test, and well under
         // the deferral bound so both the held and the immediate paths are used.
         a.redelivery_recycle_interval = Duration::from_millis(500);
@@ -943,7 +943,9 @@ async fn concurrent_conversions_are_capped() {
     let deliveries: Vec<(i64, Event)> = (0..8).map(|n| (100 + n, generate_event())).collect();
     let (addr, _log) = start_consumer_service(VecDeque::from(vec![deliveries])).await;
     let (processor, calls, peak) = scripted(false, Duration::from_millis(150));
-    let (consumer, _) = consumer(addr, processor, |a| a.max_concurrent_conversions = 2);
+    let (consumer, _) = consumer(addr, processor, |a| {
+        a.processing.max_concurrent_conversions = 2
+    });
 
     run_briefly(consumer, Duration::from_millis(1_500)).await;
 
@@ -1212,7 +1214,9 @@ async fn a_slow_conversion_does_not_block_other_acknowledgements() {
     let deliveries: Vec<(i64, Event)> = (0..4).map(|n| (200 + n, generate_event())).collect();
     let (addr, log) = start_consumer_service(VecDeque::from(vec![deliveries])).await;
     let (processor, _, _) = scripted(false, Duration::from_millis(100));
-    let (consumer, _) = consumer(addr, processor, |a| a.max_concurrent_conversions = 4);
+    let (consumer, _) = consumer(addr, processor, |a| {
+        a.processing.max_concurrent_conversions = 4
+    });
 
     run_briefly(consumer, Duration::from_millis(900)).await;
 
@@ -1249,7 +1253,7 @@ async fn shutdown_is_observed_while_saturated() {
     let (addr, _log) = start_consumer_service(VecDeque::from(vec![script])).await;
     let (processor, calls, _) = scripted(false, Duration::from_secs(3));
     let (consumer, _) = consumer(addr, processor, |a| {
-        a.max_concurrent_conversions = 1;
+        a.processing.max_concurrent_conversions = 1;
         a.shutdown_drain_timeout = Duration::from_millis(100);
     });
 
@@ -1289,7 +1293,7 @@ async fn token_expiry_is_checked_while_saturated() {
     let (addr, log) = start_consumer_service(VecDeque::from(vec![script])).await;
     let (processor, _calls, _) = scripted(false, Duration::from_secs(5));
     let (consumer, _metrics) = consumer(addr, processor, |a| {
-        a.max_concurrent_conversions = 1;
+        a.processing.max_concurrent_conversions = 1;
         a.shutdown_drain_timeout = Duration::from_millis(100);
         // Reopen promptly once expiry is seen, so the new session is observable
         // well inside the 5s conversion.
@@ -1329,7 +1333,7 @@ async fn a_deferred_nack_fires_while_saturated() {
     // Retryable, so each conversion defers a NACK; long, so the permit stays held.
     let (processor, _calls, _) = scripted(true, Duration::from_secs(4));
     let (consumer, _) = consumer(addr, processor, |a| {
-        a.max_concurrent_conversions = 1;
+        a.processing.max_concurrent_conversions = 1;
         a.shutdown_drain_timeout = Duration::from_millis(100);
         // Comes due well inside the 4s conversion that follows it.
         a.redelivery_recycle_interval = Duration::from_millis(300);

@@ -16,8 +16,8 @@ semantics, measured to 1000 consumers/channel)" -- so the proof runs against a
 REAL broker; a mocked channel would only assert our own fake's behaviour.
 
 This file therefore SKIPS in the dev sandbox when no broker is reachable and
-runs in CI's ``integration:`` job (``.gitlab-ci.yml``), which starts a
-``rabbitmq:4.1.3`` service and sets ``OMNI_EVENTS_REQUIRE_LIVE_BROKER=1`` so the
+runs in CI's ``integration:`` job (``.gitlab-ci.yml``) against each broker in
+the job's matrix, with ``OMNI_EVENTS_REQUIRE_LIVE_BROKER=1`` set so the
 ``live_broker_connection`` fixture HARD-fails rather than skips if that broker
 is absent (issue b.y7y).
 
@@ -80,6 +80,7 @@ from notification_common.rabbitmq.rabbitmq_connector import RabbitMQConnector
 from app.config import settings
 from app.lib.rabbitmq.ack_tracker import AckTracker
 from app.lib.rabbitmq.rabbitmq_base import RabbitMQBase
+from tests.integration_tests.rabbitmq.rig_queue_shape import rig_queue_kwargs
 
 # Captured at import time, before the autouse ``mock_queue_iterator`` fixture in
 # ``tests/integration_tests/conftest.py`` replaces the attribute with a canned
@@ -191,11 +192,11 @@ async def blast_radius_scenario(live_broker_connection, mocker):
        every checkout is forced onto the SAME channel; ``client_limit`` is left
        to the shipped default (8). Take ``SIBLING_COUNT`` checkouts.
     2. Declare a uuid-named topic exchange and, on the shared channel, one
-       uuid-named ``auto_delete`` queue per sibling bound to a DISTINCT routing
-       key. The seven SURVIVORS are consumed through the PRODUCTION helper
-       ``RabbitMQBase._start_consuming_from_queue`` (which is not patched by the
-       autouse ``mock_queue_iterator``), so the real consumer setup is
-       exercised; the ORPHAN is consumed through the REAL
+       uuid-named ``auto_delete`` rig queue (``rig_queue_shape``) per sibling,
+       bound to a DISTINCT routing key. The seven SURVIVORS are consumed
+       through the PRODUCTION helper ``RabbitMQBase._start_consuming_from_queue``
+       (which is not patched by the autouse ``mock_queue_iterator``), so the
+       real consumer setup is exercised; the ORPHAN is consumed through the REAL
        ``_consume_with_client_acks`` generator, because its self-termination is
        the thing ``TestOrphanedStreamTermination`` measures.
     3. Baseline delivery: publish one message per routing key and assert each
@@ -254,9 +255,7 @@ async def blast_radius_scenario(live_broker_connection, mocker):
 
             routing_key = _routing_key(index)
             queue_name = f"ac6-q-{index}-{uuid.uuid4()}"
-            queue = await channel.declare_queue(
-                queue_name, durable=False, auto_delete=True
-            )
+            queue = await channel.declare_queue(queue_name, **rig_queue_kwargs())
             await queue.bind(exchange_name, routing_key)
 
             if index == ORPHAN_INDEX:
@@ -449,7 +448,7 @@ class TestSharedChannelSurvivesTheDelete:
         probe_routing_key = f"ac6.probe.{uuid.uuid4()}"
 
         probe_queue = await scenario.shared_channel.declare_queue(
-            f"ac6-probe-{uuid.uuid4()}", durable=False, auto_delete=True
+            f"ac6-probe-{uuid.uuid4()}", **rig_queue_kwargs()
         )
         await probe_queue.bind(scenario.exchange, probe_routing_key)
         probe_buffer, _tag = await RabbitMQBase._start_consuming_from_queue(probe_queue)

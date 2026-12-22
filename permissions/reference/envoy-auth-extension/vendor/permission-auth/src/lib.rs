@@ -32,6 +32,7 @@ use std::time::Duration;
 use time::OffsetDateTime;
 use tokio::sync::RwLock;
 
+pub mod access_token;
 pub mod claim_rules;
 pub mod config;
 #[cfg(feature = "grpc")]

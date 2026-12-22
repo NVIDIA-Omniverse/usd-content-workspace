@@ -101,11 +101,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     info!(
         queue_id = %provisioning.queue_id,
-        max_concurrent_conversions = args.max_concurrent_conversions,
+        max_concurrent_conversions = args.processing.max_concurrent_conversions,
         recycle_interval_secs = args.redelivery_recycle_interval.as_secs(),
-        max_source_bytes = args.max_source_bytes,
-        max_decoded_pixels = args.max_decoded_pixels,
-        max_transform_peak_bytes = args.max_transform_peak_bytes,
+        max_source_bytes = args.processing.max_source_bytes,
+        max_decoded_pixels = args.processing.max_decoded_pixels,
+        max_transform_peak_bytes = args.processing.max_transform_peak_bytes,
         "Starting thumbnail task-worker"
     );
 
@@ -284,7 +284,9 @@ fn connect_lazy(
     } else {
         format!("http://{endpoint}")
     };
-    Ok(tonic::transport::Endpoint::from_shared(url)?
+    let endpoint = tonic::transport::Endpoint::from_shared(url)?;
+    thumbnail_common::forward::budget::validate_origin(endpoint.uri())?;
+    Ok(endpoint
         .connect_timeout(std::time::Duration::from_secs(10))
         .connect_lazy())
 }

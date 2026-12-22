@@ -15,6 +15,7 @@
 
 import { HTTPError } from "ky";
 import { http, HttpResponse } from "msw";
+import { setupServer } from "msw/node";
 import { DiscoveryStackInfo } from "@/services/discoveryService";
 import { CopyResponse, ListStatResult, TopLevelAddressEntry } from "@/services/storage";
 import { VersionPage } from "@/services/storage/versioningService";
@@ -30,6 +31,33 @@ export const testConnection: Connection = {
     discovery: "http://discovery",
   },
 };
+
+function createUsdSearchDiscovery(url: string) {
+  return {
+    "schema-version": 2,
+    services: [
+      {
+        name: "usdsearch-api-gateway",
+        capability_source: "grpc",
+        rest: {
+          url,
+          endpoints: [{ name: "usdsearch", versions: { v3: { path: "/" } } }],
+        },
+      },
+    ],
+  };
+}
+
+export const testUsdSearchDiscovery = createUsdSearchDiscovery("http://search");
+
+export const usdSearchServer = setupServer(
+  http.get(`${testConnection.info.discovery}/api/v2/services`, () => HttpResponse.json(testUsdSearchDiscovery)),
+  http.get(`${testConnection.info.discovery}/api/v1/services`, () => HttpResponse.json({ services: [] })),
+  http.get("http://other-discovery/api/v2/services", () => HttpResponse.json({ "schema-version": 2, services: [] })),
+  http.get("https://discovery.example.com/api/v2/services", () =>
+    HttpResponse.json(createUsdSearchDiscovery("https://search.example.com"))
+  )
+);
 
 export const testEndpoints = [
   http.get("http://*/v1alpha/filefolder/liststat/:resourceAddress", ({ params }) => {

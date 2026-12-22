@@ -25,11 +25,13 @@
 //! Infrastructure and discovery endpoints (`GET /health`, `GET /openapi.json`, and
 //! the Swagger UI) are never logged.
 
+use crate::access_log::operations::*;
 pub use crate::access_log::AccessLog;
-use crate::access_log::{emit_rest, resolve_header_extras, scoped, AccessLogState};
+use crate::access_log::{emit_rest, resolve_header_extras, scoped, AccessLogState, AccessTarget};
 use crate::state::AppState;
 use axum::body::{to_bytes, Body};
 use axum::extract::{MatchedPath, Request, State};
+use axum::http::Method;
 use axum::middleware::Next;
 use axum::response::Response;
 
@@ -53,17 +55,14 @@ fn is_catch_all(path: &str) -> bool {
 
 /// Installs the per-request collector, runs the inner stack, then emits one set of
 /// access lines with the real HTTP status. Matched routes log the templated
-/// operation (`METHOD /template`); unmatched requests (and the Swagger catch-all)
-/// log the raw `METHOD /path`.
+/// endpoint (`METHOD /template`) and its operation name; unmatched requests (and
+/// the Swagger catch-all) log the raw `METHOD /path` and no operation.
 pub async fn access_log_middleware(
     State(state): State<AppState>,
     mut request: Request,
     next: Next,
 ) -> Response {
-    let config = state
-        .config
-        .access_log
-        .config(state.config.tracing.structured);
+    let config = state.access_log;
     request.extensions_mut().insert(AccessLog);
 
     let matched = request
@@ -74,14 +73,21 @@ pub async fn access_log_middleware(
     let skipped = matched
         .as_deref()
         .is_some_and(|path| SKIP_OPERATION_PATHS.contains(&path));
-    if !config.enabled || skipped {
+    let operation = matched
+        .as_deref()
+        .and_then(|path| rest_operation(request.method(), path));
+    if skipped || !config.logs(operation) {
         return next.run(request).await;
     }
 
     let catch_all = matched.as_deref().is_some_and(is_catch_all);
-    let operation = match &matched {
-        Some(path) if !catch_all => format!("{} {}", request.method(), path),
+    let endpoint = match (&matched, operation) {
+        (Some(path), Some(_)) => format!("{} {}", request.method(), path),
         _ => format!("{} {}", request.method(), request.uri().path()),
+    };
+    let target = AccessTarget {
+        operation,
+        endpoint,
     };
     let header_extras = resolve_header_extras(&config, |header| {
         request
@@ -91,7 +97,7 @@ pub async fn access_log_middleware(
             .map(str::to_string)
     });
 
-    let state = AccessLogState::new(operation, header_extras, config);
+    let state = AccessLogState::new(target, header_extras, config);
     scoped(state, async move {
         let response = next.run(request).await;
         let status = response.status().as_u16();
@@ -103,6 +109,41 @@ pub async fn access_log_middleware(
         response
     })
     .await
+}
+
+pub(crate) fn rest_operation(method: &Method, template: &str) -> Option<&'static str> {
+    let method = if method == Method::HEAD {
+        Method::GET.as_str()
+    } else {
+        method.as_str()
+    };
+    let operation = match (method, template) {
+        ("POST", "/v1beta/authorization/") => AUTHORIZATION,
+        ("POST", "/v1beta/authorization/batch/") => AUTHORIZATION_BATCH,
+        ("POST", "/v1beta/diagnostics/authorize/") => DIAGNOSTICS_AUTHORIZE,
+        ("POST", "/v1beta/diagnostics/authorize/batch/") => DIAGNOSTICS_AUTHORIZE_BATCH,
+        ("GET", "/v1beta/policies/") => LIST_POLICIES,
+        ("GET", "/v1beta/policies/{id}") => GET_POLICY,
+        ("PUT", "/v1beta/policies/") => PUT_POLICY,
+        ("PUT", "/v1beta/policies/batch/") => PUT_POLICY_BATCH,
+        ("DELETE", "/v1beta/policies/{id}") => DELETE_POLICY,
+        ("GET", "/v1beta/services/") => LIST_SERVICES,
+        ("GET", "/v1beta/services/{service}/") => GET_SERVICE,
+        ("PUT", "/v1beta/services/{service}/") => PUT_SERVICE,
+        ("DELETE", "/v1beta/services/{service}/") => DELETE_SERVICE,
+        ("GET", "/v1beta/services/{service}/actions/") => LIST_SERVICE_ACTIONS,
+        ("PUT", "/v1beta/services/{service}/actions/") => REPLACE_SERVICE_ACTIONS,
+        ("PUT", "/v1beta/services/{service}/actions/{action}/") => PUT_SERVICE_ACTION,
+        ("DELETE", "/v1beta/services/{service}/actions/{action}/") => DELETE_SERVICE_ACTION,
+        ("GET", "/v1beta/services/{service}/resource-types/") => LIST_RESOURCE_TYPES,
+        ("PUT", "/v1beta/services/{service}/resource-types/") => REPLACE_RESOURCE_TYPES,
+        ("GET", "/v1beta/services/{service}/resource-types/{type}/") => GET_RESOURCE_TYPE,
+        ("PUT", "/v1beta/services/{service}/resource-types/{type}/") => PUT_RESOURCE_TYPE,
+        ("DELETE", "/v1beta/services/{service}/resource-types/{type}/") => DELETE_RESOURCE_TYPE,
+        ("GET", "/v1beta/idp/keys/") => GET_IDP_KEYS,
+        _ => return None,
+    };
+    Some(operation)
 }
 
 /// For error responses that carry no handler-recorded failure, buffers the
@@ -127,4 +168,60 @@ async fn capture_error_detail(response: Response) -> Response {
     }
 
     Response::from_parts(parts, Body::from(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+
+    const OPENAPI_METHODS: [&str; 8] = [
+        "get", "put", "post", "delete", "head", "patch", "options", "trace",
+    ];
+
+    #[test]
+    fn every_business_route_maps_to_its_openapi_operation_id() {
+        let (_, api) = crate::http::routes();
+        let doc = serde_json::to_value(api).unwrap();
+        let mut checked = 0;
+        let mut reported = std::collections::BTreeSet::new();
+        for (path, item) in doc["paths"].as_object().unwrap() {
+            if SKIP_OPERATION_PATHS.contains(&path.as_str()) {
+                continue;
+            }
+            for (method, spec) in item.as_object().unwrap() {
+                if !OPENAPI_METHODS.contains(&method.as_str()) {
+                    continue;
+                }
+                let method = Method::from_bytes(method.to_ascii_uppercase().as_bytes()).unwrap();
+                let operation = rest_operation(&method, path);
+                assert!(operation.is_some(), "{method} {path} has no operation");
+                if let Some(operation_id) = spec.get("operationId").and_then(Value::as_str) {
+                    assert_eq!(operation, Some(operation_id), "{method} {path}");
+                }
+                reported.extend(operation);
+                checked += 1;
+            }
+        }
+        assert!(checked > 0);
+        let known: std::collections::BTreeSet<_> = ALL.iter().copied().collect();
+        assert_eq!(
+            reported, known,
+            "operations::ALL must list exactly the operations of the business routes"
+        );
+    }
+
+    #[test]
+    fn head_resolves_like_get() {
+        assert_eq!(
+            rest_operation(&Method::HEAD, "/v1beta/policies/"),
+            Some(LIST_POLICIES)
+        );
+    }
+
+    #[test]
+    fn unknown_route_has_no_operation() {
+        assert_eq!(rest_operation(&Method::GET, "/v1beta/unknown/"), None);
+        assert_eq!(rest_operation(&Method::POST, "/v1beta/policies/"), None);
+    }
 }

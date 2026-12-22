@@ -38,10 +38,26 @@ data:
     port = 8100
 
     {{- with .Values.config.metrics }}
-      {{- with .prefix }}
 
     [metrics]
-    prefix = {{ . | quote }}
+    prefix = {{ quote .prefix }}
+    {{- end }}
+
+    {{- with .Values.observability.logging }}
+
+    [access_log]
+    enabled = {{ dig "access" "enabled" false . }}
+    structured = {{ dig "structured" "enabled" false . }}
+
+    [access_log.operations]
+    include = {{ .access.operations.include | toJson }}
+    exclude = {{ .access.operations.exclude | toJson }}
+      {{- with (dig "access" "headers" (dict) .) }}
+
+    [access_log.headers]
+        {{- range $property, $header := . }}
+    {{ $property | toJson }} = {{ $header | toJson }}
+        {{- end }}
       {{- end }}
     {{- end }}
 
@@ -134,6 +150,7 @@ data:
     permissions_enabled = {{ if hasKey $config "permissionsEnabled" }}{{ $config.permissionsEnabled }}{{ else if hasKey $config "enablePermissions" }}{{ $config.enablePermissions }}{{ else }}true{{ end }}
     list_in_top_level_addresses = {{ if hasKey $config "listInTopLevelAddresses" }}{{ $config.listInTopLevelAddresses }}{{ else }}true{{ end }}
     list_in_routes = {{ if hasKey $config "listInRoutes" }}{{ $config.listInRoutes }}{{ else }}true{{ end }}
+    routes_granularity = {{ default "container" $config.routesGranularity | quote }}
       {{- end }}
     {{- end }}
 
@@ -198,6 +215,12 @@ data:
     {{- end }}
 
     {{- range $id, $config := .Values.config.metadata }}
+      {{- if $config.namespacePermissionsEnabled }}
+
+    [metadata.{{ quote $id }}]
+    namespace_permissions_enabled = true
+    namespace_permissions_exempt_namespaces = {{ toJson (default list $config.namespacePermissionsExemptNamespaces) }}
+      {{- end }}
       {{- with .dynamodb }}
 
     [metadata.{{ quote $id }}.dynamodb]
@@ -272,11 +295,16 @@ data:
           {{- end }}
         {{- end }}
     query_batch_size = {{ default 100 .queryBatchSize }}
+    write_batch_size = {{ default 32 .writeBatchSize }}
     query_all_threshold = {{ default 100 .queryAllThreshold }}
     query_byte_size_budget = {{ default "16MiB" .queryByteSizeBudget | quote }}
     max_metadata_value_size = {{ default "2MiB" .maxMetadataValueSize | quote }}
       {{- end }}
     {{- end }}
+
+    [resource_attribution]
+    enabled = {{ .Values.config.resourceAttribution.enabled }}
+    user_id_header = {{ quote .Values.config.resourceAttribution.userIdHeader }}
 
     {{- with .Values.config.metadataCache }}
 
@@ -403,7 +431,9 @@ data:
     forward_headers = {{ toJson . }}
       {{- end }}
       {{- with .actionNames }}
-    action_names = {{ toJson . }}
+        {{- range $action, $name := . }}
+    action_names.{{ quote $action }} = {{ quote $name }}
+        {{- end }}
       {{- end }}
     {{- end }}
 
@@ -480,9 +510,7 @@ data:
     small_object_size = {{ .smallObjectSize | quote }}
     time_to_live = {{ .timeToLive | quote }}
     in_flight_read_channel_capacity = {{ .inFlightReadChannelCapacity }}
-      {{- with .errors }}
-    errors = {{ toJson . }}
-      {{- end }}
+    errors = {{ toJson .errors }}
     {{- end }}
 
     {{- with .Values.config.statCache }}
@@ -493,9 +521,7 @@ data:
     capacity = {{ .capacity | quote }}
     time_to_live = {{ .timeToLive | quote }}
     invalidate_on_update = {{ .invalidateOnUpdate }}
-      {{- with .errors }}
-    errors = {{ toJson . }}
-      {{- end }}
+    errors = {{ toJson .errors }}
     {{- end }}
 
     {{- with .Values.config.listCache }}
@@ -507,10 +533,7 @@ data:
     time_to_live = {{ .timeToLive | quote }}
     invalidate_on_update = {{ .invalidateOnUpdate }}
     page_size_limit = {{ .pageSizeLimit | quote }}
-      {{- with .errors }}
-    errors = {{ toJson . }}
-      {{- end }}
-
+    errors = {{ toJson .errors }}
     {{- end }}
 
     {{- with .Values.config.additionalHeaders }}
@@ -523,9 +546,7 @@ data:
       {{- with .cacheControlApi }}
     cache_control_api = {{ quote . }}
       {{- end }}
-      {{- with .tracingHeaderNames }}
-    tracing_header_names = {{ toJson . }}
-      {{- end }}
+    tracing_header_names = {{ toJson .tracingHeaderNames }}
     {{- end }}
 
     {{- with .Values.config.ingressThrottle }}

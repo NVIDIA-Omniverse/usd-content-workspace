@@ -34,9 +34,8 @@ components:
           allOf:
           - $ref: '#/components/schemas/AssociationSpec'
         target_type:
+          $ref: '#/components/schemas/AssociationTargetKind'
           default: FILE
-          oneOf:
-          - $ref: '#/components/schemas/AssociationTargetKind'
         thumbnail:
           $ref: '#/components/schemas/AssociationResource'
       required:
@@ -153,15 +152,17 @@ components:
       - FOLDER
       type: string
     CreateThumbnailsFailure:
-      description: A single thumbnail task queue submission that failed during CreateThumbnails.
+      description: One specification that failed dispatch or generation during CreateThumbnails.
       properties:
         error_message:
-          description: Human-readable description of why the submission failed.
+          description: Human-readable description of why dispatch (async) or generation/association (sync) failed.
           maxLength: 4096
           type: string
         specification:
           $ref: '#/components/schemas/ThumbnailSpecification'
-          description: The full specification that was attempted (caller-supplied or resolved from defaults).
+          description: |-
+            The full specification for this failure (caller-supplied or resolved from defaults),
+            including one not attempted after a preceding synchronous output timeout.
       required:
       - specification
       - error_message
@@ -175,9 +176,8 @@ components:
           type: string
         specifications:
           description: |-
-            Optional thumbnail specifications. If absent or empty, the service fans out one task per
-            configured `THUMBNAIL_SIZES` entry using application defaults (identical to the
-            notification-driven path). Only `image_to_image` entries are supported; supplying any
+            Optional thumbnail specifications. If absent or empty, the service uses its configured
+            default specifications. Only `image_to_image` entries are supported; supplying any
             other spec type returns 400. At most 1000 entries.
           items:
             $ref: '#/components/schemas/ThumbnailSpecification'
@@ -190,22 +190,24 @@ components:
       type: object
     CreateThumbnailsResponse:
       description: |-
-        Acceptance response for `POST /v1alpha/thumbnails`.
-        `failed` is empty on full success and populated on partial acceptance.
+        Response for `POST /v1alpha/thumbnails` in either execution mode.
+        `failed` is empty on full success and populated on partial success.
       properties:
         failed:
           description: |-
-            Specifications that were not submitted. Empty on full acceptance.
+            Specifications that failed dispatch (async) or generation/association (sync).
+            Includes specifications not attempted after a preceding synchronous output timeout.
+            Empty on full success. Successful sync outputs are associated before the response;
+            asynchronous acceptance does not establish completed generation.
 
-            Populated when dispatch fails after request validation, including publisher
-            failures. Invalid JPEG/WebP quality is rejected before storage lookup or dispatch.
+            Invalid JPEG/WebP quality is rejected before storage lookup or generation.
 
-            Only ever a *partial* result: at least one specification was accepted,
-            because a call where none was returns `502` with an error body instead.
+            At least one specification succeeded; a call where every specification failed
+            returns `502` with an error body instead.
 
             Do not compare this length against the request's `specifications`. When
-            that field is absent or empty the service fans out over its configured
-            `THUMBNAIL_SIZES`, so `failed` describes specifications the caller never
+            that field is absent or empty the service uses its configured defaults,
+            so `failed` describes specifications the caller never
             sent and can be longer than the list it did — an assertion of
             `failed.length < specifications.length` fails against a conformant
             deployment on that path.
@@ -276,10 +278,9 @@ components:
           - string
           - 'null'
         target_type:
+          $ref: '#/components/schemas/AssociationTargetKind'
           default: FILE
-          oneOf:
-          - $ref: '#/components/schemas/AssociationTargetKind'
-            description: 'Type of association target: FILE or FOLDER. Optional; defaults to FILE.'
+          description: 'Type of association target: FILE or FOLDER. Optional; defaults to FILE.'
         thumbnail_resource_address:
           description: Address of the specific thumbnail to remove.
           example: https://example.blob.core.windows.net/container/.thumbnails/sample-image.jpg.png
@@ -298,7 +299,7 @@ components:
       - thumbnail_resource_address
       type: object
     DisassociateThumbnailResponse:
-      description: Result of removing one targeted thumbnail association (ADR 0002 §5).
+      description: Result of removing one targeted thumbnail association.
       properties:
         failed:
           items:
@@ -343,12 +344,12 @@ components:
           type: string
         crop_strategy:
           oneOf:
-          - type: 'null'
           - $ref: '#/components/schemas/CropStrategy'
+          - type: 'null'
         encoding_format:
           oneOf:
-          - type: 'null'
           - $ref: '#/components/schemas/ImageEncodingFormat'
+          - type: 'null'
         height:
           format: int32
           maximum: 8192
@@ -358,12 +359,12 @@ components:
           - 'null'
         specification:
           oneOf:
-          - type: 'null'
           - $ref: '#/components/schemas/ThumbnailSpecificationType'
+          - type: 'null'
         transform_type:
           oneOf:
-          - type: 'null'
           - $ref: '#/components/schemas/TransformType'
+          - type: 'null'
         width:
           format: int32
           maximum: 8192
@@ -474,8 +475,8 @@ components:
           - 'null'
         specification:
           oneOf:
-          - type: 'null'
           - $ref: '#/components/schemas/AssociationSpec'
+          - type: 'null'
         target_type:
           $ref: '#/components/schemas/TargetType'
         thumbnail:
@@ -530,7 +531,7 @@ info:
     identifier: Apache-2.0
     name: Apache-2.0
   title: thumbnail-service
-  version: 0.1.0
+  version: 0.2.0
 openapi: 3.1.0
 paths:
   /health:
@@ -580,9 +581,8 @@ paths:
         name: target_type
         required: false
         schema:
+          $ref: '#/components/schemas/AssociationTargetKind'
           default: FILE
-          oneOf:
-          - $ref: '#/components/schemas/AssociationTargetKind'
       - description: Address of the association target from which to remove the thumbnail.
         example: https://example.blob.core.windows.net/container/sample-image.jpg
         in: query
@@ -783,7 +783,7 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/CreateThumbnailsResponse'
-          description: 'Thumbnail generation accepted. `failed` is empty on full acceptance and lists specifications whose dispatch failed after request validation, including publisher failures. At least one specification was accepted; a call where none was returns 502. Do not compare `failed.length` to the request''s `specifications.length`: absent or empty specifications fan out over the configured THUMBNAIL_SIZES. Acceptance does not prove generation completes.'
+          description: 'At least one specification succeeded. In asynchronous mode, success means dispatch was accepted for later processing; in synchronous mode, upload and association completed before the response. `failed` is empty on full success and lists failed specifications on partial success. There is no succeeded list; read successful resources with GetThumbnails. Do not compare `failed.length` to the request''s `specifications.length`: absent or empty specifications use configured defaults. Asynchronous acceptance does not prove generation completes.'
         '400':
           content:
             application/json:
@@ -795,25 +795,25 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
-          description: No Bearer token was provided, or the downstream storage service rejected the one that was
+          description: No Bearer token was provided, or the initial source lookup rejected it. Later synchronous execution failures use per-specification reporting and the total-failure rule.
         '403':
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
-          description: 'The token was accepted and the caller is not authorized to read resource_address. Distinct from 401: a new token will not help.'
+          description: The initial source lookup accepted the token but denied read access to resource_address. Refreshing the token with the same permissions leaves the denial in place. Obtain read access or use a token authorized to read the source.
         '404':
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
-          description: resource_address was not found in storage
+          description: The initial source lookup found no resource_address in storage
         '502':
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
-          description: 'An upstream source Stat fault occurred, or every thumbnail dispatch failed. Missing source and access/authentication failures retain their separate 404/403/401 responses. A failed Stat submits nothing. A failed publish is not a guarantee that nothing was enqueued: the broker may have accepted it before its deadline.'
+          description: An upstream source Stat fault occurred, or every specification failed dispatch (asynchronous mode) or generation/association (synchronous mode). Missing source and initial access/authentication failures retain their separate 404/403/401 responses. A failed initial Stat starts no generation. A timeout does not prove that no work was accepted or Storage write occurred; GetThumbnails cannot recover an uploaded blob whose association failed.
       security:
       - bearer_auth: []
       tags:

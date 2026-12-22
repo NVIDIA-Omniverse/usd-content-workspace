@@ -27,16 +27,13 @@ use crate::{
         metadata::{batch::*, batch_error_entry::Code, *},
         permissions::{
             action::Action,
-            error::{
-                Error, ForbiddenSnafu, MetadataKeyNotEditableSnafu, RequestResourceLocationMissingSnafu,
-                RequestResourceUrlInvalidSnafu,
-            },
+            error::{Error, ForbiddenSnafu, MetadataKeyNotEditableSnafu, RequestResourceUrlInvalidSnafu},
+            namespace::NamespaceValidation,
             request::{PermissionRequestMetadata, RequestExt as _},
             BatchQueryBuilder, Permissions,
         },
     },
     common::request::RequestExt as _,
-    error::InvalidArgumentError,
 };
 
 const ACL_KEY: &str = "acl";
@@ -44,43 +41,50 @@ const ACL_KEY: &str = "acl";
 const CONTINUATION_HANDLE_PREFIX: &str = "prm";
 
 impl<S: Metadata> Permissions<S> {
+    /// Return whether a metadata request requires a namespace permission check.
+    fn get_metadata_namespace_validation<'a>(
+        &self,
+        resource_location: &ResourceLocation,
+        namespace: Option<&'a str>,
+    ) -> Result<NamespaceValidation<'a>, Error> {
+        let Some(namespace_filter) = self.inner.namespace_filter.as_ref() else {
+            return Ok(NamespaceValidation::Exempt);
+        };
+
+        namespace_filter.get_namespace_validation(resource_location, namespace)
+    }
+
     fn is_resource_location_permission_check_excluded(
         &self,
-        resource_location: Option<&ResourceLocation>,
+        resource_location: &ResourceLocation,
     ) -> Result<bool, Error> {
-        resource_location
-            .and_then(|location| get_resource_location_permission_query_params(location).ok())
-            .map(|(resource, resource_type)| self.is_permission_check_excluded(resource, resource_type))
-            .transpose()
-            .map(|excluded| excluded.unwrap_or(false))
+        let (resource, resource_type) = get_resource_location_permission_query_params(resource_location);
+
+        self.is_permission_check_excluded(resource, resource_type)
     }
 
     /// Validate access for a resource location.
     async fn validate_access_resource_location_v1alpha(
         &self,
         permission_metadata: &PermissionRequestMetadata,
-        resource_location: Option<&ResourceLocation>,
+        resource_location: &ResourceLocation,
         action: Action,
     ) -> Result<()> {
-        use crate::backend::metadata::resource_location::Resource;
-
-        let Some(resource) = resource_location
-            .map(|location| location.resource.as_ref())
-            .unwrap_or_default()
-        else {
-            return Err(InvalidArgumentError::resource_location_missing().into());
-        };
-
-        match resource {
-            Resource::ResourceAddress(value) => {
-                self.validate_object_access(permission_metadata, value, action).await?;
-            },
-            Resource::ResourceIdentity(value) => {
-                self.validate_object_access(permission_metadata, &value.encoded_identity, action)
+        match resource_location {
+            ResourceLocation::ResourceAddress(address, _)
+            | ResourceLocation::ResourceIdentity(address)
+            | ResourceLocation::ContentAtResourceAddress(
+                ContentAtResourceAddress {
+                    resource_address: address,
+                    ..
+                },
+                _,
+            ) => {
+                self.validate_object_access(permission_metadata, address, action)
                     .await?;
             },
-            Resource::FolderAddress(value) => {
-                self.validate_folder_access(permission_metadata, &value.uri, action)
+            ResourceLocation::FolderAddress(address, _) => {
+                self.validate_folder_access(permission_metadata, address, action)
                     .await?;
             },
         }
@@ -105,7 +109,10 @@ impl<S: Metadata> Permissions<S> {
             /// Request rejected.
             Rejected { error: Error },
             /// Request has been queued for access validation.
-            PendingValidateAccess,
+            PendingValidateAccess {
+                resource_checked: bool,
+                namespace_checked: bool,
+            },
             /// Request is permitted and can be forwarded to the next layer.
             PendingForward,
         }
@@ -122,24 +129,45 @@ impl<S: Metadata> Permissions<S> {
 
             let resource_location = entry.resource_location();
             // A bypassed resource is treated as allowed and kept out of the batch.
-            match self.is_resource_location_permission_check_excluded(resource_location) {
-                Ok(true) => {
-                    request_states.push(RequestState::PendingForward);
-                    continue;
-                },
-                Ok(false) => {},
+            let resource_checked = match self.is_resource_location_permission_check_excluded(resource_location) {
+                Ok(excluded) => !excluded,
                 Err(error) => {
                     request_states.push(RequestState::Rejected { error });
                     continue;
                 },
+            };
+
+            let namespace_validation =
+                match self.get_metadata_namespace_validation(resource_location, entry.namespace()) {
+                    Ok(namespace_validation) => namespace_validation,
+                    Err(error) => {
+                        request_states.push(RequestState::Rejected { error });
+                        continue;
+                    },
+                };
+
+            if resource_checked {
+                if let Err(error) = try_add_resource_location_hierarchically(&mut batch, resource_location, action) {
+                    request_states.push(RequestState::Rejected { error });
+                    continue;
+                }
             }
 
-            request_states.push(
-                match try_add_resource_location_hierarchically(&mut batch, resource_location, action) {
-                    Ok(()) => RequestState::PendingValidateAccess,
-                    Err(error) => RequestState::Rejected { error },
-                },
-            );
+            let namespace_checked = if let NamespaceValidation::Required(namespace) = namespace_validation {
+                batch.add_metadata_namespace(namespace, action);
+
+                true
+            } else {
+                false
+            };
+            request_states.push(if resource_checked || namespace_checked {
+                RequestState::PendingValidateAccess {
+                    resource_checked,
+                    namespace_checked,
+                }
+            } else {
+                RequestState::PendingForward
+            });
         }
 
         let mut retain_iter = batch
@@ -147,8 +175,14 @@ impl<S: Metadata> Permissions<S> {
             .await?
             .into_retain_iter_with_deny_on_missing();
         for request_state in request_states.iter_mut() {
-            if matches!(request_state, RequestState::PendingValidateAccess) {
-                *request_state = if retain_iter.next() == Some(true) {
+            if let RequestState::PendingValidateAccess {
+                resource_checked,
+                namespace_checked,
+            } = *request_state
+            {
+                let resource_allowed = !resource_checked || retain_iter.next() == Some(true);
+                let namespace_allowed = !namespace_checked || retain_iter.next() == Some(true);
+                *request_state = if resource_allowed && namespace_allowed {
                     RequestState::PendingForward
                 } else {
                     RequestState::Rejected {
@@ -222,7 +256,7 @@ impl<S: Metadata> Permissions<S> {
         let continuation_state = QueryContinuationState::try_from_continuation_handle(options.continuation_handle)
             .map_err(|_| InvalidContinuationHandleSnafu.build())?;
 
-        let resource_location = request.get_ref().resource_location.as_ref();
+        let resource_location = &request.get_ref().resource_location;
         match continuation_state {
             QueryContinuationState::Start => {
                 debug!(?resource_location, "resuming the response stream from start");
@@ -284,9 +318,10 @@ impl<S: Metadata> Permissions<S> {
         permission_metadata: &PermissionRequestMetadata,
         request: Request<QueryMetadataRequest>,
     ) -> Result<BoxStream<QueryMetadataResponsePage>> {
-        let resource_location = request.get_ref().resource_location.as_ref();
+        let resource_location = &request.get_ref().resource_location;
+        let namespace = request.get_ref().namespace.as_deref();
         let acls_value = self
-            .validate_query_access_and_get_acls_value(permission_metadata, resource_location)
+            .validate_query_access_and_get_acls_value(permission_metadata, resource_location, namespace)
             .await?;
         let mut stream = self.next.query_metadata(request, StreamingOptions::Streamed).await?;
 
@@ -312,9 +347,10 @@ impl<S: Metadata> Permissions<S> {
         request: Request<QueryMetadataRequest>,
         max_page_size: Option<u32>,
     ) -> Result<BoxStream<QueryMetadataResponsePage>> {
-        let resource_location = request.get_ref().resource_location.as_ref();
+        let resource_location = &request.get_ref().resource_location;
+        let namespace = request.get_ref().namespace.as_deref();
         let acls_value = self
-            .validate_query_access_and_get_acls_value(permission_metadata, resource_location)
+            .validate_query_access_and_get_acls_value(permission_metadata, resource_location, namespace)
             .await?;
 
         // Paginated response streams return a single response.
@@ -365,45 +401,95 @@ impl<S: Metadata> Permissions<S> {
     async fn validate_query_access_and_get_acls_value(
         &self,
         permission_metadata: &PermissionRequestMetadata,
-        resource_location: Option<&ResourceLocation>,
+        resource_location: &ResourceLocation,
+        namespace: Option<&str>,
     ) -> Result<UserMetadataValue, Error> {
         use super::error::ForbiddenSnafu;
 
         let all_action_names = self.inner.action_map.unique_action_names();
+        let namespace_validation = self.get_metadata_namespace_validation(resource_location, namespace)?;
 
         // A bypassed resource grants every action without querying the service.
-        if self.is_resource_location_permission_check_excluded(resource_location)? {
+        let resource_checked = !self.is_resource_location_permission_check_excluded(resource_location)?;
+        if !resource_checked && namespace_validation == NamespaceValidation::Exempt {
             return Ok(create_acls_value(all_action_names.iter().map(|name| name.to_string())));
         }
 
         let mut batch = self.batch();
-        for action_name in all_action_names {
-            try_add_resource_location_hierarchically_with_action_name(&mut batch, resource_location, action_name)?;
+        if resource_checked {
+            for action_name in all_action_names {
+                try_add_resource_location_hierarchically_with_action_name(&mut batch, resource_location, action_name)?;
+            }
         }
 
-        let batch_query_result = batch.execute(permission_metadata).await?;
+        if let NamespaceValidation::Required(namespace) = namespace_validation {
+            batch.add_metadata_namespace(namespace, Action::QueryMetadata);
+        }
+
+        let mut retain_iter = batch
+            .execute(permission_metadata)
+            .await?
+            .into_retain_iter_with_deny_on_missing();
 
         let query_metadata_action_name = self.inner.action_map.get_action_name(Action::QueryMetadata);
         let mut allowed_action_names = Vec::with_capacity(all_action_names.len());
         let mut is_query_metadata_allowed = false;
-        for (action_name, allowed) in all_action_names
-            .iter()
-            .zip(batch_query_result.into_retain_iter_with_deny_on_missing())
-        {
-            if allowed {
+        for action_name in all_action_names {
+            if !resource_checked || retain_iter.next() == Some(true) {
                 allowed_action_names.push(action_name);
 
                 is_query_metadata_allowed |= action_name == query_metadata_action_name;
             }
         }
 
-        if !is_query_metadata_allowed {
+        let namespace_allowed = namespace_validation == NamespaceValidation::Exempt || retain_iter.next() == Some(true);
+        if !is_query_metadata_allowed || !namespace_allowed {
             return ForbiddenSnafu.fail();
         }
 
         Ok(create_acls_value(
             allowed_action_names.into_iter().map(|name| name.clone().into_owned()),
         ))
+    }
+
+    /// Validate query access to the resource location and the namespace.
+    async fn validate_query_access(
+        &self,
+        permission_metadata: &PermissionRequestMetadata,
+        resource_location: &ResourceLocation,
+        namespace: Option<&str>,
+    ) -> Result<()> {
+        let NamespaceValidation::Required(namespace) =
+            self.get_metadata_namespace_validation(resource_location, namespace)?
+        else {
+            return self
+                .validate_access_resource_location_v1alpha(
+                    permission_metadata,
+                    resource_location,
+                    Action::QueryMetadata,
+                )
+                .await;
+        };
+
+        let mut batch = self.batch();
+        if !self.is_resource_location_permission_check_excluded(resource_location)? {
+            try_add_resource_location_hierarchically(&mut batch, resource_location, Action::QueryMetadata)?;
+        }
+
+        batch.add_metadata_namespace(namespace, Action::QueryMetadata);
+
+        let allowed = batch
+            .execute(permission_metadata)
+            .await?
+            .into_retain_iter_with_deny_on_missing()
+            .all(|allowed| allowed);
+        if !allowed {
+            debug!(?resource_location, ?namespace, "metadata query is forbidden");
+
+            return Err(ForbiddenSnafu.build().into());
+        }
+
+        Ok(())
     }
 
     /// Validate access to the resource and stream query responses.
@@ -414,8 +500,9 @@ impl<S: Metadata> Permissions<S> {
         request: Request<QueryMetadataRequest>,
         options: StreamingOptions,
     ) -> Result<BoxStream<QueryMetadataResponsePage>> {
-        let resource_location = request.get_ref().resource_location.as_ref();
-        self.validate_access_resource_location_v1alpha(permission_metadata, resource_location, Action::QueryMetadata)
+        let resource_location = &request.get_ref().resource_location;
+        let namespace = request.get_ref().namespace.as_deref();
+        self.validate_query_access(permission_metadata, resource_location, namespace)
             .await?;
 
         self.next.query_metadata(request, options).await
@@ -436,9 +523,15 @@ where
             /// Request rejected.
             Rejected { error: Error },
             /// Request has been queued for access validation.
-            PendingValidateAccess { batch_request_id: usize },
+            PendingValidateAccess {
+                resource_checked: bool,
+                namespace_checked: bool,
+            },
             /// Requests has been queued for ACL query.
-            PendingQueryAcl { first_batch_request_id: usize },
+            PendingQueryAcl {
+                resource_checked: bool,
+                namespace_checked: bool,
+            },
             /// Request fulfilled.
             Ready { value: UserMetadataValue },
             /// Request is permitted and can be forwarded to the next layer.
@@ -452,130 +545,137 @@ where
         let mut request_statuses = Vec::with_capacity(requests.len());
         let mut batch = self.batch();
         let acl_action_names = self.inner.action_map.unique_action_names();
-        {
-            let mut batch_request_id = 0usize;
-            'outer: for entry in requests.iter() {
-                // A bypassed resource is satisfied without querying the permission
-                // service: forwarded for a normal read, all actions allowed for an ACL.
-                let bypassed =
-                    match self.is_resource_location_permission_check_excluded(entry.resource_location.as_ref()) {
-                        Ok(excluded) => excluded,
-                        Err(error) => {
-                            request_statuses.push(RequestStatus::Rejected { error });
-                            continue;
-                        },
-                    };
+        'outer: for entry in requests.iter() {
+            // A bypassed resource is satisfied without querying the permission
+            // service: forwarded for a normal read, all actions allowed for an ACL.
+            let resource_checked = match self.is_resource_location_permission_check_excluded(&entry.resource_location) {
+                Ok(excluded) => !excluded,
+                Err(error) => {
+                    request_statuses.push(RequestStatus::Rejected { error });
+                    continue;
+                },
+            };
 
-                if is_acl_request(&entry.user_metadata_key, entry.namespace.as_deref()) {
-                    if bypassed {
-                        request_statuses.push(RequestStatus::Ready {
-                            value: create_acls_value(acl_action_names.iter().map(|name| name.to_string())),
-                        });
+            let namespace_validation =
+                match self.get_metadata_namespace_validation(&entry.resource_location, entry.namespace.as_deref()) {
+                    Ok(namespace_validation) => namespace_validation,
+                    Err(error) => {
+                        request_statuses.push(RequestStatus::Rejected { error });
                         continue;
-                    }
+                    },
+                };
 
-                    let first_batch_request_id = batch_request_id;
-                    for action_name in acl_action_names {
+            let is_acl_request = is_acl_request(&entry.user_metadata_key, entry.namespace.as_deref());
+            if resource_checked {
+                if is_acl_request {
+                    for (action_offset, action_name) in acl_action_names.iter().enumerate() {
                         let maybe_error = try_add_resource_location_hierarchically_with_action_name(
                             &mut batch,
-                            entry.resource_location.as_ref(),
+                            &entry.resource_location,
                             action_name,
                         );
                         if let Err(error) = maybe_error {
-                            debug_assert_eq!(first_batch_request_id, batch_request_id);
+                            // Only the first action can fail, so no partial hierarchy is left in the batch.
+                            debug_assert_eq!(action_offset, 0);
 
                             request_statuses.push(RequestStatus::Rejected { error });
                             continue 'outer;
                         }
-
-                        batch_request_id += 1;
                     }
-
-                    request_statuses.push(RequestStatus::PendingQueryAcl { first_batch_request_id });
-                } else if bypassed {
-                    request_statuses.push(RequestStatus::PendingForward);
                 } else {
                     let maybe_error = try_add_resource_location_hierarchically(
                         &mut batch,
-                        entry.resource_location.as_ref(),
+                        &entry.resource_location,
                         Action::GetMetadata,
                     );
                     if let Err(error) = maybe_error {
                         request_statuses.push(RequestStatus::Rejected { error });
                         continue;
                     }
-
-                    request_statuses.push(RequestStatus::PendingValidateAccess { batch_request_id });
-                    batch_request_id += 1;
                 }
             }
+
+            let namespace_checked = if let NamespaceValidation::Required(namespace) = namespace_validation {
+                batch.add_metadata_namespace(namespace, Action::GetMetadata);
+
+                true
+            } else {
+                false
+            };
+            request_statuses.push(if is_acl_request {
+                if resource_checked || namespace_checked {
+                    RequestStatus::PendingQueryAcl {
+                        resource_checked,
+                        namespace_checked,
+                    }
+                } else {
+                    RequestStatus::Ready {
+                        value: create_acls_value(acl_action_names.iter().map(|name| name.to_string())),
+                    }
+                }
+            } else if resource_checked || namespace_checked {
+                RequestStatus::PendingValidateAccess {
+                    resource_checked,
+                    namespace_checked,
+                }
+            } else {
+                RequestStatus::PendingForward
+            });
         }
 
         debug_assert_eq!(request_statuses.len(), requests.len());
 
-        // Reject requests and satisfy ACL queries.
+        // Reject requests and satisfy ACL queries. Decisions are consumed in the order they were added.
         let mut retain_iter = batch
             .execute(&permission_metadata)
             .await?
-            .into_retain_iter_with_deny_on_missing()
-            .enumerate();
+            .into_retain_iter_with_deny_on_missing();
 
+        let get_metadata_action_name = self.inner.action_map.get_action_name(Action::GetMetadata);
         for request_status in request_statuses.iter_mut() {
-            if let RequestStatus::PendingValidateAccess { batch_request_id } = request_status {
-                let allowed = loop {
-                    if let Some((current_batch_request_id, allowed)) = retain_iter.next() {
-                        debug_assert!(current_batch_request_id <= *batch_request_id);
-                        if current_batch_request_id == *batch_request_id {
-                            break allowed;
-                        }
-                    } else {
-                        panic!("unexpected end of the batch retain iterator");
+            if let RequestStatus::PendingValidateAccess {
+                resource_checked,
+                namespace_checked,
+            } = *request_status
+            {
+                let resource_allowed = !resource_checked || retain_iter.next() == Some(true);
+                let namespace_allowed = !namespace_checked || retain_iter.next() == Some(true);
+                *request_status = if resource_allowed && namespace_allowed {
+                    RequestStatus::PendingForward
+                } else {
+                    RequestStatus::Rejected {
+                        error: ForbiddenSnafu.build(),
                     }
                 };
-
-                if allowed {
-                    *request_status = RequestStatus::PendingForward;
-                } else {
-                    *request_status = RequestStatus::Rejected {
-                        error: ForbiddenSnafu.build(),
-                    };
-                }
-            } else if let RequestStatus::PendingQueryAcl { first_batch_request_id } = request_status {
-                let get_metadata_action_name = self.inner.action_map.get_action_name(Action::GetMetadata);
+            } else if let RequestStatus::PendingQueryAcl {
+                resource_checked,
+                namespace_checked,
+            } = *request_status
+            {
                 let mut allowed_action_names = Vec::with_capacity(acl_action_names.len());
-                let mut is_get_metadata_allowed = false;
-                for (action_offset, action_name) in acl_action_names.iter().enumerate() {
-                    let action_batch_request_id = *first_batch_request_id + action_offset;
-                    let allowed = loop {
-                        if let Some((current_batch_request_id, allowed)) = retain_iter.next() {
-                            debug_assert!(current_batch_request_id <= action_batch_request_id);
-                            if current_batch_request_id == action_batch_request_id {
-                                break allowed;
-                            }
-                        } else {
-                            panic!("unexpected end of the batch retain iterator");
-                        }
-                    };
-
-                    if allowed {
+                for action_name in acl_action_names {
+                    if !resource_checked || retain_iter.next().expect("unexpected end of the batch retain iterator") {
                         allowed_action_names.push(action_name);
-                        is_get_metadata_allowed |= action_name == get_metadata_action_name;
                     }
                 }
 
-                if is_get_metadata_allowed {
+                let is_get_metadata_allowed = allowed_action_names
+                    .iter()
+                    .any(|action_name| *action_name == get_metadata_action_name);
+                let namespace_allowed = !namespace_checked || retain_iter.next() == Some(true);
+                *request_status = if is_get_metadata_allowed && namespace_allowed {
                     // In tests, ACL values must be consistently sorted.
                     #[cfg(feature = "test")]
                     allowed_action_names.sort_unstable();
 
-                    *request_status = RequestStatus::Ready {
+                    RequestStatus::Ready {
                         value: create_acls_value(allowed_action_names.into_iter().map(|value| value.to_string())),
-                    };
+                    }
                 } else {
-                    *request_status = RequestStatus::Rejected {
+                    RequestStatus::Rejected {
                         error: ForbiddenSnafu.build(),
-                    };
-                }
+                    }
+                };
             }
         }
 
@@ -754,33 +854,23 @@ impl QueryContinuationState {
 }
 
 /// Return the resource uri and the resource type for a resource location.
-fn get_resource_location_permission_query_params(
-    resource_location: &ResourceLocation,
-) -> Result<(&str, ResourceType), Error> {
-    use crate::backend::metadata::resource_location::Resource;
-
-    let (resource, resource_type) = match resource_location
-        .resource
-        .as_ref()
-        .ok_or_else(|| RequestResourceLocationMissingSnafu.build())?
-    {
-        Resource::ResourceAddress(value) => (value.as_str(), ResourceType::Object),
-        Resource::ResourceIdentity(value) => (value.encoded_identity.as_str(), ResourceType::Object),
-        Resource::FolderAddress(value) => (value.uri.as_str(), ResourceType::Folder),
-    };
-
-    Ok((resource, resource_type))
+fn get_resource_location_permission_query_params(resource_location: &ResourceLocation) -> (&str, ResourceType) {
+    match resource_location {
+        ResourceLocation::ResourceAddress(address, _) | ResourceLocation::ResourceIdentity(address) => {
+            (address, ResourceType::Object)
+        },
+        ResourceLocation::ContentAtResourceAddress(content, _) => (&content.resource_address, ResourceType::Object),
+        ResourceLocation::FolderAddress(address, _) => (address, ResourceType::Folder),
+    }
 }
 
 /// Add a resource location to the batch query with an action name string.
 fn try_add_resource_location_hierarchically_with_action_name(
     batch: &mut BatchQueryBuilder<'_>,
-    resource_location: Option<&ResourceLocation>,
+    resource_location: &ResourceLocation,
     action: &str,
 ) -> Result<(), Error> {
-    let resource_location = resource_location.ok_or_else(|| RequestResourceLocationMissingSnafu.build())?;
-
-    let (resource, resource_type) = get_resource_location_permission_query_params(resource_location)?;
+    let (resource, resource_type) = get_resource_location_permission_query_params(resource_location);
 
     batch
         .add_resource_hierarchically_with_action_name(resource, Some(resource_type), action)
@@ -792,12 +882,10 @@ fn try_add_resource_location_hierarchically_with_action_name(
 /// Add a resource location to the batch query.
 fn try_add_resource_location_hierarchically(
     batch: &mut BatchQueryBuilder<'_>,
-    resource_location: Option<&ResourceLocation>,
+    resource_location: &ResourceLocation,
     action: Action,
 ) -> Result<(), Error> {
-    let resource_location = resource_location.ok_or_else(|| RequestResourceLocationMissingSnafu.build())?;
-
-    let (resource, resource_type) = get_resource_location_permission_query_params(resource_location)?;
+    let (resource, resource_type) = get_resource_location_permission_query_params(resource_location);
 
     batch
         .add_resource_hierarchically(resource, Some(resource_type), action)
@@ -820,7 +908,6 @@ fn create_error_entry(error: &Error) -> BatchErrorEntry {
         | Error::RequestResourceIdentityMissing { .. }
         | Error::RequestFolderAddressMissing { .. }
         | Error::MetadataKeyNotEditable { .. }
-        | Error::RequestResourceLocationMissing { .. }
         | Error::InvalidContinuationHandle { .. } => {
             create_batch_error_entry_v1alpha(Code::InvalidArgument, error.to_string())
         },

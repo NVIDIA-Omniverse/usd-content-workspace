@@ -60,8 +60,8 @@ spec:
         - name: smoke-test
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}
-          image: "{{ .Values.smokeTest.image.repository }}:{{ .Values.smokeTest.image.tag | default .Chart.AppVersion }}"
-          imagePullPolicy: {{ .Values.smokeTest.image.pullPolicy }}
+          image: "{{ .Values.smokeTest.image.repository }}:{{ .Values.smokeTest.image.tag | default .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.smokeTest.image.pullPolicy | default .Values.image.pullPolicy }}
           env:
             {{- /*
               Default REST URL: ingress URL when httpProxy is enabled, otherwise the in-cluster Service DNS.

@@ -89,6 +89,55 @@ Create the name of the service account to use
 {{- end }}
 {{- end }}
 
+{{/*
+Name of the RBAC objects: <fullname>.<release namespace>. It includes the
+release namespace so that releases with the same name in different namespaces
+never share a ClusterRole, and a Role this release creates in another watched
+namespace never clashes with one created there by a release of the same name.
+The separator is a dot because namespace names cannot contain one, so the last
+dot always splits the name unambiguously; with "-", release "a" in namespace
+"b-c" and release "a-b" in namespace "c" would share a name.
+*/}}
+{{- define "discovery.rbacName" -}}
+{{- printf "%s.%s" (include "discovery.fullname" .) .Release.Namespace }}
+{{- end }}
+
+{{/*
+Rules shared by the namespaced Roles and the optional ClusterRole.
+*/}}
+{{- define "discovery.rbacRules" -}}
+rules:
+  - apiGroups: [""]
+    resources: ["services"]
+    verbs: ["list", "watch", "get"]
+  - apiGroups: ["projectcontour.io"]
+    resources: ["httpproxies"]
+    verbs: ["list", "watch", "get"]
+{{- end }}
+
+{{/*
+Watched namespaces as a comma-separated string, in the given order, without
+blanks or duplicates. config.kubeNamespace may be a comma-separated string or a
+list; when empty, the release namespace (the namespace the Pod runs in).
+*/}}
+{{- define "discovery.watchedNamespaces" -}}
+{{- $raw := .Values.config.kubeNamespace }}
+{{- if kindIs "slice" $raw }}
+{{- $raw = join "," $raw }}
+{{- end }}
+{{- $list := list }}
+{{- range splitList "," ($raw | default "") }}
+{{- $ns := trim . }}
+{{- if and $ns (not (has $ns $list)) }}
+{{- $list = append $list $ns }}
+{{- end }}
+{{- end }}
+{{- if not $list }}
+{{- $list = list .Release.Namespace }}
+{{- end }}
+{{- join "," $list }}
+{{- end }}
+
 {{- define "discovery.imagePullSecrets" -}}
   {{- $pullSecrets := list }}
 

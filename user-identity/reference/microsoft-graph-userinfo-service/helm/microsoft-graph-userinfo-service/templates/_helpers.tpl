@@ -1,4 +1,21 @@
 {{/*
+SPDX-FileCopyrightText: Copyright 2026 NVIDIA CORPORATION & AFFILIATES
+SPDX-License-Identifier: Apache-2.0
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/}}
+
+{{/*
 Expand the name of the chart.
 */}}
 {{- define "userinfoservice.name" -}}
@@ -87,6 +104,7 @@ Shared environment variable blocks, reused by the writer and reader deployments.
 Each renders a list of env entries; include with `nindent` at the env indentation.
 */}}
 {{- define "userinfoservice.loggingEnv" -}}
+{{- $operations := include "userinfoservice.accessLogOperations" . | fromYaml -}}
 - name: RUST_LOG
   value: {{ .Values.observability.logging.level | quote }}
 - name: STRUCTURED_LOGGING
@@ -96,7 +114,54 @@ Each renders a list of env entries; include with `nindent` at the env indentatio
 {{- if .Values.observability.logging.access.enabled }}
 - name: ACCESS_LOG_HEADERS
   value: {{ .Values.observability.logging.access.headers | toJson | quote }}
+{{- with $operations.include }}
+- name: ACCESS_LOG_INCLUDE_OPERATIONS
+  value: {{ join "," . | quote }}
 {{- end }}
+{{- with $operations.exclude }}
+- name: ACCESS_LOG_EXCLUDE_OPERATIONS
+  value: {{ join "," . | quote }}
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{/*
+Validated access-log operation filter, rendered as YAML with `include` and
+`exclude` lists. Blank entries are dropped, as the service ignores them. Fails
+rendering when a list is not a list of strings, an entry contains a comma, or
+both lists are set, whether or not access logging is enabled. Unknown operation names are rejected by the service at startup.
+*/}}
+{{- define "userinfoservice.accessLogOperations" -}}
+{{- $operations := .Values.observability.logging.access.operations | default dict }}
+{{- if not (kindIs "map" $operations) }}
+{{- fail "observability.logging.access.operations must be a map with include and exclude lists" }}
+{{- end }}
+{{- $lists := dict "include" (ternary (get $operations "include") (list) (hasKey $operations "include")) "exclude" (ternary (get $operations "exclude") (list) (hasKey $operations "exclude")) }}
+{{- range $setting, $names := $lists }}
+{{- if not (kindIs "slice" $names) }}
+{{- fail (printf "observability.logging.access.operations.%s must be a list of operation names; with --set, use {name1,name2}" $setting) }}
+{{- end }}
+{{- $kept := list }}
+{{- range $names }}
+{{- if not (kindIs "string" .) }}
+{{- fail (printf "observability.logging.access.operations.%s entry %v must be a string" $setting .) }}
+{{- end }}
+{{- if contains "," . }}
+{{- fail (printf "observability.logging.access.operations.%s entry %q must not contain a comma" $setting .) }}
+{{- end }}
+{{- if trim . }}
+{{- $kept = append $kept . }}
+{{- end }}
+{{- end }}
+{{- $_ := set $lists $setting $kept }}
+{{- end }}
+{{- $include := $lists.include }}
+{{- $exclude := $lists.exclude }}
+{{- if and $include $exclude }}
+{{- fail "observability.logging.access.operations.include and observability.logging.access.operations.exclude must not both be set" }}
+{{- end }}
+include: {{ $include | toJson }}
+exclude: {{ $exclude | toJson }}
 {{- end }}
 
 {{- define "userinfoservice.forwardHeadersEnv" -}}

@@ -90,6 +90,7 @@ where
                     data_object_size,
                     last_modified_timestamp,
                     native_metadata,
+                    ..
                 } => {
                     let list_item = ListItem {
                         resource_address: resource_address.clone(),

@@ -1,19 +1,12 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use axum::extract::Request;
 use bytes::{Bytes, BytesMut};
 use futures::{pin_mut, Stream, StreamExt};
 use snafu::{IntoError as _, Location, Snafu};
 use storage_core_types::error::{StorageError, StorageErrorExt};
 
 use crate::traits::BoxFuture;
-
-/// Create a data future that reads exactly `expected_len` bytes from the request body.
-/// Trailing request bytes, if any, will be discarded.
-pub fn collect_request_body_future(request: Request, expected_len: usize) -> BoxFuture<Bytes> {
-    collect_body_streamed_future(request.into_body().into_data_stream(), Some, expected_len)
-}
 
 /// Create a data future that reads exactly `expected_len` bytes from the consecutive
 /// Chunk messages in the stream.

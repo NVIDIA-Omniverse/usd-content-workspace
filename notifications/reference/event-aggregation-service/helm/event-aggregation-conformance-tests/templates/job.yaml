@@ -51,6 +51,15 @@ spec:
               value: {{ .Values.auth.required | quote }}
             - name: CONFORMANCE_REQUEST_TIMEOUT
               value: {{ .Values.timeouts.request | quote }}
+            {{- /* The byte limit is rendered as given, without int64. Helm
+            decodes a number from the values as a float64 and renders a large
+            one in exponent notation (4.194304e+06), which the suite accepts as
+            a whole number. Passing the value through unconverted lets the
+            suite reject a fraction or a non-number and name the value the
+            operator set, where int64 would truncate the one and turn the other
+            into 0. */}}
+            - name: CONFORMANCE_REST_MAX_REQUEST_BYTES
+              value: {{ .Values.service.restMaxRequestBytes | quote }}
             - name: SKIP_OPTIONAL_TESTS
               value: {{ .Values.skipOptionalTests | quote }}
           resources:

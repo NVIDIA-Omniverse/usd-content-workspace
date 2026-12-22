@@ -3,18 +3,28 @@
 
 """Unit tests for durable events stream handler."""
 
+import copy
 from unittest.mock import MagicMock
 
 import pytest
-from notification_common.errors.errors import QueueNotFoundError
+from notification_common.errors.errors import AuthorizationError, QueueNotFoundError
 from sse_starlette import sse
 
+from app.lib.permissions import permissions
 from app.lib.rabbitmq import DurableQueueConsumer
 from app.lib.rabbitmq.rabbitmq_base import RabbitMQBase
 from app.lib.models.event_message import EventMessage
 from app.lib.observability.sse_metrics import sse_metrics
 from app.rest.models.sse_events import ConsumeEvent
 from tests.app.rest.handlers.conftest import AsyncIterator
+from tests.fixtures.span_events import (
+    SENTINEL_EVENT,
+    SENTINEL_EVENT_TYPE,
+    SENTINELS,
+    carries_any,
+    span_event_values,
+    streamed_event_attributes,
+)
 
 # noinspection PyProtectedMember
 from app.rest.handlers.durable_events_stream_handler import (
@@ -44,7 +54,9 @@ def mock_sse_response_cls(mocker, mock_sse_response):
 @pytest.fixture
 def mock_validation_get_channel(mocker, mock_chan):
     """
-    Mock the pooled-channel checkout the handler takes to validate the queue.
+    Mock the pooled-channel checkout the handler's pre-flight
+    (``DurableQueueConsumer.authorize_consume``) takes to check the queue
+    exists.
 
     autospec pins the mock to the connector's real get_channel signature, so a
     handler that passes a misspelled pool kwarg (e.g. durable=True) raises
@@ -131,6 +143,39 @@ class TestDurableEventsStream:
         with pytest.raises(QueueNotFoundError):
             await durable_events_stream(mock_request, mock_queue_id)
 
+    async def test_runs_the_pre_flight_for_the_named_queue(
+        self, mocker, mock_request, mock_queue_id, mock_durable_consume
+    ):
+        pre_flight = mocker.patch.object(DurableQueueConsumer, "authorize_consume")
+
+        await durable_events_stream(mock_request, mock_queue_id)
+
+        pre_flight.assert_called_once_with(mock_queue_id)
+
+    async def test_checks_permission_before_existence(
+        self,
+        mocker,
+        mock_request,
+        mock_queue_id,
+        mock_validation_get_channel,
+        mock_durable_consume,
+    ):
+        order = []
+        mocker.patch.object(
+            permissions,
+            "raise_if_cant_consume_durable",
+            side_effect=lambda *_args: order.append("permission"),
+        )
+        mocker.patch.object(
+            DurableQueueConsumer,
+            "get_queue",
+            side_effect=lambda *_args: order.append("existence"),
+        )
+
+        await durable_events_stream(mock_request, mock_queue_id)
+
+        assert order == ["permission", "existence"]
+
     async def test_generates_sse_response(
         self,
         mock_request,
@@ -190,6 +235,85 @@ class TestDurableEventsStream:
 
         error_event_dict = events_received[1]
         assert error_event_dict["event"] == "error"
+
+
+@pytest.mark.asyncio
+class TestDurableEventsStreamRefusedCaller:
+    """
+    A caller the consume check refuses is refused before the response starts,
+    so the surface turns the refusal into an HTTP 403 rather than a 200 stream
+    carrying an ``error`` event, and nothing is taken for it.
+    """
+
+    @pytest.fixture(autouse=True)
+    def refused(self, mocker):
+        mocker.patch.object(
+            permissions,
+            "raise_if_cant_consume_durable",
+            side_effect=AuthorizationError("refused"),
+        )
+
+    @pytest.mark.parametrize("queue_exists", [True, False], ids=["exists", "missing"])
+    async def test_raises_authorization_error(
+        self,
+        mocker,
+        mock_request,
+        mock_queue_id,
+        mock_validation_get_channel,
+        queue_exists,
+    ):
+        mocker.patch.object(
+            DurableQueueConsumer,
+            "get_queue",
+            side_effect=None if queue_exists else QueueNotFoundError(mock_queue_id),
+        )
+
+        with pytest.raises(AuthorizationError, match="refused"):
+            await durable_events_stream(mock_request, mock_queue_id)
+
+    async def test_takes_no_channel(
+        self, mock_request, mock_queue_id, mock_validation_get_channel
+    ):
+        with pytest.raises(AuthorizationError):
+            await durable_events_stream(mock_request, mock_queue_id)
+
+        mock_validation_get_channel.assert_not_called()
+
+    async def test_opens_no_stream(
+        self,
+        mock_request,
+        mock_queue_id,
+        mock_validation_get_channel,
+        mock_sse_response_cls,
+    ):
+        with pytest.raises(AuthorizationError):
+            await durable_events_stream(mock_request, mock_queue_id)
+
+        mock_sse_response_cls.assert_not_called()
+
+    async def test_starts_no_consume(
+        self,
+        mock_request,
+        mock_queue_id,
+        mock_validation_get_channel,
+        mock_durable_consume,
+    ):
+        with pytest.raises(AuthorizationError):
+            await durable_events_stream(mock_request, mock_queue_id)
+
+        DurableQueueConsumer.consume.assert_not_called()
+
+    async def test_records_no_connection(
+        self,
+        mock_request,
+        mock_queue_id,
+        mock_validation_get_channel,
+        mock_sse_start_connection,
+    ):
+        with pytest.raises(AuthorizationError):
+            await durable_events_stream(mock_request, mock_queue_id)
+
+        mock_sse_start_connection.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -312,3 +436,62 @@ class TestDurableSseMetrics:
             metadata=connection_metadata,
             is_error_disconnect=True,
         )
+
+
+#: A durable queue id, which the ``connected`` frame carries and which, unlike
+#: a reconnect token, is not a credential.
+DURABLE_QUEUE_ID = "durable-span-queue"
+
+
+@pytest.mark.asyncio
+class TestDurableStreamSpanEvents:
+    """
+    With tracing on, each frame the stream sends adds a span event that
+    carries its kind, the published type and a size, and nothing of the
+    event's body, resource path or principal.
+    """
+
+    @pytest.fixture
+    def streamed(self, recorded_spans, mock_request, connection_metadata):
+        """Stream ``SENTINEL_EVENT`` to completion; return the span exporter."""
+
+        async def _run():
+            source = AsyncIterator([EventMessage(copy.deepcopy(SENTINEL_EVENT))])
+            generator = _durable_event_generator(
+                mock_request, source, DURABLE_QUEUE_ID, connection_metadata
+            )
+            [_ async for _ in generator]
+            return recorded_spans
+
+        return _run
+
+    async def test_each_frame_reports_its_kind(self, streamed):
+        exporter = await streamed()
+
+        assert [e["sse_event"] for e in streamed_event_attributes(exporter)] == [
+            "connected",
+            "event",
+        ]
+
+    async def test_the_event_frame_names_the_published_type(self, streamed):
+        exporter = await streamed()
+
+        assert streamed_event_attributes(exporter)[1]["event_type"] == (
+            SENTINEL_EVENT_TYPE
+        )
+
+    async def test_the_event_frame_reports_its_size(self, streamed):
+        exporter = await streamed()
+
+        assert streamed_event_attributes(exporter)[1]["data_bytes"] > 0
+
+    async def test_the_span_counts_the_frames(self, streamed):
+        exporter = await streamed()
+
+        [span] = exporter.get_finished_spans()
+        assert span.attributes["message_count"] == 2
+
+    async def test_no_span_event_carries_the_body_path_or_principal(self, streamed):
+        exporter = await streamed()
+
+        assert not carries_any(span_event_values(exporter), SENTINELS)

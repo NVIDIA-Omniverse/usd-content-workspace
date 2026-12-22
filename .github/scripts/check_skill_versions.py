@@ -1,20 +1,23 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Keep pre-release versions out of the skills under `skills/`.
+"""Keep unpublished pre-release versions out of skill guidance (Python 3.11+).
 
 Skills track released versions only: plain `X.Y.Z`, or a pre-release
 identifier that NVIDIA actually publishes (see `PUBLISHED`). Unreleased
 source is described as "unreleased" next to the last released version, never
-by its rc, alpha, beta, or development build number.
+by its rc, alpha, beta, or development build number. Only the exact generated
+source table may list the checkout's prerelease identifiers.
 """
 
 import re
 import sys
 from pathlib import Path
 
+from service_versions import SKILL, ensure_python, inventory, read, table
+
 # Pre-release versions under which NGC API resources are published
-# (skills/usd-content-workspace-expert/references/versions/released-inventory.md).
+# (skills/usd-content-workspace-expert/references/versions-released-inventory.md).
 PUBLISHED = {
     "1.0.0-alpha.1",
     "1.0.0-beta.1",
@@ -39,7 +42,12 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def check(path: Path) -> list[str]:
     errors = []
-    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+    text = path.read_text(encoding="utf-8")
+    if path == ROOT / SKILL:
+        # Exempt only a byte-for-byte match, never arbitrary text between markers.
+        generated = table(SKILL, inventory(read))
+        text = text.replace(generated, "\n" * generated.count("\n"), 1)
+    for number, line in enumerate(text.splitlines(), 1):
         for match in FULL.finditer(line):
             if match.group(0) not in PUBLISHED:
                 errors.append(f"{path.relative_to(ROOT)}:{number}: unreleased version {match.group(0)}")
@@ -50,6 +58,7 @@ def check(path: Path) -> list[str]:
 
 
 def main() -> int:
+    ensure_python()
     errors = [e for p in sorted((ROOT / "skills").rglob("*.md")) for e in check(p)]
     for error in errors:
         print(error)

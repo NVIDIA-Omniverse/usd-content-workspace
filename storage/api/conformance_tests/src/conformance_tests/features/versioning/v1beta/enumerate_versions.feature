@@ -38,6 +38,30 @@ Feature: EnumerateVersions()
     | GRPC     | OK                |
     | REST     | 200               |
 
+  # VersionInfo.resource_address (field 3, additive) is the versioned address that reads each version, where the
+  # storage keeps versions. IsVersioned is a v1alpha capability query, so the v1alpha versioning gate comes first and
+  # the v1beta one selects the version EnumerateVersions is called in.
+  @optional
+  Scenario Outline: EnumerateVersions reports the resource address of each version, which reads that version
+    Given the service speaks '<protocol>'
+    And the '<protocol>' service supports the 'versioning' API in version 'v1alpha' for feature 'is_versioned'
+    And the '<protocol>' service supports the 'fileobject' API in version 'v1beta' for feature 'fileobject'
+    Given a resource address for 'version-addresses-<protocol>.bin'
+    And the '<protocol>' storage retains object versions
+    And the '<protocol>' service supports the 'versioning' API in version 'v1beta' for feature 'versioning'
+    And a test object of size '1024' with rand seed '904101' at that address
+    And we add a version of size '2048' with rand seed '904102' at that address
+    When calling '<protocol>' EnumerateVersions exhaustively on that address returns '<return_value>'
+    And the EnumerateVersions returned '2' items
+    And memorizing the resource address with index '0' from EnumerateVersions as 'oldest_version_address'
+    And memorizing the resource address with index '-1' from EnumerateVersions as 'newest_version_address'
+    Then calling '<protocol>' ReadFromAddress with mode 'body' on memorized 'oldest_version_address' downloads the data using the specified preference and it has the correct content for rand seed '904101'
+    And calling '<protocol>' ReadFromAddress with mode 'body' on memorized 'newest_version_address' downloads the data using the specified preference and it has the correct content for rand seed '904102'
+  Examples:
+    | protocol | return_value |
+    | GRPC     | OK           |
+    | REST     | 200          |
+
 # Commented this out - deleting individual versions is not possible with the proposed delete API
 # You can only delete with a resource_address, which would remove all versions or mark all versions with a
 # tombstone

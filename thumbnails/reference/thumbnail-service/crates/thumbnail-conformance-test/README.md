@@ -48,7 +48,7 @@ deleting a blob. AGENTS.md's "Fixture sampling" section has the full reasoning. 
 skippable either — they are the only ones that exercise generation, and a run that certifies a
 deployment while quietly omitting them is worse than one that leaves artefacts.
 
-### On a non-conformant deployment, the bound case can make the source unreadable
+### On a non-conformant deployment, the bound case can enqueue excess work
 
 **Against a conformant deployment this costs nothing** — the specification-count case is refused with
 `400` / `INVALID_ARGUMENT` and writes nothing at all. The paragraph below is about what happens when
@@ -56,17 +56,20 @@ the deployment you are certifying turns out not to enforce the bound.
 
 Preflight reads `specifications.maxItems` from `/api-docs/openapi.json` and compares it to the
 independent documented bound of 1000. Only a match allows an `advertised + 1` enforcement probe.
-A deployment accepting that request may generate that many thumbnails and write **one association per specification onto `--source-file`**. The specifications are identical,
-so they collapse to a single destination address and the leftover blobs are not the problem — the
-source's association metadata is. Past enough entries it exceeds what storage returns in one
-response, and from then on `GET /v1alpha/thumbnails` and `DELETE /v1alpha/associations` for that
-address fail. Observed while developing this case: storage answers `InvalidArgument: response is too
-large`, which the service reports as `502`, and every read and disassociate case against that source
-failed on subsequent runs until the object was abandoned.
+A deployment accepting that request may enqueue that many generation tasks and leave generated blobs
+and associations. Identical specifications normally share a destination address, but repeated work
+and retained metadata depend on the deployed worker and association behavior.
 
-So when you pick `--source-file`, pick one you are willing to lose. A dedicated test object is
-right; a real asset whose thumbnails matter is not. The suite reports this in the failing case as
-well, because an accepting response may already have started the work.
+Current reads and targeted disassociation drain every page of Storage's `QueryMetadata` stream.
+Exceeding the former unary entry limit alone no longer breaks these operations. Large collections
+still consume memory and add enumeration/removal latency. Storage stream faults or exhausted
+per-attempt deadlines can still fail enumeration with HTTP `502` or gRPC `UNAVAILABLE`; incomplete
+collections are discarded before reads or removal. Older deployments using unary enumeration may
+still hit the old limit.
+
+Use a dedicated disposable `--source-file` whose generated artifacts and associations can be
+abandoned. The suite reports this risk in the failing case because an accepting response may already
+have started work; it does not wait for completion or remove generated artifacts.
 
 Both transports run this case, so a default `--test-suite=all` run does the above **twice** — once
 per transport — against the same source.

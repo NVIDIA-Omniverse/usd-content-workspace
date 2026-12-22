@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::access_log::AccessLogConfig;
 use crate::cache::{Caches, EvaluationCache, MetadataCache};
 use permission_core::PolicySetCache;
 use crate::config::ServiceConfig;
@@ -36,6 +37,7 @@ use permission_service_notification_proto::nvidia::omniverse::notifications::pub
 use reqwest::Client as HttpClient;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use tokio_util::task::TaskTracker;
 use tonic::codegen::InterceptedService;
 use tonic::transport::Channel;
 use tonic::transport::{Certificate, ClientTlsConfig, Endpoint};
@@ -149,6 +151,7 @@ impl ServiceIdentity {
 
 #[derive(Clone)]
 pub struct AppState {
+    pub access_log: Arc<AccessLogConfig>,
     pub auth_cache: Arc<AuthCache>,
     pub authorizer: Arc<Authorizer>,
     pub config: Arc<ServiceConfig>,
@@ -160,6 +163,8 @@ pub struct AppState {
     pub evaluation_cache: Arc<EvaluationCache>,
     pub policy_set_cache: Arc<PolicySetCache>,
     pub event_client: Option<EventClient>,
+    /// Change-event publishes still in flight, awaited before the service exits.
+    pub event_tasks: TaskTracker,
     /// Shared outbound service identity, present when publishing or consuming is
     /// enabled. Reused by the event consumer to authenticate its subscription.
     pub service_identity: Option<ServiceIdentity>,
@@ -169,9 +174,15 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// Builds the shared state. `url_remapper` is the snapshot from
+    /// [`load_url_remapper`] that config-file policies were remapped with, so
+    /// requests and policies use the same rules.
+    #[allow(clippy::too_many_arguments)]
     pub async fn new(
         caches: Caches,
         config: ServiceConfig,
+        access_log: AccessLogConfig,
+        url_remapper: Option<Arc<UrlRemapper>>,
         policies: Arc<dyn PolicyStorage>,
         metadata: Arc<dyn MetadataStorage>,
         metrics: Metrics,
@@ -210,19 +221,8 @@ impl AppState {
             None
         };
 
-        let url_remapper = if config.url_remapper.enabled {
-            let remapper_config = load_url_remapper_config(&config.url_remapper.file);
-            UrlRemapper::from_config(remapper_config)
-                .unwrap_or_else(|e| {
-                    tracing::error!("Invalid URL remapper configuration: {}", e);
-                    std::process::exit(1);
-                })
-                .map(Arc::new)
-        } else {
-            None
-        };
-
         AppState {
+            access_log: Arc::new(access_log),
             auth_cache: caches.auth,
             authorizer: Arc::new(Authorizer::new()),
             client,
@@ -234,10 +234,24 @@ impl AppState {
             policy_set_cache: caches.policy_set,
             metrics: Arc::new(metrics),
             event_client,
+            event_tasks: TaskTracker::new(),
             service_identity,
             url_remapper,
         }
     }
+}
+
+/// Reads and validates the URL remapper configuration once, or returns `None`
+/// when remapping is disabled. An unreadable or invalid configuration is an
+/// error that stops the service.
+pub fn load_url_remapper(config: &ServiceConfig) -> Result<Option<Arc<UrlRemapper>>, String> {
+    if !config.url_remapper.enabled {
+        return Ok(None);
+    }
+    let remapper_config = load_url_remapper_config(&config.url_remapper.file)?;
+    UrlRemapper::from_config(remapper_config)
+        .map(|remapper| remapper.map(Arc::new))
+        .map_err(|e| format!("Invalid URL remapper configuration: {e}"))
 }
 
 /// Builds the shared outbound service identity and spawns the single background

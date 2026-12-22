@@ -32,6 +32,7 @@ pub mod mock_storage_server;
 pub mod mock_publisher_server;
 
 pub mod trace_probe;
+pub mod tracing_capture;
 
 use crate::notifications::EventConsumerConfig;
 use crate::notifications::*;

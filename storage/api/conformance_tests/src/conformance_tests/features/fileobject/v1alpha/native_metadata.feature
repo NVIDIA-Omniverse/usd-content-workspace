@@ -372,14 +372,18 @@ Feature: Native metadata
 
   Scenario Outline: Native metadata support query rejects version addresses
     Given the service speaks '<protocol>'
+    And the '<protocol>' service supports the 'versioning' API in version 'v1alpha' for feature 'versioning'
     And the '<protocol>' service supports the 'fileobject' API in version 'v1alpha' for feature 'fileobject'
     Given a resource address for 'support-query-version-<protocol>.bin'
-    And a version-like resource address for that address
-    Then calling '<protocol>' native metadata support on that address returns '<return_value>'
+    And an object of size '1024' exists at that address and is readable
+    And we add a version of size '2048' with rand seed '42' at that address
+    When calling '<protocol>' EnumerateVersions exhaustively on that address returns '<enumerate_return_value>'
+    And memorizing the resource address with index '0' from EnumerateVersions as 'oldest_version_address'
+    Then calling '<protocol>' native metadata support on memorized 'oldest_version_address' returns '<return_value>'
     Examples:
-      | protocol | return_value     |
-      | GRPC     | INVALID_ARGUMENT |
-      | REST     | 400              |
+      | protocol | enumerate_return_value | return_value     |
+      | GRPC     | OK                     | INVALID_ARGUMENT |
+      | REST     | 200                    | 400              |
 
   Scenario Outline: Native metadata support query preserves write authorization errors
     Given the service speaks '<protocol>'

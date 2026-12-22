@@ -20,6 +20,7 @@ import { http, HttpResponse } from "msw";
 import { setupServer } from "msw/node";
 import { list } from "radash";
 import { Connection } from "@/state/appStore";
+import { createSearchResultListItem } from "@/state/path";
 import { createMockDirectoryHandle } from "@/test-utils/mockFileSystemAccessApi";
 import { createMockFile, createMockFolder } from "@/test-utils/mockPath";
 import { createTestAuth, createTestQueryClient } from "@/test-utils/utils";
@@ -45,6 +46,11 @@ const mockFileActionNotification = vi.fn(() => {
 
 vi.mock("./useFileActionNotification", () => ({
   useFileActionNotification: () => () => mockFileActionNotification(),
+}));
+
+const mockShowNotification = vi.fn();
+vi.mock("./useNotification", () => ({
+  useNotification: () => ({ show: mockShowNotification }),
 }));
 
 const server = setupServer();
@@ -136,6 +142,59 @@ describe("useFileDownload", () => {
     await expect(result.current.download([], createMockDirectoryHandle("test-dir", []))).rejects.toThrow(
       "No connection available"
     );
+  });
+
+  it.each([
+    ["model.usd", "model.usd"],
+    ["model:1.usd", "model?1.usd"],
+  ])("rejects local name collisions between %s and %s before downloading", async (first, second) => {
+    const files = ["/other.usd", `/a/${encodeURIComponent(first)}`, `/b/${encodeURIComponent(second)}`].map((url) =>
+      createSearchResultListItem({ url, score: 1 })
+    );
+    const directory = createMockDirectoryHandle("downloads", []);
+    const { result } = renderHook(() => useFileDownload(mockConnection), { wrapper });
+
+    await act(async () => result.current.download(files, directory));
+
+    expect(mockCreateServiceApiDiscovery).not.toHaveBeenCalled();
+    expect(directory.getFileHandle).not.toHaveBeenCalled();
+    expect(directory.getDirectoryHandle).not.toHaveBeenCalled();
+    expect(mockFileActionNotification).not.toHaveBeenCalled();
+    expect(mockShowNotification).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "error",
+        title: "Cannot download items with the same name",
+      })
+    );
+  });
+
+  it.each([undefined, 0, 2000])("downloads search results using storage size when indexed size is %s", async (size) => {
+    const notification = createMockNotification();
+    mockFileActionNotification.mockReturnValue(notification);
+    const stat = vi.fn(
+      () =>
+        new HttpResponse(null, {
+          status: 204,
+          headers: { "X-Nvidia-Omniverse-Storage-Metadata": JSON.stringify({ data_object_size: 1500 }) },
+        })
+    );
+    server.use(
+      http.head("https://test-endpoint.com/v1alpha/fileobject/by-address/*", stat),
+      http.get("https://test-endpoint.com/v1alpha/fileobject/by-address/*", () => new HttpResponse("x".repeat(1500)))
+    );
+    const entries: FileSystemFileHandle[] = [];
+    const directory = createMockDirectoryHandle("downloads", entries);
+    const file = createSearchResultListItem({ url: "/a/model.usd", score: 1, metadata: { size } });
+    const { result } = renderHook(() => useFileDownload(mockConnection), { wrapper });
+
+    await act(async () => result.current.download([file], directory));
+
+    expect(stat).toHaveBeenCalledOnce();
+    expect(notification.complete).toHaveBeenCalledWith([file.resourceAddress]);
+    expect(notification.fail).not.toHaveBeenCalled();
+    expect(entries).toHaveLength(1);
+    expect((await entries[0].getFile()).size).toBe(1500);
+    expect(directory.removeEntry).not.toHaveBeenCalled();
   });
 
   it("should download files", async () => {

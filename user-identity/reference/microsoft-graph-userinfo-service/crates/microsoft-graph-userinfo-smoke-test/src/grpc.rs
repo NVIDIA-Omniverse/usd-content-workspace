@@ -30,7 +30,7 @@ use crate::{HINT, INFO, TestError, TestRunner};
 
 /// Generated UserInfoService client / message types.
 pub mod proto {
-    tonic::include_proto!("nvidia.omniverse.userinfo.v1alpha");
+    tonic::include_proto!("nvidia.omniverse.userinfo.v1beta");
 }
 
 use proto::user_info_service_client::UserInfoServiceClient;
@@ -272,7 +272,7 @@ pub async fn run_grpc_tests(
             &TestError::new(
                 "UserInfoService/ListUsers returned 0 users",
                 format!(
-                    "{HINT}   * Same causes as an empty REST /api/v1alpha/users response (see test 4a hints)\n\
+                    "{HINT}   * Same causes as an empty REST /api/v1beta/users response (see test 4a hints)\n\
                      {HINT}   * If REST 4a passed but gRPC 5a is empty, the gRPC service is reading a different provider state — check logs",
                 ),
             ),
@@ -352,7 +352,7 @@ pub async fn run_grpc_tests(
             &TestError::new(
                 "UserInfoService/ListGroups returned 0 groups",
                 format!(
-                    "{HINT}   * Same causes as an empty REST /api/v1alpha/groups response (see test 4c hints)",
+                    "{HINT}   * Same causes as an empty REST /api/v1beta/groups response (see test 4c hints)",
                 ),
             ),
         );

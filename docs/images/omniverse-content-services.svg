@@ -1,0 +1,284 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     viewBox="0 0 2734 1038" role="group" class="ocs-map" id="ecosystem" width="100%"
+     aria-labelledby="ocs-title ocs-description" data-focus="usd-content-workspace">
+  <title id="ocs-title">Omniverse Content Services component map</title>
+  <desc id="ocs-description">Workstation, cloud and on-premises applications use usd-caches and ovstorage.
+    The workspace connects storage, permissions, user identity, metadata, notifications and discovery
+    to local, cloud and enterprise systems. Thumbnails and the companion repositories usd-search,
+    ovlive and ovpackage add previews, search, collaboration and packaging.</desc>
+  <style>
+    .ocs-map text { font-family: "NVIDIA Sans", Arial, "Liberation Sans", sans-serif; fill: #171c1f; font-weight: 700 }
+    .ocs-map .ocs-row { font-size: 29px }
+    .ocs-map .environment { fill: #207fae }
+    .ocs-map .layer { fill: #76b900 }
+    .ocs-map .headline { font-size: 36px }
+    .ocs-map .component { font-size: 32px }
+    .ocs-map .detail { fill: #505050; font-size: 31px; font-weight: 400 }
+    .ocs-icon-line { fill: none; stroke: currentColor; stroke-width: 2.75; stroke-linejoin: round; stroke-linecap: round }
+    .ocs-map .border { fill: none; stroke: #76b900; stroke-width: 2; stroke-linejoin: round }
+    .ocs-map .tile { fill: white; stroke: #9cbc72; stroke-width: 2 }
+    /* Set data-focus on the root svg to the repository name. */
+    [data-focus="usd-content-workspace"] #usd-content-workspace,
+    [data-focus="usd-caches"] #usd-caches,
+    [data-focus="ovstorage"] #ovstorage,
+    [data-focus="usd-search"] #usd-search,
+    [data-focus="ovlive"] #ovlive,
+    [data-focus="ovpackage"] #ovpackage { stroke: #76b900; stroke-width: 11; stroke-linejoin: round }
+    .ocs-map a .border { pointer-events: all }
+    .ocs-map a { color: #76b900; cursor: pointer; text-decoration: none }
+    .ocs-map a:hover .tile, .ocs-map a:focus .tile,
+    .ocs-map a:hover .border, .ocs-map a:focus .border { stroke: #207fae; stroke-width: 6 }
+    .ocs-map a:hover text, .ocs-map a:focus text { fill: #126591 }
+    .ocs-map[data-focus="usd-content-workspace"] .companion { opacity: .38 }
+    .ocs-map[data-focus] .companion:hover, .ocs-map[data-focus] .companion:focus { opacity: 1 }
+    #overview .ocs-map #usd-content-workspace, .ocs-map:target #usd-content-workspace { stroke-width: 2 }
+    #overview .ocs-map .workspace-name, .ocs-map:target .workspace-name { font-weight: 400 }
+    #overview .ocs-map .companion, .ocs-map:target .companion { opacity: 1 }
+  </style>
+  <defs>
+    <g id="monitor" class="ocs-icon-line">
+      <rect x="1" y="4" width="33" height="22" rx="3"/>
+      <path d="M17.5 26v6 M11 32h13"/>
+    </g>
+    <path id="cloud" class="ocs-icon-line" d="M12 29a11 11 0 1 1 10.6-14H27a7 7 0 1 1 0 14Z"/>
+    <g id="rack" class="ocs-icon-line">
+      <rect x="1" y="2" width="33" height="13" rx="3"/>
+      <rect x="1" y="21" width="33" height="13" rx="3"/>
+      <path d="M8 8.5h.1 M8 27.5h.1"/>
+    </g>
+    <path id="disk" class="ocs-icon-line" d="M1 18 7 6q1-2 3-2h16q2 0 3 2l6 12v10q0 3-3 3H4q-3 0-3-3Z M1 18h34 M8 24.5h.1 M15 24.5h.1"/>
+    <g id="database" class="ocs-icon-line">
+      <ellipse cx="18" cy="6" rx="15.5" ry="5"/>
+      <path d="M2.5 6v23c0 7 31 7 31 0V6 M2.5 17.5c0 7 31 7 31 0"/>
+    </g>
+    <g id="cache" class="ocs-icon-line">
+      <path d="m19 1-16 18q-1 2 1 2h13l-3 12q0 2 2 1l17-19q1-2-1-2H18l4-11q0-2-3-1Z"/>
+    </g>
+    <path id="plug" class="ocs-icon-line" d="M8 11h20v10q0 5-6 5h-8q-6 0-6-5Z M13 11V1 M23 11V1 M18 26v8"/>
+    <g id="search" class="ocs-icon-line">
+      <circle cx="15.5" cy="15.5" r="13.5"/>
+      <path d="M25.5 25.5 34 33"/>
+    </g>
+    <g id="photo" class="ocs-icon-line">
+      <rect x="2" y="3" width="31" height="30" rx="4"/>
+      <circle cx="12.5" cy="13" r="3.2"/>
+      <path d="m9 32 14-14q3-3 6 0l4 4"/>
+    </g>
+    <g id="people" class="ocs-icon-line">
+      <circle cx="13" cy="9.5" r="7"/>
+      <path d="M1 33v-3q0-7 7-7h10q7 0 7 7v3 M25 3c7 1 7 12 0 13 M30 23q5 1 5 7v3"/>
+    </g>
+    <path id="package" class="ocs-icon-line" d="M18 1 33 9v18l-15 8L3 27V9Z M3 9l15 8 15-8 M18 17v18 M10.5 5l15 8"/>
+    <path id="shield" class="ocs-icon-line" d="M18 1q-7 5-14 6v12q0 11 14 16 14-5 14-16V7Q25 6 18 1Z M13 18l4 3 6-6"/>
+    <g id="identity" class="ocs-icon-line">
+      <rect x="2" y="5" width="32" height="30" rx="4"/>
+      <circle cx="18" cy="18" r="7"/>
+      <path d="M11 5V1 M25 5V1 M7 34q2-9 11-9t11 9"/>
+    </g>
+    <g id="tag" class="ocs-icon-line">
+      <path d="M1 3q0-2 2-2h14q2 0 4 2l13 13q3 3 0 6L22 34q-3 3-6 0L3 21q-2-2-2-4Z"/>
+      <circle cx="11" cy="11" r="2" fill="currentColor" stroke="none"/>
+    </g>
+    <path id="bell" class="ocs-icon-line" d="M4 26q-3 0-1-3 5-5 5-11a10 10 0 0 1 20 0q0 6 5 11 2 3-1 3Z M15 33q3 4 6 0"/>
+    <g id="tree" class="ocs-icon-line">
+      <rect x="13" y="1" width="10" height="10" rx="2"/>
+      <rect x="1" y="24" width="10" height="10" rx="2"/>
+      <rect x="25" y="24" width="10" height="10" rx="2"/>
+      <path d="M18 11v7 M6 24v-4q0-2 2-2h20q2 0 2 2v4"/>
+    </g>
+    <g id="services" color="#76b900">
+      <rect width="40" height="34" fill="#eff6e8"/>
+      <use xlink:href="#database" transform="translate(8 5) scale(.66)"/>
+    </g>
+    <g id="tools" color="#ae6b00">
+      <rect width="40" height="34" fill="#f7f7f2"/>
+      <g class="ocs-icon-line" style="stroke-width:1.8">
+        <rect x="8" y="10" width="9" height="18" rx="1.5"/>
+        <rect x="22" y="5" width="9" height="9" rx="1.5"/>
+        <path d="M8 19h16q2 0 2 2v5q0 2-2 2h-9"/>
+      </g>
+    </g>
+    <g id="repositories" color="#8150b0">
+      <rect width="40" height="34" fill="#f6f5f8"/>
+      <use xlink:href="#photo" transform="translate(14 4) scale(.52)"/>
+      <path d="M12 12H9v14q0 2 2 2h13v-4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+    </g>
+    <g id="two-capabilities">
+      <use xlink:href="#services"/>
+      <use xlink:href="#tools" x="44"/>
+    </g>
+    <g id="three-capabilities">
+      <use xlink:href="#two-capabilities"/>
+      <use xlink:href="#repositories" x="88"/>
+    </g>
+    <path id="arrow" fill="#7c8990" d="M0 0l7 7H3.5v18H7l-7 7-7-7h3.5V7H-7Z"/>
+    <g id="environment-row">
+      <rect x="350" width="766" height="68" fill="#edf5fa"/>
+      <rect x="1138" width="766" height="68" fill="#edf5fa"/>
+      <rect x="1928" width="766" height="68" fill="#edf5fa"/>
+      <rect x="45" width="2649" height="68" fill="none" stroke="#237fb0" stroke-width="2"/>
+    </g>
+  </defs>
+  <rect width="2734" height="1038" fill="white"/>
+  <g color="#207fae">
+    <use xlink:href="#environment-row" y="45"/>
+    <text class="ocs-row environment" x="62" y="90">Your Compute</text>
+    <use xlink:href="#monitor" x="379" y="61"/>
+    <use xlink:href="#cloud" x="1169" y="61"/>
+    <use xlink:href="#rack" x="1959" y="61"/>
+    <g class="headline">
+      <text x="458" y="91">Workstation</text>
+      <text x="1248" y="91">Cloud</text>
+      <text x="2038" y="91">On-prem</text>
+    </g>
+    <use xlink:href="#environment-row" y="929"/>
+    <text class="ocs-row environment" x="62" y="974">Your Systems</text>
+    <use xlink:href="#disk" x="380" y="946"/>
+    <use xlink:href="#cloud" x="1171" y="946"/>
+    <use xlink:href="#database" x="1960" y="945"/>
+    <g font-size="34">
+      <text x="458" y="976">Local &amp; network storage</text>
+      <text x="1248" y="976">Cloud storage</text>
+      <text x="2038" y="976">PLM &amp; content systems</text>
+    </g>
+  </g>
+  <g fill="#7c8990">
+    <use xlink:href="#arrow" transform="translate(732 113) scale(1 1.13)"/>
+    <use xlink:href="#arrow" transform="translate(1522 113) scale(1 1.13)"/>
+    <use xlink:href="#arrow" transform="translate(2312 113) scale(1 1.13)"/>
+    <use xlink:href="#arrow" transform="translate(1522 218) scale(1 1.06)"/>
+    <use xlink:href="#arrow" transform="translate(1522 412) scale(1 .65)"/>
+    <use xlink:href="#arrow" transform="translate(732 894) scale(1 1.09)"/>
+    <use xlink:href="#arrow" transform="translate(1522 894) scale(1 1.09)"/>
+    <use xlink:href="#arrow" transform="translate(2312 894) scale(1 1.09)"/>
+  </g>
+  <g color="#76b900">
+    <a href="https://github.com/NVIDIA-Omniverse/usd-caches" aria-label="Open usd-caches on GitHub">
+      <rect x="350" y="150" width="2344" height="68" fill="#eff6e8"/>
+      <rect class="border" id="usd-caches" x="45" y="149.5" width="2649" height="68"/>
+      <text class="ocs-row" x="62" y="194">usd-caches</text>
+      <use xlink:href="#cache" transform="translate(401 169) scale(.75)"/>
+      <text class="component" x="469" y="194">Caching</text>
+      <use xlink:href="#three-capabilities" x="652" y="166"/>
+      <text class="detail" x="837" y="194" textLength="595" lengthAdjust="spacingAndGlyphs">Reuse files and derived data near compute</text>
+    </a>
+  </g>
+  <g color="#76b900">
+    <rect x="350" y="252" width="2344" height="70" fill="#edf5fa"/>
+    <rect x="45" y="252" width="2649" height="160" fill="none" stroke="#237fb0" stroke-width="2"/>
+    <text class="ocs-row environment" x="62" y="298">Application</text>
+    <text x="398" y="301" font-size="38" textLength="408" lengthAdjust="spacingAndGlyphs">Omniverse ecosystem</text>
+    <text class="detail" x="972" y="298" textLength="828" lengthAdjust="spacingAndGlyphs">Applications, tools, content agents and simulation workflows</text>
+    <a href="https://github.com/NVIDIA-Omniverse/ovstorage" aria-label="Open ovstorage on GitHub">
+      <rect x="380" y="333" width="2286" height="68" fill="#eff6e8"/>
+      <rect class="border" id="ovstorage" x="73.5" y="332.5" width="2593" height="69"/>
+      <text class="ocs-row" x="90" y="378">ovstorage</text>
+      <use xlink:href="#plug" transform="translate(400 353) scale(.78)"/>
+      <text x="469" y="377" font-size="31" textLength="299" lengthAdjust="spacingAndGlyphs">client + USD resolver</text>
+      <use xlink:href="#three-capabilities" x="1057" y="350"/>
+      <text class="detail" x="1298" y="377" textLength="634" lengthAdjust="spacingAndGlyphs">Connect once to access content across systems</text>
+    </a>
+  </g>
+  <g color="#76b900">
+    <rect x="350" y="476" width="2344" height="138" fill="#f5f7f3"/>
+    <rect x="350" y="630" width="2344" height="256" fill="#f5f7f3"/>
+    <rect class="border" id="usd-content-workspace" x="45.5" y="432.5" width="2649" height="461"/>
+    <a href="https://github.com/NVIDIA-Omniverse/usd-content-workspace" aria-label="Open usd-content-workspace on GitHub">
+      <text x="62" y="470" class="ocs-row workspace-name" textLength="315" lengthAdjust="spacingAndGlyphs">usd-content-workspace</text>
+    </a>
+    <text class="ocs-row layer" x="324" y="556" text-anchor="end">Enrich</text>
+    <text class="ocs-row layer" x="324" y="769" text-anchor="end">Adapt</text>
+    <a href="https://github.com/NVIDIA-Omniverse/usd-search" aria-label="Open usd-search on GitHub" class="companion">
+      <g transform="translate(392 494)">
+        <rect class="tile" id="usd-search" width="535" height="101"/>
+        <use xlink:href="#search" x="24" y="17"/>
+        <text class="component" x="97" y="46">usd-search</text>
+        <use xlink:href="#three-capabilities" x="384" y="14"/>
+        <text class="detail" x="34" y="90" textLength="313" lengthAdjust="spacingAndGlyphs">Search by text or image</text>
+      </g>
+    </a>
+    <a href="https://github.com/NVIDIA-Omniverse/usd-content-workspace/tree/main/thumbnails" aria-label="Open thumbnails on GitHub">
+      <g transform="translate(967 494)">
+        <rect class="tile" width="535" height="101"/>
+        <use xlink:href="#photo" x="24" y="17"/>
+        <text class="component" x="97" y="46">Thumbnails</text>
+        <use xlink:href="#two-capabilities" x="428" y="14"/>
+        <text class="detail" x="34" y="90" textLength="255" lengthAdjust="spacingAndGlyphs">Preview before use</text>
+      </g>
+    </a>
+    <a href="https://github.com/NVIDIA-Omniverse/ovlive" aria-label="Open ovlive on GitHub" class="companion">
+      <g transform="translate(1542 494)">
+        <rect class="tile" id="ovlive" width="535" height="101"/>
+        <use xlink:href="#people" x="24" y="17"/>
+        <text class="component" x="97" y="46">ovlive</text>
+        <use xlink:href="#two-capabilities" x="428" y="14"/>
+        <text class="detail" x="34" y="90" textLength="196" lengthAdjust="spacingAndGlyphs">Live USD edits</text>
+      </g>
+    </a>
+    <a href="https://github.com/NVIDIA-Omniverse/ovpackage" aria-label="Open ovpackage on GitHub" class="companion">
+      <g transform="translate(2117 494)">
+        <rect class="tile" id="ovpackage" width="535" height="101"/>
+        <use xlink:href="#package" x="24" y="17"/>
+        <text class="component" x="97" y="46">ovpackage</text>
+        <use xlink:href="#three-capabilities" x="384" y="14"/>
+        <text class="detail" x="34" y="90" textLength="340" lengthAdjust="spacingAndGlyphs">Reuse exact scene inputs</text>
+      </g>
+    </a>
+    <a href="https://github.com/NVIDIA-Omniverse/usd-content-workspace/tree/main/storage" aria-label="Open storage on GitHub">
+      <g transform="translate(392 648)">
+        <rect class="tile" width="719" height="101"/>
+        <use xlink:href="#disk" x="24" y="17"/>
+        <text class="component" x="97" y="46">Storage</text>
+        <use xlink:href="#three-capabilities" x="568" y="14"/>
+        <text class="detail" x="34" y="90" textLength="485" lengthAdjust="spacingAndGlyphs">Read, save and version your content</text>
+      </g>
+    </a>
+    <a href="https://github.com/NVIDIA-Omniverse/usd-content-workspace/tree/main/permissions" aria-label="Open permissions on GitHub">
+      <g transform="translate(1162 648)">
+        <rect class="tile" width="719" height="101"/>
+        <use xlink:href="#shield" x="24" y="17"/>
+        <text class="component" x="97" y="46">Permissions</text>
+        <use xlink:href="#three-capabilities" x="568" y="14"/>
+        <text class="detail" x="34" y="90" textLength="409" lengthAdjust="spacingAndGlyphs">Control access to your content</text>
+      </g>
+    </a>
+    <a href="https://github.com/NVIDIA-Omniverse/usd-content-workspace/tree/main/user-identity" aria-label="Open user-identity on GitHub">
+      <g transform="translate(1933 648)">
+        <rect class="tile" width="719" height="101"/>
+        <use xlink:href="#identity" x="24" y="17"/>
+        <text class="component" x="97" y="46">User identity</text>
+        <use xlink:href="#three-capabilities" x="568" y="14"/>
+        <text class="detail" x="34" y="90" textLength="383" lengthAdjust="spacingAndGlyphs">Use existing user information</text>
+      </g>
+    </a>
+    <a href="https://github.com/NVIDIA-Omniverse/usd-content-workspace/tree/main/metadata" aria-label="Open metadata on GitHub">
+      <g transform="translate(392 767)">
+        <rect class="tile" width="719" height="101"/>
+        <use xlink:href="#tag" x="24" y="17"/>
+        <text class="component" x="97" y="46">Metadata</text>
+        <use xlink:href="#three-capabilities" x="568" y="14"/>
+        <text class="detail" x="34" y="90" textLength="413" lengthAdjust="spacingAndGlyphs">Keep context with your content</text>
+      </g>
+    </a>
+    <a href="https://github.com/NVIDIA-Omniverse/usd-content-workspace/tree/main/notifications" aria-label="Open notifications on GitHub">
+      <g transform="translate(1162 767)">
+        <rect class="tile" width="719" height="101"/>
+        <use xlink:href="#bell" x="24" y="17"/>
+        <text class="component" x="97" y="46">Notifications</text>
+        <use xlink:href="#three-capabilities" x="568" y="14"/>
+        <text class="detail" x="34" y="90" textLength="384" lengthAdjust="spacingAndGlyphs">React when content changes</text>
+      </g>
+    </a>
+    <a href="https://github.com/NVIDIA-Omniverse/usd-content-workspace/tree/main/discovery" aria-label="Open discovery on GitHub">
+      <g transform="translate(1933 767)">
+        <rect class="tile" width="719" height="101"/>
+        <use xlink:href="#tree" x="24" y="17"/>
+        <text class="component" x="97" y="46">Discovery</text>
+        <use xlink:href="#three-capabilities" x="568" y="14"/>
+        <text class="detail" x="34" y="90" textLength="393" lengthAdjust="spacingAndGlyphs">Find services and API versions</text>
+      </g>
+    </a>
+  </g>
+</svg>

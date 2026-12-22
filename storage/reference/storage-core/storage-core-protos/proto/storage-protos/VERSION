@@ -31,3 +31,27 @@ partial-pin: native-metadata v1alpha hunks from storage-protos 1.0.0-beta.6
 # Note the conformance-test CI job derives CONFORMANCE_VERSION from the
 # `tag:` line above, so conformance currently runs against a proto set that does
 # not describe these two RPCs.
+
+# v1beta2 -- vendored from storage-protos trunk ahead of its release.
+#
+# fileobject/v1beta2, filefolder/v1beta2 and versioning/v1beta2 are copied unchanged from
+# storage-protos trunk at e7d00544 (the merge of storage-protos !296).
+# They are not in any tag yet. The [deprecated = true] annotations that change adds to the
+# v1alpha and v1beta identity surface (ResourceIdentity, resource_identity, Read, Copy, Move,
+# previous_version) are applied by hand to the vendored v1alpha and v1beta fileobject protos.
+#
+# v1beta2 is v1beta with the resource identity removed and the operations named plainly:
+# ResourceInfo carries resource_address, a strong quoted etag and versioned_resource_address;
+# Read (by address), Copy and Move replace ReadFromAddress, CopyFromAddress and
+# MoveFromAddress; if_match_etag on Read, Write and Delete is the only optimistic-locking
+# token; ResourceIdentity, previous_version, Redirect.method and AddressInfo are gone;
+# ListStat entries carry that ResourceInfo; and FileFolder gains CreateFolder and
+# GetFolderMode.
+# Re-vendor them from the release that carries them; until then a re-vendor from the tag
+# above deletes them.
+#
+# From storage-protos 1.0.0-beta.8 (73586385): versioning/v1beta versioning.proto gains
+# the additive VersionInfo.resource_address = 3. Apart from the license header the file
+# is byte-identical to that tag. storage-core sets and reads this field (S3, Azure and
+# manifest EnumerateVersions, the test clients), so dropping it in a re-vendor breaks
+# the build. The vendored v1beta2 files are byte-identical to 1.0.0-beta.8 too.

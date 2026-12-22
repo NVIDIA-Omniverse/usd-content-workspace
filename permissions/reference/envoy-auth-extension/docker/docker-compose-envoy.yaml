@@ -17,17 +17,11 @@
 name: envoy-auth-extension
 
 services:
-  envoy-auth-ext-service:
+  envoy-auth-extension-service:
+    image: envoy-auth-extension:latest
     build:
       context: ..
-      dockerfile: docker/envoy-auth-ext.Dockerfile
-      args:
-        # Set GENERATE_LICENSES=true to render the license attributions into the
-        # image (5-10 minutes). It needs scripts/generate_licenses.py, which is
-        # internal tooling and not part of the published source.
-        GENERATE_LICENSES: ${GENERATE_LICENSES:-false}
-      tags:
-        - latest
+      dockerfile: docker/envoy-auth-extension.Dockerfile
     ports:
       - "50051:50051"
     volumes:
@@ -35,7 +29,7 @@ services:
     networks:
       - envoy-auth-network
     environment:
-      - OTEL_SERVICE_NAME=envoy-auth-ext-service
+      - OTEL_SERVICE_NAME=envoy-auth-extension-service
       - OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-gateway:4317
       - BUNYAN=true
       - LOG_LEVEL="debug"  # Log verbosity (trace, debug, info, warn, error)

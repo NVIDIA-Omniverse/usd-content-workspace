@@ -10,6 +10,7 @@ from typing import AsyncGenerator
 from aio_pika.abc import AbstractQueue
 from notification_common.auth import principal_id
 from notification_common.errors.errors import BadRequestError, ServerError
+from notification_common.observability import safe_exceptions
 
 from app.config import settings
 from app.lib.models.event_message import EventMessage
@@ -26,8 +27,8 @@ from app.lib.permissions.storage_permissions import (
 )
 from app.lib.permissions.storage_permissions.cache_scope import CacheScope
 from app.lib.permissions.storage_permissions.storage_cache import StorageCache
-from app.lib.permissions.storage_permissions.cache_writer import (
-    CacheWriter,
+from app.lib.permissions.storage_permissions.cache_writer import CacheWriter
+from app.lib.permissions.storage_permissions.cache_writer_registry import (
     register_writer,
     reset_active_queue_id,
     set_active_queue_id,
@@ -342,7 +343,7 @@ class NonDurableQueueConsumer(RabbitMQBase):
                 writer.start()
                 register_writer(writer)
                 consumer._cache_writer = writer
-                consumer._active_queue_id_token = set_active_queue_id(scope.key)
+                consumer._active_queue_id_token = set_active_queue_id(scope)
 
             cache_initialized = False
             if previous_filter_groups:
@@ -377,27 +378,57 @@ class NonDurableQueueConsumer(RabbitMQBase):
             #
             # Tear down the writer side first so the channel release is
             # the last thing we do regardless of how drain_and_stop fares.
-            if consumer is not None and consumer._cache_writer is not None:
-                writer = consumer._cache_writer
-                token = consumer._active_queue_id_token
-                consumer._cache_writer = None
-                consumer._active_queue_id_token = None
-                unregister_writer(writer)
-                try:
-                    await writer.drain_and_stop(timeout=_CACHE_WRITER_DRAIN_TIMEOUT_SEC)
-                except Exception:
-                    logger.exception(
-                        "CacheWriter drain failed during get_instance "
-                        "error path (queue=%s)",
-                        writer.queue_ref,
-                    )
-                if token is not None:
+            #
+            # The consumer built above is dropped with the exception, and its
+            # __del__ would schedule cleanup_channel() and return this
+            # checkout a second time. Clearing consumer.channel before the
+            # release makes this the checkout's only release -- the same
+            # take-then-release rule cleanup_channel follows.
+            #
+            # The writer teardown runs under `try` and the clear and release
+            # in its `finally`, so this path makes the one release itself on
+            # every exit, a second cancellation during the drain included,
+            # and leaves nothing to __del__. That matters because __del__
+            # runs only once the failure's last reference is gone, and
+            # releases nothing after the loop has stopped.
+            #
+            # The scope binding is reset in the same `finally`, ahead of the
+            # release. The reset does not await, and the release sits in the
+            # reset `try`'s own `finally`, so a reset that raises cannot skip
+            # it. The release is shielded, as consume()'s cleanup is, so a
+            # later cancellation cannot abandon it.
+            token = None
+            try:
+                if consumer is not None and consumer._cache_writer is not None:
+                    writer = consumer._cache_writer
+                    token = consumer._active_queue_id_token
+                    consumer._cache_writer = None
+                    consumer._active_queue_id_token = None
+                    unregister_writer(writer)
                     try:
+                        await writer.drain_and_stop(
+                            timeout=_CACHE_WRITER_DRAIN_TIMEOUT_SEC
+                        )
+                    except Exception as exc:
+                        safe_exceptions.log_exception(
+                            logger,
+                            logging.ERROR,
+                            "CacheWriter drain failed during get_instance "
+                            "error path (queue=%s)",
+                            writer.queue_ref,
+                            exc=exc,
+                        )
+            finally:
+                try:
+                    if token is not None:
                         reset_active_queue_id(token)
-                    except _RESET_TOKEN_EXC:
-                        # Token created in a different context; ignore.
-                        pass
-            await cls.connector.return_channel(channel)
+                except _RESET_TOKEN_EXC:
+                    # Token created in a different context; ignore.
+                    pass
+                finally:
+                    if consumer is not None:
+                        consumer.channel = None
+                    await asyncio.shield(cls.connector.return_channel(channel))
             raise
 
     async def update_queue(
@@ -503,10 +534,13 @@ class NonDurableQueueConsumer(RabbitMQBase):
             if writer is not None:
                 try:
                     await writer.drain_and_stop(timeout=_CACHE_WRITER_DRAIN_TIMEOUT_SEC)
-                except Exception:
-                    logger.exception(
+                except Exception as exc:
+                    safe_exceptions.log_exception(
+                        logger,
+                        logging.ERROR,
                         "CacheWriter drain failed during cleanup_channel (queue=%s)",
                         writer.queue_ref,
+                        exc=exc,
                     )
                 finally:
                     unregister_writer(writer)
@@ -523,10 +557,13 @@ class NonDurableQueueConsumer(RabbitMQBase):
                 # noinspection PyBroadException
                 try:
                     await self.connector.return_channel(channel)
-                except Exception:
-                    logger.exception(
-                        "Failed to return channel in cleanup "
-                        f"for queue {self.queue_ref}"
+                except Exception as exc:
+                    safe_exceptions.log_exception(
+                        logger,
+                        logging.ERROR,
+                        "Failed to return channel in cleanup for queue %s",
+                        self.queue_ref,
+                        exc=exc,
                     )
 
     @staticmethod

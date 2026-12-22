@@ -34,6 +34,7 @@ These metrics capture the service's authorization decisions and the state of its
 | `evaluation.cache.size`          | Gauge     | —          | —          | Current number of entries held in the authorization-result cache.                                               |
 | `evaluation.cache.hit`           | Counter   | `hits`     | —          | Evaluation-cache lookups that found a cached decision.                                                          |
 | `evaluation.cache.miss`          | Counter   | `misses`   | —          | Evaluation-cache lookups that required a fresh policy evaluation.                                               |
+| `evaluation.cache.stale_write`   | Counter   | `writes`   | `reason` = `skipped` | Evaluated decisions that were not cached because the evaluation cache was invalidated while they were computed. |
 | `metadata.cache.size`            | Gauge     | —          | —          | Current number of entries held in the service-metadata cache.                                                   |
 | `metadata.cache.hit`             | Counter   | `hits`     | —          | Metadata-cache lookups that found cached metadata.                                                              |
 | `metadata.cache.miss`            | Counter   | `misses`   | —          | Metadata-cache lookups that required a storage fetch.                                                           |
@@ -46,6 +47,14 @@ These metrics capture the service's authorization decisions and the state of its
 The cache gauges are refreshed on every scrape, so their sampled values reflect live cache utilization. The
 evaluation-cache, metadata-cache, and policy-set-cache hit/miss counters are incremented on every lookup and can be
 combined into a hit ratio (`hit / (hit + miss)`) to gauge cache effectiveness.
+
+`evaluation.cache.stale_write` counts evaluated decisions that the service returned but did not cache, because a policy
+write, a metadata write, or a change event from another replica invalidated the evaluation cache while the decision was
+computed (see {ref}`Response and decision caching <permission-service-policy-evaluation-response-and-decision-caching>`).
+`reason` is `skipped`: the invalidation happened before the decision was written. An invalidation waits for a write
+already in progress, so it always removes the written decision. Any invalidation counts, not only one that matches the
+request, so frequent policy writes raise this counter and lower the hit ratio; the next request for the same decision
+evaluates it again.
 
 `service` is the target service name from the evaluated action (`action.service`), a small, bounded-cardinality
 value that lets dashboards break decisions down per target service without attaching per-request identifiers
@@ -72,7 +81,8 @@ entirely, these histograms only reflect the cost of cache misses, which is the c
 
 `service` is the target service name from the evaluated action (`action.service`), a small, bounded-cardinality
 value. `source` distinguishes single-action fetches (single authorization calls, diagnostics calls, and
-meta-permission checks) from the batched per-`(service, principal)` fetch used by batch authorization calls.
+meta-permission checks) from the batched fetch that batch authorization calls make at most once per principal and
+service, and only when one of its actions needs policies.
 
 (permission-service-observability-policy-management-metrics)=
 ### Policy management metrics
@@ -84,7 +94,7 @@ fail validation or lack `permissions:edit`. See {ref}`Managing policies through 
 
 | Name                          | Type      | Unit       | Attributes                                                                                                          | Description                                                                       |
 |-------------------------------|-----------|------------|-----------------------------------------------------------------------------------------------------------------------|---------------------------------------------------------------------------------------|
-| `policy.mutation.count`       | Counter   | `policies` | `operation` = `create` \| `update` \| `delete` \| `batch`, `outcome` = `success` \| `invalid` \| `forbidden` \| `error` | Every policy create/update/delete attempt, by outcome.                                |
+| `policy.mutation.count`       | Counter   | `policies` | `operation` = `create` \| `update` \| `delete` \| `batch`, `outcome` = `success` \| `invalid` \| `forbidden` \| `conflict` \| `error` | Every policy create/update/delete attempt, by outcome.                                |
 | `policy.mutation.batch_size`  | Histogram | `policies` | —                                                                                                                       | Number of policy items submitted in a single `PUT /v1beta/policies/batch/` call.      |
 
 `operation="batch"` is only used for a whole-batch failure that occurs before per-item results
@@ -93,7 +103,8 @@ aborts the whole batch, per the all-or-nothing semantics of `PUT /v1beta/policie
 Successful batch items are recorded individually as `operation="create"` / `operation="update"`,
 so batch and single-item activity roll up into the same counts. `outcome="forbidden"` also covers
 policy mutations rejected for lacking `permissions:edit`, which otherwise produce no metric signal
-on the CRUD surface.
+on the CRUD surface. `outcome="conflict"` counts writes rejected with `409 Conflict` because the
+policy changed between the permission check and the write.
 
 (permission-service-observability-notification-metrics)=
 ### Notification metrics
@@ -130,7 +141,7 @@ They are only recorded when the consumer is configured (`notifications.consumer.
 (permission-service-observability-generic-transport-metrics)=
 ### Generic transport metrics
 
-These metrics are recorded for every REST and gRPC request the service handles. They are useful for general request-rate, latency, and error-rate dashboards regardless of which authorization endpoint is called.
+These metrics are recorded for every REST and gRPC request the service handles. They are useful for general request-rate, latency, and error-rate dashboards regardless of which authorization endpoint is called. A request whose token the identity provider cannot verify, because it is unreachable or failing, is counted as a server error: `503` on REST and `UNAVAILABLE` on gRPC (see {ref}`When the identity provider is unavailable <permission-service-authentication-when-the-identity-provider-is-unavailable>`). Alerts on server error rates therefore also fire during identity-provider outages; the `error` log `Failed to verify user token` names the cause.
 
 (permission-service-observability-rest-metrics)=
 #### REST metrics
@@ -157,7 +168,7 @@ The service additionally reports the inbound HTTP metrics defined by the [OpenTe
 | Name                              | Type      | Unit  | Description                                                                                               |
 |-----------------------------------|-----------|-------|-------------------------------------------------------------------------------------------------------------|
 | `http.server.request.duration`    | Histogram | `s`   | Duration of inbound HTTP server requests, measured from call entry to the start of the response.          |
-| `http.server.request.body.size`   | Histogram | `By`  | Size of the request body consumed by the handler (headers and trailers excluded).                         |
+| `http.server.request.body.size`   | Histogram | `By`  | Size of the request body consumed by the service (headers and trailers excluded).                         |
 | `http.server.response.body.size`  | Histogram | `By`  | Size of the response body observed by the client (headers and trailers excluded).                         |
 
 (permission-service-observability-grpc-metrics)=
@@ -199,15 +210,19 @@ Sampling is head-based and the decision is derived from the trace id, so it is s
 (permission-service-observability-logging)=
 ## Logging
 
-Logs are written to **stdout**. The log level comes from the Helm value `observability.logging.level`, which the chart passes to the service as the `RUST_LOG` environment variable. It accepts filter directives that set the level globally or per target — for example:
+Logs are written to **stdout**. The log level comes from the Helm value `observability.logging.level`, which the chart passes to the service as the `RUST_LOG` environment variable. It accepts filter directives that set the level globally or per log target. The service's own records use the target `permission_service`, and access records use the target `access`. For example:
 
 - `info` — enable `info` and above for every target.
-- `permission_service=debug,hyper=warn` — debug logs for the service itself, warnings only for `hyper`.
+- `permission_service=debug,info` — debug logs for the service itself, `info` for every other target.
 
 Two output formats are supported and are chosen at startup:
 
 - **Pretty** (default) — human-readable, colorized, multi-line output for interactive and development use.
 - **Structured** — single-line JSON records suitable for ingestion by log aggregators. Enabled by setting `observability.logging.structured.enabled` to `true`.
+
+A background thread writes all log records to stdout, so request handling does not wait for each write. It queues up to 2,048 log events. With structured logging, the access records of one API call form one event, written as consecutive lines with the same timestamp; a call whose records exceed 32 KiB is split into several events, which other output may separate. Read the order of a call's records from `request.index`; to group the records of concurrent calls, map a correlation header such as `x-request-id` through `observability.logging.access.headers` (see {ref}`Record contract <permission-service-access-logs-record-contract>`). Queued access events therefore hold about 64 MiB at most when records are small. A record is never split, so an event can exceed 32 KiB by one record, which the request size limits bound (2 MB for a REST body, `grpc.tonicMaxDecodingMessageSize` for a gRPC message); a queue full of events with very large records, such as those of large policy writes, can hold more. With pretty logging, each access record is its own event. When the queue is full, because whatever reads the container's stdout falls behind, request handling waits for room instead of dropping records.
+
+When the service stops, including after a startup error, it gives the background thread about one second to write the queued records. Records that take longer to write, or that are queued when the queue is full at that moment, are lost, as are records still queued when the process is killed or crashes.
 
 Log records produced by the third-party components bundled in the service go through the same pipeline, so they honor the configured level and output format as well.
 
@@ -216,7 +231,7 @@ Log records produced by the third-party components bundled in the service go thr
 
 In addition to the operational logs above, the service can emit **API access logs**: one structured record per business REST or gRPC call, capturing the operation, the selected request parameters, and the response status and outcome. Access logs are **disabled by default**. Enable them with `observability.logging.access.enabled` / `ACCESS_LOG_ENABLED`.
 
-Access logs are ordinary `info` events on the tracing target `access`, so `RUST_LOG` must also allow that target for them to appear (the default `observability.logging.level` of `info` is sufficient). To keep application logs quiet while still emitting access logs, set the level to something like `error,access=info`. They use the **same formatter as every other log**: pretty when `observability.logging.structured.enabled` is `false`, and nested JSON when it is `true`.
+Access logs are ordinary `info` events on the log target `access`, so `RUST_LOG` must also allow that target for them to appear (the default `observability.logging.level` of `info` is sufficient). To keep application logs quiet while still emitting access logs, set the level to something like `error,access=info`. To keep only some operations in the access log, or drop some, use the {ref}`operation filter <permission-service-access-logs-operation-filter>`. They use the **same formatter as every other log**: pretty when `observability.logging.structured.enabled` is `false`, and nested JSON when it is `true`.
 
 See {ref}`API access logs <permission-service-access-logs-api-access-logs>` for the full record contract, the per-endpoint parameter tables, and the integration pattern.
 
@@ -225,10 +240,10 @@ See {ref}`API access logs <permission-service-access-logs-api-access-logs>` for 
 
 The service uses five log levels with the following conventions:
 
-- **`error`** — Unrecoverable or unexpected failures. Examples: failure to initialize authentication on startup, unexpected errors while verifying a bearer token (other than the token simply being rejected), failure to fetch or parse JWKS or userinfo responses, failure to refresh the service-identity access token, invalid access-token files, and malformed JWT headers or claims. These messages indicate a real problem to investigate.
-- **`warn`** — Degraded but non-fatal conditions. Examples: authentication disabled via `ENABLE_AUTH=false` (Helm: `openId.enabled: false`), non-`Bearer` `Authorization` headers, non-2xx responses from the identity provider's JWKS or userinfo endpoints, missing `jwks_uri` on the discovery document, failure to connect to the Event Aggregation Service, and failures to publish policy-change events.
+- **`error`** — Unrecoverable or unexpected failures. Examples: failure to initialize authentication on startup, failure to assign system policies on startup (the service then exits), unexpected errors while verifying a bearer token (other than the token simply being rejected), failure to fetch or parse JWKS or userinfo responses, failure to refresh the service-identity access token, invalid access-token files, and malformed JWT headers or claims. These messages indicate a real problem to investigate.
+- **`warn`** — Degraded but non-fatal conditions. Examples: authentication disabled via `ENABLE_AUTH=false` (Helm: `openId.enabled: false`), non-`Bearer` `Authorization` headers, non-2xx responses from the identity provider's JWKS or userinfo endpoints, missing `jwks_uri` on the discovery document, failure to connect to the Event Aggregation Service, failures to publish policy-change events, and a policy created through the API that startup turned into a system policy because `database.init.policies` contains the same policy.
 - **`info`** — Normal lifecycle events and operator-visible state changes. Examples: the effective service configuration at startup, "Listening HTTP on …" and "Listening gRPC on …" bind confirmations, successful JWKS pulls, assignment of system policies and system metadata, successful connection to the Event Aggregation Service, access-token file reads, and scheduled token refreshes. Incoming requests also produce info-level spans.
-- **`debug`** — Verbose per-request diagnostics useful during troubleshooting. Examples: absence of an `Authorization` header, bearer tokens rejected as invalid or forbidden, number of policies matched for an action, request payloads for outgoing notification events, successful publication of policy-change events, and successful refreshes of client-credentials tokens.
+- **`debug`** — Verbose per-request diagnostics useful during troubleshooting. Examples: absence of an access token (no `Authorization` header and no configured access-token cookie), `Authorization` headers with characters other than visible ASCII, bearer tokens rejected as invalid or forbidden, number of policies matched for an action, request payloads for outgoing notification events, successful publication of policy-change events, and successful refreshes of client-credentials tokens.
 - **`trace`** — Reserved for very fine-grained diagnostics. The service itself does not currently emit trace-level records, but the level is accepted and can be enabled to surface trace-level output from the bundled third-party components.
 
 Unless a specific subsystem needs a deeper view, `info` is the recommended level for steady-state operation and `permission_service=debug` is the recommended level for focused troubleshooting of the service itself.
@@ -236,20 +251,22 @@ Unless a specific subsystem needs a deeper view, `info` is the recommended level
 (permission-service-observability-configuring-observability-with-the-helm-chart)=
 ## Configuring Observability with the Helm Chart
 
-All observability settings live under the top-level `observability` key in the Permission Service Helm chart values. The chart translates these values into environment variables on the deployment (`RUST_LOG`, `STRUCTURED_LOGGING`, `ACCESS_LOG_ENABLED`, `ACCESS_LOG_HEADERS`, `TRACES_ENDPOINT`, `TRACE_SAMPLING_RATIO`, `METRICS_ENDPOINT`, `SERVICE_NAME`, `SERVICE_SCOPE`).
+All observability settings live under the top-level `observability` key in the Permission Service Helm chart values. The chart translates these values into environment variables on the deployment (`RUST_LOG`, `STRUCTURED_LOGGING`, `ACCESS_LOG_ENABLED`, `ACCESS_LOG_HEADERS`, `ACCESS_LOG_INCLUDE_OPERATIONS`, `ACCESS_LOG_EXCLUDE_OPERATIONS`, `TRACES_ENDPOINT`, `TRACE_SAMPLING_RATIO`, `METRICS_ENDPOINT`, `SERVICE_NAME`, `SERVICE_SCOPE`).
 
 (permission-service-observability-helm-values-reference)=
 ### Helm values reference
 
 | Value                                           | Default                | Description                                                                                                                                                                                                                        |
 |-------------------------------------------------|------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `observability.serviceName`                     | `"permission-service"` | `service.name` resource attribute attached to all exported metrics and traces, and the instrumentation scope name of exported metrics. The instrumentation scope name of exported traces is always `permission_service`, regardless of this value. |
-| `observability.serviceScope`                    | `"permission_service"` | Passed to the service as `SERVICE_SCOPE`, but currently has no effect on exported metrics or traces.                                                                                                                              |
-| `observability.logging.level`                   | `"info"`               | Log level filter, passed to the service as the `RUST_LOG` environment variable. Accepts a global level or per-target directives, for example `info` or `permission_service=debug,hyper=warn`.                                      |
+| `observability.serviceName`                     | `"permission-service"` | `service.name` resource attribute attached to all exported metrics and traces. |
+| `observability.serviceScope`                    | `"permission_service"` | Instrumentation scope name of exported metrics and traces, passed to the service as `SERVICE_SCOPE`. |
+| `observability.logging.level`                   | `"info"`               | Log level filter, passed to the service as the `RUST_LOG` environment variable. Accepts a global level or per-target directives, for example `info` or `permission_service=debug,info`.                                      |
 | `observability.logging.structured.enabled`      | `false`                | Enables single-line JSON log output. Leave disabled for human-readable pretty logs.                                                                                                                                               |
 | `observability.tracing.enabled`                 | `false`                | Enables trace export. When `false`, no tracing endpoint is injected and the service runs without span export.                                                                                                                     |
 | `observability.logging.access.enabled`          | `false`                | Enables API access logs (one record per business REST/gRPC call). Emitted as `info` events on target `access`, so `RUST_LOG` must allow that target. See {ref}`API access logs <permission-service-access-logs-api-access-logs>`.                                      |
 | `observability.logging.access.headers`          | `{}`                   | Map of access field name to request header name; each present header is copied as a top-level field on every access record (for example `ip`, `ua`). `Authorization` is never copied. Ignored when access logs are disabled.        |
+| `observability.logging.access.operations.include` | `[]`               | Access-log operation names to log; all other operations are dropped. Requests that match no endpoint are still logged. Must be empty when `exclude` is set. See {ref}`Operation filter <permission-service-access-logs-operation-filter>`. |
+| `observability.logging.access.operations.exclude` | `[]`               | Access-log operation names that are never logged. Must be empty when `include` is set. When access logs are enabled, an unknown name in either list stops the service at startup. |
 | `observability.tracing.endpoint.grpc`           | `""`                   | OTLP/gRPC endpoint that receives trace spans, for example `http://otel-collector:4317`. Only used when `observability.tracing.enabled` is `true`.                                                                                  |
 | `observability.tracing.samplingRatio`           | `"1.0"`                | Head-based sampling ratio between `0.0` and `1.0`. `1.0` samples every trace; lower values proportionally reduce the exported volume.                                                                                              |
 | `observability.metrics.enabled`                 | `false`                | Enables metrics export. When `false`, no metrics endpoint is injected and the service runs without metric export.                                                                                                                 |
@@ -293,7 +310,14 @@ extraVars:
   OTEL_RESOURCE_ATTRIBUTES: "deployment.environment=production"
 ```
 
+(permission-service-observability-references)=
+## References
+
+- [OTLP specification](https://opentelemetry.io/docs/specs/otlp/) — the protocol used to export metrics and traces over gRPC.
+- [W3C Trace Context](https://www.w3.org/TR/trace-context/) — the `traceparent` and `tracestate` headers.
+- [OpenTelemetry SDK environment variables](https://opentelemetry.io/docs/specs/otel/configuration/sdk-environment-variables/) — the standard `OTEL_*` variables.
+
 (permission-service-observability-see-next)=
 ## See next
 
-Continue with {ref}`Permission Web UI <permission-service-web-ui-permission-web-ui>` for the browser UI that shares the same OpenID provider and REST API as the service.
+Continue with {ref}`API access logs <permission-service-access-logs-api-access-logs>` for the access-log record contract and the per-endpoint parameter tables.

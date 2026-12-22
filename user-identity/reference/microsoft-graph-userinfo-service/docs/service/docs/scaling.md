@@ -12,7 +12,7 @@ For the roles themselves and how data reaches the readers, see
 {ref}`Directory Synchronization and Data Freshness <userinfo-service-directory-synchronization-directory-synchronization-and-data-freshness>`; for the shared
 store the two roles use, see {ref}`Database Configuration <userinfo-service-database-database-configuration>`.
 
-(userinfo-service-scaling-scaling-model)=
+(userinfo-service-scaling-reader-and-writer-scaling-model)=
 ## Reader and Writer Scaling Model
 
 The service runs as two separate workloads with opposite scaling characteristics:
@@ -28,7 +28,7 @@ Because the two roles are independent workloads, they are sized and scaled indep
 reader count follows request volume, while the single writer is sized only for the cost of
 synchronizing the directory.
 
-(userinfo-service-scaling-read-capacity)=
+(userinfo-service-scaling-scaling-read-capacity)=
 ## Scaling Read Capacity
 
 Every reader loads the stored directory into memory on startup and reloads it on its refresh
@@ -41,16 +41,16 @@ The Kubernetes Service created by the chart selects **reader pods only**, and ro
 and gRPC ports to them. Traffic is balanced across the ready readers, so a request may land on any
 reader; because each reader refreshes on its own schedule, two readers can briefly return slightly
 different data for the same request, as described in
-{ref}`Data Freshness and Eventual Consistency <userinfo-service-directory-synchronization-data-freshness>`.
+{ref}`Data Freshness and Eventual Consistency <userinfo-service-directory-synchronization-data-freshness-and-eventual-consistency>`.
 
 Set the number of readers with `reader.replicaCount`, or hand the count to an external autoscaler
-as described in {ref}`Horizontal Autoscaling <userinfo-service-scaling-autoscaling>`. Each
+as described in {ref}`Horizontal Autoscaling <userinfo-service-scaling-horizontal-autoscaling>`. Each
 additional reader opens its own connections to the shared store, so scaling readers out also
 raises the store's connection load; size the database's connection limit for the whole fleet as
 described in
 {ref}`Connection Budget and Scaling <userinfo-service-database-connection-budget-and-scaling>`.
 
-(userinfo-service-scaling-single-writer)=
+(userinfo-service-scaling-why-the-writer-runs-as-a-single-instance)=
 ## Why the Writer Runs as a Single Instance
 
 A full synchronization rebuilds the stored directory from a single sequential stream of changes
@@ -59,14 +59,14 @@ through an advisory lock in the shared database, so even if a second writer were
 not run a full synchronization concurrently — it would only duplicate identity-provider and
 database load while waiting for the lock. Running more than one writer therefore cannot speed
 synchronization up. See
-{ref}`Coordinating a Single Full Synchronization <userinfo-service-directory-synchronization-single-full-sync>`
+{ref}`Coordinating a Single Full Synchronization <userinfo-service-directory-synchronization-coordinating-a-single-full-synchronization>`
 for the locking model.
 
 For this reason the writer's replica count is fixed at one by the chart and is not configurable.
 The writer Deployment also uses the `Recreate` update strategy, which stops the existing writer
 pod before starting the replacement, so a rollout never briefly runs two writers at once.
 
-(userinfo-service-scaling-coordination)=
+(userinfo-service-scaling-how-replicas-coordinate-through-the-shared-store)=
 ## How Replicas Coordinate Through the Shared Store
 
 The only thing the writer and the readers share is the PostgreSQL store. The writer persists the
@@ -80,7 +80,7 @@ depend on the writer being reachable, only on the store holding a directory they
 cost is that the service is eventually consistent — a change is visible on a given reader only
 after the writer has saved it and that reader has reloaded. The freshness bounds this implies are
 described in
-{ref}`Data Freshness and Eventual Consistency <userinfo-service-directory-synchronization-data-freshness>`.
+{ref}`Data Freshness and Eventual Consistency <userinfo-service-directory-synchronization-data-freshness-and-eventual-consistency>`.
 
 (userinfo-service-scaling-high-availability)=
 ## High Availability
@@ -92,7 +92,8 @@ Availability of each part of the service follows from the scaling model above.
   update — does not interrupt the API as long as another reader stays ready. Spreading readers
   across nodes with `affinity` improves resilience to node loss; the chart does not set a default
   anti-affinity rule or a PodDisruptionBudget, so an operator that needs those guarantees supplies
-  them through the chart's `affinity` value and their own PodDisruptionBudget.
+  them through the chart's `affinity` value and their own PodDisruptionBudget. The `affinity`
+  value applies to the writer pod as well as the readers.
 - **Writer outage.** Because the writer is off the request path, a writer that is down, restarting,
   or rolling out does not affect read availability: readers keep serving the last complete
   directory they hold in memory. Only data freshness pauses — the directory stops advancing until
@@ -110,7 +111,7 @@ Availability of each part of the service follows from the scaling model above.
   intended for initial testing rather than for a highly available production deployment; see
   {ref}`Live Mode <userinfo-service-directory-synchronization-live-mode>`.
 
-(userinfo-service-scaling-sizing)=
+(userinfo-service-scaling-memory-and-cpu-sizing)=
 ## Memory and CPU Sizing
 
 Each instance — the writer and every reader — holds the full directory it serves in memory, so
@@ -138,10 +139,10 @@ already holds; until the writer has saved a complete directory, they serve an em
 one. See
 {ref}`What Gets Synchronized <userinfo-service-directory-synchronization-what-gets-synchronized>`
 for the effect of memberships on synchronization time and memory, and
-{ref}`Readiness and Health Signals <userinfo-service-observability-readiness>` for how to confirm
+{ref}`Readiness and Health Signals <userinfo-service-observability-readiness-and-health-signals>` for how to confirm
 that data has reached the readers.
 
-(userinfo-service-scaling-autoscaling)=
+(userinfo-service-scaling-horizontal-autoscaling)=
 ## Horizontal Autoscaling
 
 Reader replicas can be driven by an external autoscaler instead of a fixed count. The
@@ -172,12 +173,12 @@ The settings that shape scaling and sizing are all in the Helm chart.
 | Writer resources | `writer.resources` | `requests: cpu 500m, memory 1Gi` / `limits: cpu 1000m, memory 2Gi` | CPU and memory requests and limits for the single writer. |
 | Reader reload interval | `reader.reloadInterval` | `60s` | How often a reader reloads the directory from the store. See {ref}`Directory Synchronization and Data Freshness <userinfo-service-directory-synchronization-directory-synchronization-and-data-freshness>`. |
 | Store connection budget | `providers.cache.postgres.connections` | `4` | Connections each instance opens to the store. See {ref}`Connection Budget and Scaling <userinfo-service-database-connection-budget-and-scaling>`. |
-| Reader scheduling | `affinity` | `{}` | Pod affinity/anti-affinity for the reader, e.g. to spread readers across nodes for high availability. |
+| Pod scheduling | `affinity` | `{}` | Pod affinity/anti-affinity applied to both the reader and the writer pods (and the Helm smoke-test pod), e.g. to spread readers across nodes for high availability. A rule meant only for readers selects the `app.kubernetes.io/component: reader` pod label. |
 
 Set the replica bounds and target metric on the HorizontalPodAutoscaler you create yourself; the
 chart carries no autoscaling tuning of its own.
 
-(userinfo-service-scaling-helm)=
+(userinfo-service-scaling-configuring-scaling-in-the-helm-chart)=
 ### Configuring Scaling in the Helm Chart
 
 For a fixed number of readers, set `reader.replicaCount` and size the reader and writer resources
@@ -217,7 +218,7 @@ autoscaling:
 ```
 
 Install or upgrade the release with the same commands used for the synchronized directory
-deployment in {ref}`User Info Service Configuration <userinfo-service-deployment-configuration>`.
+deployment in {ref}`User Info Service Configuration <userinfo-service-deployment-user-info-service-configuration>`.
 
 (userinfo-service-scaling-references)=
 ## References

@@ -29,6 +29,8 @@ pub struct Config {
     #[serde(default)]
     pub query_batch_size: Option<NonZero<u32>>,
     #[serde(default)]
+    pub write_batch_size: Option<NonZero<u32>>,
+    #[serde(default)]
     pub query_all_threshold: Option<NonZero<usize>>,
     #[serde(default)]
     pub query_byte_size_budget: Option<ByteSize>,

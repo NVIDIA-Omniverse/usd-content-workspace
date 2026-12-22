@@ -22,6 +22,10 @@ metadata:
   namespace: {{ .Release.Namespace }}
 spec:
   protocol: h2c
+  {{- with .Values.extensionService.circuitBreakerPolicy }}
+  circuitBreakerPolicy:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
   services:
   - name: {{ include "envoy-auth-extension.servicename" . }}
     port: {{ $values.service.ports.envoyAuthExt }}

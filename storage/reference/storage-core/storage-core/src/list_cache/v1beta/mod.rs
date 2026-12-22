@@ -9,6 +9,7 @@ use std::sync::Arc;
 use ahash::RandomState;
 use either::Either;
 use futures::StreamExt;
+use indexmap::IndexMap;
 use storage_core_util::{debug_limited, trace_limited, warn_limited};
 use tonic::metadata::MetadataMap;
 use tonic::Extensions;
@@ -41,7 +42,7 @@ where
         self.cache
             .try_get_with_by_ref(key.as_ref(), async move {
                 let start = tokio::time::Instant::now();
-                let mut map = ListMap::with_hasher(RandomState::new());
+                let mut map = IndexMap::with_hasher(RandomState::new());
 
                 let list_request = tonic::Request::from_parts(
                     metadata.clone(),
@@ -90,7 +91,7 @@ where
                     warn_limited!(%folder_address, duration, "List cache lookup took > 60 seconds!");
                 }
 
-                Ok(Arc::new(map))
+                Ok(Arc::new(ListMap::from_unsorted(map)))
             })
             .await
             .map_err(|e| Box::new(Error::cache(e)) as StorageError)
@@ -166,10 +167,7 @@ where
                 })
             },
             StreamingOptions::Paginated(pagination) => {
-                let skip = pagination
-                    .continuation_handle
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(0);
+                let skip = map.resume_index(pagination.continuation_handle.as_deref());
                 let take = pagination
                     .max_page_size
                     .map(|page_size| page_size as usize)
@@ -180,7 +178,7 @@ where
                     let (capacity, _) = iter.size_hint();
                     let mut folders = Vec::with_capacity(capacity);
                     let mut entries = Vec::with_capacity(capacity);
-                    let mut continue_index = None;
+                    let mut last_index = None;
 
                     for (index, (_, value)) in iter {
                         let (either, _) = item_function(value);
@@ -191,13 +189,11 @@ where
                             Either::Right(entry) => entries.push(entry),
                         }
 
-                        continue_index = Some(index + 1);
+                        last_index = Some(index);
                     }
 
-                    // if we reached the end of the map, no continue token
-                    let continue_token = continue_index
-                        .filter(|index| *index < map.len())
-                        .map(|index| index.to_string());
+                    // the token names the last key returned; none once the page reaches the end of the map
+                    let continue_token = last_index.and_then(|index| map.continuation_handle(index));
 
                     trace_limited!(?continue_token, folders = folders.len(), entries = entries.len(),);
 
@@ -222,6 +218,8 @@ impl TryFrom<&ListItem> for cache::ListItem {
             .ok_or(Error::internal("resource identity not found"))?;
         let metadata = resource_info.metadata.ok_or(Error::internal("metadata not found"))?;
         let list_item = Self::ListItem {
+            versioned_resource_address: None,
+            etag: String::new(),
             resource_address: item.resource_address.clone(),
             resource_identity: resource_identity.encoded_identity.clone(),
             data_object_size: metadata.data_object_size,

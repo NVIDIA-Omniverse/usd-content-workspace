@@ -11,18 +11,17 @@ when scoping is switched on or off.
 Scoping is off by default. When it is off, nothing on this page applies and the service behaves
 as described in {ref}`Directory Synchronization and Data Freshness <userinfo-service-directory-synchronization-directory-synchronization-and-data-freshness>`.
 
-(userinfo-service-directory-scoping-why-scope)=
+(userinfo-service-directory-scoping-why-scope-the-directory)=
 ## Why Scope the Directory
 
 Most tenants contain many more users and groups than any single application needs. Restricting
 the directory to one enterprise application's assignments keeps the served data aligned with what
-that application's own consumers already expect to see. In particular, it matches the view used by
-the {ref}`Permission Service <userinfo-service-authorization-authorization-with-the-permission-service>`, which only ever sees the groups an enterprise
-application places into a user's access token. A group that is not assigned to the application
-therefore never appears in User Info Service either, so the two services agree on which groups
-exist for authorization purposes.
+that application's own consumers already expect to see. When the application is configured to emit
+only the groups assigned to it in a user's token ([group claims][group-claims]), the scoped
+directory serves the same groups those tokens carry: a group that is not assigned to the
+application appears in neither.
 
-(userinfo-service-directory-scoping-what-changes)=
+(userinfo-service-directory-scoping-what-scoping-changes-about-the-served-directory)=
 ## What Scoping Changes About the Served Directory
 
 Scoping restricts **groups and group memberships**; it does not restrict users.
@@ -35,10 +34,10 @@ Scoping restricts **groups and group memberships**; it does not restrict users.
 - **Users.** Users continue to be synchronized from the whole tenant exactly as they are without
   scoping. Scoping does not hide users; it only limits which groups and memberships are visible.
   The one addition to the user set is described in
-  {ref}`Assigned Service Principals as Users <userinfo-service-directory-scoping-service-principals>`
+  {ref}`Assigned Service Principals as Users <userinfo-service-directory-scoping-assigned-service-principals-as-users>`
   below.
 
-(userinfo-service-directory-scoping-how-scope-determined)=
+(userinfo-service-directory-scoping-how-the-scope-is-determined)=
 ## How the Scope Is Determined
 
 The scope is read from the enterprise application itself rather than typed in by an operator.
@@ -62,7 +61,7 @@ assignments reconcile automatically on the next cycle. Users are unaffected and 
 through the usual incremental change-tracking path. For the underlying synchronization model, see
 {ref}`Directory Synchronization and Data Freshness <userinfo-service-directory-synchronization-directory-synchronization-and-data-freshness>`.
 
-(userinfo-service-directory-scoping-service-principals)=
+(userinfo-service-directory-scoping-assigned-service-principals-as-users)=
 ## Assigned Service Principals as Users
 
 Enterprise applications can be assigned to other applications' service principals — the directory
@@ -80,7 +79,7 @@ These surfaced users behave like any other user in list and get responses, but:
 Surfacing service principals as users is on by default and can be turned off, in which case only
 the assigned groups and their members are affected by scoping and no service principals are added.
 
-(userinfo-service-directory-scoping-permissions)=
+(userinfo-service-directory-scoping-directory-permissions-and-the-startup-safety-check)=
 ## Directory Permissions and the Startup Safety Check
 
 Reading an application's assignments requires the service to identify which enterprise application
@@ -101,7 +100,7 @@ and the extra permission has not been granted — the writer stops with an error
 back to the whole tenant. Scoping therefore either serves the intended narrowed directory or does
 not start at all.
 
-(userinfo-service-directory-scoping-configuration)=
+(userinfo-service-directory-scoping-configuration-and-prerequisites)=
 ## Configuration and Prerequisites
 
 Scoping is controlled by the settings below.
@@ -121,7 +120,7 @@ configuration is rejected with a clear message rather than being quietly overrid
 deliberately disabled membership replica keeps its meaning. For the replica settings themselves,
 see {ref}`Directory Synchronization and Data Freshness <userinfo-service-directory-synchronization-directory-synchronization-and-data-freshness>`.
 
-(userinfo-service-directory-scoping-helm)=
+(userinfo-service-directory-scoping-configuring-scoping-in-the-helm-chart)=
 ### Configuring Scoping in the Helm Chart
 
 In the synchronized directory deployment, add the `appRoleAssignments` section to
@@ -156,9 +155,9 @@ appRoleAssignments:
 
 Leave `servicePrincipalObjectId` unset to inspect the service's own application. Install or upgrade
 the release with the same commands used for the synchronized directory deployment in
-{ref}`User Info Service Configuration <userinfo-service-deployment-configuration>`.
+{ref}`User Info Service Configuration <userinfo-service-deployment-user-info-service-configuration>`.
 
-(userinfo-service-directory-scoping-switching)=
+(userinfo-service-directory-scoping-switching-scoping-on-or-off)=
 ## Switching Scoping On or Off
 
 Turning scoping on or off changes which data belongs in the replica, so the service records
@@ -186,6 +185,8 @@ at all — independently of whether scoping is enabled — see
   applications, service principals, and how assignments relate to them.
 - [Assign users and groups to an application][assign] — how principals are assigned to an
   enterprise application.
+- [Configure group claims for applications by using Microsoft Entra ID][group-claims] — the
+  option that emits only the groups assigned to the application into a user's token.
 - [List appRoleAssignedTo][app-role-assigned-to] — the assignments read to determine the scope.
 - [Get servicePrincipal][get-sp] — reading an application's own service principal without an
   additional permission.
@@ -194,6 +195,7 @@ at all — independently of whether scoping is enabled — see
 
 [app-sp]: https://learn.microsoft.com/en-us/entra/identity-platform/app-objects-and-service-principals
 [assign]: https://learn.microsoft.com/en-us/entra/identity/enterprise-apps/assign-user-or-group-access-portal
+[group-claims]: https://learn.microsoft.com/en-us/entra/identity/hybrid/connect/how-to-connect-fed-group-claims
 [app-role-assigned-to]: https://learn.microsoft.com/en-us/graph/api/serviceprincipal-list-approleassignedto
 [get-sp]: https://learn.microsoft.com/en-us/graph/api/serviceprincipal-get
 [permissions]: https://learn.microsoft.com/en-us/graph/permissions-reference

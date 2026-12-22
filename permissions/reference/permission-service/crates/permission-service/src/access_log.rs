@@ -23,11 +23,13 @@
 use crate::service::authorization::AuthorizationErr;
 use axum::http::StatusCode;
 use clap::{ArgAction, Args};
-use serde::Serialize;
+use serde::ser::SerializeMap;
+use serde::{Serialize, Serializer};
 use serde_json::{json, Map, Value};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::sync::Arc;
 use tonic::Status;
 
 /// Tracing target that carries access-log events. Filtered by `RUST_LOG` like
@@ -44,7 +46,7 @@ const TRANSPORT_GRPC: &str = "gRPC";
 
 /// Access-field names that are reserved for the envelope and can never be
 /// overwritten by an operator-configured header mapping.
-const RESERVED_FIELDS: [&str; 4] = ["transport", "operation", "request", "response"];
+const RESERVED_FIELDS: [&str; 5] = ["transport", "operation", "endpoint", "request", "response"];
 
 /// Clap/env-backed access-log arguments, flattened onto `ServiceConfig`.
 #[derive(Args, Clone, Debug)]
@@ -71,18 +73,46 @@ pub struct AccessLogArgs {
         default_value = "{}"
     )]
     pub headers: String,
+
+    /// Comma-separated operation names to log; all other operations are dropped.
+    /// Must be empty when `ACCESS_LOG_EXCLUDE_OPERATIONS` is set.
+    #[arg(
+        id = "access-log-include-operations",
+        long = "access-log-include-operations",
+        env = "ACCESS_LOG_INCLUDE_OPERATIONS",
+        value_delimiter = ','
+    )]
+    pub include_operations: Vec<String>,
+
+    /// Comma-separated operation names that are never logged.
+    /// Must be empty when `ACCESS_LOG_INCLUDE_OPERATIONS` is set.
+    #[arg(
+        id = "access-log-exclude-operations",
+        long = "access-log-exclude-operations",
+        env = "ACCESS_LOG_EXCLUDE_OPERATIONS",
+        value_delimiter = ','
+    )]
+    pub exclude_operations: Vec<String>,
 }
 
 impl AccessLogArgs {
     /// Resolves the clap arguments into the runtime [`AccessLogConfig`] consumed
     /// by the collectors and emit helpers. `structured` mirrors the tracing mode
     /// and selects the emit shape (JSON envelope vs. a plain pretty message).
-    pub fn config(&self, structured: bool) -> AccessLogConfig {
-        AccessLogConfig {
+    /// When enabled, fails if the operation filter names an unknown operation or
+    /// sets both lists; when disabled, the filter is ignored.
+    pub fn config(&self, structured: bool) -> Result<AccessLogConfig, String> {
+        let operations = if self.enabled {
+            self.operation_filter()?
+        } else {
+            OperationFilter::All
+        };
+        Ok(AccessLogConfig {
             enabled: self.enabled,
             structured,
             headers: self.parse_headers(),
-        }
+            operations,
+        })
     }
 
     fn parse_headers(&self) -> Vec<(String, String)> {
@@ -97,6 +127,45 @@ impl AccessLogArgs {
             }
         }
     }
+
+    fn operation_filter(&self) -> Result<OperationFilter, String> {
+        let include = Self::known_operations(
+            &self.include_operations,
+            "ACCESS_LOG_INCLUDE_OPERATIONS (observability.logging.access.operations.include)",
+        )?;
+        let exclude = Self::known_operations(
+            &self.exclude_operations,
+            "ACCESS_LOG_EXCLUDE_OPERATIONS (observability.logging.access.operations.exclude)",
+        )?;
+        match (include.is_empty(), exclude.is_empty()) {
+            (true, true) => Ok(OperationFilter::All),
+            (false, true) => Ok(OperationFilter::Include(include)),
+            (true, false) => Ok(OperationFilter::Exclude(exclude)),
+            (false, false) => Err(
+                "ACCESS_LOG_INCLUDE_OPERATIONS and ACCESS_LOG_EXCLUDE_OPERATIONS must not both be set"
+                    .to_string(),
+            ),
+        }
+    }
+
+    /// Maps configured names onto the known operation names, ignoring surrounding
+    /// whitespace and empty entries, and rejecting any name that is not an operation.
+    fn known_operations(names: &[String], setting: &str) -> Result<Vec<&'static str>, String> {
+        names
+            .iter()
+            .map(|name| name.trim())
+            .filter(|name| !name.is_empty())
+            .map(|name| {
+                operations::ALL
+                    .iter()
+                    .copied()
+                    .find(|operation| *operation == name)
+                    .ok_or_else(|| {
+                        format!("{setting} contains unknown access-log operation '{name}'")
+                    })
+            })
+            .collect()
+    }
 }
 
 /// Runtime access-log configuration resolved from [`AccessLogArgs`].
@@ -108,6 +177,8 @@ pub struct AccessLogConfig {
     pub structured: bool,
     /// Ordered `(access field name, request header name)` pairs.
     pub headers: Vec<(String, String)>,
+    /// Which operations produce access records.
+    pub operations: OperationFilter,
 }
 
 impl AccessLogConfig {
@@ -118,8 +189,33 @@ impl AccessLogConfig {
             enabled,
             structured: false,
             headers,
+            operations: OperationFilter::All,
         }
     }
+
+    /// Whether a call is logged: enabled, and its operation passes the filter. A
+    /// call without an operation (no business endpoint matched) always passes.
+    pub fn logs(&self, operation: Option<&str>) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let Some(operation) = operation else {
+            return true;
+        };
+        match &self.operations {
+            OperationFilter::All => true,
+            OperationFilter::Include(names) => names.contains(&operation),
+            OperationFilter::Exclude(names) => !names.contains(&operation),
+        }
+    }
+}
+
+/// Operation filter selecting access-logged calls by operation name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OperationFilter {
+    All,
+    Include(Vec<&'static str>),
+    Exclude(Vec<&'static str>),
 }
 
 /// One request-side record awaiting the shared response envelope. `params` is the
@@ -139,13 +235,111 @@ impl AccessRecord {
     }
 }
 
+/// One access line, borrowing the call's target and header fields and the
+/// record's `params` and `detail`. Serializes its fields in the published order:
+/// `transport`, `operation`, `endpoint`, the header fields, `request`, `response`.
+pub(crate) struct AccessLine<'a> {
+    transport: &'a str,
+    target: &'a AccessTarget,
+    header_extras: &'a [(String, String)],
+    request: Option<AccessRequest<'a>>,
+    response: AccessResponse<'a>,
+}
+
+impl Serialize for AccessLine<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("transport", self.transport)?;
+        if let Some(operation) = self.target.operation {
+            map.serialize_entry("operation", operation)?;
+        }
+        map.serialize_entry("endpoint", &self.target.endpoint)?;
+        for (field, value) in self.header_extras {
+            map.serialize_entry(field, value)?;
+        }
+        if let Some(request) = &self.request {
+            map.serialize_entry("request", request)?;
+        }
+        map.serialize_entry("response", &self.response)?;
+        map.end()
+    }
+}
+
+/// Request side of one access line. `index` is present only when the call has
+/// more than one line.
+#[derive(Serialize)]
+struct AccessRequest<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    index: Option<usize>,
+    params: &'a Value,
+}
+
 /// Response side of one access line. `detail` is always a JSON object when
 /// present, never a bare string or array.
-#[derive(Clone, Debug, Serialize)]
-pub struct AccessResponse {
-    pub status: u16,
+#[derive(Serialize)]
+struct AccessResponse<'a> {
+    status: u16,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub detail: Option<Value>,
+    detail: Option<&'a Value>,
+}
+
+#[derive(Clone, Debug)]
+pub struct AccessTarget {
+    pub operation: Option<&'static str>,
+    pub endpoint: String,
+}
+
+pub mod operations {
+    /// Every operation name the service reports; the operation filter accepts only these.
+    pub const ALL: &[&str] = &[
+        AUTHORIZATION,
+        AUTHORIZATION_BATCH,
+        DIAGNOSTICS_AUTHORIZE,
+        DIAGNOSTICS_AUTHORIZE_BATCH,
+        LIST_POLICIES,
+        GET_POLICY,
+        PUT_POLICY,
+        PUT_POLICY_BATCH,
+        DELETE_POLICY,
+        LIST_SERVICES,
+        GET_SERVICE,
+        PUT_SERVICE,
+        DELETE_SERVICE,
+        LIST_SERVICE_ACTIONS,
+        REPLACE_SERVICE_ACTIONS,
+        PUT_SERVICE_ACTION,
+        DELETE_SERVICE_ACTION,
+        LIST_RESOURCE_TYPES,
+        REPLACE_RESOURCE_TYPES,
+        GET_RESOURCE_TYPE,
+        PUT_RESOURCE_TYPE,
+        DELETE_RESOURCE_TYPE,
+        GET_IDP_KEYS,
+    ];
+
+    pub const AUTHORIZATION: &str = "authorization";
+    pub const AUTHORIZATION_BATCH: &str = "authorization_batch";
+    pub const DIAGNOSTICS_AUTHORIZE: &str = "diagnostics_authorize";
+    pub const DIAGNOSTICS_AUTHORIZE_BATCH: &str = "diagnostics_authorize_batch";
+    pub const LIST_POLICIES: &str = "list_policies";
+    pub const GET_POLICY: &str = "get_policy";
+    pub const PUT_POLICY: &str = "put_policy";
+    pub const PUT_POLICY_BATCH: &str = "put_policy_batch";
+    pub const DELETE_POLICY: &str = "delete_policy";
+    pub const LIST_SERVICES: &str = "list_services";
+    pub const GET_SERVICE: &str = "get_service";
+    pub const PUT_SERVICE: &str = "put_service";
+    pub const DELETE_SERVICE: &str = "delete_service";
+    pub const LIST_SERVICE_ACTIONS: &str = "list_service_actions";
+    pub const REPLACE_SERVICE_ACTIONS: &str = "replace_service_actions";
+    pub const PUT_SERVICE_ACTION: &str = "put_service_action";
+    pub const DELETE_SERVICE_ACTION: &str = "delete_service_action";
+    pub const LIST_RESOURCE_TYPES: &str = "list_resource_types";
+    pub const REPLACE_RESOURCE_TYPES: &str = "replace_resource_types";
+    pub const GET_RESOURCE_TYPE: &str = "get_resource_type";
+    pub const PUT_RESOURCE_TYPE: &str = "put_resource_type";
+    pub const DELETE_RESOURCE_TYPE: &str = "delete_resource_type";
+    pub const GET_IDP_KEYS: &str = "get_idp_keys";
 }
 
 /// Wraps a plain text message as the homogeneous `detail` object so a response
@@ -180,32 +374,113 @@ where
 }
 
 /// Emits the access lines for one API call as `info` events on target
-/// [`ACCESS_TARGET`], applying the cap and truncation rules.
+/// [`ACCESS_TARGET`]. Structured mode emits the lines as compact JSON in as few
+/// events as [`emit_structured`] allows; pretty mode emits one event per line.
 pub fn emit_access(
     config: &AccessLogConfig,
     transport: &str,
-    operation: &str,
+    target: &AccessTarget,
     header_extras: &[(String, String)],
     records: &[AccessRecord],
     status: u16,
     failure: Option<&Value>,
 ) {
-    for access in build_access_objects(
+    let lines = access_lines(
         config,
         transport,
-        operation,
+        target,
         header_extras,
         records,
         status,
         failure,
-    ) {
-        if config.structured {
-            if let Ok(serialized) = serde_json::to_string(&access) {
-                tracing::info!(target: ACCESS_TARGET, access = serialized.as_str(), "access");
-            }
-        } else {
+    );
+    if config.structured {
+        emit_structured(&lines);
+        return;
+    }
+    for line in &lines {
+        if let Ok(access) = serde_json::to_value(line) {
             tracing::info!(target: ACCESS_TARGET, "{}", pretty_body(&access));
         }
+    }
+}
+
+/// Builds the access lines of one API call: one line per record, adding
+/// `request.index` when the call has more than one. When a call produced no
+/// records (rejected before or without a handler), a single call-level line with
+/// no `request` is returned so invalid requests are still logged. A whole-call
+/// `failure` replaces every record's `detail`. Empty when access logging is
+/// disabled.
+pub(crate) fn access_lines<'a>(
+    config: &AccessLogConfig,
+    transport: &'a str,
+    target: &'a AccessTarget,
+    header_extras: &'a [(String, String)],
+    records: &'a [AccessRecord],
+    status: u16,
+    failure: Option<&'a Value>,
+) -> Vec<AccessLine<'a>> {
+    if !config.enabled {
+        return Vec::new();
+    }
+    let line = |request, detail| AccessLine {
+        transport,
+        target,
+        header_extras,
+        request,
+        response: AccessResponse { status, detail },
+    };
+
+    if records.is_empty() {
+        return vec![line(None, failure)];
+    }
+    let multiple = records.len() > 1;
+    records
+        .iter()
+        .enumerate()
+        .map(|(index, record)| {
+            let request = AccessRequest {
+                index: multiple.then_some(index),
+                params: &record.params,
+            };
+            line(Some(request), failure.or(record.detail.as_ref()))
+        })
+        .collect()
+}
+
+/// Emits the lines as compact JSON joined by `\n`, starting a new event once an
+/// event holds [`MAX_ACCESS_EVENT_BYTES`] or more. A line is never split, so an
+/// event holds at most that many bytes plus one line, and a call whose lines fit
+/// is a single event.
+fn emit_structured(lines: &[AccessLine<'_>]) {
+    let mut event = Vec::new();
+    for line in lines {
+        let start = event.len();
+        if start > 0 {
+            event.push(b'\n');
+        }
+        if serde_json::to_writer(&mut event, line).is_err() {
+            event.truncate(start);
+            continue;
+        }
+        if event.len() >= MAX_ACCESS_EVENT_BYTES {
+            emit_structured_event(&event);
+            event.clear();
+        }
+    }
+    if !event.is_empty() {
+        emit_structured_event(&event);
+    }
+}
+
+/// Size at which a structured access event is complete. The log writer queues
+/// whole events, so this bounds the memory one queued event holds, except for the
+/// last record, which is never split.
+pub(crate) const MAX_ACCESS_EVENT_BYTES: usize = 32 * 1024;
+
+fn emit_structured_event(event: &[u8]) {
+    if let Ok(access) = std::str::from_utf8(event) {
+        tracing::info!(target: ACCESS_TARGET, access, "access");
     }
 }
 
@@ -248,90 +523,6 @@ fn flatten_access(prefix: String, value: &Value, out: &mut Vec<(String, String)>
     }
 }
 
-/// Pure builder for the `access` objects of one API call. Returns one object per
-/// record, adding `request.index` when a call emits more than one line. When a
-/// call produced no records (rejected before or without a handler), a single
-/// call-level object with no `request.params` is returned so invalid requests are
-/// still logged. Separated from [`emit_access`] so the envelope shape is
-/// unit-testable without a subscriber.
-pub(crate) fn build_access_objects(
-    config: &AccessLogConfig,
-    transport: &str,
-    operation: &str,
-    header_extras: &[(String, String)],
-    records: &[AccessRecord],
-    status: u16,
-    failure: Option<&Value>,
-) -> Vec<Value> {
-    if !config.enabled {
-        return Vec::new();
-    }
-
-    if records.is_empty() {
-        return vec![access_object(
-            transport,
-            operation,
-            header_extras,
-            Value::Object(Map::new()),
-            status,
-            failure,
-        )];
-    }
-
-    let multiple = records.len() > 1;
-    let mut objects = Vec::with_capacity(records.len());
-    for (index, record) in records.iter().enumerate() {
-        let mut request = Map::new();
-        if multiple {
-            request.insert("index".to_string(), json!(index));
-        }
-        request.insert("params".to_string(), record.params.clone());
-        let detail = failure.or(record.detail.as_ref());
-        objects.push(access_object(
-            transport,
-            operation,
-            header_extras,
-            Value::Object(request),
-            status,
-            detail,
-        ));
-    }
-
-    objects
-}
-
-fn access_object(
-    transport: &str,
-    operation: &str,
-    header_extras: &[(String, String)],
-    request: Value,
-    status: u16,
-    detail: Option<&Value>,
-) -> Value {
-    let response = AccessResponse {
-        status,
-        detail: detail.cloned(),
-    };
-
-    let mut access = Map::new();
-    access.insert("transport".to_string(), json!(transport));
-    access.insert("operation".to_string(), json!(operation));
-    for (field, value) in header_extras {
-        access.insert(field.clone(), json!(value));
-    }
-    // A call-level record (rejected before a handler) has an empty request; omit
-    // the `request` field entirely rather than emitting an empty object.
-    let has_request = request.as_object().is_none_or(|map| !map.is_empty());
-    if has_request {
-        access.insert("request".to_string(), request);
-    }
-    access.insert(
-        "response".to_string(),
-        serde_json::to_value(response).unwrap_or(Value::Null),
-    );
-    Value::Object(access)
-}
-
 tokio::task_local! {
     /// Request-scoped access-log collector, installed by the REST middleware and
     /// the gRPC Tower layer around the handler and read back to emit once the
@@ -354,29 +545,42 @@ tokio::task_local! {
 /// The same shape backs REST and gRPC; the transport picks the matching emit path
 /// ([`emit_rest`] or [`emit_grpc`]).
 pub(crate) struct AccessLogState {
-    operation: String,
+    target: AccessTarget,
     header_extras: Vec<(String, String)>,
-    config: AccessLogConfig,
+    config: Arc<AccessLogConfig>,
     records: Vec<AccessRecord>,
+    deferred: Option<DeferredParams>,
     call_detail: Option<Value>,
     failure: Option<Value>,
     outcome: Option<(i32, Option<String>)>,
 }
 
+/// Builds the `params` of the lines recorded with [`AccessLog::deferred_items`].
+type DeferredParams = Box<dyn FnOnce() -> Vec<Value> + Send>;
+
 impl AccessLogState {
     pub(crate) fn new(
-        operation: String,
+        target: AccessTarget,
         header_extras: Vec<(String, String)>,
-        config: AccessLogConfig,
+        config: Arc<AccessLogConfig>,
     ) -> Self {
         Self {
-            operation,
+            target,
             header_extras,
             config,
             records: Vec::new(),
+            deferred: None,
             call_detail: None,
             failure: None,
             outcome: None,
+        }
+    }
+
+    /// Appends the deferred lines to `records`, keeping the recording order.
+    fn build_deferred(&mut self) {
+        if let Some(build) = self.deferred.take() {
+            self.records
+                .extend(build().into_iter().map(AccessRecord::new));
         }
     }
 }
@@ -397,7 +601,10 @@ impl AccessLog {
 
     /// Records a single access line with the given input `params`.
     pub fn params(&self, params: Value) {
-        with_access(|state| state.records.push(AccessRecord::new(params)));
+        with_access(|state| {
+            state.build_deferred();
+            state.records.push(AccessRecord::new(params));
+        });
     }
 
     /// Records one access line per element (batch unwind). The iterator is not
@@ -407,9 +614,24 @@ impl AccessLog {
         I: IntoIterator<Item = Value>,
     {
         with_access(|state| {
+            state.build_deferred();
             state
                 .records
                 .extend(params.into_iter().map(AccessRecord::new))
+        });
+    }
+
+    /// Records one access line per element returned by `build`, which runs only
+    /// when the lines are needed (details attached or emitted), so the params of a
+    /// large batch are not held while the request is evaluated. `build` is dropped
+    /// unused when access logging is disabled.
+    pub fn deferred_items<F>(&self, build: F)
+    where
+        F: FnOnce() -> Vec<Value> + Send + 'static,
+    {
+        with_access(|state| {
+            state.build_deferred();
+            state.deferred = Some(Box::new(build));
         });
     }
 
@@ -426,6 +648,7 @@ impl AccessLog {
         I: IntoIterator<Item = Value>,
     {
         with_access(|state| {
+            state.build_deferred();
             for (record, detail) in state.records.iter_mut().zip(details) {
                 record.detail = Some(detail);
             }
@@ -500,11 +723,12 @@ pub(crate) async fn scoped<F: Future>(state: AccessLogState, future: F) -> F::Ou
 /// the middleware inside the scope after the handler returns.
 pub(crate) fn emit_rest(status: u16) {
     with_access(|state| {
+        state.build_deferred();
         apply_call_detail(state);
         emit_access(
             &state.config,
             TRANSPORT_REST,
-            &state.operation,
+            &state.target,
             &state.header_extras,
             &state.records,
             status,
@@ -518,6 +742,7 @@ pub(crate) fn emit_rest(status: u16) {
 /// the RPC returns.
 pub(crate) fn emit_grpc() {
     with_access(|state| {
+        state.build_deferred();
         let (code, message) = state.outcome.clone().unwrap_or((0, None));
         let code_name = grpc_code_name(code);
 
@@ -547,7 +772,7 @@ pub(crate) fn emit_grpc() {
         emit_access(
             &state.config,
             TRANSPORT_GRPC,
-            &state.operation,
+            &state.target,
             &state.header_extras,
             &state.records,
             code as u16,
@@ -594,9 +819,42 @@ fn grpc_code_name(code: i32) -> &'static str {
     }
 }
 
+/// Runs `body` inside an access-log scope with access logging enabled and returns
+/// the access objects it recorded, as the REST transport emits them with `status`.
+#[cfg(test)]
+pub(crate) fn recorded_access_objects(status: u16, body: impl FnOnce()) -> Vec<Value> {
+    let target = AccessTarget {
+        operation: None,
+        endpoint: "TEST /".to_string(),
+    };
+    let config = Arc::new(AccessLogConfig::new(true, Vec::new()));
+    let state = AccessLogState::new(target, Vec::new(), config);
+    ACCESS.sync_scope(RefCell::new(state), || {
+        body();
+        with_access(|state| {
+            state.build_deferred();
+            apply_call_detail(state);
+            access_lines(
+                &state.config,
+                TRANSPORT_REST,
+                &state.target,
+                &state.header_extras,
+                &state.records,
+                status,
+                state.failure.as_ref(),
+            )
+            .iter()
+            .map(|line| serde_json::to_value(line).unwrap())
+            .collect()
+        })
+        .unwrap_or_default()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     fn config() -> AccessLogConfig {
         AccessLogConfig::new(true, Vec::new())
@@ -607,25 +865,43 @@ mod tests {
         let mut cfg = config();
         cfg.enabled = false;
         let records = [AccessRecord::new(json!({"id": "1"}))];
-        assert!(
-            build_access_objects(&cfg, TRANSPORT_REST, "GET /x", &[], &records, 200, None)
-                .is_empty()
-        );
+        assert!(build_access_objects(
+            &cfg,
+            TRANSPORT_REST,
+            &target("GET /x"),
+            &[],
+            &records,
+            200,
+            None
+        )
+        .is_empty());
+    }
+
+    fn target(endpoint: &str) -> AccessTarget {
+        AccessTarget {
+            operation: None,
+            endpoint: endpoint.to_string(),
+        }
     }
 
     #[test]
     fn empty_records_emit_call_level() {
+        let target = AccessTarget {
+            operation: Some(operations::PUT_POLICY),
+            endpoint: "PUT /v1beta/policies/".to_string(),
+        };
         let objects = build_access_objects(
             &config(),
             TRANSPORT_REST,
-            "POST /v1beta/policies/",
+            &target,
             &[],
             &[],
             401,
             Some(&message_detail("Unauthorized")),
         );
         assert_eq!(objects.len(), 1);
-        assert_eq!(objects[0]["operation"], json!("POST /v1beta/policies/"));
+        assert_eq!(objects[0]["operation"], json!("put_policy"));
+        assert_eq!(objects[0]["endpoint"], json!("PUT /v1beta/policies/"));
         assert!(objects[0].get("request").is_none());
         assert_eq!(objects[0]["response"]["status"], json!(401));
         assert_eq!(
@@ -639,13 +915,15 @@ mod tests {
         let objects = build_access_objects(
             &config(),
             TRANSPORT_REST,
-            "GET /unknown",
+            &target("GET /unknown"),
             &[],
             &[],
             404,
             None,
         );
         assert_eq!(objects.len(), 1);
+        assert!(objects[0].get("operation").is_none());
+        assert_eq!(objects[0]["endpoint"], json!("GET /unknown"));
         assert!(objects[0].get("request").is_none());
         assert_eq!(objects[0]["response"]["status"], json!(404));
         assert!(objects[0]["response"].get("detail").is_none());
@@ -660,7 +938,7 @@ mod tests {
         let objects = build_access_objects(
             &config(),
             TRANSPORT_REST,
-            "GET /x",
+            &target("GET /x"),
             &[],
             &records,
             200,
@@ -681,7 +959,7 @@ mod tests {
         let objects = build_access_objects(
             &config(),
             TRANSPORT_REST,
-            "GET /health",
+            &target("GET /health"),
             &[],
             &records,
             200,
@@ -707,7 +985,7 @@ mod tests {
         let objects = build_access_objects(
             &config(),
             TRANSPORT_REST,
-            "POST /batch",
+            &target("POST /batch"),
             &[],
             &records,
             200,
@@ -731,7 +1009,7 @@ mod tests {
         let objects = build_access_objects(
             &config(),
             TRANSPORT_REST,
-            "POST /batch",
+            &target("POST /batch"),
             &[],
             &records,
             500,
@@ -750,6 +1028,7 @@ mod tests {
             vec![
                 ("ip".to_string(), "x-forwarded-for".to_string()),
                 ("operation".to_string(), "x-op".to_string()),
+                ("endpoint".to_string(), "x-endpoint".to_string()),
                 ("token".to_string(), "Authorization".to_string()),
                 ("session".to_string(), "Cookie".to_string()),
                 ("missing".to_string(), "x-missing".to_string()),
@@ -758,6 +1037,7 @@ mod tests {
         let extras = resolve_header_extras(&cfg, |header| match header {
             "x-forwarded-for" => Some("203.0.113.10".to_string()),
             "x-op" => Some("spoofed".to_string()),
+            "x-endpoint" => Some("spoofed".to_string()),
             "authorization" => Some("Bearer secret".to_string()),
             "cookie" => Some("sid=abc".to_string()),
             _ => None,
@@ -772,7 +1052,7 @@ mod tests {
         let objects = build_access_objects(
             &config(),
             TRANSPORT_REST,
-            "GET /x",
+            &target("GET /x"),
             &extras,
             &records,
             200,
@@ -791,8 +1071,85 @@ mod tests {
         assert_eq!(value, json!({"status": 204}));
     }
 
+    #[test]
+    fn structured_line_has_published_key_order() {
+        let target = AccessTarget {
+            operation: Some(operations::AUTHORIZATION_BATCH),
+            endpoint: "POST /batch".to_string(),
+        };
+        let extras = vec![("ip".to_string(), "203.0.113.10".to_string())];
+        let records = [
+            AccessRecord {
+                params: json!({"id": "1", "note": "a\nb"}),
+                detail: Some(json!({"decision": "allow"})),
+            },
+            AccessRecord::new(json!({"id": "2"})),
+        ];
+        let lines: Vec<String> = access_lines(
+            &config(),
+            TRANSPORT_REST,
+            &target,
+            &extras,
+            &records,
+            200,
+            None,
+        )
+        .iter()
+        .map(|line| serde_json::to_string(line).unwrap())
+        .collect();
+        assert_eq!(
+            lines,
+            [
+                r#"{"transport":"REST","operation":"authorization_batch","endpoint":"POST /batch","ip":"203.0.113.10","request":{"index":0,"params":{"id":"1","note":"a\nb"}},"response":{"status":200,"detail":{"decision":"allow"}}}"#,
+                r#"{"transport":"REST","operation":"authorization_batch","endpoint":"POST /batch","ip":"203.0.113.10","request":{"index":1,"params":{"id":"2"}},"response":{"status":200}}"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn call_level_line_without_operation_omits_operation_and_request() {
+        let target = target("/unknown.Service/Method");
+        let failure = message_detail("unknown");
+        let line = access_lines(
+            &config(),
+            TRANSPORT_GRPC,
+            &target,
+            &[],
+            &[],
+            12,
+            Some(&failure),
+        );
+        assert_eq!(
+            serde_json::to_string(&line[0]).unwrap(),
+            r#"{"transport":"gRPC","endpoint":"/unknown.Service/Method","response":{"status":12,"detail":{"message":"unknown"}}}"#
+        );
+    }
+
+    fn build_access_objects(
+        config: &AccessLogConfig,
+        transport: &str,
+        target: &AccessTarget,
+        header_extras: &[(String, String)],
+        records: &[AccessRecord],
+        status: u16,
+        failure: Option<&Value>,
+    ) -> Vec<Value> {
+        access_lines(
+            config,
+            transport,
+            target,
+            header_extras,
+            records,
+            status,
+            failure,
+        )
+        .iter()
+        .map(|line| serde_json::to_value(line).unwrap())
+        .collect()
+    }
+
     fn scope<R>(config: AccessLogConfig, body: impl FnOnce() -> R) -> R {
-        let state = AccessLogState::new("GET /x".to_string(), Vec::new(), config);
+        let state = AccessLogState::new(target("GET /x"), Vec::new(), Arc::new(config));
         ACCESS.sync_scope(RefCell::new(state), body)
     }
 
@@ -802,7 +1159,7 @@ mod tests {
             build_access_objects(
                 &state.config,
                 TRANSPORT_REST,
-                &state.operation,
+                &state.target,
                 &state.header_extras,
                 &state.records,
                 200,
@@ -834,6 +1191,57 @@ mod tests {
             json!({})
         }));
         assert!(!iterated);
+    }
+
+    #[test]
+    fn deferred_items_keep_recording_order_and_receive_details() {
+        let objects = scope(config(), || {
+            AccessLog.params(json!({"id": "1"}));
+            AccessLog.deferred_items(|| vec![json!({"id": "2"}), json!({"id": "3"})]);
+            AccessLog.zip_details([json!({"n": 1}), json!({"n": 2}), json!({"n": 3})]);
+            AccessLog.params(json!({"id": "4"}));
+            snapshot()
+        });
+        let params: Vec<&Value> = objects.iter().map(|o| &o["request"]["params"]).collect();
+        assert_eq!(
+            params,
+            [
+                &json!({"id": "1"}),
+                &json!({"id": "2"}),
+                &json!({"id": "3"}),
+                &json!({"id": "4"})
+            ]
+        );
+        assert_eq!(objects[2]["response"]["detail"], json!({"n": 3}));
+    }
+
+    #[test]
+    fn deferred_items_are_built_only_when_emitted() {
+        let built = Arc::new(AtomicBool::new(false));
+        let records = scope(config(), || {
+            let flag = Arc::clone(&built);
+            AccessLog.deferred_items(move || {
+                flag.store(true, Ordering::SeqCst);
+                vec![json!({"id": "1"})]
+            });
+            let before_emit = built.load(Ordering::SeqCst);
+            emit_grpc();
+            let count = with_access(|state| state.records.len());
+            (before_emit, count)
+        });
+        assert_eq!(records, (false, Some(1)));
+        assert!(built.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn deferred_items_are_dropped_unbuilt_outside_scope() {
+        let built = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&built);
+        AccessLog.deferred_items(move || {
+            flag.store(true, Ordering::SeqCst);
+            Vec::new()
+        });
+        assert!(!built.load(Ordering::SeqCst));
     }
 
     #[test]
@@ -884,5 +1292,139 @@ mod tests {
             AccessLog.record_grpc_outcome(12, Some(String::new()));
             with_access(|state| assert_eq!(state.outcome, Some((12, None))));
         });
+    }
+
+    #[test]
+    fn no_operation_lists_log_every_operation() {
+        let config = parse_config(true, &[]).unwrap();
+        assert_eq!(config.operations, OperationFilter::All);
+        assert!(config.logs(Some(operations::GET_POLICY)));
+        assert!(config.logs(None));
+    }
+
+    fn parse_config(enabled: bool, args: &[&str]) -> Result<AccessLogConfig, String> {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            access_log: AccessLogArgs,
+        }
+
+        let enabled = format!("--access-log-enabled={enabled}");
+        let args = ["permission-service", enabled.as_str()]
+            .into_iter()
+            .chain(args.iter().copied());
+        Cli::parse_from(args).access_log.config(false)
+    }
+
+    #[test]
+    fn include_list_logs_only_listed_and_unmatched_operations() {
+        let config = parse_config(
+            true,
+            &["--access-log-include-operations=authorization,authorization_batch"],
+        )
+        .unwrap();
+        assert_eq!(
+            config.operations,
+            OperationFilter::Include(vec![
+                operations::AUTHORIZATION,
+                operations::AUTHORIZATION_BATCH
+            ])
+        );
+        assert!(config.logs(Some(operations::AUTHORIZATION)));
+        assert!(config.logs(Some(operations::AUTHORIZATION_BATCH)));
+        assert!(!config.logs(Some(operations::LIST_POLICIES)));
+        assert!(config.logs(None));
+    }
+
+    #[test]
+    fn exclude_list_drops_listed_operations_only() {
+        let config = parse_config(
+            true,
+            &["--access-log-exclude-operations= list_services , ,get_service"],
+        )
+        .unwrap();
+        assert_eq!(
+            config.operations,
+            OperationFilter::Exclude(vec![operations::LIST_SERVICES, operations::GET_SERVICE])
+        );
+        assert!(!config.logs(Some(operations::LIST_SERVICES)));
+        assert!(!config.logs(Some(operations::GET_SERVICE)));
+        assert!(config.logs(Some(operations::PUT_SERVICE)));
+        assert!(config.logs(None));
+    }
+
+    #[test]
+    fn empty_operation_list_value_is_no_list() {
+        let config = parse_config(
+            true,
+            &[
+                "--access-log-include-operations=",
+                "--access-log-exclude-operations=",
+            ],
+        )
+        .unwrap();
+        assert_eq!(config.operations, OperationFilter::All);
+    }
+
+    #[test]
+    fn unknown_operation_is_rejected_with_its_name() {
+        let err = parse_config(
+            true,
+            &["--access-log-exclude-operations=list_services,health"],
+        )
+        .unwrap_err();
+        assert!(err.contains("'health'"), "{err}");
+        assert!(err.contains("ACCESS_LOG_EXCLUDE_OPERATIONS"), "{err}");
+    }
+
+    #[test]
+    fn operation_names_match_case_sensitively() {
+        let err =
+            parse_config(true, &["--access-log-include-operations=Authorization"]).unwrap_err();
+        assert!(err.contains("'Authorization'"), "{err}");
+    }
+
+    #[test]
+    fn both_operation_lists_are_rejected() {
+        let err = parse_config(
+            true,
+            &[
+                "--access-log-include-operations=authorization",
+                "--access-log-exclude-operations=list_policies",
+            ],
+        )
+        .unwrap_err();
+        assert!(err.contains("must not both be set"), "{err}");
+    }
+
+    #[test]
+    fn operation_filter_is_ignored_when_disabled() {
+        let config = parse_config(
+            false,
+            &[
+                "--access-log-include-operations=unknown",
+                "--access-log-exclude-operations=list_policies",
+            ],
+        )
+        .unwrap();
+        assert_eq!(config.operations, OperationFilter::All);
+        assert!(!config.logs(Some(operations::LIST_POLICIES)));
+    }
+
+    #[test]
+    fn disabled_logs_nothing() {
+        let mut config = config();
+        config.enabled = false;
+        assert!(!config.logs(Some(operations::AUTHORIZATION)));
+        assert!(!config.logs(None));
+    }
+
+    #[test]
+    fn operation_names_are_unique_and_comma_free() {
+        let unique: std::collections::BTreeSet<_> = operations::ALL.iter().collect();
+        assert_eq!(unique.len(), operations::ALL.len());
+        assert!(operations::ALL.iter().all(|name| !name.contains(',')));
     }
 }

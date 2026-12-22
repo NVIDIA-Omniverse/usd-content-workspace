@@ -44,19 +44,42 @@ impl<T: Metadata, S: Capabilities> Capabilities for UrlRemapperService<T, S> {
             .retain(|item| !self.mapper.is_mount_point(&item.top_level_address));
         response
             .items
-            .extend(rules.into_iter().map(RewriteRule::get_top_level_address_entry_v1alpha));
+            .extend(rules.into_iter().map(get_top_level_address_entry));
 
         Ok(response)
     }
 
     async fn list_routes(&self, request: Request<ListRoutesRequest>) -> Result<ListRoutesResponse> {
-        let rules = self.visible_route_rules(request.metadata()).await?;
+        let patterns = self.visible_route_patterns(request.metadata()).await?;
 
         let mut response = self.inner.list_routes(request).await?;
-        response
-            .items
-            .extend(rules.into_iter().map(RewriteRule::get_route_v1alpha));
+        // Like top-level addresses, a backend route shadowed by a rewrite rule must not be
+        // advertised on the shadowed resource's permissions; the visible rule routes replace it.
+        response.items.retain(|item| {
+            let Some(route::RouteType::WildcardPattern(pattern)) = &item.route_type else {
+                return true;
+            };
+
+            !pattern
+                .strip_suffix("**")
+                .is_some_and(|prefix| self.mapper.is_mount_point(prefix))
+        });
+        response.items.extend(patterns.map(get_route));
 
         Ok(response)
+    }
+}
+
+/// Get the top-level address entry of a rewrite rule.
+fn get_top_level_address_entry(rule: &RewriteRule) -> TopLevelAddressEntry {
+    TopLevelAddressEntry {
+        top_level_address: rule.get_top_level_address(),
+    }
+}
+
+/// Get the route of a rewrite rule wildcard pattern.
+fn get_route(pattern: &str) -> Route {
+    Route {
+        route_type: Some(route::RouteType::WildcardPattern(pattern.to_owned())),
     }
 }

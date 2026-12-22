@@ -17,8 +17,9 @@ use crate::state::{ServicesResponse, SharedState};
 use crate::v1::{self, V1EndpointMapping};
 use axum::extract::State;
 use axum::http::header::{CACHE_CONTROL, LOCATION};
-use axum::http::{HeaderValue, StatusCode};
-use axum::response::IntoResponse;
+use axum::http::uri::PathAndQuery;
+use axum::http::{HeaderValue, Method, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Json;
 use axum::Router;
@@ -38,16 +39,21 @@ pub struct RestState {
 pub struct RootRedirect {
     url: String,
     status: StatusCode,
+    preserve_path: bool,
 }
 
 impl RootRedirect {
-    pub fn new(url: impl Into<String>, status_code: u16) -> Option<Self> {
+    pub fn new(url: impl Into<String>, status_code: u16, preserve_path: bool) -> Option<Self> {
         let url = url.into().trim().to_string();
         if url.is_empty() {
             return None;
         }
         let status = StatusCode::from_u16(status_code).unwrap_or(StatusCode::FOUND);
-        Some(Self { url, status })
+        Some(Self {
+            url,
+            status,
+            preserve_path,
+        })
     }
 
     pub fn url(&self) -> &str {
@@ -56,6 +62,22 @@ impl RootRedirect {
 
     pub fn status(&self) -> StatusCode {
         self.status
+    }
+
+    pub fn preserve_path(&self) -> bool {
+        self.preserve_path
+    }
+
+    fn location(&self, uri: &Uri) -> String {
+        let path_and_query = uri.path_and_query().map_or("/", PathAndQuery::as_str);
+        if !self.preserve_path || uri.path() == "/" {
+            return self.url.clone();
+        }
+        format!("{}{path_and_query}", self.url.trim_end_matches('/'))
+    }
+
+    fn response(&self, uri: &Uri) -> Response {
+        (self.status, [(LOCATION, self.location(uri))]).into_response()
     }
 }
 
@@ -76,6 +98,7 @@ pub fn router(
         .route("/api/v1alpha/auth-config", get(auth_config))
         .route("/api/v2/auth-config", get(auth_config))
         .route("/api/v2beta/auth-config", get(auth_config))
+        .fallback(handle_path_redirect)
         .with_state(RestState {
             services,
             auth_config_json,
@@ -84,12 +107,12 @@ pub fn router(
         })
 }
 
-pub async fn handle_root_redirect(State(state): State<RestState>) -> impl IntoResponse {
+pub async fn handle_root_redirect(State(state): State<RestState>, uri: Uri) -> Response {
     let Some(redirect) = state.root_redirect.as_ref() else {
         return StatusCode::NOT_FOUND.into_response();
     };
 
-    (redirect.status, [(LOCATION, redirect.url.clone())]).into_response()
+    redirect.response(&uri)
 }
 
 pub async fn list_services(State(state): State<RestState>) -> impl IntoResponse {
@@ -139,4 +162,24 @@ pub async fn auth_config(State(state): State<RestState>) -> impl IntoResponse {
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }
+}
+
+/// Redirects the paths no route serves when the root redirect keeps the request path.
+/// API paths and methods other than GET and HEAD stay `404 Not Found`.
+async fn handle_path_redirect(
+    State(state): State<RestState>,
+    method: Method,
+    uri: Uri,
+) -> Response {
+    match state.root_redirect.as_ref() {
+        Some(redirect) if redirect.preserve_path && is_redirectable(&method, uri.path()) => {
+            redirect.response(&uri)
+        }
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+fn is_redirectable(method: &Method, path: &str) -> bool {
+    let is_api = path == "/api" || path.starts_with("/api/");
+    (method == Method::GET || method == Method::HEAD) && !is_api
 }

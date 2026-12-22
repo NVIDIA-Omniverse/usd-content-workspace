@@ -7,8 +7,10 @@ each service integrating with the organization's identity provider on its own.
 
 The service does not own the directory. It serves a continuously synchronized replica of the
 organization's identity provider (currently Microsoft Entra ID, read through the Microsoft Graph
-API) and exposes it through two equivalent APIs — **REST/JSON** (`/api/v1alpha/...`) and
-**gRPC** (`nvidia.omniverse.userinfo.v1alpha.UserInfoService`). Callers look up users by identifier
+API) and exposes it through two equivalent APIs — **REST/JSON** (`/api/v1beta/...`) and
+**gRPC** (`nvidia.omniverse.userinfo.v1beta.UserInfoService`). The identical `v1alpha` API
+(`/api/v1alpha/...`, `nvidia.omniverse.userinfo.v1alpha.UserInfoService`) remains served alongside
+it. Callers look up users by identifier
 or email, search users and groups by name (prefix and substring), resolve group memberships in both
 directions, list the members of a group, and identify the currently authenticated caller from their
 access token.

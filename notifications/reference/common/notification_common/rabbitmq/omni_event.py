@@ -10,6 +10,16 @@ from notification_common.storage.event_types import is_storage_event
 
 
 class OmniEvent:
+    """
+    An event to publish to RabbitMQ.
+
+    ``repr()`` -- and so ``str()``, f-strings, ``%s`` and the repr of a model
+    that holds an event -- is a summary, ``OmniEvent(event_type='<type>')``.
+    It never carries the message, the resource id or the principal, so an
+    event rendered into a log line or a span by accident leaks nothing.
+    ``encoded_for_publish()`` is the only wire form.
+    """
+
     def __init__(
         self,
         event_type: str,
@@ -27,9 +37,6 @@ class OmniEvent:
 
         self._validate()
 
-    def encoded_for_publish(self) -> bytes:
-        return str(self).encode("utf-8")
-
     def _validate(self):
         if not self.occurred_at:
             raise BadRequestError("occurred_at must be specified")
@@ -43,9 +50,18 @@ class OmniEvent:
         if is_storage_event(self.event_type) and not self.resource_id:
             raise BadRequestError("resource_id must be specified for storage events")
 
-    def __str__(self) -> str:
+    def encoded_for_publish(self) -> bytes:
         """
-        Build a string representation of an event for publishing to rabbitmq.
+        Return the event's wire form: the JSON body published to RabbitMQ.
+
+        This is the only encoding of an event. The body holds, in order,
+        ``event_type``, ``occurred_at``, ``resource_id``, ``message`` and
+        ``published_at`` (the time of this call, in UTC with a ``Z`` suffix),
+        then ``principal_identity`` when it is set. It is written by
+        ``json.dumps`` with the standard library's defaults, so non-ASCII
+        characters are escaped; consumers size their limits on that.
+
+        :return: The UTF-8 encoded JSON body
         """
         published_at = (
             datetime.datetime.now(datetime.UTC).isoformat().replace("+00:00", "Z")
@@ -62,4 +78,14 @@ class OmniEvent:
         if self.principal_identity:
             data["principal_identity"] = self.principal_identity
 
-        return json.dumps(data)
+        return json.dumps(data).encode("utf-8")
+
+    def __repr__(self) -> str:
+        """
+        Return a summary that names the event type only.
+
+        It never carries the message, the resource id or the principal, and it
+        never serializes the event, so it cannot raise. There is no
+        ``__str__``: ``str()`` falls back to this summary.
+        """
+        return f"OmniEvent(event_type={self.event_type!r})"

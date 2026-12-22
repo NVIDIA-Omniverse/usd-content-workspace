@@ -6,6 +6,9 @@ from unittest.mock import AsyncMock, MagicMock
 
 import aiohttp
 import pytest
+from tenacity import wait_none
+
+from notification_common import header_forwarding
 
 from notification_common.config.common_settings import common_settings
 from notification_common.permissions import permissions_http_client
@@ -28,6 +31,17 @@ from notification_common.permissions.permissions_http_client import (
     authorize,
     batch_authorize,
 )
+from tests.conftest import (
+    FORWARDED_HEADER,
+    FORWARDED_VALUE,
+    serve_with_captured_authorization,
+    traceparent_of,
+)
+
+#: A value in a malformed permission-service response, which an error must not
+#: quote. It is built from parts so that a traceback's source line cannot hold
+#: it either.
+SENTINEL_RESPONSE_VALUE = "SENTINEL" + "-RESPONSE"
 
 
 @pytest.fixture(autouse=True)
@@ -88,6 +102,16 @@ def mock_client_session(mocker, mock_session: AsyncMock):
         "test-permissions-endpoint",
     )
     yield
+
+
+def _malformed_response(response):
+    """Make ``response`` hold a sentinel that fails validation."""
+    response.json.return_value = {"decision": SENTINEL_RESPONSE_VALUE}
+
+
+def _unreadable_response(response):
+    """Make reading ``response`` raise an error quoting a sentinel."""
+    response.json.side_effect = ValueError(SENTINEL_RESPONSE_VALUE)
 
 
 @pytest.mark.asyncio
@@ -193,6 +217,92 @@ class TestAuthorize:
         with pytest.raises(PermissionResponseError) as exc_info:
             await authorize(mock_request)
         assert expected_error_message in str(exc_info.value)
+
+    async def test_sends_every_request_field_but_the_token_in_the_body(
+        self, mock_session: AsyncMock
+    ):
+        request = AuthorizationRequest(
+            token="wire-token",
+            action=Action(service="storage", name="read"),
+            principal=Principal(sub="sub-1", info={"email": "user@example.com"}),
+            resource=Resource(id="/a/b.usd", type="File", data={"d": 1}),
+            context={"time": "2024-01-01T00:00:00Z"},
+        )
+
+        await authorize(request)
+
+        mock_session.request.assert_called_once_with(
+            "POST",
+            "test-permissions-endpoint/v1beta/authorization/",
+            json={
+                "action": {"service": "storage", "name": "read"},
+                "principal": {"sub": "sub-1", "info": {"email": "user@example.com"}},
+                "resource": {"id": "/a/b.usd", "type": "File", "data": {"d": 1}},
+                "context": {"time": "2024-01-01T00:00:00Z"},
+            },
+            headers={"Authorization": "Bearer wire-token"},
+        )
+
+    class TestWhenTheResponseIsInvalid:
+        """
+        A response that fails validation, or whose ``json()`` raises: either
+        one holds a sentinel the error must not quote.
+        """
+
+        @pytest.fixture(
+            params=[
+                pytest.param(
+                    (
+                        _malformed_response,
+                        "Invalid permission service response: "
+                        "decision: Input should be 'deny', 'allow' or 'skip'",
+                    ),
+                    id="malformed",
+                ),
+                pytest.param(
+                    (
+                        _unreadable_response,
+                        "Invalid permission service response: ValueError",
+                    ),
+                    id="unreadable",
+                ),
+            ]
+        )
+        def failure(self, request, mock_response, mock_request):
+            """
+            Return a callable giving the error ``authorize`` raises for the
+            failure, and the message that error must have.
+            """
+            set_up, expected_message = request.param
+
+            async def _authorize():
+                set_up(mock_response)
+                with pytest.raises(PermissionResponseError) as exc_info:
+                    await authorize(mock_request)
+                return exc_info.value
+
+            return _authorize, expected_message
+
+        async def test_names_what_failed_without_quoting_the_response(self, failure):
+            authorize_failing, expected_message = failure
+
+            raised = await authorize_failing()
+
+            assert str(raised) == expected_message
+
+        async def test_chains_no_cause(self, failure):
+            authorize_failing, _ = failure
+
+            raised = await authorize_failing()
+
+            assert raised.__cause__ is None
+
+        async def test_suppresses_the_context(self, failure):
+            authorize_failing, _ = failure
+
+            raised = await authorize_failing()
+
+            assert raised.__suppress_context__ is True
 
 
 @pytest.mark.asyncio
@@ -399,3 +509,55 @@ class TestRetryBehavior:
                 await authorize(mock_request)
 
         assert mock_session.request.call_count == expected_retries
+
+
+@pytest.mark.asyncio
+class TestRequest:
+    """The headers of a permission check: an Omniverse-bound call."""
+
+    def _sent_headers(self, mock_session):
+        return [call.kwargs["headers"] for call in mock_session.request.call_args_list]
+
+    async def test_adds_the_forwarded_headers_and_trace_context(
+        self, mock_session, mock_request, omniverse_call_context
+    ):
+        with omniverse_call_context() as span:
+            await authorize(mock_request)
+
+        assert self._sent_headers(mock_session) == [
+            {
+                FORWARDED_HEADER: FORWARDED_VALUE,
+                "traceparent": traceparent_of(span),
+                "Authorization": "Bearer test-token",
+            }
+        ]
+
+    async def test_a_captured_authorization_never_reaches_the_call(
+        self, mock_session, mock_request
+    ):
+        # A hand merge of the helper's result would send both spellings.
+        await serve_with_captured_authorization(lambda: authorize(mock_request))
+
+        assert self._sent_headers(mock_session) == [
+            {"Authorization": "Bearer test-token"}
+        ]
+
+    async def test_builds_the_headers_again_on_every_attempt(
+        self, mocker, mock_session, mock_request, mock_response
+    ):
+        mocker.patch.object(
+            permissions_http_client._request.retry, "wait", new=wait_none()
+        )
+        failed = AsyncMock()
+        failed.__aenter__.side_effect = aiohttp.ClientConnectionError()
+        succeeded = AsyncMock()
+        succeeded.__aenter__.return_value = mock_response
+        mock_session.request.side_effect = [failed, succeeded]
+        spy = mocker.spy(header_forwarding, "omniverse_call_headers")
+
+        await authorize(mock_request)
+
+        assert (
+            spy.call_args_list
+            == [mocker.call({"Authorization": "Bearer test-token"})] * 2
+        )

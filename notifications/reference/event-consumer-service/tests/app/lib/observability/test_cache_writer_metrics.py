@@ -17,14 +17,6 @@ from app.lib.observability.cache_writer_metrics import (
 # shape, because this exact spelling is what the same stream's spans carry
 # as `queue_ref`, and an exported series joins its trace by exact match.
 QUEUE_REF = "sha256-0123456789ab"
-OTHER_QUEUE_REF = "sha256-ba9876543210"
-
-# What a CacheWriter passes as `baseline_key`: its cache-scope key, which is
-# the broker queue name plus the presenting principal's reference. It is
-# internal-only -- it never reaches an exported attribute -- so it is spelled
-# here in its real, unredacted shape rather than as a reference.
-BASELINE_KEY = "event-queue:token-one:nd:sha256-1111aaaa2222"
-OTHER_BASELINE_KEY = "event-queue:token-one:nd:sha256-3333bbbb4444"
 
 
 @pytest.fixture
@@ -47,6 +39,16 @@ def mock_drops():
     return MagicMock()
 
 
+@pytest.fixture
+def mock_skips():
+    return MagicMock()
+
+
+@pytest.fixture
+def mock_abandoned():
+    return MagicMock()
+
+
 @pytest.fixture(autouse=True)
 def setup_mock_meter(
     mock_meter,
@@ -54,10 +56,19 @@ def setup_mock_meter(
     mock_flush_latency,
     mock_flush_ops,
     mock_drops,
+    mock_skips,
+    mock_abandoned,
 ):
     mock_meter.create_up_down_counter.return_value = mock_queue_depth
     mock_meter.create_histogram.return_value = mock_flush_latency
-    mock_meter.create_counter.side_effect = [mock_flush_ops, mock_drops]
+    # In creation order: CacheWriterMetrics.__init__ creates its counters
+    # one after another, and each takes the next mock.
+    mock_meter.create_counter.side_effect = [
+        mock_flush_ops,
+        mock_drops,
+        mock_skips,
+        mock_abandoned,
+    ]
 
 
 def _named_call(calls, name):
@@ -110,6 +121,20 @@ class TestInstrumentNames:
             mock_meter.create_counter.call_args_list, "cache_writer.drops"
         )
 
+    def test_creates_skips_counter_with_correct_name(self, mock_meter):
+        CacheWriterMetrics()
+
+        assert _named_call(
+            mock_meter.create_counter.call_args_list, "cache_writer.skips"
+        )
+
+    def test_creates_abandoned_counter_with_correct_name(self, mock_meter):
+        CacheWriterMetrics()
+
+        assert _named_call(
+            mock_meter.create_counter.call_args_list, "cache_writer.abandoned"
+        )
+
     def test_queue_depth_unit_is_op(self, mock_meter):
         CacheWriterMetrics()
 
@@ -140,6 +165,20 @@ class TestInstrumentNames:
         CacheWriterMetrics()
 
         c = _named_call(mock_meter.create_counter.call_args_list, "cache_writer.drops")
+        assert c.kwargs.get("unit") == "{op}"
+
+    def test_skips_unit_is_op(self, mock_meter):
+        CacheWriterMetrics()
+
+        c = _named_call(mock_meter.create_counter.call_args_list, "cache_writer.skips")
+        assert c.kwargs.get("unit") == "{op}"
+
+    def test_abandoned_unit_is_op(self, mock_meter):
+        CacheWriterMetrics()
+
+        c = _named_call(
+            mock_meter.create_counter.call_args_list, "cache_writer.abandoned"
+        )
         assert c.kwargs.get("unit") == "{op}"
 
 
@@ -191,140 +230,120 @@ class TestRecordDrop:
         mock_drops.add.assert_not_called()
 
 
+class TestRecordSkip:
+
+    def test_unregistered_skip_adds_one_with_reason_and_queue_ref(
+        self, metrics, mock_skips
+    ):
+        metrics.record_skip("unregistered", QUEUE_REF)
+
+        mock_skips.add.assert_called_once_with(
+            1, {"reason": "unregistered", "queue_ref": QUEUE_REF}
+        )
+
+    @pytest.mark.parametrize(
+        "record",
+        [
+            lambda m: m.record_skip("unbound"),
+            lambda m: m.record_skip("unbound", None),
+        ],
+        ids=["queue_ref_omitted", "queue_ref_none"],
+    )
+    def test_unbound_skip_adds_one_with_reason_only(self, metrics, mock_skips, record):
+        # Asserted as the whole attribute dict, so an implementation that
+        # exports `queue_ref: None` or a placeholder such as "unknown" fails:
+        # an unbound skip has no stream to name. The explicit-None form is
+        # the one `writer_for_op()` uses.
+        record(metrics)
+
+        mock_skips.add.assert_called_once_with(1, {"reason": "unbound"})
+
+    def test_does_nothing_when_telemetry_disabled(self, telemetry_disabled, mock_skips):
+        metrics = CacheWriterMetrics()
+
+        metrics.record_skip("unregistered", QUEUE_REF)
+
+        mock_skips.add.assert_not_called()
+
+
 class TestRecordQueueDepth:
+    """
+    The layer is stateless: the writer passes the depth it last reported as
+    ``previous``, and only the difference is added. Several writers report
+    under one ``queue_ref`` at once, so a baseline held here would let one
+    writer's sample cancel another's.
+    """
 
-    def test_records_initial_depth_as_positive_delta(self, metrics, mock_queue_depth):
-        metrics.record_queue_depth(QUEUE_REF, 5, BASELINE_KEY)
-
-        mock_queue_depth.add.assert_called_once_with(5, {"queue_ref": QUEUE_REF})
-
-    def test_records_increase_as_positive_delta(self, metrics, mock_queue_depth):
-        metrics.record_queue_depth(QUEUE_REF, 3, BASELINE_KEY)
-        mock_queue_depth.add.reset_mock()
-
-        metrics.record_queue_depth(QUEUE_REF, 8, BASELINE_KEY)
+    def test_records_an_increase_as_a_positive_delta(self, metrics, mock_queue_depth):
+        metrics.record_queue_depth(QUEUE_REF, depth=8, previous=3)
 
         mock_queue_depth.add.assert_called_once_with(5, {"queue_ref": QUEUE_REF})
 
-    def test_records_decrease_as_negative_delta(self, metrics, mock_queue_depth):
-        metrics.record_queue_depth(QUEUE_REF, 10, BASELINE_KEY)
-        mock_queue_depth.add.reset_mock()
-
-        metrics.record_queue_depth(QUEUE_REF, 2, BASELINE_KEY)
+    def test_records_a_decrease_as_a_negative_delta(self, metrics, mock_queue_depth):
+        metrics.record_queue_depth(QUEUE_REF, depth=2, previous=10)
 
         mock_queue_depth.add.assert_called_once_with(-8, {"queue_ref": QUEUE_REF})
 
-    def test_does_not_emit_when_depth_unchanged(self, metrics, mock_queue_depth):
-        metrics.record_queue_depth(QUEUE_REF, 7, BASELINE_KEY)
-        mock_queue_depth.add.reset_mock()
+    def test_first_sample_against_a_zero_previous_is_the_full_depth(
+        self, metrics, mock_queue_depth
+    ):
+        metrics.record_queue_depth(QUEUE_REF, depth=5, previous=0)
 
-        metrics.record_queue_depth(QUEUE_REF, 7, BASELINE_KEY)
+        mock_queue_depth.add.assert_called_once_with(5, {"queue_ref": QUEUE_REF})
+
+    @pytest.mark.parametrize("depth", [0, 7], ids=["zero", "non_zero"])
+    def test_does_not_emit_when_depth_equals_previous(
+        self, metrics, mock_queue_depth, depth
+    ):
+        # The zero case is a writer that never reported a non-zero depth
+        # stopping: its final zero must leave the series untouched.
+        metrics.record_queue_depth(QUEUE_REF, depth=depth, previous=depth)
 
         mock_queue_depth.add.assert_not_called()
 
-    def test_baseline_is_keyed_on_baseline_key_not_queue_ref(
-        self, metrics, mock_queue_depth
-    ):
-        # The complement of TestBaselineKeyIsPerScope below: one scope's
-        # bookkeeping follows its `baseline_key` alone, so a sample under a
-        # different `queue_ref` is still a delta against that baseline --
-        # not the full depth a per-`queue_ref` baseline would report.
-        metrics.record_queue_depth(QUEUE_REF, 5, BASELINE_KEY)
-        mock_queue_depth.add.reset_mock()
+    def test_identical_calls_each_add_their_delta(self, metrics, mock_queue_depth):
+        # A layer that remembered the last sample would treat the second call
+        # as no change; this one computes each delta from `previous` alone.
+        metrics.record_queue_depth(QUEUE_REF, depth=5, previous=0)
+        metrics.record_queue_depth(QUEUE_REF, depth=5, previous=0)
 
-        metrics.record_queue_depth(OTHER_QUEUE_REF, 8, BASELINE_KEY)
-
-        mock_queue_depth.add.assert_called_once_with(3, {"queue_ref": OTHER_QUEUE_REF})
+        assert mock_queue_depth.add.call_count == 2
 
     def test_does_nothing_when_telemetry_disabled(
         self, telemetry_disabled, mock_queue_depth
     ):
         metrics = CacheWriterMetrics()
 
-        metrics.record_queue_depth(QUEUE_REF, 5, BASELINE_KEY)
+        metrics.record_queue_depth(QUEUE_REF, depth=5, previous=0)
 
         mock_queue_depth.add.assert_not_called()
 
 
-class TestBaselineKeyIsPerScope:
-    """
-    Two principals attached to one non-durable queue run one writer each.
-    They report under the SAME ``queue_ref`` on purpose, so the delta
-    bookkeeping cannot be keyed on it: sharing a baseline would make each
-    writer's sample cancel the other's.
-    """
+class TestRecordAbandoned:
 
-    def test_second_scope_first_sample_is_its_own_full_depth(
-        self, metrics, mock_queue_depth
+    def test_adds_the_count_with_the_queue_ref(self, metrics, mock_abandoned):
+        metrics.record_abandoned(QUEUE_REF, 105)
+
+        mock_abandoned.add.assert_called_once_with(105, {"queue_ref": QUEUE_REF})
+
+    def test_does_nothing_when_telemetry_disabled(
+        self, telemetry_disabled, mock_abandoned
     ):
-        metrics.record_queue_depth(QUEUE_REF, 5, BASELINE_KEY)
-        mock_queue_depth.add.reset_mock()
-
-        metrics.record_queue_depth(QUEUE_REF, 3, OTHER_BASELINE_KEY)
-
-        mock_queue_depth.add.assert_called_once_with(3, {"queue_ref": QUEUE_REF})
-
-    def test_first_scope_next_sample_is_delta_against_its_own_baseline(
-        self, metrics, mock_queue_depth
-    ):
-        metrics.record_queue_depth(QUEUE_REF, 5, BASELINE_KEY)
-        metrics.record_queue_depth(QUEUE_REF, 3, OTHER_BASELINE_KEY)
-        mock_queue_depth.add.reset_mock()
-
-        metrics.record_queue_depth(QUEUE_REF, 6, BASELINE_KEY)
-
-        mock_queue_depth.add.assert_called_once_with(1, {"queue_ref": QUEUE_REF})
-
-    def test_both_scopes_still_report_the_same_queue_ref(
-        self, metrics, mock_queue_depth
-    ):
-        metrics.record_queue_depth(QUEUE_REF, 5, BASELINE_KEY)
-        metrics.record_queue_depth(QUEUE_REF, 3, OTHER_BASELINE_KEY)
-
-        reported = {c.args[1]["queue_ref"] for c in mock_queue_depth.add.call_args_list}
-        assert reported == {QUEUE_REF}
-
-
-class TestForgetQueue:
-
-    def test_drops_baseline_so_next_record_is_full_delta(
-        self, metrics, mock_queue_depth
-    ):
-        metrics.record_queue_depth(QUEUE_REF, 6, BASELINE_KEY)
-        metrics.forget_queue(BASELINE_KEY)
-        mock_queue_depth.add.reset_mock()
-
-        metrics.record_queue_depth(QUEUE_REF, 4, BASELINE_KEY)
-
-        mock_queue_depth.add.assert_called_once_with(4, {"queue_ref": QUEUE_REF})
-
-    def test_leaves_another_scopes_baseline_on_the_same_queue_intact(
-        self, metrics, mock_queue_depth
-    ):
-        metrics.record_queue_depth(QUEUE_REF, 6, BASELINE_KEY)
-        metrics.record_queue_depth(QUEUE_REF, 4, OTHER_BASELINE_KEY)
-        metrics.forget_queue(BASELINE_KEY)
-        mock_queue_depth.add.reset_mock()
-
-        metrics.record_queue_depth(QUEUE_REF, 9, OTHER_BASELINE_KEY)
-
-        mock_queue_depth.add.assert_called_once_with(5, {"queue_ref": QUEUE_REF})
-
-    def test_is_no_op_for_unknown_queue(self, metrics):
-        metrics.forget_queue("never-recorded")  # should not raise
-
-    def test_does_nothing_when_telemetry_disabled(self, telemetry_disabled):
         metrics = CacheWriterMetrics()
 
-        metrics.forget_queue(BASELINE_KEY)  # should not raise
+        metrics.record_abandoned(QUEUE_REF, 105)
+
+        mock_abandoned.add.assert_not_called()
 
 
 class TestExportedAttributeKey:
     """
-    Every instrument identifies its writer by ``queue_ref``, never
+    Every instrument identifies its stream by ``queue_ref``, never
     ``queue_id``. The distinction is not cosmetic: these writers exist only
     for non-durable queues, whose id is the stream's reconnect token, so an
     attribute named ``queue_id`` would invite a caller to pass the real one.
+    The one series without a ``queue_ref`` is an ``unbound`` skip, which has
+    no stream to name (pinned in ``TestRecordSkip``).
     """
 
     @pytest.mark.parametrize(
@@ -336,11 +355,12 @@ class TestExportedAttributeKey:
             ),
             (lambda m: m.record_drop(QUEUE_REF), "mock_drops"),
             (
-                lambda m: m.record_queue_depth(QUEUE_REF, 1, BASELINE_KEY),
+                lambda m: m.record_queue_depth(QUEUE_REF, depth=1, previous=0),
                 "mock_queue_depth",
             ),
+            (lambda m: m.record_abandoned(QUEUE_REF, 1), "mock_abandoned"),
         ],
-        ids=["record_flush", "record_drop", "record_queue_depth"],
+        ids=["record_flush", "record_drop", "record_queue_depth", "record_abandoned"],
     )
     def test_attributes_are_keyed_on_queue_ref(
         self, metrics, record, instrument_fixture, request
@@ -365,16 +385,6 @@ class TestExportedAttributeKey:
         metrics.record_drop(QUEUE_REF)
 
         assert mock_drops.add.call_args.args[1]["queue_ref"] == QUEUE_REF
-
-    def test_queue_depth_exports_the_reference_not_the_baseline_key(
-        self, metrics, mock_queue_depth
-    ):
-        # The baseline key carries the raw broker queue name, and a
-        # non-durable name embeds the stream's reconnect token, so it must
-        # stay internal to the delta bookkeeping.
-        metrics.record_queue_depth(QUEUE_REF, 1, BASELINE_KEY)
-
-        assert mock_queue_depth.add.call_args.args[1]["queue_ref"] == QUEUE_REF
 
 
 class TestTelemetryDisabled:

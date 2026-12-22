@@ -8,18 +8,68 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Add new entries under the current (topmost) release, in the matching `Added`, `Changed`, `Removed`, `Fixed`, or
 `Security` section. Create the section if it does not exist yet. Do not add release dates.
 
-## [0.0.22]
+## [0.0.24]
+
+### Added
+
+- Resource column on the Diagnostics results, showing the exact resource or the hierarchy folder of each policy
+- Security documentation describing the security model, the sign-in and hosting design decisions, and how to report a
+  vulnerability
+- Project license (`LICENSE.txt`) in the container image, next to `ATTRIBUTIONS.md`
+- Helm chart settings for the HTTPProxy CORS policy (`httpProxy.corsPolicy`, allowing `GET` from any origin by default)
+  and route timeouts (`httpProxy.timeoutPolicy`, 10 seconds by default), and for Service annotations
+  (`service.annotations`)
 
 ### Changed
 
-- Container image builds on the public nginxinc/nginx-unprivileged image by default; NVIDIA builds still use simple-nginx through the SERVE_IMAGE build argument
+- Diagnostics results show the evaluation priority of each action instead of one priority per resource
+- Resource types in the service, policy, and Diagnostics forms are validated as Cedar entity type names, as the
+  permission service requires since 0.0.55: underscores and `::` namespaces are accepted, while names that start with a
+  digit, contain dashes, or use a Cedar reserved word are rejected
+- The policy and Diagnostics forms accept every service and action name the permission service accepts, such as `my_svc`
+  or `meta:read`, and the service form accepts every such action name, such as `Read` or `v1/get`
+- Service, action, resource type, and principal identifier names are limited to 255 characters, and the policy form
+  checks the stored length limits of the action and resource scopes
+- Adding a resource type that is already listed in the service form is ignored
+- The UI loads only the Cedar and plain-text syntax highlighters instead of every highlight.js language,
+  halving the size of the application bundle
+- The Helm chart sets default CPU and memory requests and limits for the UI container (`resources`)
+
+### Removed
+
+- The Helm chart's `busybox` connection test pod (`helm test`)
+- The deprecated top-level `imagePullSecrets` Helm value; set `image.pullSecrets` instead
+- The unused `autoscaling` Helm values; the chart has no autoscaler, and `replicaCount` always sets the replica count
+
+### Fixed
+
+- Hierarchy (`resource in`) policies show their folder instead of "Any" in the policy delete dialog
+- The policy list resource filter finds policies of namespaced resource types, such as `Storage::Folder`
+- The service form highlights only the invalid action names and resource types, each with its own message, instead of
+  marking the whole list red
+- `ATTRIBUTIONS.md` includes the license notice of the bundled Cedar syntax highlighter
+
+### Security
+
+- React upgraded to 19.3.1 (CVE-2026-126187 and BDSA-2026-38550 in React Server Components; the UI does not use them)
+
+## [0.0.23]
+
+### Added
+
+- Created by filter on the policy list search, with NULL, SYSTEM, and user autocomplete
+- `SYSTEM` creator shown as a badge in the policy list Created by column
+
+### Changed
+
+- Container base image switched to nvidia/omniverse/simple-nginx 1.1.8
 
 ### Security
 
 - React Router upgraded to 7.18.4 (GHSA advisory on React Server error-type validation)
 - simple-nginx base image updated to 1.1.7 (NVIDIA distroless v4.1.4; OpenSSL 3.5.7, glibc 2.41-12+deb13u4)
 
-## [0.0.22] - 2026-08-03
+## [0.0.22]
 
 ### Added
 

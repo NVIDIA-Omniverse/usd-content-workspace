@@ -1,0 +1,352 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+syntax = "proto3";
+
+package nvidia.omniverse.metadata.v1beta;
+
+import "google/protobuf/struct.proto";
+
+option go_package = "pb.api.nvidia.com/omniverse/metadata/v1beta;metadata";
+option java_multiple_files = true;
+option java_outer_classname = "KeyValueAllowListProto";
+option java_package = "com.nvidia.omniverse.metadata.v1beta";
+
+// KeyValueAllowListService manages the per-namespace allow-list of accepted
+// user metadata keys and the per-key allow-list of accepted values.
+//
+// Allow-list management is optional. Backends that do not expose configurable
+// allow-lists are not required to implement this service. It is separate from
+// `MetadataService` so clients can discover support independently.
+//
+// Discovery: implementations advertise the `metadata-allow-list` API entry separately
+// from the generic `metadata` API, including its gRPC service and REST routes.
+// The deployment that serves this service publishes that entry through its
+// Discovery configuration; this specification only defines it.
+// Clients use that discovery entry to decide whether allow-list management is
+// available; advertising `metadata` alone does not imply support.
+//
+// The allow-list is always scoped to a metadata `namespace` (an empty
+// string is treated as the well-known "default" namespace). Modifying the
+// allow-list in one namespace does not affect any other namespace.
+// Writes rejected by a configured key or value policy return FAILED_PRECONDITION.
+// The Replace* mutators carry a `precondition` oneof: `expected_etag` for
+// If-Match optimistic locking (FAILED_PRECONDITION on mismatch) and
+// `fail_if_exists` for create-only semantics (FAILED_PRECONDITION when a
+// restriction is already configured).
+// UpdateMetadataBatch reports CODE_FAILED_PRECONDITION per rejected entry; other
+// entries are processed normally. Rejected writes do not change stored metadata.
+// Allowed values use protobuf scalar equality (bool is distinct from number);
+// list entries expand to scalar alternatives, not accepted list-valued metadata.
+//
+// ETags are carried differently on the two surfaces, deliberately. Over gRPC
+// the Get*/Replace* response messages carry an `etag` field, because gRPC has
+// no response-header equivalent in this contract -- the same convention the
+// pre-existing MetadataService already follows with `UpdateMetadataBatchResponseEntrySuccess.etag`
+// and `UserMetadataValue.etag`. Over REST the ETag travels in the `ETag`
+// response header only and is never duplicated in a JSON body: `GET`
+// returns the list without an `etag` property, and `PUT` returns
+// `204 No Content` with the `ETag` header, matching `DELETE`.
+service KeyValueAllowListService {
+  // Retrieve the allow-list of user metadata keys for a namespace.
+  //
+  // A non-empty list means only the listed keys are accepted by
+  // UpdateMetadataBatch entries that target the same namespace. An empty list means "no restriction": every user metadata key
+  // is currently accepted in that namespace. An unconfigured namespace
+  // returns the empty list together with a stable sentinel ETag. The sentinel
+  // is not how a first restriction gets created -- use `ReplaceAllowedKeys`
+  // with `fail_if_exists` for that; the sentinel only lets a client observe
+  // that a namespace is currently unconfigured.
+  rpc GetAllowedKeys(GetAllowedKeysRequest) returns (GetAllowedKeysResponse);
+
+  // Replace the allow-list of user metadata keys for a namespace with a
+  // non-empty list. Sending an empty list is rejected with INVALID_ARGUMENT
+  // -- callers that want to lift all restrictions must use
+  // `DeleteAllowedKeys`, which spells out the intent explicitly. To enforce
+  // a strict allow-list, send the complete replacement set; the previous
+  // set is overwritten in its entirety.
+  //
+  // The call is unconditional unless the `precondition` oneof is set. Set
+  // `fail_if_exists` to create a restriction only where none exists yet, or
+  // `expected_etag` to update one the caller has already observed. Either
+  // precondition fails with FAILED_PRECONDITION. Creating the
+  // first restriction on a namespace should use `fail_if_exists` rather than
+  // reading the sentinel ETag back from GetAllowedKeys and passing it as
+  // `expected_etag`: the round trip is unnecessary and the window between the
+  // read and the write is a lost update waiting to happen.
+  rpc ReplaceAllowedKeys(ReplaceAllowedKeysRequest) returns (ReplaceAllowedKeysResponse);
+
+  // Remove any previously configured allow-list of user metadata keys for a
+  // namespace. After this call the service accepts any user metadata key in
+  // the targeted namespace until ReplaceAllowedKeys configures a new
+  // restriction. Supports the same optimistic-concurrency `expected_etag`
+  // contract as ReplaceAllowedKeys.
+  rpc DeleteAllowedKeys(DeleteAllowedKeysRequest) returns (DeleteAllowedKeysResponse);
+
+  // Retrieve the allow-list of values associated with a single user metadata
+  // key in a namespace.
+  //
+  // A non-empty list means only the listed values are accepted by
+  // UpdateMetadataBatch for the key in the same namespace.
+  // An empty list means "no restriction": every value is currently accepted
+  // for that key in that namespace. An unconfigured key returns the empty
+  // list with a stable sentinel ETag. As with GetAllowedKeys, creating a
+  // first restriction should use `ReplaceAllowedValues` with `fail_if_exists`
+  // rather than echoing the sentinel back as `expected_etag`.
+  //
+  // Each returned entry is either a scalar `google.protobuf.Value` (null,
+  // bool, number, string) or a list of scalars; see `ReplaceAllowedValues`
+  // for the full shape constraint and membership semantics.
+  rpc GetAllowedValues(GetAllowedValuesRequest) returns (GetAllowedValuesResponse);
+
+  // Replace the allow-list of values associated with a single user metadata
+  // key in a namespace with a non-empty list. Sending an empty list is
+  // rejected with INVALID_ARGUMENT -- callers that want to lift the
+  // restriction for a key must use `DeleteAllowedValues`. To enforce a
+  // strict allow-list, send the complete replacement set; the previous set
+  // is overwritten in its entirety.
+  //
+  // Each entry must be either a scalar `google.protobuf.Value` (null, bool,
+  // number, string) or a list whose items are all scalars. A list entry is
+  // interpreted as flat-OR shorthand: "any of these scalars is accepted".
+  // The repeated `values` field is itself an OR set, so a metadata value is
+  // accepted iff it equals at least one scalar mentioned anywhere in the
+  // request (whether listed directly or inside a list entry).
+  //
+  // The following entry shapes are rejected with INVALID_ARGUMENT:
+  //   * struct (object/map) values, at any depth
+  //   * lists of lists (i.e. nested lists)
+  //   * any other recursive composition of the above
+  //   * NaN or infinite numbers, which JSON cannot represent
+  //
+  // The intent is to keep membership checks well-defined: scalar equality
+  // for scalar entries, scalar-in-set for list entries.
+  //
+  // The call is unconditional unless the `precondition` oneof is set. Set
+  // `fail_if_exists` to create a restriction only where none exists yet for
+  // this key, or `expected_etag` to update one the caller has already
+  // observed. Either precondition fails with FAILED_PRECONDITION. Creating
+  // the first restriction on a key should use `fail_if_exists` rather than
+  // reading the sentinel ETag back from GetAllowedValues and passing it as
+  // `expected_etag`.
+  rpc ReplaceAllowedValues(ReplaceAllowedValuesRequest) returns (ReplaceAllowedValuesResponse);
+
+  // Remove any previously configured allow-list of values for a single user
+  // metadata key in a namespace. After this call the service accepts any
+  // value for that key in the targeted namespace until ReplaceAllowedValues
+  // configures a new restriction. Supports the same optimistic-concurrency
+  // `expected_etag` contract as ReplaceAllowedValues.
+  rpc DeleteAllowedValues(DeleteAllowedValuesRequest) returns (DeleteAllowedValuesResponse);
+}
+
+// GetAllowedKeysRequest is the request message for retrieving the
+// allow-list of user metadata keys for a namespace.
+message GetAllowedKeysRequest {
+  // Optional metadata namespace. The allow-list is scoped to a namespace;
+  // an empty string is treated as the well-known "default" namespace.
+  optional string namespace = 1;
+}
+
+// GetAllowedKeysResponse is the response for GetAllowedKeys.
+//
+// An empty `user_metadata_keys` list means "no restriction": the service
+// currently accepts any user metadata key in the requested namespace.
+message GetAllowedKeysResponse {
+  // The user metadata keys that the service currently accepts in the
+  // requested namespace. An empty list means every key is accepted (no
+  // restriction).
+  repeated string user_metadata_keys = 1;
+  // ETag of the returned allowed-keys set.
+  //
+  // gRPC-only: the REST binding carries this in the `ETag` response header
+  // instead, so the JSON body has no `etag` property.
+  string etag = 2;
+}
+
+// ReplaceAllowedKeysRequest replaces the allow-list of user metadata keys
+// for a namespace with a non-empty replacement set.
+message ReplaceAllowedKeysRequest {
+  // The complete, replacement set of user metadata keys that the service
+  // should accept in the targeted namespace. The previous set is overwritten
+  // in its entirety. Must be non-empty; pass through `DeleteAllowedKeys`
+  // instead to clear the restriction.
+  repeated string user_metadata_keys = 1;
+  // How this call guards the allow-list it is replacing. The two arms are
+  // mutually exclusive by construction: set `expected_etag` to require a
+  // specific current ETag, or `fail_if_exists` to require that no allow-list
+  // be configured at all. Leave the oneof unset to replace unconditionally
+  // (last writer wins).
+  oneof precondition {
+    // If-Match ETag of the previous allowed-keys set. When present, the update
+    // is only applied if the current ETag matches; otherwise the request fails
+    // with FAILED_PRECONDITION.
+    string expected_etag = 2;
+    // If-None-Match: create-only. When set to true, the call succeeds only if
+    // no allow-list of keys is configured for the namespace yet; if one is,
+    // the request fails with FAILED_PRECONDITION and nothing is changed. This is
+    // how a caller establishes the first restriction on a namespace without
+    // having to GET the sentinel ETag first and without risking a lost update.
+    // Setting it to false is equivalent to leaving the oneof unset and
+    // preserves the unconditional behaviour.
+    bool fail_if_exists = 4;
+  }
+  // Optional metadata namespace. The allow-list is scoped to a namespace;
+  // an empty string is treated as the well-known "default" namespace.
+  optional string namespace = 3;
+}
+
+// ReplaceAllowedKeysResponse is the response for ReplaceAllowedKeys.
+//
+// Unlike DeleteAllowedKeysResponse this is not empty: the restriction still
+// exists after the call and the caller needs its new ETag to chain a
+// subsequent conditional write.
+message ReplaceAllowedKeysResponse {
+  // ETag of the updated allowed-keys set.
+  //
+  // gRPC-only: the REST binding returns `204 No Content` with this value in
+  // the `ETag` response header and no body.
+  string etag = 1;
+}
+
+// DeleteAllowedKeysRequest removes any previously configured allow-list of
+// user metadata keys for a namespace. After the call the service accepts
+// any user metadata key in the targeted namespace. The call is idempotent:
+// when no allow-list is configured it succeeds and changes nothing.
+message DeleteAllowedKeysRequest {
+  // Optional metadata namespace whose allow-list should be cleared. Empty
+  // string is treated as the well-known "default" namespace.
+  optional string namespace = 1;
+  // If-Match ETag of the previous allowed-keys set. When present, the
+  // removal is only applied if the current ETag matches; otherwise the
+  // request fails with FAILED_PRECONDITION. Use this to avoid lifting
+  // restrictions that have changed since the caller last observed them.
+  optional string expected_etag = 2;
+}
+
+// DeleteAllowedKeysResponse is the response for DeleteAllowedKeys. It is
+// empty: once the restriction is gone there is no entity left to carry an
+// ETag.
+message DeleteAllowedKeysResponse {}
+
+// GetAllowedValuesRequest is the request message for retrieving the
+// allow-list of values associated with a single user metadata key in a
+// namespace.
+message GetAllowedValuesRequest {
+  // The user metadata key whose allowed values should be returned.
+  string user_metadata_key = 1;
+  // Optional metadata namespace. The allow-list is scoped to a namespace;
+  // an empty string is treated as the well-known "default" namespace.
+  optional string namespace = 2;
+}
+
+// GetAllowedValuesResponse is the response for GetAllowedValues.
+//
+// An empty `values` list means "no restriction": the service currently
+// accepts any value for the requested key in the requested namespace.
+message GetAllowedValuesResponse {
+  // The allow-list entries that the service currently has configured for
+  // the requested key in the requested namespace. An empty list means every
+  // value is accepted (no restriction).
+  //
+  // Each entry is either a scalar `google.protobuf.Value` (null, bool,
+  // number, string) or a list of scalars, mirroring the shape allowed in
+  // `ReplaceAllowedValuesRequest.values`. List entries are flat-OR shorthand
+  // and the repeated field as a whole is an OR set.
+  repeated google.protobuf.Value values = 1;
+  // ETag of the returned allowed-values set for the requested key.
+  //
+  // gRPC-only: the REST binding carries this in the `ETag` response header
+  // instead, so the JSON body has no `etag` property.
+  string etag = 2;
+}
+
+// ReplaceAllowedValuesRequest replaces the allow-list of values associated
+// with a single user metadata key in a namespace with a non-empty
+// replacement set. See the RPC comment on
+// `KeyValueAllowListService.ReplaceAllowedValues` for the per-entry shape
+// constraint and the flat-OR membership semantics.
+message ReplaceAllowedValuesRequest {
+  // The user metadata key whose allowed values are being updated.
+  string user_metadata_key = 1;
+  // The complete, replacement set of allowed-value clauses. Must be
+  // non-empty; pass through `DeleteAllowedValues` instead to clear the
+  // restriction for this key.
+  //
+  // Each entry is either a scalar `google.protobuf.Value` (null, bool,
+  // number, string) -- which accepts metadata values equal to that scalar
+  // -- or a list whose items are all scalars -- which accepts metadata
+  // values equal to any of the listed scalars (flat-OR shorthand). Struct
+  // entries, lists of lists, and any deeper recursive composition are
+  // rejected with INVALID_ARGUMENT.
+  repeated google.protobuf.Value values = 2;
+  // How this call guards the allow-list it is replacing. The two arms are
+  // mutually exclusive by construction: set `expected_etag` to require a
+  // specific current ETag, or `fail_if_exists` to require that no allow-list
+  // be configured for this key at all. Leave the oneof unset to replace
+  // unconditionally (last writer wins).
+  oneof precondition {
+    // If-Match ETag of the previous allowed-values set for this key. When
+    // present, the update is only applied if the current ETag matches;
+    // otherwise the request fails with FAILED_PRECONDITION.
+    string expected_etag = 3;
+    // If-None-Match: create-only. When set to true, the call succeeds only if
+    // no allow-list of values is configured for this key in this namespace
+    // yet; if one is, the request fails with FAILED_PRECONDITION and nothing is
+    // changed. This is how a caller establishes the first restriction on a key
+    // without having to GET the sentinel ETag first and without risking a lost
+    // update. Setting it to false is equivalent to leaving the oneof unset and
+    // preserves the unconditional behaviour.
+    bool fail_if_exists = 5;
+  }
+  // Optional metadata namespace. The allow-list is scoped to a namespace;
+  // an empty string is treated as the well-known "default" namespace.
+  optional string namespace = 4;
+}
+
+// ReplaceAllowedValuesResponse is the response for ReplaceAllowedValues.
+//
+// Unlike DeleteAllowedValuesResponse this is not empty: the restriction still
+// exists after the call and the caller needs its new ETag to chain a
+// subsequent conditional write.
+message ReplaceAllowedValuesResponse {
+  // ETag of the updated allowed-values set for the requested key.
+  //
+  // gRPC-only: the REST binding returns `204 No Content` with this value in
+  // the `ETag` response header and no body.
+  string etag = 1;
+}
+
+// DeleteAllowedValuesRequest removes any previously configured allow-list
+// of values for a single user metadata key in a namespace. After the call
+// the service accepts any value for that key in the targeted namespace. The
+// call is idempotent: when no allow-list is configured for the key it
+// succeeds and changes nothing.
+message DeleteAllowedValuesRequest {
+  // The user metadata key whose allowed-values restriction should be
+  // cleared.
+  string user_metadata_key = 1;
+  // Optional metadata namespace. The allow-list is scoped to a namespace;
+  // an empty string is treated as the well-known "default" namespace.
+  optional string namespace = 2;
+  // If-Match ETag of the previous allowed-values set for this key. When
+  // present, the removal is only applied if the current ETag matches;
+  // otherwise the request fails with FAILED_PRECONDITION.
+  optional string expected_etag = 3;
+}
+
+// DeleteAllowedValuesResponse is the response for DeleteAllowedValues. It is
+// empty: once the restriction is gone there is no entity left to carry an
+// ETag.
+message DeleteAllowedValuesResponse {}

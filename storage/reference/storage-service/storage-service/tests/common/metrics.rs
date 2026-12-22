@@ -47,6 +47,23 @@ impl Client {
         self.get_cache_metrics("list_cache").await
     }
 
+    /// Returns the accesses and misses of the metadata cache, summed over its labels.
+    pub async fn get_metadata_cache_metrics(&self) -> CacheMetrics {
+        let samples = self.scrape().await.samples;
+        let sum = |metric: &str| {
+            samples
+                .iter()
+                .filter(|sample| sample.metric == metric)
+                .map(|sample| sample.unwrap_value())
+                .sum()
+        };
+
+        CacheMetrics {
+            cache_access: sum("storage_metadata_cache_access_total"),
+            cache_miss: sum("storage_metadata_cache_miss_total"),
+        }
+    }
+
     pub async fn get_dynamodb_metadata_backend_metrics(&self) -> DynamoDBMetadataBackendMetrics {
         DynamoDBMetadataBackendMetrics::from_samples(self.scrape().await.samples.iter())
     }
@@ -96,7 +113,7 @@ impl UnwrapValueExt for Sample {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CacheMetrics {
     pub cache_access: u64,
     pub cache_miss: u64,
@@ -195,18 +212,16 @@ impl CosmosDBMetadataBackendMetrics {
 pub struct PostgresMetadataBackendMetrics {
     pub query_all_metadata_for_resource_count: u64,
     pub query_metadata_batch_count: u64,
-    pub upsert_metadata_batch_count: u64,
-    pub update_metadata_batch_count: u64,
-    pub delete_metadata_batch_count: u64,
+    pub write_entry_count: u64,
+    pub delete_entry_count: u64,
 }
 
 impl PostgresMetadataBackendMetrics {
     pub fn from_samples<'a>(samples: impl IntoIterator<Item = &'a Sample> + 'a) -> Self {
         let mut maybe_query_all_metadata_for_resource_count = None;
         let mut maybe_query_metadata_batch_count = None;
-        let mut maybe_upsert_metadata_batch_count = None;
-        let mut maybe_update_metadata_batch_count = None;
-        let mut maybe_delete_metadata_batch_count = None;
+        let mut maybe_write_entry_count = None;
+        let mut maybe_delete_entry_count = None;
         for sample in samples.into_iter() {
             if sample.metric != "storage_postgres_metadata_query_latency_count" {
                 continue;
@@ -221,9 +236,8 @@ impl PostgresMetadataBackendMetrics {
                     maybe_query_all_metadata_for_resource_count = Some(sample.unwrap_value())
                 },
                 "query_metadata_batch" => maybe_query_metadata_batch_count = Some(sample.unwrap_value()),
-                "upsert_metadata_batch" => maybe_upsert_metadata_batch_count = Some(sample.unwrap_value()),
-                "update_metadata_batch" => maybe_update_metadata_batch_count = Some(sample.unwrap_value()),
-                "delete_metadata_batch" => maybe_delete_metadata_batch_count = Some(sample.unwrap_value()),
+                "write_entry" => maybe_write_entry_count = Some(sample.unwrap_value()),
+                "delete_entry" => maybe_delete_entry_count = Some(sample.unwrap_value()),
                 _ => {},
             }
         }
@@ -231,9 +245,8 @@ impl PostgresMetadataBackendMetrics {
         Self {
             query_all_metadata_for_resource_count: maybe_query_all_metadata_for_resource_count.unwrap(),
             query_metadata_batch_count: maybe_query_metadata_batch_count.unwrap(),
-            upsert_metadata_batch_count: maybe_upsert_metadata_batch_count.unwrap(),
-            update_metadata_batch_count: maybe_update_metadata_batch_count.unwrap(),
-            delete_metadata_batch_count: maybe_delete_metadata_batch_count.unwrap(),
+            write_entry_count: maybe_write_entry_count.unwrap(),
+            delete_entry_count: maybe_delete_entry_count.unwrap(),
         }
     }
 }

@@ -55,6 +55,12 @@ pub fn request_with_headers<T>(request: T) -> Request<T> {
     request
 }
 
+/// The gRPC form of `request`, with the default test headers added where the request does not set
+/// them.
+pub fn into_grpc_request<T>(request: impl Into<super::Request<T>>) -> Request<T> {
+    request.into().with_default_headers().into()
+}
+
 pub fn create_timestamp_from_datetime(value: impl Into<OffsetDateTime>) -> Timestamp {
     let value = value.into();
     Timestamp {

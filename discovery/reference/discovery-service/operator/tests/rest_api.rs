@@ -157,8 +157,9 @@ async fn root_redirect_returns_404_when_not_configured() {
 #[tokio::test]
 async fn root_redirect_returns_configured_location() {
     let state = auto_discovery_service::state::new_shared_state();
-    let redirect = rest::RootRedirect::new("https://navigator.example.com/".to_string(), 302)
-        .expect("root redirect");
+    let redirect =
+        rest::RootRedirect::new("https://navigator.example.com/".to_string(), 302, false)
+            .expect("root redirect");
     let base_url =
         start_mock_server_with_options(state, None, Some(redirect), Arc::new(Vec::new())).await;
     let client = reqwest::Client::builder()
@@ -180,6 +181,155 @@ async fn root_redirect_returns_configured_location() {
             .and_then(|value| value.to_str().ok()),
         Some("https://navigator.example.com/")
     );
+}
+
+const DEEP_LINK: &str = "/https%3A%2F%2Fstorage.example.com/path/https%3A%2F%2Fblob.example.com%2Fcontainer%2F?tab=details";
+
+#[tokio::test]
+async fn root_redirect_returns_404_for_other_paths_without_preserve_path() {
+    let base_url = start_redirect_server("https://navigator.example.com/", false).await;
+
+    let response = send_without_redirects(reqwest::Method::GET, &base_url, DEEP_LINK).await;
+
+    assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn root_redirect_with_preserve_path_keeps_root_location() {
+    let base_url = start_redirect_server("https://navigator.example.com/", true).await;
+
+    let response = send_without_redirects(reqwest::Method::GET, &base_url, "/").await;
+
+    assert_eq!(response.status(), reqwest::StatusCode::FOUND);
+    assert_eq!(location(&response), Some("https://navigator.example.com/"));
+}
+
+#[tokio::test]
+async fn root_redirect_with_preserve_path_keeps_root_location_for_target_with_path() {
+    let base_url = start_redirect_server("https://docs.example.com/discovery", true).await;
+
+    let response = send_without_redirects(reqwest::Method::GET, &base_url, "/").await;
+
+    assert_eq!(response.status(), reqwest::StatusCode::FOUND);
+    assert_eq!(
+        location(&response),
+        Some("https://docs.example.com/discovery")
+    );
+}
+
+#[tokio::test]
+async fn root_redirect_without_preserve_path_drops_root_query() {
+    let base_url = start_redirect_server("https://docs.example.com/discovery", false).await;
+
+    let response = send_without_redirects(reqwest::Method::GET, &base_url, "/?tab=details").await;
+
+    assert_eq!(response.status(), reqwest::StatusCode::FOUND);
+    assert_eq!(
+        location(&response),
+        Some("https://docs.example.com/discovery")
+    );
+}
+
+#[tokio::test]
+async fn root_redirect_with_preserve_path_ignores_query_on_root() {
+    let base_url = start_redirect_server("https://docs.example.com/discovery", true).await;
+
+    let response = send_without_redirects(reqwest::Method::GET, &base_url, "/?tab=details").await;
+
+    assert_eq!(response.status(), reqwest::StatusCode::FOUND);
+    assert_eq!(
+        location(&response),
+        Some("https://docs.example.com/discovery")
+    );
+}
+
+#[tokio::test]
+async fn root_redirect_with_preserve_path_appends_encoded_path_and_query() {
+    let base_url = start_redirect_server("https://navigator.example.com/", true).await;
+
+    for method in [reqwest::Method::GET, reqwest::Method::HEAD] {
+        let response = send_without_redirects(method.clone(), &base_url, DEEP_LINK).await;
+
+        assert_eq!(response.status(), reqwest::StatusCode::FOUND, "{method}");
+        assert_eq!(
+            location(&response),
+            Some(format!("https://navigator.example.com{DEEP_LINK}").as_str()),
+            "{method}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn root_redirect_with_preserve_path_appends_to_target_path() {
+    let base_url = start_redirect_server("https://docs.example.com/discovery", true).await;
+
+    let response = send_without_redirects(reqwest::Method::GET, &base_url, "/guide/intro").await;
+
+    assert_eq!(
+        location(&response),
+        Some("https://docs.example.com/discovery/guide/intro")
+    );
+}
+
+#[tokio::test]
+async fn root_redirect_with_preserve_path_keeps_target_host_for_double_slash_paths() {
+    let base_url = start_redirect_server("https://navigator.example.com/", true).await;
+
+    let response =
+        send_without_redirects(reqwest::Method::GET, &base_url, "//evil.example.com/").await;
+
+    assert_eq!(
+        location(&response),
+        Some("https://navigator.example.com//evil.example.com/")
+    );
+}
+
+#[tokio::test]
+async fn root_redirect_with_preserve_path_returns_404_for_api_paths_and_other_methods() {
+    let base_url = start_redirect_server("https://navigator.example.com/", true).await;
+
+    for (method, path) in [
+        (reqwest::Method::GET, "/api"),
+        (reqwest::Method::GET, "/api/v3/services"),
+        (reqwest::Method::POST, DEEP_LINK),
+    ] {
+        let response = send_without_redirects(method.clone(), &base_url, path).await;
+
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::NOT_FOUND,
+            "{method} {path}"
+        );
+    }
+}
+
+async fn start_redirect_server(target_url: &str, preserve_path: bool) -> String {
+    let state = auto_discovery_service::state::new_shared_state();
+    let redirect =
+        rest::RootRedirect::new(target_url.to_string(), 302, preserve_path).expect("root redirect");
+    start_mock_server_with_options(state, None, Some(redirect), Arc::new(Vec::new())).await
+}
+
+async fn send_without_redirects(
+    method: reqwest::Method,
+    base_url: &str,
+    path: &str,
+) -> reqwest::Response {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("client")
+        .request(method.clone(), format!("{base_url}{path}"))
+        .send()
+        .await
+        .unwrap_or_else(|_| panic!("{method} {path}"))
+}
+
+fn location(response: &reqwest::Response) -> Option<&str> {
+    response
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|value| value.to_str().ok())
 }
 
 async fn seed_state(state: &SharedState, services: HashMap<String, ServiceInfo>) {

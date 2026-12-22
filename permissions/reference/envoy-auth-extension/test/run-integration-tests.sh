@@ -18,7 +18,7 @@ set -euo pipefail
 
 compose_file="test/docker-compose-testing.yaml"
 network="envoy-auth-extension-testing_envoy-auth-test-network"
-server="envoy-auth-ext-service-test:50051"
+server="envoy-auth-extension-service-test:50051"
 grpcurl_image="fullstorydev/grpcurl:v1.9.3@sha256:085e183ca334eb4e81ca81ee12cbb2b2737505d1d77f5e33dabc5d066593d998"
 
 cleanup() {

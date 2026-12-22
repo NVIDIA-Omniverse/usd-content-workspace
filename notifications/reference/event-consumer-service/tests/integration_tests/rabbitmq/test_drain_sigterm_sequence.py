@@ -42,11 +42,11 @@ The two NEW-stream non-durable consume entry points both funnel into
 ``CapacityGuard.raise_if_at_capacity``:
 
 - gRPC ``ConsumeNonDurableEvents``
-  (``app/grpc/event_consumer_servicer.py``) calls it with
+  (``app/grpc/non_durable_events_rpc.py``) calls it with
   ``re_routable=self._is_proxied(context)`` -- so PINNED (``re_routable=False``,
   direct) and RE-ROUTABLE (``re_routable=True``, via the proxy) are both
   reachable there.
-- REST/SSE ``_check_non_durable_capacity`` (``app/rest/routes.py``) calls it
+- REST/SSE ``check_non_durable_capacity`` (``app/rest/route_common.py``) calls it
   with ``re_routable=True`` unconditionally.
 
 Asserting the guard refuses for BOTH ``re_routable=False`` and
@@ -73,8 +73,8 @@ Two arms
   It asserts the full cross-surface ordering with the pool close driven
   manually to stand in for the post-window ``connector.close()``.
 - ``TestDrainSequenceOnALiveBroker`` (SKIPS without a broker; CI's
-  ``integration:`` job runs it against a ``rabbitmq:4.1.3`` service, hard-failing
-  on a missing broker) proves the same ordering against a REAL
+  ``integration:`` job runs it against each broker in the job's matrix,
+  hard-failing on a missing broker) proves the same ordering against a REAL
   ``RabbitMQConnector`` with a genuinely held broker stream, driving the real
   ``begin_draining`` -> ``drain_non_durable`` -> ``close`` sequence. The held
   stream never drains, so the bounded window elapses with the stream still in
@@ -99,6 +99,7 @@ from notification_common.rabbitmq.rabbitmq_connector import RabbitMQConnector
 from app.config import settings
 from app.grpc.channel_pool_health_servicer import ChannelPoolHealthServicer
 from app.lib.rabbitmq.capacity_guard import CapacityGuard
+from tests.integration_tests.rabbitmq.rig_queue_shape import rig_queue_kwargs
 
 SERVING = health_pb2.HealthCheckResponse.SERVING
 NOT_SERVING = health_pb2.HealthCheckResponse.NOT_SERVING
@@ -504,8 +505,8 @@ class TestDrainSequenceOnALiveBroker:
     The same ordering against a REAL connector with a genuinely held stream.
 
     Skips cleanly when no broker is reachable (the ``live_broker_connection``
-    fixture's documented skip); CI's ``integration:`` job runs it against a
-    ``rabbitmq:4.1.3`` service (hard-failing on a missing broker). A real
+    fixture's documented skip); CI's ``integration:`` job runs it against each
+    broker in the job's matrix (hard-failing on a missing broker). A real
     ``RabbitMQConnector`` over the live connection carries one genuinely held,
     consuming non-durable stream. The real ``begin_draining`` ->
     ``drain_non_durable`` -> ``close`` sequence runs: the held stream never
@@ -538,7 +539,7 @@ class TestDrainSequenceOnALiveBroker:
             # stream that will not drain within the window.
             channel = await pool.get_channel()
             queue = await channel.declare_queue(
-                f"drain-hold-{uuid.uuid4()}", durable=False, auto_delete=True
+                f"drain-hold-{uuid.uuid4()}", **rig_queue_kwargs()
             )
             await queue.consume(lambda _message: None, no_ack=True)
 

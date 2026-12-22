@@ -10,7 +10,7 @@ license.workspace = true
 name = "storage-core-protos"
 repository.workspace = true
 rust-version.workspace = true
-version = "0.29.0-alpha.1"
+version = "0.29.0-alpha.9"
 
 [lib]
 doctest = false
@@ -23,7 +23,7 @@ serde = "1.0.229"
 time = { version = "0.3.55", features = ["formatting", "parsing"] }
 tonic = "0.14.6"
 tonic-prost = "0.14.6"
-utoipa = "5.5.0"
+utoipa = "6.0.0"
 
 [build-dependencies]
 protoc-bin-vendored = "3.2.0"

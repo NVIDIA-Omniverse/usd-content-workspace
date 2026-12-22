@@ -5,6 +5,112 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [0.11.0-alpha.12]
+
+
+### Fixed
+
+- **filefolder:** List an explicitly created empty S3 folder as empty, not NOT_FOUND
+
+
+## [0.11.0-alpha.11]
+
+
+### Fixed
+
+- **fileobject:** answer ALREADY_EXISTS for fail_if_exists redirect and multipart writes
+
+
+## [0.11.0-alpha.10]
+
+
+### Added
+
+- **capabilities:** The Azure backend can expose storage containers as individual ListRoutes entries (`https://<account>.blob.core.windows.net/<container>/**`) instead of one route per storage account, enabled per account with `ROUTES_GRANULARITY = "container"` in the secrets
+
+
+### Fixed
+
+- **fileobject:** serve v1alpha native metadata writes and support queries as specified
+
+
+## [0.11.0-alpha.9]
+
+
+### Changed
+
+- Update Cargo.toml dependencies
+- **Breaking: re-exported utoipa types are now utoipa 6.** `storage_core::ingress::OpenAPI` and `ToRestService` come from storage-core-builder 0.8.0-alpha.7, so `OpenAPI::new` takes a utoipa 6 `utoipa::openapi::OpenApi`. Services that build their OpenAPI documents with utoipa 5 must move to utoipa 6.
+
+
+## [0.11.0-alpha.8]
+
+
+### Added
+
+- restore v1beta VersionInfo.resource_address and etag pinning for reads and copy/move sources
+
+
+## [0.11.0-alpha.7]
+
+
+### Added
+
+- **capabilities:** serve ListRoutes in capabilities v1beta
+- name the v1beta2 operations plainly and serve v1beta2 CreateFolder
+- remove the resource identity from v1beta2
+- Serve filefolder v1beta2 with address and etag on ListStat entries
+- Serve fileobject and versioning v1beta2 alongside v1alpha and v1beta
+- **fileobject:** v1beta2 Copy and Move take an optional `if_match_source_etag`; when it is omitted they use the current source
+- **fileobject:** V1 ResourceIdentity retirement — address+etag, if_match, CopyFromAddress/MoveFromAddress
+
+
+### Changed
+
+- Use uris for list cache continuation handles
+- Bump hickory 0.26 to 0.26.3 and ignore unreachable hickory 0.25 advisories
+- Reconcile address operations with trunk after rebase
+- Simplify forwarding header test recorder
+- Forward address copy and move through storage layers
+- Preserve address validators across storage layers
+- Follow storage-protos' if_match_ rename and destination_precondition oneof
+- Persist the versioned address through the caches
+- Actually populate the plain/versioned address split
+- Align the fileobject v1alpha surface with storage-protos
+- V1 ResourceIdentity retirement — proto surface + address/etag plumbing
+
+
+### Fixed
+
+- list cache: paginated List and ListStat no longer skip or repeat entries when the folder changes between pages
+- **manifest:** Reject a v1beta2 Read or Copy of an entry without an ETag
+- **list_cache:** Cache v1beta2 folder listings apart from v1alpha and v1beta
+- **manifest:** Compare and forward v1beta2 entry etags in the quoted form Stat reports
+- **manifest:** Validate a conditional v1beta2 entry read against the backing object
+- **fileobject:** Keep the version-id in a v1beta2 conditional read's resource_identity
+- **cache:** Invalidate after a partially successful v1beta2 move
+- **fileobject:** Compare if_match_etag before a v1beta2 conditional read or write
+- **list_cache:** Keep a cached entry's own address in v1beta2 ListStat
+- **manifest:** Copy a v1beta2 manifest entry through inner after resolver authorization
+- **s3:** Compare destination previous version under the resolved addressing style
+- **manifest:** Copy a manifest entry through the resolver
+- **manifest:** Report backing validators in v1alpha Enumerate and EnumerateVersions
+- Omit immutable S3 addresses for null versions
+- Align manifest validators and conditional REST semantics
+- **fileobject:** CopyFromAddress stats source for etag (Azure); gate conditional tests on capability
+- **fileobject:** CopyFromAddress source must not require an etag
+- **s3:** Use Option::map instead of manual match in copy/move_from_address
+- **fileobject:** Reject if_match_etag + previous_version set together
+- **cache:** Invalidate on copy_from_address/move_from_address in stat/list/manifest caches
+
+
+### Performance
+
+- **fileobject:** Stat before a conditional write only when it is presigned
+
+
 ## [0.11.0-alpha.3]
 
 ### Changed
@@ -24,8 +130,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- OMPE-90246 expose native metadata through `FileObject`: `native_metadata` on stat/read/write, the `native_metadata_enabled` and `native_metadata_list_fanout_enabled` backend settings, and a startup consistency check between them and the caching layers
-- OMPE-104659 `FileObject.IsReadOnly` and `Versioning.IsVersioned` capability RPCs, resolved from configuration with no backend call
+- expose native metadata through `FileObject`: `native_metadata` on stat/read/write, the `native_metadata_enabled` and `native_metadata_list_fanout_enabled` backend settings, and a startup consistency check between them and the caching layers
+- `FileObject.IsReadOnly` and `Versioning.IsVersioned` capability RPCs, resolved from configuration with no backend call
 - A per-endpoint `read_only` override (`READ_ONLY` secrets entry, backend-wide `s3.read_only` / `azure.read_only`, and an S3-only `READ_ONLY` environment fallback for unconfigured endpoints)
 
 
@@ -54,7 +160,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- OMPE-104009 canonicalize resource identity URL paths
+- canonicalize resource identity URL paths
 
 
 ## [0.9.0]
@@ -81,7 +187,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- OMPE-98507 FAILED_PRECONDITION for EnumerateVersions when versioning is configured off
+- FAILED_PRECONDITION for EnumerateVersions when versioning is configured off
 
 
 ## [0.8.1]
@@ -89,7 +195,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- OMPE-92921 block access to unconfigured S3/Azure endpoints
+- block access to unconfigured S3/Azure endpoints
 
 
 ## [0.8.0]
@@ -97,7 +203,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- OMPE-96515 workspace manifest overlay (.wkspc/.manifest)
+- workspace manifest overlay (.wkspc/.manifest)
 - `Versioning::is_versioning_enabled(top_level_address)` capability (v1alpha and v1beta) that reports whether a bucket/account has versioning enabled, answered from the operator-specified configuration: a per-endpoint `VERSIONING_ENABLED` secrets entry, falling back to the backend-wide `s3.versioning_enabled` / `azure.versioning_enabled` config (unset means enabled; no backend call, no runtime detection); manifest-backed workspace entries report enabled regardless of the physical backend.
 
 
@@ -118,7 +224,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- OMPE-95382 replace mpsc-channel streaming with lazy async_stream BoxStreams to bound memory
+- replace mpsc-channel streaming with lazy async_stream BoxStreams to bound memory
 - Clean up small_object_cache in-flight entry on terminal stream events
 - Latch ListObjectVersions 403/AccessDenied per Client
 - Short-circuit `EnumerateVersions` with `FAILED_PRECONDITION` / HTTP 412 when the operator configures versioning off for the endpoint (per-endpoint `VERSIONING_ENABLED` secrets entry, falling back to the backend-wide `s3.versioning_enabled` / `azure.versioning_enabled` config), avoiding confusing 403 errors from S3 on non-versioned buckets. Versioning state is specified manually — there is no runtime detection; unconfigured means versioning is treated as enabled (the legacy behavior).
@@ -129,7 +235,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- OMPE-94624 strip query parameters from resource addresses when looking up address in list cache
+- strip query parameters from resource addresses when looking up address in list cache
 
 
 ## [0.7.0]
@@ -137,15 +243,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- OMPE-94177 update storage protos to 0.28.0
+- update storage protos to 0.28.0
 - Add production boxed builders and shared metrics state
-- OMPE-89612 Consistent Resource IDs
+- Consistent Resource IDs
 
 
 ### Fixed
 
 - Validate Azure container names before slicing
-- Fix OMPE-93491 The L2 cache changes can serve stale data after prefix invalidations and can leave local stale entries
+- Fix The L2 cache changes can serve stale data after prefix invalidations and can leave local stale entries
 
 
 ## [0.6.0]
@@ -153,10 +259,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- OMPE-84310 implement second layer cache using redis/valkey
-- OMPE-92431 cancel tasks
-- OMPE-92558 Add configurable metric prefix
-- OMPE-84456 Add metadata api trait, implementations, and cache
+- implement second layer cache using redis/valkey
+- cancel tasks
+- Add configurable metric prefix
+- Add metadata api trait, implementations, and cache
 
 
 ### Fixed
@@ -169,7 +275,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- OMPE-89732 pass explicit credentials in secrets
+- pass explicit credentials in secrets
 
 
 ## [0.5.11]
@@ -188,11 +294,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- OMPE-87307 add structured error details for gRPC and REST
-- OMPE-88199 secrets hot-reload via file polling
-- OMPE-69428 Add env var-based HTTP headers to AdditionalHeaders layer
-- OMPE-30119 Add S3 rate-limit metrics via SDK interceptor
-- OMPE-50888 Logging improvements based on Omniverse Logging SRD
+- add structured error details for gRPC and REST
+- secrets hot-reload via file polling
+- Add env var-based HTTP headers to AdditionalHeaders layer
+- Add S3 rate-limit metrics via SDK interceptor
+- Logging improvements based on Omniverse Logging SRD
 
 
 ### Changed
@@ -202,7 +308,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- OMPE-89547 missed url encoding for copy/move with s3 backend
+- missed url encoding for copy/move with s3 backend
 
 
 ## [0.5.9]
@@ -210,8 +316,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- OMPE-87288 Add protocol to routes returned from Azure backend
-- OMPE-87143 write() should invalidate entire path in list-cache, not just the parent
+- Add protocol to routes returned from Azure backend
+- write() should invalidate entire path in list-cache, not just the parent
 
 
 ## [0.5.8]
@@ -224,7 +330,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- OMPE-74603 Validate object keys prior to performing backend requests
+- Validate object keys prior to performing backend requests
 - Update rustls-webpki to address RUSTSEC-2026-0049
 
 
@@ -233,7 +339,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- OMPE-85056 add support for listroutes with GCP endpoints, legacy S3 urls, and azure custom domains
+- add support for listroutes with GCP endpoints, legacy S3 urls, and azure custom domains
 
 
 ## [0.5.6]
@@ -241,13 +347,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- OMPE-84818 Add Service Principal auth to Azure backend
-- OMPE-84820 support older deprecated S3 urls <bucket>.s3-<region>.amazonaws.com
+- Add Service Principal auth to Azure backend
+- support older deprecated S3 urls <bucket>.s3-<region>.amazonaws.com
 
 
 ### Fixed
 
-- OMPE-83732 do not drop https:// scheme from S3 presigned urls when the UCC_PROXY is configured
+- do not drop https:// scheme from S3 presigned urls when the UCC_PROXY is configured
 
 
 ## [0.5.5]
@@ -255,7 +361,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- OMPE-82280 add nginx cache to integration tests
+- add nginx cache to integration tests
 
 
 ### Changed
@@ -266,10 +372,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Only rewrite CDN urls for presigned urls. do not force small objects to be redirects
-- OMPE-82594 add read_versions_cdn() integration tests for S3/Azure for reading versioned files from CDN (CloudFront/FrontDoor)
-- OMPE-82280 allow invalid self-signed SSL certs
-- OMPE-82594 preserve any query parameters when rewriting cloudfront urls
-- OMPE-82441 url encode resource addresses in responses from list cache
+- add read_versions_cdn() integration tests for S3/Azure for reading versioned files from CDN (CloudFront/FrontDoor)
+- allow invalid self-signed SSL certs
+- preserve any query parameters when rewriting cloudfront urls
+- url encode resource addresses in responses from list cache
 
 
 ## [0.5.4]
@@ -285,8 +391,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- OMPE-79307 add cloudfront support to s3 backend.
-- OMPE-80825 Allow using Azure FrontDoor for reads
+- add cloudfront support to s3 backend.
+- Allow using Azure FrontDoor for reads
 
 
 ### Changed
@@ -296,7 +402,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- OMPE-80756 mask sensitive gRPC headers in debug output.
+- mask sensitive gRPC headers in debug output.
 
 
 ## [0.5.2]
@@ -320,7 +426,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- OMPE-78424: Change observability stack to OpenTelemetry
+- Change observability stack to OpenTelemetry
 
 
 ### Changed
@@ -333,67 +439,67 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- OMPE-77492 Add source_location to all errors
-- OMPE-69308 Add Manifest Layer
+- Add source_location to all errors
+- Add Manifest Layer
 
 
 ## [0.4.3] - 2026-01-14
 
 ### Added
-- OMPE-75559: AWS AssumeRole / STS / IRSA support for S3 backend.
+- AWS AssumeRole / STS / IRSA support for S3 backend.
 
 ## [0.4.2] - 2025-12-12
 
 ### Fixed
-- OMPE-75026: list and stat caches read_from_address() should skip performing stat() if item is already cached in the request extensions.
+- list and stat caches read_from_address() should skip performing stat() if item is already cached in the request extensions.
 
 ## [0.4.1] - 2025-12-11
 
 ### Fixed
-- OMPE-74954: Configuration timeouts.keepalive is now optional.
+- Configuration timeouts.keepalive is now optional.
 
 ## [0.4.0]
 
 ### Added
-- OMPE-69254: Enable HTTP/2 feature for UCC_PROXY.
-- OMPE-69505: Add retry policy configuration to backends. Increase retry defaults for UCC_PROXY.
+- Enable HTTP/2 feature for UCC_PROXY.
+- Add retry policy configuration to backends. Increase retry defaults for UCC_PROXY.
 
 ## [0.3.5] - 2025-12-04
 
 ### Added
-- OMPE-64175: invalidate_cache_entry_by_object_url() method for other layers to be able to invalidate cache entry.
+- invalidate_cache_entry_by_object_url() method for other layers to be able to invalidate cache entry.
 
 ## [0.3.4] - 2025-12-03
 
 ### Fixed
-- OMPE-64175: Revert changes that removed version id from write, copy, move results.
+- Revert changes that removed version id from write, copy, move results.
 
 ## [0.3.3] - 2025-12-01
 
 ### Addded
-- OMPE-64175: List cache layer. Replaces stat cache layer, caching results for stat(), list(), and list_stat().
+- List cache layer. Replaces stat cache layer, caching results for stat(), list(), and list_stat().
 - Updated storage-core-builder to 0.3.2
 - Updated storage-core-util to 0.3.2
 - Updated storage-core-protos to 0.25.0
 
 ### Fixed
-- OMPE-69996: Various fixes to match the expected behavior of the conformance tests.
+- Various fixes to match the expected behavior of the conformance tests.
 
 ## [0.3.2] - 2025-11-04
 
 ### Added
-- OMPE-70304: Conditional copy support for S3.
+- Conditional copy support for S3.
 
 ### Fixed
-- OMPE-70306: EnumerateVersions now only returns versions for the exact object key provided in the request.
+- EnumerateVersions now only returns versions for the exact object key provided in the request.
 - Made Metrics util module public.
 
 ## [0.3.1] - 2025-10-22
 
 ### Added
-- OMPE-69214: Updated storage-core-builder to 0.3.1
-- OMPE-69214: Updated storage-core-util to 0.3.1
-- OMPE-69214: Updated storage-core-protos to 0.24.0
+- Updated storage-core-builder to 0.3.1
+- Updated storage-core-util to 0.3.1
+- Updated storage-core-protos to 0.24.0
 
 ### Fixed
 - Made S3 and Azure modules public.
@@ -401,21 +507,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.3.0] - 2025-10-21
 
 ### Added
-- OMPE-64246: Added a serve_with_incoming method to the StorageService; integration tests moved to storage-core-integration-tests crate.
-- OMPE-67765: Update to storage-protos 0.23.0. This added v1beta versions of all services.
-- OMPE-67769: Return Versioned Resource Addresses from EnumerateVersions.
+- Added a serve_with_incoming method to the StorageService; integration tests moved to storage-core-integration-tests crate.
+- Update to storage-protos 0.23.0. This added v1beta versions of all services.
+- Return Versioned Resource Addresses from EnumerateVersions.
 
 ## [0.2.4] - 2025-09-10
 
 ### Added
-- OMPE-62953: Improved Config and Secrets handling and documentation.
-- OMPE-63352: Implement `list_services` in the StorageService builder itself using the dynamic set of services registered with it.
+- Improved Config and Secrets handling and documentation.
+- Implement `list_services` in the StorageService builder itself using the dynamic set of services registered with it.
 - Updated storage-core-builder to 0.2.4
 - Updated storage-core-util to 0.2.4
 - Updated storage-core-protos to 0.2.1
 
 ### Fixed
-- OMPE-61458: regression. do not require content-length in resource ids. some resource ids may only have etags.
+- regression. do not require content-length in resource ids. some resource ids may only have etags.
 - Update crates.
 
 ## [0.2.3] - 2025-08-25

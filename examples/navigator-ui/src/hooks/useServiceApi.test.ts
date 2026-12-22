@@ -144,6 +144,57 @@ describe("useServiceApi", () => {
     });
   });
 
+  it.each(["/", "/search/v3"])("should resolve USD Search v3 at its advertised path %s", async (path) => {
+    server.use(
+      http.get(`https://${hostname}/api/v2/services`, () =>
+        HttpResponse.json({
+          ...mockV2Info,
+          services: [
+            ...mockV2Info.services,
+            {
+              name: "usdsearch-api-gateway",
+              capability_source: "grpc",
+              rest: {
+                url: "https://search-v2",
+                endpoints: [{ name: "usdsearch", versions: { v3: { path } } }],
+              },
+            },
+          ],
+        })
+      )
+    );
+
+    await expect(getApi()(hostname, "usdsearch")).resolves.toEqual({
+      baseUrl: "https://search-v2",
+      versionPath: path,
+      version: "v3",
+      url: `https://search-v2${path}`,
+    });
+  });
+
+  it("should return null for USD Search on a v1-only deployment", async () => {
+    await expect(getApi()(hostname, "usdsearch")).resolves.toBeNull();
+  });
+
+  it.each([
+    { name: "USD Search is absent", endpoints: [] },
+    {
+      name: "only an unsupported version is advertised",
+      endpoints: [{ name: "usdsearch", versions: { v2: { path: "/" } } }],
+    },
+  ])("should return null when $name", async ({ endpoints }) => {
+    server.use(
+      http.get(`https://${hostname}/api/v2/services`, () =>
+        HttpResponse.json({
+          "schema-version": 2,
+          services: [{ name: "usdsearch-api-gateway", rest: { url: "https://search-v2", endpoints } }],
+        })
+      )
+    );
+
+    await expect(getApi()(hostname, "usdsearch")).resolves.toBeNull();
+  });
+
   it("should return null when v2 is supported but does not advertise the API", async () => {
     server.use(
       http.get(`https://${hostname}/api/v2/services`, () => {
@@ -219,5 +270,34 @@ describe("useServiceApi", () => {
     const api = await createServiceApi(hostname, "metadata");
     expect(api?.apiVersion).toBe("v1beta");
     expect(api?.serviceUrl).toBe("https://storage-v2/v1beta");
+  });
+
+  describe("getServices", () => {
+    const getServices = () => renderHook(() => useServiceApi()).result.current.getServices;
+
+    it("should list all v2 services with their versions", async () => {
+      const [storage, events, liveEdit] = mockV2Info.services;
+      server.use(
+        http.get(`https://${hostname}/api/v2/services`, () => {
+          return HttpResponse.json({
+            ...mockV2Info,
+            services: [{ ...storage, version: "1.2.5-hf.6" }, events, { ...liveEdit, version: "0.3.0-rc.33" }],
+          });
+        })
+      );
+
+      await expect(getServices()(hostname)).resolves.toEqual([
+        { name: "storage-service", version: "1.2.5-hf.6" },
+        { name: "event-consumer-service", version: undefined },
+        { name: "live-edit-service", version: "0.3.0-rc.33" },
+      ]);
+    });
+
+    it("should list all v1 services without versions", async () => {
+      await expect(getServices()(hostname)).resolves.toEqual([
+        { name: "Storage Service" },
+        { name: "Permission Service" },
+      ]);
+    });
   });
 });

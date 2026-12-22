@@ -15,6 +15,7 @@
 
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useAppConfig } from "@/hooks/useAppConfig";
+import { invalidateSearchQueries } from "@/hooks/useSearchQuery";
 import { useServiceApi } from "@/hooks/useServiceApi";
 import { getApiOptions } from "@/services/api";
 import { metadataService } from "@/services/storage/metadataService";
@@ -42,6 +43,7 @@ export function useSetTagsMutation(connection: Connection) {
       const service = metadataService(api);
 
       await service.setTags(resourceAddress, metadata, etag);
+      await invalidateSearchQueries(queryClient, connection.endpoint);
     },
     onSuccess: (_, { resourceAddress }) => {
       void queryClient.invalidateQueries({

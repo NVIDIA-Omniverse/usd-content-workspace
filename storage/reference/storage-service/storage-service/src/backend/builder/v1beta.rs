@@ -165,6 +165,13 @@ mod capabilities_impl {
         ) -> BoxFuture<'b, Result<ListTopLevelAddressesResponse>> {
             self.capabilities.list_top_level_addresses(request)
         }
+
+        fn list_routes<'a: 'b, 'b>(
+            &'a self,
+            request: Request<ListRoutesRequest>,
+        ) -> BoxFuture<'b, Result<ListRoutesResponse>> {
+            self.capabilities.list_routes(request)
+        }
     }
 }
 

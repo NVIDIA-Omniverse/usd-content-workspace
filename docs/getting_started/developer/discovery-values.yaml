@@ -1,0 +1,11 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+discovery:
+  services:
+    - id: storage-service-01
+      name: Filesystem example
+      type: storage
+      endpoints:
+        grpc: {host: "127.0.0.1", port: "15051", path: "", tls: false}
+        rest: {host: "127.0.0.1", port: "18011", path: "", tls: false}

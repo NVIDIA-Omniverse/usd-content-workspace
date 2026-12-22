@@ -7,7 +7,7 @@
 # On a pushed `v*` tag (for example `v0.1.0-rc.1` or `v0.1.0`), the job
 # exports the tagged tree, minus the private paths listed in
 # docs/plc/MAINTAINING.md, and opens a pull request in the public repository
-# whose tree is identical to that export. The pull request branch is
+# whose tree matches the cleaned export. The pull request branch is
 # `release/<tag>` and holds exactly one commit on top of the public default
 # branch; no history from this repository is published.
 #
@@ -17,7 +17,7 @@
 #
 # The commit replaces the whole tree, so files removed since the last release
 # are removed in the public repository too. Merging it yields exactly the
-# tagged tree only while its parent is still the public default branch head:
+# exported tree only while its parent is still the public default branch head:
 # release-tree.yml reports that on the pull request, and open-release-pr.yml
 # closes older release pull requests when a newer one opens.
 #
@@ -58,11 +58,14 @@ concurrency:
 env:
   PUBLIC_REPO: NVIDIA-Omniverse/usd-content-workspace
   # Paths that are never published (see docs/plc/MAINTAINING.md and the
-  # "Check Private Paths" workflow). Keep the two lists below in sync with
-  # them: EXPORT_EXCLUDES are git pathspecs for `git archive`, PRIVATE_PATHS_RE
-  # matches the same paths in `git ls-tree` output.
+  # "Check Private Paths" workflow). Keep the lists below in sync with them:
+  # EXPORT_EXCLUDES are git pathspecs for `git archive`, PRIVATE_PATHS_RE
+  # matches the same paths in `git ls-tree` output. Evals next to a skill are
+  # published: SKILL_EVALS and SKILL_EVALS_RE match them, and take precedence.
   EXPORT_EXCLUDES: ":(exclude).ovplc :(exclude)docs/plc :(exclude,glob)**/evals/**"
   PRIVATE_PATHS_RE: '^(\.ovplc/|docs/plc/)|(^|/)evals/'
+  SKILL_EVALS: ":(glob)skills/*/evals/**"
+  SKILL_EVALS_RE: '^skills/[^/]+/evals/'
 
 jobs:
   mirror:
@@ -111,8 +114,17 @@ jobs:
           set -euo pipefail
           export_dir="$RUNNER_TEMP/export"
           mkdir -p "$export_dir"
+          # Historical tags predate the export helper. Preserve their original export.
+          tree="$(git -C internal rev-parse 'HEAD^{tree}')"
+          if [[ -f internal/.github/scripts/public_tree.py ]]; then
+            tree="$(cd internal && python3 .github/scripts/public_tree.py)"
+          fi
+          echo "tree=$tree" >> "$GITHUB_OUTPUT"
           # shellcheck disable=SC2086 # EXPORT_EXCLUDES is a list of pathspecs.
-          git -C internal archive HEAD -- . $EXPORT_EXCLUDES | tar -x -C "$export_dir"
+          git -C internal archive "$tree" -- . $EXPORT_EXCLUDES | tar -x -C "$export_dir"
+          if [ -n "$(git -C internal ls-files -- "$SKILL_EVALS")" ]; then
+            git -C internal archive "$tree" -- "$SKILL_EVALS" | tar -x -C "$export_dir"
+          fi
           python3 internal/.github/scripts/check_private_paths.py --tree "$export_dir"
           echo "dir=$export_dir" >> "$GITHUB_OUTPUT"
           echo "date=$(git -C internal log -1 --format=%cI HEAD)" >> "$GITHUB_OUTPUT"
@@ -158,16 +170,17 @@ jobs:
           git commit -q -m "Release $TAG"
           echo "changed=true" >> "$GITHUB_OUTPUT"
 
-      - name: Verify the public tree matches the tag
+      - name: Verify the public commit matches the prepared export
         if: steps.commit.outputs.changed == 'true'
         run: |
           set -euo pipefail
           # Compare mode, type and blob hash of every file.
-          git -C internal ls-tree -r --full-tree HEAD \
-            | awk -F '\t' '$2 !~ ENVIRON["PRIVATE_PATHS_RE"]' > "$RUNNER_TEMP/expected.txt"
+          git -C internal ls-tree -r --full-tree "${{ steps.export.outputs.tree }}" \
+            | awk -F '\t' '$2 !~ ENVIRON["PRIVATE_PATHS_RE"] || $2 ~ ENVIRON["SKILL_EVALS_RE"]' \
+            > "$RUNNER_TEMP/expected.txt"
           git -C public ls-tree -r --full-tree HEAD > "$RUNNER_TEMP/actual.txt"
           if ! diff -u "$RUNNER_TEMP/expected.txt" "$RUNNER_TEMP/actual.txt"; then
-            echo "::error::The public tree differs from the tagged tree."
+            echo "::error::The public tree differs from the prepared release tree."
             exit 1
           fi
 

@@ -28,6 +28,7 @@
 
 use std::time::Duration;
 
+use thumbnail_common::access_log_config::redact_address_for_log;
 use thumbnail_common::work_events::{GenerateWorkMessage, ResolvedGenerateSpec};
 use thumbnail_common::AssociationTargetKind;
 use thumbnail_proto::nvidia::omniverse::thumbnail::v1alpha as proto;
@@ -65,6 +66,19 @@ pub enum AssociateError {
 }
 
 impl AssociateError {
+    /// Callback error text can echo the full association target when rollback
+    /// fails. The worker records the RPC status or rejection class instead.
+    pub(super) fn log_detail(&self) -> String {
+        match self {
+            Self::Transport(status) => format!("associate call failed: {}", status.code()),
+            Self::Rejected { kind, .. } => format!(
+                "thumbnail-service rejected the association: {}",
+                kind.unwrap_or(AssociationFailureKind::Unspecified)
+                    .as_str_name()
+            ),
+        }
+    }
+
     pub fn is_retryable(&self) -> bool {
         match self {
             Self::Transport(status) => is_retryable_tonic_code(status.code()),
@@ -144,7 +158,7 @@ pub async fn associate_thumbnail(
 
     if response.success {
         debug!(
-            destination = %message.destination_resource_address,
+            destination = %redact_address_for_log(&message.destination_resource_address),
             "Association recorded by thumbnail-service"
         );
         return Ok(());
@@ -175,6 +189,7 @@ async fn issue(
 ) -> Result<proto::AssociateThumbnailResponse, tonic::Status> {
     let mut call = tonic::Request::new(request.clone());
     call.set_timeout(timeout);
+    thumbnail_common::forward::apply(&mut call);
     client
         .associate_thumbnail(call)
         .await

@@ -20,6 +20,9 @@ still pass while pinning nothing the others pin.
 
 The spelling is deliberately unmistakable, so a leak in a captured log line
 reads as a leak rather than as plausible test data.
+
+``REFERENCE_SHAPED_TOKEN`` is a token shaped like a rendered queue reference,
+which no server-minted token can be.
 """
 
 from app.lib.queue_names import NON_DURABLE_SUFFIX, QUEUE_NAME_PREFIX
@@ -32,3 +35,9 @@ RECONNECT_TOKEN = "s3cr3t-reconnect-token-do-not-log"
 #: rather than a literal that quietly stops matching the shape
 #: ``redact_queue_name`` recognises.
 NON_DURABLE_QUEUE_NAME = f"{QUEUE_NAME_PREFIX}:{RECONNECT_TOKEN}{NON_DURABLE_SUFFIX}"
+
+#: A reconnect token shaped exactly like a rendered reference. A real token
+#: is a server-minted uuid4 and can never take this shape, so a lookup
+#: arriving with it is a client trying to choose the ``queue_ref`` its own
+#: request is filed under.
+REFERENCE_SHAPED_TOKEN = "sha256-0123456789ab"

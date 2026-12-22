@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import json
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -59,6 +60,14 @@ def test_transports_and_optional_paths():
     body["services"][0]["rest"]["endpoints"][0]["versions"]["v1"]["path"] = "/files"
     assert run(body)["catalog.schema"]["status"] == "PASS"
     assert run({"schema-version": 2, "services": [{"name": "storage", "capability_source": "grpc"}]})["catalog.schema"]["status"] == "PASS"
+    assert run({"schema-version": 2, "services": [{"name": "storage", "version": "1.2.5", "capability_source": "grpc"}]})["catalog.schema"]["status"] == "PASS"
+
+
+def test_rest_built_entries_report_openapi_source():
+    entry = service()
+    entry["capability_source"] = "openapi"
+    del entry["grpc"]
+    assert run({"schema-version": 2, "services": [entry]})["catalog.schema"]["status"] == "PASS"
 
 
 @pytest.mark.parametrize("body", [
@@ -69,6 +78,9 @@ def test_transports_and_optional_paths():
     {"schema-version": 2, "services": [{}]},
     {"schema-version": 2, "services": [{"name": "x", "capability_source": "grpc", "rest": None}]},
     {"schema-version": 2, "services": [{"name": "x", "capability_source": "grpc", "grpc": None}]},
+    {"schema-version": 2, "services": [{"name": "x", "version": "", "capability_source": "grpc"}]},
+    {"schema-version": 2, "services": [{"name": "x", "version": 1, "capability_source": "grpc"}]},
+    {"schema-version": 2, "services": [{"name": "x", "capability_source": "rest"}]},
 ])
 def test_invalid_schema(body):
     assert run(body)["catalog.schema"]["status"] == "FAIL"
@@ -181,3 +193,62 @@ def test_cache_directive_semantics(header, expected):
     with patch("discovery_conformance.catalog.get", return_value=result):
         checks = {item["id"]: item for item in check_catalog("https://example.test/api/v2beta/services")}
         assert checks["catalog.cache"]["status"] == expected
+
+
+def _verdict(spec_path, body):
+    from openapi_core import OpenAPI
+    from openapi_core.contrib.requests import RequestsOpenAPIRequest, RequestsOpenAPIResponse
+
+    api = OpenAPI.from_file_path(str(spec_path))
+    request = requests.Request("GET", "https://conformance.invalid/api/v2beta/services")
+    try:
+        api.validate_response(RequestsOpenAPIRequest(request), RequestsOpenAPIResponse(response(body)))
+        return "valid"
+    except Exception:
+        return "invalid"
+
+
+def _published_entry(**overrides):
+    entry = service()
+    entry.update(overrides)
+    return {"schema-version": 2, "services": [entry]}
+
+
+def _rest(**endpoint):
+    entry = {"name": "files", "versions": {"v1": {}}}
+    entry.update(endpoint)
+    return {"url": "https://rest.test", "endpoints": [entry]}
+
+
+# The bundled catalog profile is a hand-written transcription of the published
+# contract, so it cannot be compared byte for byte. Instead both must reach the
+# expected verdict on catalogs that exercise each constraint.
+@pytest.mark.parametrize("body, expected", [
+    ({"schema-version": 2, "services": []}, "valid"),
+    (_published_entry(), "valid"),
+    (_published_entry(capability_source="openapi"), "valid"),
+    (_published_entry(capability_source="rest"), "invalid"),
+    (_published_entry(capability_source=""), "invalid"),
+    ({"schema-version": 2, "services": [{"name": "storage", "capability_source": "openapi"}]}, "valid"),
+    ({"schema-version": 2, "services": [{"capability_source": "grpc"}]}, "invalid"),
+    ({"schema-version": 2, "services": [{"name": "storage"}]}, "invalid"),
+    ({"schema-version": 1, "services": []}, "invalid"),
+    ({"schema-version": 2}, "invalid"),
+    (_published_entry(rest={"endpoints": []}), "invalid"),
+    (_published_entry(rest={"url": "https://rest.test"}), "invalid"),
+    (_published_entry(grpc={"url": "https://grpc.test"}), "invalid"),
+    (_published_entry(grpc={"endpoints": []}), "invalid"),
+    (_published_entry(name=""), "invalid"),
+    (_published_entry(rest=_rest(name="")), "invalid"),
+    (_published_entry(rest=_rest(versions={})), "invalid"),
+    (_published_entry(grpc={"url": "https://grpc.test", "endpoints": [{"service": ""}]}), "invalid"),
+    (_published_entry(version="1.2.5"), "valid"),
+    (_published_entry(version=""), "invalid"),
+    (_published_entry(version=1), "invalid"),
+])
+def test_bundled_catalog_profile_agrees_with_published_contract(body, expected):
+    root = Path(__file__).resolve().parents[2]
+    bundled = root / "conformance/specs/discovery_catalog.openapi.yaml"
+    published = root / "docs/api/docs/discovery-openapi.yaml"
+    assert _verdict(bundled, body) == expected
+    assert _verdict(published, body) == expected

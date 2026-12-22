@@ -5,11 +5,13 @@
 import asyncio
 import logging
 import signal
-from typing import Type
+from typing import Sequence, Type
 
+from notification_common.access_log.operation_filter import check_operation_filter
 from notification_common.config import logging_config, observability_config
 from notification_common.config.common_settings import common_settings
 from notification_common.http_client.http_client import http_client
+from notification_common.observability import safe_exceptions
 from notification_common.rabbitmq.rabbitmq_connector import RabbitMQConnector
 from notification_common.servers.server_base import ServerBase
 
@@ -24,18 +26,46 @@ async def start_servers(
     """
     Configures and starts up the servers.
     Also starts the rabbitmq connector, and the aio-http session.
+
+    When the running loop has no exception handler, it gets
+    ``safe_exceptions.log_unhandled_loop_exception``, which logs an exception
+    no code handled without its text; asyncio's default handler renders the
+    exception's ``repr()``. A service's own handler is never replaced. The
+    handler set here is removed again on every exit: return, exception and
+    cancellation.
+
+    While access logs are on, the access-log operation filter is checked once
+    logging is configured and before anything connects (see
+    ``access_log.check_operation_filter``), against the hooks each server's
+    ``access_log_hooks()`` returns. A filter the service cannot apply logs one
+    ERROR, ``Refusing to start: ...``, and raises its ``ValueError``, so the
+    service refuses to start.
+
+    :raises ValueError: If the access-log operation filter is refused
     """
+    loop = asyncio.get_running_loop()
+    installed_loop_handler = loop.get_exception_handler() is None
+    if installed_loop_handler:
+        loop.set_exception_handler(safe_exceptions.log_unhandled_loop_exception)
     try:
-        await _config_and_connect(rabbitmq_connector)
+        servers = [grpc_server, rest_server]
+        await _config_and_connect(rabbitmq_connector, servers)
         shutdown_event = await _add_shutdown_handler(rabbitmq_connector)
 
-        servers = [grpc_server, rest_server]
         tasks = [s.start_server(shutdown_event) for s in servers if s]
 
         await asyncio.gather(*tasks)
 
     finally:
-        await _close_clients(rabbitmq_connector)
+        try:
+            await _close_clients(rabbitmq_connector)
+        finally:
+            if (
+                installed_loop_handler
+                and loop.get_exception_handler()
+                is safe_exceptions.log_unhandled_loop_exception
+            ):
+                loop.set_exception_handler(None)
 
 
 async def _add_shutdown_handler(rabbitmq: RabbitMQConnector):
@@ -165,8 +195,16 @@ async def _graceful_shutdown(
         shutdown_event.set()
 
 
-async def _config_and_connect(rabbitmq_connector: RabbitMQConnector):
+async def _config_and_connect(
+    rabbitmq_connector: RabbitMQConnector,
+    servers: Sequence[Type[ServerBase] | None],
+):
     logging_config.configure_logging()
+    try:
+        check_operation_filter(*(s.access_log_hooks() for s in servers if s))
+    except ValueError as exc:
+        logger.error("Refusing to start: %s", exc)
+        raise
     observability_config.configure_observability()
 
     await rabbitmq_connector.connect()

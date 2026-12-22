@@ -19,12 +19,6 @@ use storage_core::traits::StorageErrorExt;
 #[derive(Snafu, Debug)]
 #[snafu(context(suffix(false)), visibility(pub), module)]
 pub enum Error {
-    #[snafu(display("resource location is missing"))]
-    ResourceLocationMissing {
-        #[snafu(provide, implicit)]
-        location: Location,
-    },
-
     #[snafu(display("resource uri is invalid"))]
     ResourceUriInvalid {
         source: CanonicalizationError,
@@ -49,6 +43,12 @@ pub enum CanonicalizationError {
         location: Location,
     },
 
+    #[snafu(display("path is missing"))]
+    PathMissing {
+        #[snafu(provide, implicit)]
+        location: Location,
+    },
+
     #[snafu(display("unexpected userinfo"))]
     UnexpectedUserInfo {
         #[snafu(provide, implicit)]
@@ -57,6 +57,24 @@ pub enum CanonicalizationError {
 
     #[snafu(display("etag query parameter is missing"))]
     ETagMissing {
+        #[snafu(provide, implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("etag query parameter is empty"))]
+    ETagEmpty {
+        #[snafu(provide, implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("version-id query parameter is empty"))]
+    VersionIdEmpty {
+        #[snafu(provide, implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("resource uri is invalid"))]
+    ResourceEtagInvalid {
         #[snafu(provide, implicit)]
         location: Location,
     },

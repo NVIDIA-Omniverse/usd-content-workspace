@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "properties": {
+    "config": {
+      "type": "object",
+      "properties": {
+        "features": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "archiveService": {
+              "type": "boolean",
+              "description": "Enable downloads through the Archive service; defaults to true when omitted."
+            },
+            "usdSearch": {
+              "type": "boolean",
+              "description": "Enable the USD Search integration; defaults to true when omitted."
+            }
+          }
+        }
+      }
+    }
+  }
+}

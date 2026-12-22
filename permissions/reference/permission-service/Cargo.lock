@@ -1442,6 +1442,12 @@ checksum = "8a9ee70c43aaf417c914396645a0fa852624801b24ebb7ae78fe8272889ac888"
 
 [[package]]
 name = "hashbrown"
+version = "0.14.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e5274423e17b7c9fc20b6e7e208532f9b19825d82dfd615708b70edd83df41f1"
+
+[[package]]
+name = "hashbrown"
 version = "0.15.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bf151400ff0baff5465007dd2f3e717f3fe502074ca563069ce3a6629d07b289"
@@ -2672,7 +2678,7 @@ checksum = "e3148f5046208a5d56bcfc03053e3ca6334e51da8dfb19b6cdc8b306fae3283e"
 
 [[package]]
 name = "permission-auth"
-version = "0.0.54"
+version = "0.0.56"
 dependencies = [
  "clap",
  "humantime",
@@ -2692,7 +2698,7 @@ dependencies = [
 
 [[package]]
 name = "permission-core"
-version = "0.0.54"
+version = "0.0.56"
 dependencies = [
  "cedar-policy",
  "garde",
@@ -2708,11 +2714,12 @@ dependencies = [
 
 [[package]]
 name = "permission-db"
-version = "0.0.54"
+version = "0.0.56"
 dependencies = [
  "async-trait",
  "clap",
  "deadpool-postgres",
+ "garde",
  "humantime",
  "once_cell",
  "permission-core",
@@ -2727,7 +2734,7 @@ dependencies = [
 
 [[package]]
 name = "permission-service"
-version = "0.0.54"
+version = "0.0.56"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -2768,6 +2775,7 @@ dependencies = [
  "tokio-postgres",
  "tokio-postgres-rustls",
  "tokio-stream",
+ "tokio-util",
  "tonic",
  "tonic-async-interceptor",
  "tonic-health",
@@ -2775,6 +2783,7 @@ dependencies = [
  "tower",
  "tower-http",
  "tracing",
+ "tracing-appender",
  "tracing-core",
  "tracing-log",
  "tracing-opentelemetry",
@@ -2798,7 +2807,7 @@ dependencies = [
 
 [[package]]
 name = "permission-service-conformance-test"
-version = "0.0.54"
+version = "0.0.56"
 dependencies = [
  "clap",
  "permission-auth",
@@ -2836,7 +2845,7 @@ dependencies = [
 
 [[package]]
 name = "permission-service-publishing"
-version = "0.0.54"
+version = "0.0.56"
 dependencies = [
  "clap",
  "walkdir",
@@ -2845,7 +2854,7 @@ dependencies = [
 
 [[package]]
 name = "permission-smoke-test"
-version = "0.0.54"
+version = "0.0.56"
 dependencies = [
  "clap",
  "permission-auth",
@@ -3905,6 +3914,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
+name = "symlink"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7973cce6668464ea31f176d85b13c7ab3bba2cb3b77a2ed26abd7801688010a"
+
+[[package]]
 name = "syn"
 version = "2.0.111"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4232,6 +4247,8 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
+ "hashbrown 0.14.5",
  "pin-project-lite",
  "tokio",
 ]
@@ -4381,6 +4398,19 @@ dependencies = [
  "pin-project-lite",
  "tracing-attributes",
  "tracing-core",
+]
+
+[[package]]
+name = "tracing-appender"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "050686193eb999b4bb3bc2acfa891a13da00f79734704c4b8b4ef1a10b368a3c"
+dependencies = [
+ "crossbeam-channel",
+ "symlink",
+ "thiserror 2.0.17",
+ "time",
+ "tracing-subscriber",
 ]
 
 [[package]]

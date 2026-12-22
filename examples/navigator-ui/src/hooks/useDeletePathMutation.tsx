@@ -17,6 +17,7 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useAppConfig } from "@/hooks/useAppConfig";
 import { useFileActionNotification } from "@/hooks/useFileActionNotification";
 import { folderContentQueryKey } from "@/hooks/useFolderContentQuery";
+import { invalidateSearchQueries } from "@/hooks/useSearchQuery";
 import { useServiceApi } from "@/hooks/useServiceApi";
 import { getApiOptions } from "@/services/api";
 import { fileFolderService, fileObjectService } from "@/services/storage";
@@ -33,6 +34,7 @@ export function useDeletePathMutation(connection: Connection | undefined) {
   const { createServiceApi } = useServiceApi();
 
   return useMutation({
+    onMutate: () => connection && { endpoint: connection.endpoint, currentFolder: connection.currentFolder },
     mutationFn: async (resources: Path[]) => {
       const concurrencyLimit = 15;
       const listSemaphore = new Semaphore(concurrencyLimit);
@@ -46,8 +48,8 @@ export function useDeletePathMutation(connection: Connection | undefined) {
         throw new Error("No connection available");
       }
 
-      const currentFolder = connection.currentFolder;
       const deleteNotification = createDeleteNotification({ action: "Delete", data: resources });
+      const { signal } = deleteNotification;
 
       // Track folder hierarchy for proper deletion order
       const folderHierarchy = new Map<string, string[]>();
@@ -62,24 +64,27 @@ export function useDeletePathMutation(connection: Connection | undefined) {
         }
         deleteNotification.update(resourceAddress);
         if (isFolder) {
-          await fileFolderService(fileFolderApi).deleteFolder(resourceAddress);
+          await fileFolderService(fileFolderApi).deleteFolder(resourceAddress, signal);
         } else {
-          await fileObjectService(fileObjectApi).delete(resourceAddress);
+          await fileObjectService(fileObjectApi).delete(resourceAddress, signal);
         }
       };
 
       const batch = new Batch<DeleteBatchItem>(deleteResource, {
         batchSize: concurrencyLimit,
+        signal,
         onItemSuccess: (item) => {
           completedResources.add(item.resourceAddress);
         },
         onItemError: (item) => {
-          failedResources.add(item.resourceAddress);
+          if (!signal.aborted) {
+            failedResources.add(item.resourceAddress);
+          }
         },
       });
 
       const processResource = async (resourceAddress: string, isFolder: boolean, parentFolder?: string) => {
-        if (deleteNotification.signal.aborted) {
+        if (signal.aborted) {
           return;
         }
 
@@ -93,19 +98,27 @@ export function useDeletePathMutation(connection: Connection | undefined) {
 
           let continuationHandle: string | null = null;
           do {
-            if (deleteNotification.signal.aborted) {
+            if (signal.aborted) {
               return;
             }
 
             let response;
             try {
-              response = await listSemaphore.run(() =>
-                fileFolderService(fileFolderApi).list(resourceAddress, continuationHandle)
+              response = await listSemaphore.run(
+                () => fileFolderService(fileFolderApi).list(resourceAddress, continuationHandle, signal),
+                signal
               );
             } catch {
+              if (signal.aborted) {
+                return;
+              }
               // Failed to list the folder further
               failedResources.add(resourceAddress);
               break;
+            }
+
+            if (signal.aborted) {
+              return;
             }
 
             await batch.add(
@@ -114,7 +127,7 @@ export function useDeletePathMutation(connection: Connection | undefined) {
 
             await Promise.all(
               response.subfolderAddresses.map(async (subfolder) => {
-                if (deleteNotification.signal.aborted) {
+                if (signal.aborted) {
                   return;
                 }
                 try {
@@ -138,6 +151,9 @@ export function useDeletePathMutation(connection: Connection | undefined) {
       // Delete folders in proper order (children before parents)
       const populateHierarchyList = async (folderAddresses: string[]) => {
         for (const resourceAddress of folderAddresses) {
+          if (signal.aborted) {
+            return;
+          }
           const children = folderHierarchy.get(resourceAddress) || [];
           await populateHierarchyList(children);
           await batch.add([{ resourceAddress, isFolder: true }]);
@@ -151,12 +167,12 @@ export function useDeletePathMutation(connection: Connection | undefined) {
 
       await populateHierarchyList(topLevelFolders);
 
-      if (deleteNotification.signal.aborted) {
-        return;
-      }
-
       // Delete folders (children first, then parents)
       await batch.flush();
+
+      if (signal.aborted) {
+        return;
+      }
 
       if (failedResources.size === 0) {
         deleteNotification.complete(Array.from(completedResources));
@@ -172,9 +188,17 @@ export function useDeletePathMutation(connection: Connection | undefined) {
         (path) => !deletedResourceAddresses.has(path.resourceAddress)
       );
       setSelectedPaths(connection.endpoint, remainingSelectedPaths);
-      await queryClient.invalidateQueries({
-        queryKey: folderContentQueryKey(connection.endpoint, currentFolder),
-      });
+    },
+    onSettled: (_data, _error, _resources, context) => {
+      // A cancelled or partially failed batch may still have deleted files.
+      if (context) {
+        return Promise.all([
+          queryClient.invalidateQueries({
+            queryKey: folderContentQueryKey(context.endpoint, context.currentFolder),
+          }),
+          invalidateSearchQueries(queryClient, context.endpoint),
+        ]);
+      }
     },
   });
 }

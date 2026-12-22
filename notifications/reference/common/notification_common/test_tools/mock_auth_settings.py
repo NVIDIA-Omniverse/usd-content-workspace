@@ -24,18 +24,10 @@ def mock_auth_settings(
     ``user_info_service_uri`` is then written so that source's validator
     passes. The OIDC config is set unconditionally so callers can switch
     the principal source without losing the jwt/opaque prerequisites.
-
-    Passing ``principal_source=PrincipalSource.JWT_UNVERIFIED`` also sets
-    the ``allow_unverified_jwt`` opt-in that mode requires; any other
-    source clears it.
     """
     os.environ["OMNI_EVENTS_PRINCIPAL_SOURCE"] = principal_source.value
-    if principal_source == PrincipalSource.JWT_UNVERIFIED:
-        os.environ["OMNI_EVENTS_ALLOW_UNVERIFIED_JWT"] = "true"
-    else:
-        os.environ.pop("OMNI_EVENTS_ALLOW_UNVERIFIED_JWT", None)
     # token_verification_type is the OIDC datum distinguishing jwt vs
-    # opaque (SR-1.5); retained from the OpenID-era fixture.
+    # opaque; retained from the OpenID-era fixture.
     os.environ["OMNI_EVENTS_TOKEN_VERIFICATION_TYPE"] = "jwt"
     os.environ["OMNI_EVENTS_OPENID_CONFIGURATION_URI"] = "test-openid-endpoint"
     os.environ["OMNI_EVENTS_JWT_AUDIENCES"] = "test-jwt-audience"

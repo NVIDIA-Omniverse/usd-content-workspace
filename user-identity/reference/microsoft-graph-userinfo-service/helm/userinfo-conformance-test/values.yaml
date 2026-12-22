@@ -121,10 +121,6 @@ serviceIdentity:
       # container this token provisioner sidecar is for.
       container:
 
-    ## @param serviceIdentity.accessTokenFile.pollInterval How often to check the token file for changes (e.g. "15s", "1m").
-    ##   Kept for structural parity with the common serviceIdentity section; the conformance test is a one-shot Job and reads the file once at startup.
-    pollInterval: "15s"
-
 ## --- Conformance test specific values ---
 
 conformanceTest:

@@ -1,17 +1,36 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import json
+from types import SimpleNamespace
+from unittest.mock import call
+
 import pytest
-from unittest.mock import MagicMock, call
-
+import pytest_asyncio
 from notification_common.config.common_settings import common_settings
+from nvidia.omniverse.notifications.consumer.v1beta.event_consumer_pb2 import (
+    ConsumeDurableEventsResponse,
+    ConsumeNonDurableEventsResponse,
+    Event,
+    ManageDeadLetteredEventsResponse,
+)
 from opentelemetry import trace
+from opentelemetry.trace import StatusCode
 
+from app.grpc.grpc_helpers import convert_to_event_proto
+
+# noinspection PyProtectedMember
 from app.lib.observability.tracing import (
     trace_sse_event_stream,
     trace_grpc_event_stream,
+    _grpc_event_attributes,
+    _published_event_type,
+    _sse_event_attributes,
     _trace_message_stream,
 )
+from tests.fixtures.exception_text import SENTINEL_EXCEPTION_TEXT
+from tests.fixtures.reconnect_token import RECONNECT_TOKEN
+from tests.fixtures.span_events import streamed_event_attributes
 
 
 @pytest.fixture
@@ -61,34 +80,6 @@ class TestSseEventStreamDecorator:
             sample_async_func, "test_func_stream", None, AnyCallable()
         )
 
-    @pytest.mark.parametrize(
-        "item,expected",
-        [
-            (
-                {"event": "test_event", "data": "test_data"},
-                {
-                    "event_type": "test_event",
-                    "event_content": "{'event': 'test_event', 'data': 'test_data'}",
-                },
-            ),
-            (
-                {"data": "test_data"},
-                {"event_type": "unknown", "event_content": "{'data': 'test_data'}"},
-            ),
-            ("test_string", {"event_content": "test_string"}),
-        ],
-    )
-    def test_event_handler_returns_expected_attributes(
-        self, mock_trace_message_stream, sample_async_func, item, expected
-    ):
-        decorator = trace_sse_event_stream()
-        decorator(sample_async_func)
-
-        call_args = mock_trace_message_stream.call_args[0]
-        event_handler = call_args[3]
-        result = event_handler(item)
-        assert result == expected
-
 
 class TestGrpcEventStreamDecorator:
 
@@ -113,29 +104,6 @@ class TestGrpcEventStreamDecorator:
         mock_trace_message_stream.assert_called_once_with(
             sample_async_func, "grpc.test_func", None, AnyCallable()
         )
-
-    @pytest.mark.parametrize(
-        "response_setup,expected",
-        [
-            (
-                lambda: MagicMock(events=["event1", "event2", "event3"]),
-                {"event_count": 3, "events_content": ["event1", "event2", "event3"]},
-            ),
-            (lambda: MagicMock(events=[]), {"event_count": 0}),
-            (lambda: MagicMock(spec=[]), {"event_count": 0}),  # No events attribute
-        ],
-    )
-    def test_event_handler_returns_expected_attributes(
-        self, mock_trace_message_stream, sample_async_func, response_setup, expected
-    ):
-        decorator = trace_grpc_event_stream()
-        decorator(sample_async_func)
-
-        call_args = mock_trace_message_stream.call_args[0]
-        event_handler = call_args[3]
-        response = response_setup()
-        result = event_handler(response)
-        assert result == expected
 
 
 class TestTraceMessageStream:
@@ -230,7 +198,9 @@ class TestTraceMessageStream:
         async for _ in wrapped_func():
             pass
 
-        mock_tracer.start_as_current_span.assert_called_once_with("test_stream")
+        mock_tracer.start_as_current_span.assert_called_once_with(
+            "test_stream", record_exception=False, set_status_on_exception=False
+        )
 
     @pytest.mark.asyncio
     async def test_span_attributes_are_set(
@@ -300,7 +270,7 @@ class TestTraceMessageStream:
         setup_span_context.set_attribute.assert_any_call("message_count", 2)
 
     @pytest.mark.asyncio
-    async def test_records_exceptions_in_span(
+    async def test_reraises_the_stream_exception(
         self,
         mock_telemetry_enabled,
         mock_tracer,
@@ -309,12 +279,9 @@ class TestTraceMessageStream:
         event_handler,
         wrap_stream,
     ):
-        test_exception = ValueError("Test error")
-
         async def gen():
             yield "item1"
-            yield "item2"
-            raise test_exception
+            raise ValueError("Test error")
 
         wrapped_func = wrap_stream(gen, event_handler=event_handler)
 
@@ -322,4 +289,270 @@ class TestTraceMessageStream:
             async for _ in wrapped_func():
                 pass
 
-        setup_span_context.record_exception.assert_called_once_with(test_exception)
+
+@pytest.mark.asyncio
+class TestTraceMessageStreamFailure:
+    """
+    A stream that raises records the failure on its span, recorded with the
+    OTel SDK, by the exception's class and frames, never its text.
+    """
+
+    @pytest_asyncio.fixture
+    async def failed_span(self, recorded_spans):
+        @trace_sse_event_stream(stream_name="failing_stream")
+        async def frames():
+            yield _event_frame(json.dumps({"event_type": "omni.before"}))
+            raise ValueError(SENTINEL_EXCEPTION_TEXT)
+
+        with pytest.raises(ValueError):
+            [_ async for _ in frames()]
+
+        [span] = recorded_spans.get_finished_spans()
+        return span
+
+    @staticmethod
+    def _exception_events(span):
+        return [event for event in span.events if event.name == "exception"]
+
+    async def test_records_exactly_one_exception_event(self, failed_span):
+        assert len(self._exception_events(failed_span)) == 1
+
+    async def test_the_exception_event_names_the_class(self, failed_span):
+        [event] = self._exception_events(failed_span)
+
+        assert event.attributes["exception.message"] == "ValueError"
+
+    async def test_the_exception_event_keeps_the_frames(self, failed_span):
+        [event] = self._exception_events(failed_span)
+
+        assert "in frames" in event.attributes["exception.stacktrace"]
+
+    async def test_the_exception_event_holds_no_exception_text(self, failed_span):
+        [event] = self._exception_events(failed_span)
+
+        assert not any(
+            SENTINEL_EXCEPTION_TEXT in str(value) for value in event.attributes.values()
+        )
+
+    async def test_the_span_status_is_error(self, failed_span):
+        assert failed_span.status.status_code == StatusCode.ERROR
+
+    async def test_the_span_status_holds_no_exception_text(self, failed_span):
+        assert SENTINEL_EXCEPTION_TEXT not in failed_span.status.description
+
+    async def test_the_span_status_names_the_class(self, failed_span):
+        assert failed_span.status.description == "ValueError"
+
+    async def test_the_message_count_is_still_set(self, failed_span):
+        assert failed_span.attributes["message_count"] == 1
+
+
+#: SSE ``data`` nested deeper than the JSON parser recurses: parsing it raises
+#: RecursionError, not a JSON decode error. The published type is at the top
+#: level, so a reader that recursed far enough would find it.
+DEEPLY_NESTED_DATA = (
+    '{"event_type": "omni.deep", "body": ' + "[" * 100_000 + "]" * 100_000 + "}"
+)
+
+
+def _event_frame(data: str) -> dict:
+    """An SSE ``event`` frame carrying ``data``, as the stream yields it."""
+    return {"event": "event", "data": data}
+
+
+class TestSseEventAttributes:
+    """
+    The span-event attributes of one SSE frame: its kind, the published type
+    of the event it carries, and the byte size of its data. Nothing else from
+    the frame, and never a raise.
+    """
+
+    def test_an_event_frame_reports_kind_type_and_size(self):
+        data = json.dumps({"event_type": "omni.t", "message": {"k": "body"}})
+
+        assert _sse_event_attributes(_event_frame(data)) == {
+            "sse_event": "event",
+            "event_type": "omni.t",
+            "data_bytes": len(data),
+        }
+
+    def test_a_connected_frame_reports_kind_and_size_only(self):
+        # Its id and data hold the reconnect token; neither is read.
+        data = json.dumps({"message": "ok", "reconnect_token": RECONNECT_TOKEN})
+        frame = {"event": "connected", "data": data, "id": RECONNECT_TOKEN}
+
+        assert _sse_event_attributes(frame) == {
+            "sse_event": "connected",
+            "data_bytes": len(data),
+        }
+
+    def test_an_error_frame_reports_no_published_type(self):
+        data = json.dumps({"event_type": "not-an-event"})
+
+        assert "event_type" not in _sse_event_attributes(
+            {"event": "error", "data": data}
+        )
+
+    def test_the_size_counts_utf8_bytes(self):
+        data = json.dumps({"event_type": "omni.t", "note": "é"}, ensure_ascii=False)
+
+        assert _sse_event_attributes(_event_frame(data))["data_bytes"] == len(
+            data.encode("utf-8")
+        )
+
+    def test_unparseable_data_reports_kind_and_size(self):
+        assert _sse_event_attributes(_event_frame("not json")) == {
+            "sse_event": "event",
+            "data_bytes": len("not json"),
+        }
+
+    def test_deeply_nested_data_reports_kind_and_size(self):
+        # The parser raises RecursionError, which must not end the stream.
+        assert _sse_event_attributes(_event_frame(DEEPLY_NESTED_DATA)) == {
+            "sse_event": "event",
+            "data_bytes": len(DEEPLY_NESTED_DATA),
+        }
+
+    def test_non_string_data_reports_the_kind_only(self):
+        assert _sse_event_attributes({"event": "event", "data": {"a": 1}}) == {
+            "sse_event": "event"
+        }
+
+    def test_a_frame_with_no_string_kind_reports_no_kind(self):
+        assert "sse_event" not in _sse_event_attributes({"event": 7, "data": "x"})
+
+    def test_a_frame_that_is_not_a_mapping_reports_nothing(self):
+        assert _sse_event_attributes("a frame") == {}
+
+
+class TestPublishedEventType:
+    """The ``event_type`` of an SSE frame's JSON data, or None; never raises."""
+
+    def test_reads_the_published_type(self):
+        assert _published_event_type(json.dumps({"event_type": "omni.t"})) == "omni.t"
+
+    @pytest.mark.parametrize(
+        "data",
+        [
+            pytest.param("not json", id="not-json"),
+            pytest.param("[1, 2]", id="not-an-object"),
+            pytest.param(json.dumps({"other": 1}), id="no-type"),
+            pytest.param(json.dumps({"event_type": 7}), id="non-string-type"),
+        ],
+    )
+    def test_is_none_when_there_is_no_readable_type(self, data):
+        assert _published_event_type(data) is None
+
+    def test_is_none_for_data_nested_past_the_recursion_limit(self):
+        assert _published_event_type(DEEPLY_NESTED_DATA) is None
+
+
+def _event_proto(event_type: str) -> Event:
+    return convert_to_event_proto(
+        {"event_type": event_type, "principal_identity": "p", "message": {"k": "v"}}
+    )
+
+
+class _UnreadableEvents:
+    """A response whose ``events`` field raises when it is read."""
+
+    @property
+    def events(self):
+        raise RuntimeError("unreadable")
+
+    def ByteSize(self) -> int:
+        return 5
+
+
+class TestGrpcEventAttributes:
+    """
+    The span-event attributes of one gRPC stream response: its event count,
+    their published types, and its serialized size. Nothing else from the
+    response, and never a raise.
+    """
+
+    @pytest.fixture
+    def response(self):
+        response = ConsumeDurableEventsResponse()
+        response.events.extend([_event_proto("omni.a"), _event_proto("omni.b")])
+        return response
+
+    def test_reports_the_event_count(self, response):
+        assert _grpc_event_attributes(response)["event_count"] == 2
+
+    def test_reports_each_published_type_in_order(self, response):
+        assert _grpc_event_attributes(response)["event_types"] == ["omni.a", "omni.b"]
+
+    def test_reports_the_serialized_size(self, response):
+        assert _grpc_event_attributes(response)["response_bytes"] == (
+            response.ByteSize()
+        )
+
+    def test_reports_nothing_else(self, response):
+        assert set(_grpc_event_attributes(response)) == {
+            "event_count",
+            "event_types",
+            "response_bytes",
+        }
+
+    def test_an_empty_response_reports_a_zero_count_and_no_types(self):
+        assert _grpc_event_attributes(ConsumeDurableEventsResponse()) == {
+            "event_count": 0,
+            "response_bytes": 0,
+        }
+
+    def test_a_response_with_no_events_field_reports_a_zero_count(self):
+        # A dead-letter browse response carries one dead-lettered event, not
+        # an ``events`` field.
+        attributes = _grpc_event_attributes(ManageDeadLetteredEventsResponse())
+
+        assert attributes["event_count"] == 0
+
+    def test_a_response_carrying_a_reconnect_token_reports_its_size_only(self):
+        response = ConsumeNonDurableEventsResponse(reconnect_token=RECONNECT_TOKEN)
+
+        assert _grpc_event_attributes(response) == {
+            "event_count": 0,
+            "response_bytes": response.ByteSize(),
+        }
+
+    def test_unreadable_events_report_the_size_only(self):
+        assert _grpc_event_attributes(_UnreadableEvents()) == {"response_bytes": 5}
+
+    def test_events_without_a_type_report_the_count_only(self):
+        response = SimpleNamespace(events=[object()], ByteSize=lambda: 3)
+
+        assert _grpc_event_attributes(response) == {
+            "event_count": 1,
+            "response_bytes": 3,
+        }
+
+    def test_a_response_with_no_size_reports_the_count(self):
+        assert _grpc_event_attributes(SimpleNamespace(events=[])) == {"event_count": 0}
+
+
+@pytest.mark.asyncio
+class TestTraceSseEventStreamWithAnUnreadableFrame:
+    """A frame the reader cannot parse is still streamed, and so is the next."""
+
+    @pytest.fixture
+    def stream(self):
+        @trace_sse_event_stream(stream_name="test_stream")
+        async def frames():
+            yield _event_frame(DEEPLY_NESTED_DATA)
+            yield _event_frame(json.dumps({"event_type": "omni.next"}))
+
+        return frames
+
+    async def test_every_frame_is_streamed(self, recorded_spans, stream):
+        frames = [frame async for frame in stream()]
+
+        assert len(frames) == 2
+
+    async def test_each_frame_adds_its_span_event(self, recorded_spans, stream):
+        [_ async for _ in stream()]
+
+        event_types = [
+            e.get("event_type") for e in streamed_event_attributes(recorded_spans)
+        ]
+        assert event_types == [None, "omni.next"]

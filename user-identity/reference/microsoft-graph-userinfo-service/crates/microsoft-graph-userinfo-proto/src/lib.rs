@@ -22,6 +22,11 @@ pub mod nvidia {
                 include!("nvidia/omniverse/userinfo/v1alpha/nvidia.omniverse.userinfo.v1alpha.rs");
                 // @@protoc_insertion_point(nvidia.omniverse.userinfo.v1alpha)
             }
+            // @@protoc_insertion_point(attribute:nvidia.omniverse.userinfo.v1beta)
+            pub mod v1beta {
+                include!("nvidia/omniverse/userinfo/v1beta/nvidia.omniverse.userinfo.v1beta.rs");
+                // @@protoc_insertion_point(nvidia.omniverse.userinfo.v1beta)
+            }
         }
     }
 }

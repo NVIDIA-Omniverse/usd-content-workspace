@@ -30,6 +30,7 @@ pub mod iterator;
 pub mod request;
 pub mod routing;
 pub mod secret;
+pub mod strong_etag;
 pub mod url;
 pub mod url_remapper;
 pub mod vec;

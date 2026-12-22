@@ -46,12 +46,10 @@ where
         let mut resource_url = url::Url::parse(resource_address).map_err(|e| Error::invalid_argument(e.to_string()))?;
         debug_limited!(?resource_url);
 
-        // list_stat() does not support versioning, so if the resource address has a version-id query parameter,
-        // we need to pass the request to the inner to handle it.
-        for query_param in resource_url.query_pairs() {
-            if query_param.0 == "version-id" {
-                return self.inner.stat(request).await;
-            }
+        // A listing describes current instances only, so an address naming one instance (a version-id,
+        // or an etag-versioned `?etag=` address that is NOT_FOUND once overwritten) goes to the inner.
+        if Self::names_one_instance(&resource_url) {
+            return self.inner.stat(request).await;
         }
 
         // Listed entries are keyed without query/fragment (see get_list_map_v1beta
@@ -308,5 +306,126 @@ mod nocache_tests {
         assert_eq!(identity(&response), FRESH_ID);
         assert_eq!(stat_count.load(Ordering::SeqCst), 1);
         assert_eq!(list_stat_count.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[cfg(test)]
+#[allow(deprecated)] // The v1beta listing reports the deprecated resource identity.
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use storage_core_builder::layer::Layer;
+    use storage_core_builder::traits::{
+        filefolder::v1beta::{
+            FolderAddress, ListItem, ListStatRequest, ListStatResponse, ListStatResponseWithContinueToken,
+        },
+        fileobject::v1beta::{Metadata, ResourceIdentity},
+        StreamingOptions,
+    };
+
+    use super::*;
+    use crate::list_cache::{Config, ListCacheLayer};
+
+    const FOLDER: &str = "https://bucket.example.com/folder/";
+    const OBJECT: &str = "https://bucket.example.com/folder/object";
+    /// An etag-versioned address of the instance the listing no longer has.
+    const STALE: &str = "https://bucket.example.com/folder/object?etag=%22e1%22";
+
+    /// An unversioned object now at etag e2: the listing reports it, and a stat of an
+    /// etag-versioned address answers as the backend does, NOT_FOUND unless the etag is current.
+    #[derive(Clone, Default)]
+    struct Inner {
+        statted: Arc<Mutex<Vec<String>>>,
+        listed: Arc<Mutex<usize>>,
+    }
+
+    fn info() -> ResourceInfo {
+        ResourceInfo {
+            resource_identity: Some(ResourceIdentity {
+                encoded_identity: format!("{OBJECT}?etag=%22e2%22"),
+            }),
+            metadata: Some(Metadata {
+                data_object_size: Some(2),
+                last_modified_timestamp: None,
+            }),
+        }
+    }
+
+    #[async_trait]
+    impl FileObject for Inner {
+        fn inner(&self) -> Option<&dyn FileObject> {
+            None
+        }
+
+        async fn stat(&self, request: Request<StatRequest>) -> Result<StatResponse> {
+            let address = request.into_inner().resource_address;
+            self.statted.lock().unwrap().push(address.clone());
+            if address.contains("etag=") && !address.contains("%22e2%22") {
+                return Err(Error::not_found("the object no longer has that etag").into());
+            }
+            Ok(StatResponse {
+                resource_info: Some(info()),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl FileFolder for Inner {
+        fn inner(&self) -> Option<&dyn FileFolder> {
+            None
+        }
+
+        async fn list_stat(
+            &self,
+            request: Request<ListStatRequest>,
+            _streaming: StreamingOptions,
+        ) -> Result<BoxStream<ListStatResponseWithContinueToken>> {
+            assert_eq!(request.get_ref().folder.as_ref().map(|f| f.uri.as_str()), Some(FOLDER));
+            *self.listed.lock().unwrap() += 1;
+            let response = ListStatResponseWithContinueToken {
+                response: ListStatResponse {
+                    subfolder_addresses: Vec::<FolderAddress>::new(),
+                    entries: vec![ListItem {
+                        resource_address: OBJECT.to_string(),
+                        resource_info: Some(info()),
+                    }],
+                },
+                continue_token: None,
+            };
+            Ok(Box::pin(futures::stream::iter([Ok(response)])))
+        }
+    }
+
+    async fn stat(service: &ListCache<Inner>, address: &str) -> Result<StatResponse> {
+        FileObject::stat(
+            service,
+            Request::new(StatRequest {
+                resource_address: address.to_string(),
+            }),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn stat_of_a_stale_etag_versioned_address_is_not_answered_from_the_listing() {
+        let inner = Inner::default();
+        let service = ListCacheLayer::new(Config::default(), None, None)
+            .await
+            .expect("build")
+            .expect("enabled")
+            .layer(inner.clone());
+
+        // The plain address is answered from the parent listing, which this fills.
+        stat(&service, OBJECT).await.expect("plain stat");
+        assert_eq!(*inner.listed.lock().unwrap(), 1);
+        assert!(inner.statted.lock().unwrap().is_empty(), "answered from the listing");
+
+        let error = stat(&service, STALE).await.expect_err("the e1 instance is gone");
+        assert_eq!(error.tonic_status().code(), tonic::Code::NotFound);
+        assert_eq!(
+            inner.statted.lock().unwrap().as_slice(),
+            [STALE],
+            "the layer below decides, not the listing"
+        );
     }
 }

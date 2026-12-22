@@ -15,7 +15,8 @@
 
 import { http, HttpResponse } from "msw";
 import { setupServer } from "msw/node";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { logger } from "@/util/logger";
 import { AppConfigError, fetchAppConfig } from "./appConfigService";
 
 describe("appConfigService", () => {
@@ -40,18 +41,22 @@ describe("appConfigService", () => {
     expect(config.defaultDiscovery).toBe("https://stack.example/");
   });
 
-  it("falls back to empty config when config.json is missing", async () => {
+  it("reports a missing config instead of re-enabling features through defaults", async () => {
     server.use(http.get("*/config.json", () => new HttpResponse(null, { status: 404 })));
 
-    const config = await fetchAppConfig();
-    expect(config).toEqual({ defaultDiscovery: "", references: [], requestTimeout: 30000, batchSize: 25 });
+    await expect(fetchAppConfig()).rejects.toMatchObject({
+      name: "AppConfigError",
+      message: expect.stringContaining("404"),
+    });
   });
 
-  it("falls back to empty config when fetch throws", async () => {
+  it("reports a network failure instead of re-enabling features through defaults", async () => {
     server.use(http.get("*/config.json", () => HttpResponse.error()));
 
-    const config = await fetchAppConfig();
-    expect(config).toEqual({ defaultDiscovery: "", references: [], requestTimeout: 30000, batchSize: 25 });
+    await expect(fetchAppConfig()).rejects.toMatchObject({
+      name: "AppConfigError",
+      message: expect.stringContaining("could not be loaded"),
+    });
   });
 
   it("throws with the status when config.json fails to load for a non-404 reason", async () => {
@@ -66,6 +71,85 @@ describe("appConfigService", () => {
 
     const config = await fetchAppConfig();
     expect(config.defaultDiscovery).toBe("");
+  });
+
+  it.each([{}, { features: {} }, { features: { archiveService: true } }])(
+    "enables existing features when flags are omitted (%j)",
+    async (config) => {
+      server.use(http.get("*/config.json", () => HttpResponse.json(config)));
+
+      expect((await fetchAppConfig()).features).toEqual({ archiveService: true, usdSearch: true });
+    }
+  );
+
+  it.each([true, false])("preserves the configured archiveService flag (%s)", async (archiveService) => {
+    server.use(http.get("*/config.json", () => HttpResponse.json({ features: { archiveService } })));
+
+    expect((await fetchAppConfig()).features.archiveService).toBe(archiveService);
+  });
+
+  it.each(["false", "true", 0, 1, null])("rejects a non-boolean Archive service flag (%j)", async (archiveService) => {
+    server.use(http.get("*/config.json", () => HttpResponse.json({ features: { archiveService } })));
+
+    await expect(fetchAppConfig()).rejects.toMatchObject({
+      name: "AppConfigError",
+      issues: expect.arrayContaining([expect.stringContaining("features.archiveService")]),
+    });
+  });
+
+  it.each([true, false])(
+    "preserves the configured usdSearch flag independently of search settings (%s)",
+    async (usdSearch) => {
+      server.use(
+        http.get("*/config.json", () =>
+          HttpResponse.json({ features: { usdSearch }, usdSearch: { cutoffThreshold: 0 } })
+        )
+      );
+
+      const config = await fetchAppConfig();
+      expect(config.features).toEqual({ archiveService: true, usdSearch });
+      expect(config.usdSearch?.cutoffThreshold).toBe(0);
+    }
+  );
+
+  it.each(["false", "true", 0, 1, null])("rejects a non-boolean usdSearch flag (%j)", async (usdSearch) => {
+    server.use(http.get("*/config.json", () => HttpResponse.json({ features: { usdSearch } })));
+
+    await expect(fetchAppConfig()).rejects.toMatchObject({
+      name: "AppConfigError",
+      issues: expect.arrayContaining([expect.stringContaining("features.usdSearch")]),
+    });
+  });
+
+  it.each(["thumbnails", "archiveServce"])("ignores unsupported feature names with a warning (%s)", async (name) => {
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => undefined);
+    server.use(
+      http.get("*/config.json", () => HttpResponse.json({ features: { archiveService: false, [name]: false } }))
+    );
+
+    expect((await fetchAppConfig()).features).toEqual({ archiveService: false, usdSearch: true });
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining(name));
+    warn.mockRestore();
+  });
+
+  it("does not warn when only supported feature flags are configured", async () => {
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => undefined);
+    server.use(
+      http.get("*/config.json", () => HttpResponse.json({ features: { archiveService: false, usdSearch: false } }))
+    );
+
+    await fetchAppConfig();
+    expect(warn).not.toHaveBeenCalled();
+    warn.mockRestore();
+  });
+
+  it.each([null, false, [], "archiveService"])("rejects a malformed features object (%j)", async (features) => {
+    server.use(http.get("*/config.json", () => HttpResponse.json({ features })));
+
+    await expect(fetchAppConfig()).rejects.toMatchObject({
+      name: "AppConfigError",
+      issues: expect.arrayContaining([expect.stringContaining("features")]),
+    });
   });
 
   it("parses configured reference links", async () => {
@@ -85,6 +169,73 @@ describe("appConfigService", () => {
       { label: "Docs", url: "https://docs.example/", icon: "book" },
       { label: "Support", url: "https://support.example/" },
     ]);
+  });
+
+  it.each([0, 1.5, 1.6])("parses a custom search cutoff of %s", async (cutoffThreshold) => {
+    server.use(http.get("*/config.json", () => HttpResponse.json({ usdSearch: { cutoffThreshold } })));
+
+    const config = await fetchAppConfig();
+    expect(config.usdSearch?.cutoffThreshold).toBe(cutoffThreshold);
+  });
+
+  it.each([0, 1.5, null])("warns when ignoring a legacy search cutoff of %j", async (cutoffThreshold) => {
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => undefined);
+    server.use(http.get("*/config.json", () => HttpResponse.json({ search: { cutoffThreshold } })));
+
+    const config = await fetchAppConfig();
+
+    expect(config.usdSearch).toBeUndefined();
+    expect(config).not.toHaveProperty("search");
+    expect(warn).toHaveBeenCalledExactlyOnceWith(
+      "Ignoring legacy search.cutoffThreshold in config.json; use usdSearch.cutoffThreshold instead."
+    );
+    warn.mockRestore();
+  });
+
+  it("preserves the current cutoff while warning about an ignored legacy cutoff", async () => {
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => undefined);
+    server.use(
+      http.get("*/config.json", () =>
+        HttpResponse.json({ search: { cutoffThreshold: 1.5 }, usdSearch: { cutoffThreshold: 0 } })
+      )
+    );
+
+    const config = await fetchAppConfig();
+
+    expect(config.usdSearch?.cutoffThreshold).toBe(0);
+    expect(warn).toHaveBeenCalledExactlyOnceWith(
+      "Ignoring legacy search.cutoffThreshold in config.json; use usdSearch.cutoffThreshold instead."
+    );
+    warn.mockRestore();
+  });
+
+  it.each([{}, { search: {} }, { search: null }, { search: "legacy" }, { usdSearch: { cutoffThreshold: 0 } }])(
+    "does not warn when the legacy cutoff is absent (%j)",
+    async (input) => {
+      const warn = vi.spyOn(logger, "warn").mockImplementation(() => undefined);
+      server.use(http.get("*/config.json", () => HttpResponse.json(input)));
+
+      await fetchAppConfig();
+
+      expect(warn).not.toHaveBeenCalled();
+      warn.mockRestore();
+    }
+  );
+
+  it.each([{}, { usdSearch: {} }])("allows the search cutoff to be omitted in %j", async (input) => {
+    server.use(http.get("*/config.json", () => HttpResponse.json(input)));
+
+    const config = await fetchAppConfig();
+    expect(config.usdSearch?.cutoffThreshold).toBeUndefined();
+  });
+
+  it.each([-1, "1.6", null, true])("rejects an invalid search cutoff of %j", async (cutoffThreshold) => {
+    server.use(http.get("*/config.json", () => HttpResponse.json({ usdSearch: { cutoffThreshold } })));
+
+    await expect(fetchAppConfig()).rejects.toMatchObject({
+      name: "AppConfigError",
+      issues: expect.arrayContaining([expect.stringContaining("usdSearch.cutoffThreshold")]),
+    });
   });
 
   it("accepts http and root-relative reference urls", async () => {
@@ -144,5 +295,14 @@ describe("appConfigService", () => {
     server.use(http.get("*/config.json", () => new HttpResponse("not json", { status: 200 })));
 
     await expect(fetchAppConfig()).rejects.toBeInstanceOf(AppConfigError);
+  });
+
+  it("reports a missing file when an SPA fallback serves index.html instead", async () => {
+    server.use(http.get("*/config.json", () => HttpResponse.html("<!DOCTYPE html><html></html>")));
+
+    await expect(fetchAppConfig()).rejects.toMatchObject({
+      name: "AppConfigError",
+      message: expect.stringContaining("was not found"),
+    });
   });
 });

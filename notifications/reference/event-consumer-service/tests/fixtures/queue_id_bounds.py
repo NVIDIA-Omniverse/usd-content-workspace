@@ -13,12 +13,12 @@ test suite assert against the same inputs instead of each inventing its own
 "probably malformed" string.
 
 The bounds themselves are pinned against the real validators in
-``tests/app/lib/rabbitmq/test_rabbitmq_base.py``, which asserts that a
+``tests/app/lib/test_queue_ids.py``, which asserts that a
 value at the bound is accepted and one character over is rejected, and that
 the reconnect token's alphabet is exactly printable ASCII.
 """
 
-from app.lib.rabbitmq.rabbitmq_base import RECONNECT_TOKEN_MAX_LENGTH
+from app.lib.queue_ids import RECONNECT_TOKEN_MAX_LENGTH
 
 #: The upper bound written into ``QUEUE_ID_PATTERN``'s ``{1,200}``. There is
 #: no constant in the source to import -- the bound lives inside the regex.

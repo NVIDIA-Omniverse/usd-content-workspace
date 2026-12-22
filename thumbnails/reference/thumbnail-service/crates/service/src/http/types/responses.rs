@@ -69,7 +69,7 @@ pub struct DisassociateFailure {
     pub error: String,
 }
 
-/// Result of removing one targeted thumbnail association (ADR 0002 §5).
+/// Result of removing one targeted thumbnail association.
 #[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
 pub struct DisassociateThumbnailResponse {
     #[schema(max_items = 1)]
@@ -80,31 +80,34 @@ pub struct DisassociateThumbnailResponse {
 
 // --- POST /v1alpha/thumbnails (create / generate) ---
 
-/// A single thumbnail task queue submission that failed during CreateThumbnails.
+/// One specification that failed dispatch or generation during CreateThumbnails.
 #[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
 pub struct CreateThumbnailsFailure {
-    /// The full specification that was attempted (caller-supplied or resolved from defaults).
+    /// The full specification for this failure (caller-supplied or resolved from defaults),
+    /// including one not attempted after a preceding synchronous output timeout.
     pub specification: ThumbnailSpecification,
-    /// Human-readable description of why the submission failed.
+    /// Human-readable description of why dispatch (async) or generation/association (sync) failed.
     #[schema(max_length = 4096)]
     pub error_message: String,
 }
 
-/// Acceptance response for `POST /v1alpha/thumbnails`.
-/// `failed` is empty on full success and populated on partial acceptance.
+/// Response for `POST /v1alpha/thumbnails` in either execution mode.
+/// `failed` is empty on full success and populated on partial success.
 #[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
 pub struct CreateThumbnailsResponse {
-    /// Specifications that were not submitted. Empty on full acceptance.
+    /// Specifications that failed dispatch (async) or generation/association (sync).
+    /// Includes specifications not attempted after a preceding synchronous output timeout.
+    /// Empty on full success. Successful sync outputs are associated before the response;
+    /// asynchronous acceptance does not establish completed generation.
     ///
-    /// Populated when dispatch fails after request validation, including publisher
-    /// failures. Invalid JPEG/WebP quality is rejected before storage lookup or dispatch.
+    /// Invalid JPEG/WebP quality is rejected before storage lookup or generation.
     ///
-    /// Only ever a *partial* result: at least one specification was accepted,
-    /// because a call where none was returns `502` with an error body instead.
+    /// At least one specification succeeded; a call where every specification failed
+    /// returns `502` with an error body instead.
     ///
     /// Do not compare this length against the request's `specifications`. When
-    /// that field is absent or empty the service fans out over its configured
-    /// `THUMBNAIL_SIZES`, so `failed` describes specifications the caller never
+    /// that field is absent or empty the service uses its configured defaults,
+    /// so `failed` describes specifications the caller never
     /// sent and can be longer than the list it did — an assertion of
     /// `failed.length < specifications.length` fails against a conformant
     /// deployment on that path.

@@ -2,7 +2,7 @@
 # AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-from pydantic import ValidationInfo, field_validator
+from pydantic import Field, ValidationInfo, field_validator
 
 from notification_common.config.notification_base_settings import (
     NotificationBaseSettings,
@@ -24,7 +24,11 @@ class ScalerSettings(NotificationBaseSettings):
     # Metrics endpoint configuration
     scaler_metrics_port: int = 8000
     scaler_metrics_path: str = "/api/v1beta/metrics/channel-pool"
-    scaler_metrics_timeout_seconds: float = 5.0
+    # aiohttp runs 0 or less as no timeout, so one pod that never answers holds
+    # the poll forever; an infinite value makes every scrape fail.
+    scaler_metrics_timeout_seconds: float = Field(
+        default=5.0, gt=0, allow_inf_nan=False
+    )
 
     # Scaling threshold - minimum available client connection slots across all pods.
     # Scale up when total_available < this value.
@@ -110,9 +114,15 @@ class ScalerSettings(NotificationBaseSettings):
             raise ValueError("scaler_min_replicas must be at least 1")
         return v
 
-    # Polling configuration
-    scaler_poll_interval_hot_seconds: float = 2.0
-    scaler_poll_interval_cold_seconds: float = 15.0
+    # Polling configuration. Each interval must be finite and above 0: at 0 or
+    # less the loop spins, listing pods and scraping every one each time, and
+    # an infinite interval never polls again.
+    scaler_poll_interval_hot_seconds: float = Field(
+        default=2.0, gt=0, allow_inf_nan=False
+    )
+    scaler_poll_interval_cold_seconds: float = Field(
+        default=15.0, gt=0, allow_inf_nan=False
+    )
 
     # Cooldown configuration
     # Only the scale-DOWN side is slow. Scale-UP deliberately stays at 10

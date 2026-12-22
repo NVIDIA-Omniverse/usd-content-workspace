@@ -5,6 +5,7 @@
 import logging
 
 import aiohttp
+from pydantic import ValidationError
 from tenacity import (
     retry,
     retry_if_exception,
@@ -12,6 +13,7 @@ from tenacity import (
     wait_random_exponential,
 )
 
+from notification_common import header_forwarding
 from notification_common.config.common_settings import common_settings
 from notification_common.http_client.http_client import http_client
 from notification_common.permissions.models import (
@@ -28,6 +30,25 @@ from notification_common.permissions.models import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+_INVALID_RESPONSE = "Invalid permission service response"
+
+
+def _validation_summary(error: ValidationError) -> str:
+    """
+    Describe a validation failure by its locations and pydantic messages only.
+
+    The input, the documentation URL and the error context are left out, so the
+    summary never quotes the response.
+    """
+    entries = []
+    for err in error.errors(
+        include_input=False, include_url=False, include_context=False
+    ):
+        location = ".".join(str(part) for part in err["loc"])
+        entries.append(f"{location}: {err['msg']}" if location else err["msg"])
+    return " - ".join(entries)
 
 
 def _handle_errors(func):
@@ -55,8 +76,15 @@ def _handle_errors(func):
             raise PermissionInvocationError(
                 "Failed to invoke permission service"
             ) from e
+        # `from None` in both branches: the cause's text can quote the response.
+        except ValidationError as e:
+            raise PermissionResponseError(
+                f"{_INVALID_RESPONSE}: {_validation_summary(e)}"
+            ) from None
         except ValueError as e:
-            raise PermissionResponseError(str(e)) from e
+            raise PermissionResponseError(
+                f"{_INVALID_RESPONSE}: {type(e).__name__}"
+            ) from None
         except Exception as e:
             raise PermissionInvocationError(
                 "Unexpected error while invoking permission service"
@@ -102,7 +130,12 @@ async def _request(path: str, request: AuthorizationRequestBase) -> dict:
     base_url = common_settings.permissions_endpoint.rstrip("/")
     url = f"{base_url}{path}"
 
-    headers = {"Authorization": f"Bearer {request.token}"}
+    # The permission service is an Omniverse service, so the call carries the
+    # forwarded headers and W3C trace context. They are recomputed on every
+    # retry attempt, and the call's own Authorization wins in any case.
+    headers = header_forwarding.omniverse_call_headers(
+        {"Authorization": f"Bearer {request.token}"}
+    )
     request_body = request.model_dump(mode="json", exclude_none=True, exclude={"token"})
 
     async with http_client.session.request(

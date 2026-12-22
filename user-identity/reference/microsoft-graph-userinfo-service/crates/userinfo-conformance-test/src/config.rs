@@ -74,7 +74,7 @@ pub struct Args {
 
     /// Path on the REST URL used by the readiness wait loop. Set to a
     /// well-known probe such as `/readyz` if the implementation exposes one;
-    /// otherwise set to a documented `/api/v1alpha/...` path that returns 2xx
+    /// otherwise set to a documented `/api/v1beta/...` path that returns 2xx
     /// once the directory cache is populated.
     #[arg(long, env = "READY_PATH", default_value = "/readyz")]
     pub ready_path: String,

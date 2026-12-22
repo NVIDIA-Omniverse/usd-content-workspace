@@ -13,7 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import os
 import sys
 from argparse import ArgumentParser
 from typing import (
@@ -24,15 +23,14 @@ from urllib.parse import quote_plus
 
 import requests
 from utils import (
+    REST_API_ROOT,
     SupportsRead,
     get_content_length,
     part_count_for_multipart_upload,
     split_contents_for_multipart_upload,
+    unexpected_response,
     upload_part,
 )
-
-REST_SERVICE_ENDPOINT = os.environ.get("TEST_STORAGE_API_REST_ENDPOINT", "http://localhost:8011")
-BASE_URL = f"{REST_SERVICE_ENDPOINT}/v1alpha"
 
 
 class HttpHeader(TypedDict):
@@ -70,15 +68,15 @@ class WriteResponse(TypedDict):
 
 
 # start example
-def upload(address: str, upload_preference: str | None, content: IO[bytes]):
+def upload(api_root: str, address: str, upload_preference: str | None, content: IO[bytes]):
     """Upload a file object at the specified address using REST interface."""
 
     content_length = get_content_length(content)
     if not upload_preference:
-        upload_preference = _get_upload_preference(address, content_length)
+        upload_preference = _get_upload_preference(api_root, address, content_length)
 
     write_response = requests.put(
-        f"{BASE_URL}/fileobject/by-address/{quote_plus(address)}",
+        f"{api_root}/fileobject/by-address/{quote_plus(address)}",
         data=content,
         headers={
             "Expect": "100-continue",
@@ -92,8 +90,6 @@ def upload(address: str, upload_preference: str | None, content: IO[bytes]):
             if value is not None
         },
     )
-    write_response.raise_for_status()
-
     if write_response.status_code == 201:
         return
 
@@ -102,31 +98,32 @@ def upload(address: str, upload_preference: str | None, content: IO[bytes]):
 
         write_response_json: WriteResponse = write_response.json()
         if (redirect := write_response_json.get("redirect")) is not None:
-            return _write_via_redirect(address, redirect, content)
+            return _write_via_redirect(api_root, address, redirect, content)
         if (multipart := write_response_json.get("multipart")) is not None:
-            return _write_via_multipart(address, multipart, content)
+            return _write_via_multipart(api_root, address, multipart, content)
 
-    raise Exception("PUT write got unexpected response.")
+    raise unexpected_response(write_response)
 
 
 # end example
 
 
 # start redirect write example
-def _write_via_redirect(address: str, params: WriteRedirectParams, content: IO[bytes]):
+def _write_via_redirect(api_root: str, address: str, params: WriteRedirectParams, content: IO[bytes]):
     response = requests.request(
         url=params["redirect_target_url"],
         method=params["method"].upper(),
         headers={h["name"]: h["value"] for h in params["additional_headers"]},
         data=content,
     )
-    response.raise_for_status()
+    if not response.ok:
+        raise unexpected_response(response)
 
     # Optionally, obtain the resource information of the just uploaded file object
     # This is not required to store the data, but helpful to keep the reference to the stored object.
     requested_headers = {name.lower() for name in params["completion_header_names"]}
     completion = requests.post(
-        f"{BASE_URL}/fileobject/by-address/{quote_plus(address)}/redirect/complete",
+        f"{api_root}/fileobject/by-address/{quote_plus(address)}/redirect/complete",
         json={
             "additional_headers": [
                 {"name": response_key, "value": response.headers[response_key]}
@@ -135,14 +132,15 @@ def _write_via_redirect(address: str, params: WriteRedirectParams, content: IO[b
             ]
         },
     )
-    completion.raise_for_status()
+    if not completion.ok:
+        raise unexpected_response(completion)
 
 
 # end redirect write example
 
 
 # start multipart write example
-def _write_via_multipart(address: str, params: MultipartUploadParams, content: IO[bytes]):
+def _write_via_multipart(api_root: str, address: str, params: MultipartUploadParams, content: IO[bytes]):
     # Build a list of redirect URLs to upload the parts to. The first we got from the CreateMultipartUploadResponse
     redirects = [params["first_part_write_redirect"]]
 
@@ -152,7 +150,7 @@ def _write_via_multipart(address: str, params: MultipartUploadParams, content: I
     )
     if total_part_count > 1:
         response = requests.post(
-            f"{BASE_URL}/fileobject/by-address/{quote_plus(address)}/multipart/prepare",
+            f"{api_root}/fileobject/by-address/{quote_plus(address)}/multipart/prepare",
             json={
                 "upload_id": params["upload_id"],
                 "part_number": 1,
@@ -160,13 +158,12 @@ def _write_via_multipart(address: str, params: MultipartUploadParams, content: I
             },
         )
         if response.status_code != 200:
-            print(response)
-            raise Exception("POST multipart prepare got unexpected response.")
+            raise unexpected_response(response)
 
         redirects.extend(response.json()["part_write_redirects"])
 
     response = requests.post(
-        f"{BASE_URL}/fileobject/by-address/{quote_plus(address)}/multipart/complete",
+        f"{api_root}/fileobject/by-address/{quote_plus(address)}/multipart/complete",
         json={
             "upload_id": params["upload_id"],
             "parts": [
@@ -183,7 +180,7 @@ def _write_via_multipart(address: str, params: MultipartUploadParams, content: I
         },
     )
     if response.status_code != 200:
-        raise Exception("Post multipart complete got unexpected response.")
+        raise unexpected_response(response)
 
 
 def _write_part(part_number: int, redirect, content: SupportsRead) -> CompletedUploadPart:
@@ -209,9 +206,10 @@ def _write_part(part_number: int, redirect, content: SupportsRead) -> CompletedU
 
 
 # start upload preference example
-def _get_upload_preference(address: str, size: int) -> str | None:
-    response = requests.get(f"{BASE_URL}/fileobject/upload-options/by-address/{quote_plus(address)}")
-    response.raise_for_status()
+def _get_upload_preference(api_root: str, address: str, size: int) -> str | None:
+    response = requests.get(f"{api_root}/fileobject/upload-options/by-address/{quote_plus(address)}")
+    if response.status_code != 200:
+        raise unexpected_response(response)
 
     for interval in response.json()["write_type_intervals"]:
         min_size = interval.get("minimum_data_object_size")
@@ -234,15 +232,20 @@ def main():
     parser = ArgumentParser()
     parser.add_argument("resource_address", type=str)
     parser.add_argument("file", type=str)
-    parser.add_argument("--upload-preference", default=None, type=str)
+    parser.add_argument("--upload-preference", default=None, choices=["body", "redirect", "multipart"])
+    parser.add_argument(
+        "--server-address",
+        default=REST_API_ROOT,
+        help=f"The root URL of the REST API, below which /fileobject and /filefolder are served (default: {REST_API_ROOT})",
+    )
 
     args = parser.parse_args()
 
     try:
         with open(args.file, mode="rb") as content:
-            upload(args.resource_address, args.upload_preference, content)
-    except Exception as exception:
-        print(exception)
+            upload(args.server_address, args.resource_address, args.upload_preference, content)
+    except (requests.RequestException, RuntimeError, OSError) as exception:
+        print(f"Failed to upload {args.resource_address}: {exception}", file=sys.stderr)
         sys.exit(1)
 
 

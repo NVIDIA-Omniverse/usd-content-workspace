@@ -51,6 +51,13 @@ pub async fn run(
     source_file: &str,
     bound: VerifiedBound,
 ) {
+    runner
+        .run(
+            Suite::Grpc,
+            "Re-associate changed identity (one entry, then removed)",
+            || reassociate(client, source_file),
+        )
+        .await;
     let thumbnail_address = unique_thumbnail_address(source_file, "grpc");
 
     let associated = runner
@@ -171,6 +178,82 @@ async fn associate(
     Ok(())
 }
 
+async fn reassociate(client: &mut Client, source_file: &str) -> Result<(), TestError> {
+    use thumbnail_proto::nvidia::omniverse::thumbnail::v1alpha::GetThumbnailsRequest;
+    let address = unique_thumbnail_address(source_file, "grpc-reassociate");
+    let read_request = || GetThumbnailsRequest {
+        association_target_resource_address: source_file.into(),
+        ..Default::default()
+    };
+    let check = async {
+        for identity in ["first-identity", "second-identity"] {
+            let response = client
+                .associate_thumbnail(AssociateThumbnailRequest {
+                    thumbnail: Some(Resource {
+                        resource_address: address.clone(),
+                        resource_identity: Some(identity.into()),
+                    }),
+                    association_target: Some(Resource {
+                        resource_address: source_file.into(),
+                        resource_identity: Some(source_file.into()),
+                    }),
+                    target_type: Some(TargetType::File as i32),
+                    specification: Some(specification()),
+                })
+                .await
+                .map_err(|status| super::classify_unexpected_status(&status, "re-associate"))?
+                .into_inner();
+            if !response.success {
+                return Err(TestError::new(format!(
+                    "re-associate failed: {:?}",
+                    response.error_message
+                )));
+            }
+        }
+        let result = client
+            .get_thumbnails(read_request())
+            .await
+            .map_err(|status| super::classify_unexpected_status(&status, "re-associate read"))?
+            .into_inner();
+        let matching = result
+            .thumbnails
+            .iter()
+            .filter_map(|entry| entry.thumbnail.as_ref())
+            .filter(|resource| resource.resource_address == address)
+            .collect::<Vec<_>>();
+        if matching.len() != 1
+            || matching[0].resource_identity.as_deref() != Some("second-identity")
+        {
+            return Err(TestError::new(format!(
+                "re-associate must return one entry with the second identity: {matching:?}"
+            )));
+        }
+        Ok(())
+    }
+    .await;
+    let cleanup = disassociate(client, source_file, &address).await;
+    check?;
+    cleanup?;
+    let result = client
+        .get_thumbnails(read_request())
+        .await
+        .map_err(|status| {
+            super::classify_unexpected_status(&status, "read after re-associate removal")
+        })?
+        .into_inner();
+    if result.thumbnails.iter().any(|entry| {
+        entry
+            .thumbnail
+            .as_ref()
+            .is_some_and(|resource| resource.resource_address == address)
+    }) {
+        return Err(TestError::new(
+            "re-associated thumbnail remains after disassociation",
+        ));
+    }
+    Ok(())
+}
+
 /// A blank `resource_address` on the association target is documented as
 /// `INVALID_ARGUMENT` — the gRPC counterpart of REST's `400`.
 ///
@@ -273,10 +356,23 @@ async fn disassociate(
         .map_err(|status| super::classify_unexpected_status(&status, "DisassociateThumbnail"))?
         .into_inner();
 
-    if response.succeeded.is_empty() {
-        return Err(TestError::new(
-            "DisassociateThumbnail returned an empty 'succeeded' for a thumbnail known to be associated",
-        ));
+    if response.succeeded.len() != 1 || !response.failed.is_empty() {
+        return Err(TestError::new(format!(
+            "DisassociateThumbnail must report exactly one success and no failures for a thumbnail \
+             known to be associated: succeeded={}, failed={}",
+            response.succeeded.len(),
+            response.failed.len()
+        )));
+    }
+    let reported_address = response.succeeded[0]
+        .thumbnail
+        .as_ref()
+        .map(|thumbnail| thumbnail.resource_address.as_str());
+    if reported_address != Some(thumbnail_address) {
+        return Err(TestError::new(format!(
+            "DisassociateThumbnail must report the requested thumbnail {thumbnail_address} \
+             as its success: reported_address={reported_address:?}"
+        )));
     }
     Ok(())
 }
@@ -450,9 +546,65 @@ mod tests {
 #[cfg(test)]
 mod rpc_tests {
     use super::*;
-    use crate::grpc::{test_server, wait_for_ready};
+    use crate::grpc::{proto, test_server, wait_for_ready};
     use crate::style::ConfigurationFault;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn known_association_removal_requires_exactly_one_matching_success_without_failures() {
+        for (succeeded, failed, reported_address, accepted) in [
+            (0, 0, Some("thumbnail"), false),
+            (1, 0, Some("thumbnail"), true),
+            (2, 0, Some("thumbnail"), false),
+            (1, 1, Some("thumbnail"), false),
+            (1, 0, Some("different-thumbnail"), false),
+            (1, 0, Some(""), false),
+            (1, 0, None, false),
+        ] {
+            let result = proto::DisassociateResult {
+                thumbnail: reported_address.map(|address| Resource {
+                    resource_address: address.into(),
+                    resource_identity: None,
+                }),
+                error_message: None,
+            };
+            let server = test_server::start(
+                test_server::FakeService {
+                    disassociate_response: Some(proto::DisassociateThumbnailResponse {
+                        succeeded: vec![result.clone(); succeeded],
+                        failed: vec![
+                            proto::DisassociateResult {
+                                error_message: Some("removal failed".into()),
+                                ..result
+                            };
+                            failed
+                        ],
+                    }),
+                    ..Default::default()
+                },
+                Some(Duration::ZERO),
+            )
+            .await;
+            let mut client = wait_for_ready(
+                &server.url,
+                false,
+                None,
+                Duration::from_secs(1),
+                1,
+                Duration::ZERO,
+            )
+            .await
+            .unwrap();
+
+            let removal = disassociate(&mut client, "source", "thumbnail").await;
+
+            assert_eq!(
+                removal.is_ok(),
+                accepted,
+                "succeeded={succeeded}, failed={failed}, reported_address={reported_address:?}: {removal:?}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn healthy_protocol_double_passes_all_cases_and_old_quality_rule_fails() {

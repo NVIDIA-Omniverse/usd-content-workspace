@@ -34,6 +34,22 @@ The sample is organized under `src/` (see [`AGENTS.md`](AGENTS.md) for the full 
 
 ## Run
 
+For local development, create the runtime configuration file once (leave an existing file intact):
+
+```bash
+cp -n config.example.json public/config.json
+```
+
+Set `features.archiveService` to `false` in that file to use browser downloads instead of the Archive service,
+or `features.usdSearch` to `false` to hide the USD Search controls and skip its discovery and search requests.
+Both flags are enabled by default. Reload the page after changing configuration. Helm deployments generate
+`config.json` from `config.features` in their values file; see [Configuration](docs/app/docs/configuration.md).
+
+For a temporary override in either local or deployed builds, run
+`window.navigatorFeatures.set("archiveService", false)` or `window.navigatorFeatures.set("usdSearch", false)` in
+the browser console. Use `window.navigatorFeatures.reset()` to restore deployment values; reloading also
+clears overrides.
+
 Use `npm run` command with the following parameters:
 
 ### Build and dev scripts
@@ -94,15 +110,12 @@ Create a local k3d cluster with a local Docker registry and map the `traefik` in
 
 ### Run with helm
 
-> **Note:** By default the `Dockerfile` serves the app from the public
-> `nginxinc/nginx-unprivileged` image. Its `public-nginx` stage gives that image the layout
-> the Helm chart expects: nginx reads `/usr/local/nginx/conf/nginx.conf`, serves
-> `/var/www/html` on port 8080, and runs as the non-root user `nvs` (uid 1000). NVIDIA builds
-> the published image with `--build-arg SERVE_IMAGE=<simple-nginx image>`, its own
-> distroless nginx image with the same layout. To serve from another nginx image, pass
+> **Note:** The `Dockerfile` is provided for reference only. It shows how NVIDIA builds
+> the published image. To serve from another nginx image, pass
 > `--build-arg SERVE_IMAGE=<image>`; the image must serve `/var/www/html` with the nginx
-> config provided by the Helm chart. Also pass `--build-arg SERVE_USER=<user>` with a
-> non-root user that exists in your image.
+> config provided by the Helm chart. The `serve` stage runs as the `nvs` user defined by
+> the default image, so also pass `--build-arg SERVE_USER=<user>` with a non-root user
+> that exists in your image.
 
 1. Build and push Docker images to a registry:
    

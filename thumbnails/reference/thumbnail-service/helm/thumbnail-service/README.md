@@ -1,6 +1,6 @@
 # Thumbnail Service Helm Chart
 
-Deploys the thumbnail pipeline's two components as one Helm release: the
+By default, deploys the thumbnail pipeline's two components as one Helm release: the
 orchestrator (a single `thumbnail-service` container exposing REST on port
 3000 and gRPC on port 50051) and the task-worker (a separate `thumbnail-worker`
 Deployment that consumes generation work and converts it — see **Task-worker**
@@ -55,9 +55,84 @@ queue ids (StorageEventQueue and WorkerEventQueue) are hashed from
 worker associates against this release's in-cluster Service; there is no
 `thumbnailServiceGrpcEndpoint` values key.
 
+## Synchronous image generation
+
+Set root `synchronousMode: true` to run image generation in the API service. The
+chart omits the worker Deployment, HPA and ServiceAccount, and does not configure
+Notifications clients or queues. The service's own identity and ServiceAccount
+remain. Storage, service credentials, `thumbnailPathTemplate`, `thumbnailSizes`
+and `thumbnailConfig` still apply. No request parameter selects the mode.
+
+Use [examples/synchronous.yaml](examples/synchronous.yaml) after your environment
+values. It raises the service resources from the async orchestration default of
+256Mi to a 2304Mi memory limit for local image tests; this is an example to check
+against your workload, not a universal memory bound. For example, render from
+the repository root with your Storage/identity/destination values:
+
+```bash
+helm template thumbnail-sync helm/thumbnail-service \
+  -f /path/to/environment-values.yaml \
+  -f helm/thumbnail-service/examples/synchronous.yaml
+```
+
+Sync rendering checks `thumbnailService.resources.limits.memory` using the same
+sizing heuristic as the worker. The minimum is
+`maxConcurrentConversions × max(8 × maxDecodedPixels, maxTransformPeakBytes) + 200Mi`.
+With the default processing settings, the minimum is `2248Mi`, so
+enabling sync with the async service's `256Mi` default fails. The limit must use
+an integer `Ki`, `Mi` or `Gi` quantity. This check does not replace workload sizing.
+
+The existing `workerRuntime.maxConcurrentConversions` (default 2),
+`maxSourceBytes`, `maxDecodedPixels` and `maxTransformPeakBytes` also configure the
+service in this mode. `workerRuntime.outboundRequestTimeout` (default `30s`)
+bounds each output attempt, including waiting for capacity, download, conversion,
+upload and association. It does not reset between phases. On expiry the attempt
+fails, and later specifications are marked failed without starting. A running
+codec may finish after timeout and retains its concurrency slot until it exits.
+Worker-only runtime settings, such as its drain and redelivery timers, are unused.
+Set the root mode flag rather than overriding `SYNCHRONOUS_MODE` in `extraVars`;
+Notification/consumer overrides in `extraVars` are ignored in synchronous mode.
+
+Both modes keep the same CreateThumbnails contract: HTTP `202` / gRPC `OK` with
+only a `failed` list for full or partial success, and HTTP `502` / gRPC `INTERNAL`
+when every output fails. Sync waits for generation and association; async waits
+for dispatch. Read successful addresses with GetThumbnails. A lost response does
+not prove that nothing was written, and GetThumbnails cannot find an uploaded
+blob whose association failed. There is no promised completion after disconnect.
+
+For a local service and an existing image in Storage, set `THUMBNAIL_URL`,
+`SOURCE_ADDRESS` and a caller `ACCESS_TOKEN`. These requests use the existing APIs:
+
+```bash
+# Create the configured default sizes; inspect status and any failed entries.
+jq -n --arg source "$SOURCE_ADDRESS" '{resource_address: $source}' | \
+  curl --fail-with-body -i "$THUMBNAIL_URL/v1alpha/thumbnails" \
+    -H "Authorization: Bearer $ACCESS_TOKEN" -H 'Content-Type: application/json' \
+    --data-binary @-
+
+# Read the successful associations and their thumbnail addresses.
+curl --fail-with-body --get "$THUMBNAIL_URL/v1alpha/thumbnails" \
+  -H "Authorization: Bearer $ACCESS_TOKEN" \
+  --data-urlencode "association_target_resource_address=$SOURCE_ADDRESS"
+
+# Set THUMBNAIL_ADDRESS to one returned address, then remove that association.
+curl --fail-with-body --get --request DELETE "$THUMBNAIL_URL/v1alpha/associations" \
+  -H "Authorization: Bearer $ACCESS_TOKEN" \
+  --data-urlencode "association_target_resource_address=$SOURCE_ADDRESS" \
+  --data-urlencode "thumbnail_resource_address=$THUMBNAIL_ADDRESS"
+```
+
+Inspect DisassociateThumbnail's `failed` entries as well as its HTTP status. It
+removes metadata only; delete a thumbnail blob separately through Storage using
+credentials authorized for that destination. Re-query to check the association
+was removed. The equivalent gRPC sequence is CreateThumbnails, GetThumbnails,
+then DisassociateThumbnail. Returning `synchronousMode` to false restores the
+configured async worker/Notifications topology.
+
 ## Authentication modes
 
-Both Deployments authenticate outbound calls (storage, event-consumer,
+In the default asynchronous deployment, both Deployments authenticate outbound
+calls (storage, event-consumer,
 event-aggregation) with one of two mutually exclusive flows, configured once
 at the chart root:
 
@@ -109,7 +184,7 @@ Migrate environment values files before upgrading this chart version:
 | `app.eventAggregation.*` / `thumbnailService.app.eventAggregation` / root `eventAggregation` | `notifications.eventAggregation.{enabled,endpoint}` |
 | `app.thumbnailPathTemplate`, `.thumbnailSizes`, `.thumbnailConfig` | root `thumbnailPathTemplate`, `thumbnailSizes`, `thumbnailConfig` |
 | Worker `app.*` runtime variables | root `workerRuntime.*`; `THUMBNAIL_SERVICE_GRPC_ENDPOINT` is derived from this release's Service (`service.nameOverride`:`service.grpcPort`) |
-| `app.generatedThumbnailPrincipalIdentity` | **removed** — Rust still accepts `GENERATED_THUMBNAIL_PRINCIPAL_IDENTITY` via `thumbnailService.extraVars`; chart support returns once storage propagates writer principal ([ADR 0001](../../docs/adr/0001-thumbnail-storage.md)) |
+| `app.generatedThumbnailPrincipalIdentity` | **removed** — Rust still accepts `GENERATED_THUMBNAIL_PRINCIPAL_IDENTITY` via `thumbnailService.extraVars`; chart support returns once storage propagates writer principal ([destination path guide](../../docs/service/docs/destination-path-template.md)) |
 | Per-component log level (`thumbnailService.observability` / `thumbnailWorker.app.logLevel`) | root `observability.logging.level` (`RUST_LOG` on both) |
 | `nodeSelector` / `tolerations` / `affinity` / `volumes` / `volumeMounts` | root keys, applied to both Deployments |
 
@@ -147,6 +222,10 @@ Worker decode parallelism is `workerRuntime.maxConcurrentConversions`
 | `serviceIdentity.accessTokenFile.pollInterval` | Re-stat interval (humantime) | `15s` |
 | `serviceIdentity.accessTokenFile.provisionerSidecar.container` | Operator-supplied sidecar spec (image / env / volumeMounts) | `{}` |
 | `observability.logging.level` | Injected as `RUST_LOG` on both components | `info` |
+| `observability.logging.access.enabled` | Emit business REST/gRPC access records on the orchestrator | `false` |
+| `observability.logging.access.headers` | Access field-to-request-header map; rendered as JSON only while enabled, orchestrator only | `{}` |
+| `observability.headers.forward` | Incoming headers forwarded to Storage and Notifications; comma-joined as `FORWARD_HEADERS` on the orchestrator. Service-owned headers take precedence. | `[]` |
+| `observability.headers.forwardToWorker` | Subset of `forward` persisted in generate events. Startup rejects `authorization`, `proxy-authorization`, `cookie`, and `set-cookie`. Omit client-attribution headers. | `[]` |
 | `observability.tracing.enabled` | Export trace spans. Takes effect only when `observability.tracing.endpoint.grpc` is also set; otherwise injects `OTEL_TRACES_EXPORTER=none`. | `true` |
 | `observability.tracing.endpoint.grpc` | OTLP/gRPC collector endpoint for trace spans. Injected as the per-signal `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`. | `""` |
 | `observability.tracing.samplingRatio` | Sampling ratio for `parentbased_traceidratio` sampling (0.0–1.0) | `0.1` |
@@ -160,7 +239,7 @@ than silently ignored — see [Observability](#observability).
 
 `GENERATED_THUMBNAIL_PRINCIPAL_IDENTITY` is **not** a chart value. The Rust
 binaries still support the env var; inject via `thumbnailService.extraVars` if
-needed before chart support returns (see [ADR 0001](../../docs/adr/0001-thumbnail-storage.md)).
+needed before chart support returns (see the [destination path guide](../../docs/service/docs/destination-path-template.md)).
 
 `thumbnailService.resources` is the `thumbnail-service` container only (API +
 StorageEventQueue filtering, not image decode). Defaults were measured in
@@ -301,7 +380,7 @@ A source-relative alternative (sibling `_thumbnails` directory next to the sourc
 supported: `{resource_path}_thumbnails/{width}x{height}/{resource_filename}.{output_encoding}`.
 
 See `thumbnail-service/README.md#thumbnail-destination-path-template` and
-`docs/adr/0001-thumbnail-storage.md` for the full variable reference and the
+the [destination path guide](../../docs/service/docs/destination-path-template.md) for the full variable reference and the
 generated-output recursion-prevention design (event markers and, when configured, writer principal
 via `GENERATED_THUMBNAIL_PRINCIPAL_IDENTITY`, plus template-output shape matching). Chart support
 for that env var was removed while the check is inert; re-add via `extraVars` or wait for Helm
@@ -451,7 +530,7 @@ WorkerEventQueue acknowledges every CREATE for work that is silently dropped.
    writer-principal check (`GENERATED_THUMBNAIL_PRINCIPAL_IDENTITY`) remains
    available on the binary via `extraVars` but is not chart-configurable while
    storage does not propagate that identity — see
-   [ADR 0001](../../docs/adr/0001-thumbnail-storage.md).
+   [destination path guide](../../docs/service/docs/destination-path-template.md).
 
 ### Redelivery, retries, and the dead-letter queue
 
@@ -557,8 +636,14 @@ leaves.
 exposition of:
 
 - `thumbnail_worker_outcomes_total{outcome="success"|"permanent_failure"|"retryable_failure"}`
-- `thumbnail_worker_failures_total{class="validation"|"unsupported_processor"|"unsupported_format"|"source_missing"|"decode"|"upload"|"associate"}`
-- `thumbnail_worker_conversion_milliseconds_total`
+- `thumbnail_worker_failures_total{class="validation"|"unsupported_processor"|"credential"|"source_missing"|"download"|"unsupported_format"|"decode"|"encode"|"upload"|"associate"}` —
+  failed processing attempts, both permanent and retryable; redelivery can count
+  another failure for the same generation message
+- `thumbnail_worker_conversion_duration_seconds` — a histogram in seconds for
+  processing attempts that reached conversion. It measures the whole message
+  pipeline, including Storage I/O, rather than only the converter call. Successes
+  and `decode`/`encode`/`upload`/`associate` failures contribute; earlier rejections
+  do not. Prometheus exposes `_bucket{le=...}`, `_sum` (seconds) and `_count`
 - `thumbnail_worker_unacknowledged_deliveries` — watch this; a rising value
   means retryables are accumulating faster than they retire, and the queue is
   heading for its maximum length. Both an acknowledgement and a negative
@@ -580,6 +665,10 @@ exposition of:
   produced a usable bearer and reopened the stream; a 1 Hz climb means refresh
   is not clearing expiry (sick IdP or sidecar file still inside its skew window)
 
+The same histogram is exported over OTLP with unit `s`; the retired cumulative
+millisecond counter is no longer emitted. Use rates of the histogram buckets for
+percentiles, or divide the rate of `_sum` by the rate of `_count` for a mean in seconds.
+
 These replace the retired Python task table: `GET /tasks/{id}`,
 `DELETE /tasks/{id}`, Flower, and `/celery/stats` are all gone with it.
 Per-item status is no longer queryable. Use these counters for outcome rates,
@@ -593,40 +682,38 @@ single-process and scales horizontally, so one pod is one blast radius for
 image decode. `workerRuntime.maxConcurrentConversions` controls how much
 each replica does at once.
 
-Memory is bounded by `workerRuntime.maxTransformPeakBytes`, one budget per
-in-flight conversion:
+Each in-flight conversion needs room for the larger of its JPEG alpha-flattening
+peak and its transform budget. The chart reserves another 200 MiB for the idle process.
 
 ```text
-limits.memory  ≥  maxConcurrentConversions × maxTransformPeakBytes + ~200 MiB idle
-                  2 × 1 GiB + 200 MiB ≈ 2.2 GiB  →  2304Mi
+limits.memory  ≥  maxConcurrentConversions × max(8 × maxDecodedPixels, maxTransformPeakBytes) + 200 MiB
+defaults          2 × max(512,000,000 bytes, 1 GiB) + 200 MiB = 2248 MiB
 ```
 
-The bound is set by the **resample**, not the decode, which is why it is a byte
-budget rather than a pixel count. `imageops::resize` runs two passes, and the
-first allocates a working buffer of `source_width × new_height` at 16 B/px
+The decoder may allocate four bytes per allowed pixel. Flattening a 16-bit
+gray+alpha source for JPEG can allocate another four bytes per pixel while the
+decoded source is still resident. With the defaults, the larger budget is the
+1 GiB transform.
+`imageops::resize` runs two passes. The first allocates a working buffer of
+`source_width × new_height` at 16 B/px
 (`Rgba32F`) while both the source and the result are resident. That width comes
-from the source, so it does not shrink with the request: a 1,000,000×64 image is
-exactly 64 MP and passes every decode check, yet a 100×100 thumbnail of it
-allocates 1.6 GB. No transform is safe merely because its output dimensions are
-small.
+from the source. A 1,000,000×64 image meets the 64 MP pixel bound, yet
+resizing it to exactly 100×100 would require 1.6 GB for the working buffer
+alone. The default transform budget rejects that resize before allocation.
 
-The largest conversion the API contract permits — a 64 MP source at 8000×8000
-resampled to the 8192×8192 `MAX_DIMENSION` ceiling — costs 488 MiB of source,
-1000 MiB of working buffer and 256 MiB of result, or 1744 MiB for one
-conversion. The chart does not size for that: the configured `thumbnailSizes`
-are 256×256 and 512×512, whose realistic worst case is a 64 MP source with a
-flatten at ~553 MiB. Anything over the budget is a permanent conversion failure
-with a clear reason, not an OOM kill, so the trade is rejected extremes for a
-pod less than half the size. Raise `maxTransformPeakBytes` and `limits.memory`
-together if you need to serve the ceiling.
+Resampling an 8000×8000 RGBA8 source to the default 512×512 thumbnail size needs
+about 308 MiB (244 MiB for the source, 62.5 MiB for the working buffer and
+1 MiB for the result). Resampling the same source to 8192×8192 needs about
+1500 MiB and exceeds the default 1 GiB transform budget. Choose
+`maxTransformPeakBytes` for the source shapes, pixel formats and transforms your
+deployment must serve. If you raise it, check the pod memory limit against
+the formula above.
 
-The 750Mi request is the typical JPEG load-test working set rather than that
-worst case. The gap is left on purpose: packing HPA `maxReplicas: 20` on the
-request (15 GiB) rather than the limit (45 GiB) is the scheduler behaviour we
-want until a pathological input shows up in production. The chart fails to
-render if `limits.memory` cannot cover the budget above, so raising concurrency
-or `maxTransformPeakBytes` without raising the limit is an install error rather
-than a silent OOM.
+The 750Mi request reflects the typical JPEG load-test working set. At the HPA
+maximum of 20 replicas, the scheduler uses the requests (about 15 GiB in
+total) for placement. The limits total 45 GiB. Raising concurrency,
+`maxDecodedPixels` or `maxTransformPeakBytes` can increase the required limit.
+The chart rejects a limit below the calculated minimum during rendering.
 
 CPU is sized the same way — against concurrency — but from measurement rather
 than a bound. A worker drew 2.3–2.7 cores under backlog at
@@ -707,6 +794,10 @@ without changing any call it makes.
 | Parameter | Description | Default |
 |-----------|-------------|---------|
 | `observability.logging.level` | Injected as `RUST_LOG` on both components | `info` |
+| `observability.logging.access.enabled` | Emit business REST/gRPC access records on the orchestrator | `false` |
+| `observability.logging.access.headers` | Access field-to-request-header map; rendered as JSON only while enabled, orchestrator only | `{}` |
+
+Access records are off by default. Credential headers and reserved envelope fields are ignored. Use `error,server=info,access=info` to keep access records correlated with request traces while reducing operational output.
 
 JSON log output is unconditional on the worker (same as the orchestrator). There is no `structured.enabled` toggle on either component.
 OTLP trace and metric export use the same `observability.tracing.*` / `observability.metrics.*` values as the orchestrator.
@@ -767,3 +858,25 @@ sampling decision made upstream is not silently overridden here.
 
 See `values.yaml` for all configuration options with documentation — shared
 root keys at the top, then `thumbnailService:` and `thumbnailWorker:`.
+
+### Request header forwarding
+
+`observability.headers.forward` lists incoming request headers copied to storage and
+notifications. `observability.headers.forwardToWorker` is a subset persisted in the
+generate queue for worker download, upload, and association. Both default to `[]` and
+are configured only on the orchestrator. Example: set both to `[x-request-id]` for
+correlation across asynchronous generation. Startup rejects `authorization`,
+`proxy-authorization`, `cookie`, and `set-cookie` in `forwardToWorker`. Omit custom
+headers carrying secrets and client-attribution headers such as `x-forwarded-for`,
+which would attribute the worker's calls to the original client.
+Service credentials and trace context take precedence over forwarded values.
+Do not list `traceparent` or `tracestate`; tracing propagates them independently.
+A forwarded `user-agent` is combined with the outgoing gRPC client's identification.
+Each outbound Storage call, Notifications publish and worker callback is bounded to
+8192 bytes of total metadata, including owned credentials, tracing and transport
+overhead. Whole forwarded values that do not fit are omitted per attempt; this fixed
+budget has no Helm setting. It is separate from the durable event limit below.
+The durable subset is limited to 16 UTF-8 values of at most 1024 bytes each and an
+8 KiB total header-list budget, counting each name and value plus 32 bytes per entry.
+Entries beyond these bounds are omitted with a warning. See the service observability
+guide for transport-name restrictions and forwarding behavior.

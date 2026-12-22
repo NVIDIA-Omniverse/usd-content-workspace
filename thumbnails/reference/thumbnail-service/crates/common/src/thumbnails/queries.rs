@@ -169,7 +169,7 @@ fn enum_field_matches(value: &serde_json::Value, field: &str, expected: Option<&
 }
 
 fn metadata_association_target_matches(value: &prost_types::Value, expected_source: &str) -> bool {
-    // association_target is the nested Resource object (ADR 0002 §2); match on either
+    // association_target is the nested Resource object; match on either
     // its address or its identity.
     if let Some(prost_types::value::Kind::StructValue(struct_val)) = &value.kind {
         if let Some(prost_types::value::Kind::StructValue(target)) = struct_val
@@ -255,6 +255,7 @@ impl From<StorageMetadataError> for ThumbnailQueryError {
             StorageMetadataError::NotFound => Self::NotFound,
             StorageMetadataError::Unauthenticated(_) => Self::Unauthenticated,
             StorageMetadataError::PermissionDenied(_) => Self::PermissionDenied,
+            StorageMetadataError::InvalidSnapshot => Self::Storage(error.to_string()),
             StorageMetadataError::Failed(message) => Self::Storage(message),
         }
     }

@@ -26,13 +26,9 @@ uv sync
 
 Start the service. It connects to RabbitMQ at `OMNI_EVENTS_RABBITMQ_URI`, which defaults to `amqp://127.0.0.1:5672` (the broker above); set it to point anywhere else. `README.md` lists the other settings.
 
-The service refuses to start until an authentication mode is chosen. For a local run that accepts requests without a bearer token, turn authentication off:
-
 ```bash
-OMNI_EVENTS_PRINCIPAL_SOURCE=disabled uv run start
+uv run start
 ```
-
-To verify tokens instead, set `OMNI_EVENTS_PRINCIPAL_SOURCE=jwt` with `OMNI_EVENTS_OPENID_CONFIGURATION_URI` and `OMNI_EVENTS_JWT_AUDIENCES`; see the authentication section of `README.md`.
 
 Optionally, run the test suite (it needs no broker) to verify the build:
 

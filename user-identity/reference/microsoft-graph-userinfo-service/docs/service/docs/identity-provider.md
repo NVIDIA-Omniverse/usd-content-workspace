@@ -13,7 +13,7 @@ user-assigned managed identity — so every call to Microsoft Graph carries the 
 and is evaluated against that identity's permissions, regardless of which caller triggered the
 request.
 
-(userinfo-service-identity-provider-application-identity)=
+(userinfo-service-identity-provider-application-identity-and-app-only-authentication)=
 ## Application Identity and App-Only Authentication
 
 The service reads the directory with an **application identity of its own**. It never signs in a
@@ -55,7 +55,7 @@ ahead of their stated expiry so that in-flight requests are not sent with a toke
 expire, and only one token request is made at a time even when many directory requests arrive
 together.
 
-(userinfo-service-identity-provider-permissions)=
+(userinfo-service-identity-provider-required-directory-permissions-and-administrator-consent)=
 ## Required Directory Permissions and Administrator Consent
 
 Because the service uses app-only authentication, it needs Microsoft Graph **application
@@ -100,9 +100,9 @@ The settings below configure the identity and its credential.
 | Federated token file | `AZURE_FEDERATED_TOKEN_FILE` | _(none; not rendered by the chart)_ | `/var/run/secrets/azure/tokens/azure-identity-token` | Path to the projected assertion token presented as a client assertion. Used only with `workload-identity`. The Microsoft Entra Workload ID webhook sets this variable on labeled pods; when it is not set, the service uses the default path. |
 
 For step-by-step credential setup — creating the client-secret Secret or annotating the service
-account for workload identity federation — see {ref}`User Info Service Configuration <userinfo-service-deployment-configuration>`.
+account for workload identity federation — see {ref}`User Info Service Configuration <userinfo-service-deployment-user-info-service-configuration>`.
 
-(userinfo-service-identity-provider-helm-configuration)=
+(userinfo-service-identity-provider-configuring-the-identity-provider-in-the-helm-chart)=
 ## Configuring the Identity Provider in the Helm Chart
 
 The identity provider is configured under the `providers.entra` section of the chart's values,
@@ -118,7 +118,7 @@ whatever the chosen authentication mode requires.
 | `clientSecret.secretRef.{name,key}` | The Kubernetes Secret and key holding the client secret. Used only with `client-secret`. |
 | `maxRetries` | Maximum retries for transient Graph errors. |
 
-(userinfo-service-identity-provider-helm-client-secret)=
+(userinfo-service-identity-provider-client-secret-mode)=
 ### Client-Secret Mode
 
 Reference a pre-created Kubernetes Secret that holds the client secret; the secret itself is never
@@ -139,7 +139,7 @@ providers:
 
 The chart reads the secret from that Secret at runtime and supplies it to the service.
 
-(userinfo-service-identity-provider-helm-workload-identity)=
+(userinfo-service-identity-provider-workload-identity-mode)=
 ### Workload-Identity Mode
 
 Set the authentication mode to `workload-identity` and omit the client-secret Secret. Here `clientId`
@@ -177,9 +177,9 @@ account it creates.
 
 Establishing the federated trust in Entra — creating the federated credential that links the
 Kubernetes service account to the application registration or managed identity — is a separate,
-cluster- and tenant-specific step; see {ref}`User Info Service Configuration <userinfo-service-deployment-configuration>`.
+cluster- and tenant-specific step; see {ref}`User Info Service Configuration <userinfo-service-deployment-user-info-service-configuration>`.
 
-(userinfo-service-identity-provider-calling-graph)=
+(userinfo-service-identity-provider-how-the-service-calls-microsoft-graph)=
 ## How the Service Calls Microsoft Graph
 
 All directory reads go to the Microsoft Graph version 1.0 endpoint,
@@ -203,7 +203,7 @@ List and search requests additionally use the OData query options `$top` (page s
 through the opaque `@odata.nextLink` URLs returned by Graph. See the
 [OData query parameters][query-parameters] reference for these options.
 
-(userinfo-service-identity-provider-graph-calls)=
+(userinfo-service-identity-provider-graph-calls-and-entra-endpoints-used)=
 ## Graph Calls and Entra Endpoints Used
 
 The table below enumerates every integration the service makes with Microsoft Entra ID and
@@ -228,7 +228,7 @@ The change-tracking (`delta`) calls and the scoped-configuration calls are descr
 detail in {ref}`Directory Synchronization and Data Freshness <userinfo-service-directory-synchronization-directory-synchronization-and-data-freshness>` and
 {ref}`Directory Scoping <userinfo-service-directory-scoping-directory-scoping>`.
 
-(userinfo-service-identity-provider-current-caller)=
+(userinfo-service-identity-provider-resolving-the-current-caller)=
 ## Resolving the Current Caller
 
 The current-user request (`GET /users/me` and its gRPC equivalent) identifies the caller from the
@@ -243,7 +243,7 @@ the object identifier from an already-validated token only to resolve the caller
 record; it is not used as an authorization decision. Authorization, when enabled, is handled
 separately; see {ref}`Authorization with the Permission Service <userinfo-service-authorization-authorization-with-the-permission-service>`.
 
-(userinfo-service-identity-provider-rate-limits)=
+(userinfo-service-identity-provider-rate-limits-and-transient-errors)=
 ## Rate Limits and Transient Errors
 
 Microsoft Graph enforces per-tenant request limits and may occasionally return temporary errors.

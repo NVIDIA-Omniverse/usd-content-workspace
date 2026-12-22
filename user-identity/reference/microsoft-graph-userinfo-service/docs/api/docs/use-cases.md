@@ -61,7 +61,7 @@ Independent implementation of identity provider integration across multiple serv
 
 User Info Service MUST provide a single, centralized integration point with the organization's identity provider. The service MUST encapsulate all directory synchronization, rate-limit management, credential handling, and data normalization logic, and MUST expose a uniform query API for user and group information. All services operating within the Omniverse platform — both NVIDIA-provided and externally developed — MUST retrieve user and group data exclusively through User Info Service, without direct dependency on the underlying identity provider. The identity provider MUST be configured once per platform deployment, and all services MUST benefit from this configuration without additional per-service setup.
 
-![Use Case 1 — Centralized User Information Retrieval](../images/use_case_1_centralized_user_info.png)
+![Use Case 1 — Centralized User Information Retrieval](images/use_case_1_centralized_user_info.png)
 
 ---
 
@@ -88,7 +88,7 @@ Every major identity provider explicitly warns against using email as a stable i
 
 User Info Service MUST provide the resolution capability required to convert email-based and name-based ACLs into identifier-based authorization policies. The service MUST resolve user email addresses to their corresponding stable identity provider identifiers and MUST resolve group display names to their corresponding stable identity provider group identifiers. The migration process itself is outside the scope of User Info Service; however, any migration workflow MUST be able to use this service as the source of truth for principal resolution. The same resolution capability SHOULD be used for related metadata that refers to users by email or name, including authorship fields, modified-by fields, and checkpoint records. The resolution MUST cover both principal types in the Nucleus ACL model — individual users and groups — such that migrated policies and other migrated identity-bearing metadata reference exclusively immutable, provider-assigned identifiers. Migrated data MUST remain valid regardless of subsequent email changes, group renames, domain migrations, or identity provider switches.
 
-![Use Case 2 — Email-to-Identifier Migration for Authorization Policies](../images/use_case_2_authorization_policy_migration.png)
+![Use Case 2 — Email-to-Identifier Migration for Authorization Policies](images/use_case_2_authorization_policy_migration.png)
 
 ---
 
@@ -109,7 +109,7 @@ User Info Service MUST support both requirements:
 
 Authorization policies MUST reference stable identifiers exclusively. User interfaces MUST use User Info Service to translate between opaque identifiers and human-readable representations, ensuring that the authorization model remains correct while the administrative experience remains intuitive.
 
-![Use Case 3 — Human-Readable Display and Auto-completion](../images/use_case_3_ui_display_autocomplete.png)
+![Use Case 3 — Human-Readable Display and Auto-completion](images/use_case_3_ui_display_autocomplete.png)
 
 (userinfo-api-use-cases-directory-access-unavailable)=
 ## When directory access for User Info Service is unavailable

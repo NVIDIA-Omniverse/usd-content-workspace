@@ -62,10 +62,12 @@ futures.workspace = true
 get-size2.workspace = true
 hashbrown.workspace = true
 http.workspace = true
+http-body.workspace = true
 humantime-serde.workspace = true
 indexmap.workspace = true
 init-tracing-opentelemetry.workspace = true
 linkme.workspace = true
+mime.workspace = true
 moka.workspace = true
 native-tls.workspace = true
 opentelemetry.workspace = true
@@ -88,6 +90,7 @@ snafu.workspace = true
 storage-core.workspace = true
 storage-core-protos.workspace = true
 storage-core-util.workspace = true
+strum.workspace = true
 thiserror.workspace = true
 time.workspace = true
 tokio.workspace = true
@@ -104,6 +107,7 @@ url.workspace = true
 url-escape.workspace = true
 utoipa.workspace = true
 uuid.workspace = true
+valuable.workspace = true
 
 storage-service-grpc = { path = "../storage-service-grpc" }
 storage-service-metrics = { path = "../storage-service-metrics" }
@@ -129,7 +133,9 @@ serial_test.workspace = true
 tempfile.workspace = true
 test-log.workspace = true
 time.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 toml.workspace = true
+tonic-prost.workspace = true
 url_normalizer.workspace = true
 
 storage-service-test = { path = "../storage-service-test" }

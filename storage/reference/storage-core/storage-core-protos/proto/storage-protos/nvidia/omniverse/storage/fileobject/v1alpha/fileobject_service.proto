@@ -26,12 +26,15 @@ service FileObjectService {
   //     aip.dev/not-precedent: A better name would have been StatFileObject --)
   rpc Stat(StatRequest) returns (StatResponse);
 
+  // Deprecated: use v1beta2, which addresses resources by resource_address + etag.
   // Read the binary data of a specific data object instance, providing the ResourceIdentity
   // (-- api-linter: core::0131::synonyms=disabled
   //     aip.dev/not-precedent: In storage, we use Read and Write instead of Get and Create. --)
   // (-- api-linter: core::0136::verb-noun=disabled
   //     aip.dev/not-precedent: A better name would have been GetFileObject --)
-  rpc Read(ReadRequest) returns (stream ReadResponse);
+  rpc Read(ReadRequest) returns (stream ReadResponse) {
+    option deprecated = true;
+  }
 
   // Read the binary data of a data object currently stored at a specific location, providing a ResourceAddress
   // (-- api-linter: core::0131::synonyms=disabled
@@ -86,19 +89,25 @@ service FileObjectService {
   //     aip.dev/not-precedent: A better name would be DeleteFileObject --)
   rpc Delete(DeleteRequest) returns (DeleteResponse);
 
+  // Deprecated: use v1beta2, which addresses resources by resource_address + etag.
   // Copy a file object in storage. The operation completes synchronously and may fail if performed over
   // resources stored in incompatible backends. In such a case clients must use a composition of Read and
   // Write operations to perform a manual copy.
   // Write a file object into the storage, sending first a URL to write to and then one or more data chunks
   // (-- api-linter: core::0136::verb-noun=disabled
   //     aip.dev/not-precedent: A better name would be CopyFileObject --)
-  rpc Copy(CopyRequest) returns (CopyResponse);
+  rpc Copy(CopyRequest) returns (CopyResponse) {
+    option deprecated = true;
+  }
 
+  // Deprecated: use v1beta2, which addresses resources by resource_address + etag.
   // Move a file object from a source location to a new destination.
   // The response will return the identity of the newly created resource at the destination.
   // (-- api-linter: core::0136::verb-noun=disabled
   //     aip.dev/not-precedent: A better name would be MoveObject --)
-  rpc Move(MoveRequest) returns (MoveResponse);
+  rpc Move(MoveRequest) returns (MoveResponse) {
+    option deprecated = true;
+  }
 
   // Query the server's support for optimistic locking (conditional operations with previous_version).
   // This allows clients to determine which operations support conditional execution before attempting them.
@@ -154,7 +163,8 @@ message StatResponse {
 // The ReadRequest message defines the input parameters for the Read() operation
 message ReadRequest {
   // The ResourceIdentity as returned by a prior Stat or Enumerate call
-  ResourceIdentity resource_identity = 1;
+  // Deprecated: use v1beta2, which addresses resources by resource_address + etag.
+  ResourceIdentity resource_identity = 1 [deprecated = true];
   // Optionally, a preference on how the data is to be delivered. For simple clients wanting to avoid
   // the multipart complexity the server might offer to stream instead.
   optional DownloadPreference download_preference = 2;
@@ -262,7 +272,8 @@ message WriteParameters {
   string destination_resource_address = 1;
 
   // Optionally, supply a ResourceIdentity for optimistic locking - only when the version referenced is still head the write operation will succeed.
-  optional ResourceIdentity previous_version = 2;
+  // Deprecated: use v1beta2, which addresses resources by resource_address + etag.
+  optional ResourceIdentity previous_version = 2 [deprecated = true];
 
   // The client must supply the size of the data object along with the write request, which can help
   // the service instance to decide if redirection or multipart upload is recommended.
@@ -463,7 +474,8 @@ message DeleteRequest {
   string resource_address = 1;
   // Optionally specify the resource identity of the previous version at the given address. Delete will fail if this is no
   // longer the latest version.
-  optional v1alpha.ResourceIdentity previous_version = 2;
+  // Deprecated: use v1beta2, which addresses resources by resource_address + etag.
+  optional v1alpha.ResourceIdentity previous_version = 2 [deprecated = true];
 }
 
 // Delete operation response.
@@ -472,12 +484,14 @@ message DeleteResponse {}
 // Copy operation request.
 message CopyRequest {
   // The identity of a resource to copy from.
-  v1alpha.ResourceIdentity source_resource_identity = 1;
+  // Deprecated: use v1beta2, which addresses resources by resource_address + etag.
+  v1alpha.ResourceIdentity source_resource_identity = 1 [deprecated = true];
   // The address of a resource to copy into.
   string destination_resource_address = 2;
   // Optionally specify the resource identity of the previous version at the given address. Copy will fail if this is
   // no longer the latest version or the storage doesn't support conditional copies.
-  optional v1alpha.ResourceIdentity previous_version = 3;
+  // Deprecated: use v1beta2, which addresses resources by resource_address + etag.
+  optional v1alpha.ResourceIdentity previous_version = 3 [deprecated = true];
   // If set to true, the Copy operation will fail with ALREADY_EXISTS when a resource already exists at
   // the destination address. This is the create-only counterpart to previous_version, applied to the
   // destination of the copy.
@@ -489,7 +503,8 @@ message CopyRequest {
 // Copy operation response.
 message CopyResponse {
   // The identity of the newly created copy.
-  v1alpha.ResourceIdentity resource_identity = 1;
+  // Deprecated: use v1beta2, which addresses resources by resource_address + etag.
+  v1alpha.ResourceIdentity resource_identity = 1 [deprecated = true];
 }
 
 // Request message for the Move RPC.
@@ -499,14 +514,16 @@ message MoveRequest {
 
   // The optional resource identity of a resource to move from.
   // Move will fail if this is no longer the latest version or the storage doesn't support conditional moves.
-  optional v1alpha.ResourceIdentity source_previous_version = 2;
+  // Deprecated: use v1beta2, which addresses resources by resource_address + etag.
+  optional v1alpha.ResourceIdentity source_previous_version = 2 [deprecated = true];
 
   // The address of a resource to move into.
   string destination_resource_address = 3;
 
   // Optionally specify the resource identity of the previous version at the given address.
   // Move will fail if this is no longer the latest version or the storage doesn't support conditional moves.
-  optional v1alpha.ResourceIdentity destination_previous_version = 4;
+  // Deprecated: use v1beta2, which addresses resources by resource_address + etag.
+  optional v1alpha.ResourceIdentity destination_previous_version = 4 [deprecated = true];
 
   // If set to true, the Move operation will fail with ALREADY_EXISTS when a resource already exists at
   // the destination address. This is the create-only counterpart to destination_previous_version,
@@ -519,7 +536,8 @@ message MoveRequest {
 // Response message for the Move RPC.
 message MoveResponse {
   // The identity of the newly created data object at the destination.
-  v1alpha.ResourceIdentity resource_identity = 1;
+  // Deprecated: use v1beta2, which addresses resources by resource_address + etag.
+  v1alpha.ResourceIdentity resource_identity = 1 [deprecated = true];
 }
 
 // Request message for querying optimistic locking support at a specific resource address.

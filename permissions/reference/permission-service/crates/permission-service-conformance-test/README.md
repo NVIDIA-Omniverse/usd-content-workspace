@@ -1,6 +1,6 @@
 # Permission Service Conformance Test
 
-Validates the permission-service REST and gRPC authorization APIs against expected behavior. Designed to run against any service implementation that follows the API contract defined in [AGENTS.md](AGENTS.md).
+Validates the permission-service REST and gRPC authorization APIs against expected behavior. Designed to run against any service implementation that follows the API contract in the [REST API](../../docs/api/docs/rest-api.md) and [gRPC API](../../docs/api/docs/grpc.md) specifications.
 
 ## Usage
 

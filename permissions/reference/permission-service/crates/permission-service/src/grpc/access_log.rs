@@ -26,10 +26,13 @@
 //! `grpc-message` headers. Infrastructure and discovery services (health,
 //! reflection, capability discovery) are never logged.
 
+use crate::access_log::operations::{AUTHORIZATION, AUTHORIZATION_BATCH};
 use crate::access_log::{
     emit_grpc, resolve_header_extras, scoped, AccessLog, AccessLogConfig, AccessLogState,
+    AccessTarget,
 };
 use axum::http;
+use permission_service_proto::nvidia::omniverse::permission::v1beta::permission_service_server::SERVICE_NAME as PERMISSION_GRPC_SERVICE_NAME;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -40,12 +43,12 @@ use tower::{Layer, Service};
 /// skipping the infrastructure services named in `skip_services`.
 #[derive(Clone)]
 pub struct GrpcAccessLogLayer {
-    config: AccessLogConfig,
+    config: Arc<AccessLogConfig>,
     skip_services: Arc<Vec<String>>,
 }
 
 impl GrpcAccessLogLayer {
-    pub fn new(config: AccessLogConfig, skip_services: Vec<String>) -> Self {
+    pub fn new(config: Arc<AccessLogConfig>, skip_services: Vec<String>) -> Self {
         Self {
             config,
             skip_services: Arc::new(skip_services),
@@ -68,7 +71,7 @@ impl<S> Layer<S> for GrpcAccessLogLayer {
 #[derive(Clone)]
 pub struct GrpcAccessLogService<S> {
     inner: S,
-    config: AccessLogConfig,
+    config: Arc<AccessLogConfig>,
     skip_services: Arc<Vec<String>>,
 }
 
@@ -99,11 +102,16 @@ where
 
         request.extensions_mut().insert(AccessLog);
 
-        let operation = request.uri().path().to_string();
-        let service = grpc_service_name(&operation);
-        if !config.enabled || skip_services.iter().any(|name| name == service) {
+        let endpoint = request.uri().path().to_string();
+        let (service, method) = grpc_service_and_method(&endpoint);
+        let operation = grpc_operation(service, method);
+        if skip_services.iter().any(|name| name == service) || !config.logs(operation) {
             return Box::pin(inner.call(request));
         }
+        let target = AccessTarget {
+            operation,
+            endpoint,
+        };
 
         let header_extras = resolve_header_extras(&config, |header| {
             request
@@ -112,7 +120,7 @@ where
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_string)
         });
-        let state = AccessLogState::new(operation, header_extras, config);
+        let state = AccessLogState::new(target, header_extras, config);
 
         Box::pin(scoped(state, async move {
             let result = inner.call(request).await;
@@ -134,10 +142,48 @@ where
     }
 }
 
-/// Extracts the gRPC service full name from a request path (`/<service>/<method>`).
-fn grpc_service_name(path: &str) -> &str {
-    path.trim_start_matches('/')
-        .split('/')
-        .next()
-        .unwrap_or_default()
+/// Splits a request path (`/<service>/<method>`) into the gRPC service full name
+/// and the method name.
+fn grpc_service_and_method(path: &str) -> (&str, &str) {
+    let mut parts = path.trim_start_matches('/').splitn(2, '/');
+    let service = parts.next().unwrap_or_default();
+    let method = parts.next().unwrap_or_default();
+    (service, method)
+}
+
+fn grpc_operation(service: &str, method: &str) -> Option<&'static str> {
+    if service != PERMISSION_GRPC_SERVICE_NAME {
+        return None;
+    }
+    match method {
+        "CheckPermission" => Some(AUTHORIZATION),
+        "CheckPermissionBatch" => Some(AUTHORIZATION_BATCH),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::access_log::operations::ALL;
+
+    #[test]
+    fn permission_methods_report_known_operations() {
+        for method in ["CheckPermission", "CheckPermissionBatch"] {
+            let operation = grpc_operation(PERMISSION_GRPC_SERVICE_NAME, method);
+            assert!(
+                operation.is_some_and(|operation| ALL.contains(&operation)),
+                "{method}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_methods_and_services_have_no_operation() {
+        assert_eq!(
+            grpc_operation(PERMISSION_GRPC_SERVICE_NAME, "Unknown"),
+            None
+        );
+        assert_eq!(grpc_operation("grpc.health.v1.Health", "Check"), None);
+    }
 }

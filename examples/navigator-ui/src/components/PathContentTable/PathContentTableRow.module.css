@@ -18,6 +18,11 @@
 .tableCell {
   display: flex;
   flex-shrink: 0;
+  /* Without this, a flex item's automatic min-width defaults to its content's intrinsic width,
+     which can let long cell content (e.g. a long filename) overflow its column
+     instead of being clipped by the inner `.cellContent` span's own text-overflow/ellipsis --
+     the overflow then bleeds into the virtualized row rendered on top of it. */
+  min-width: 0;
   align-items: center;
   height: 100%;
   overflow: hidden;

@@ -24,6 +24,9 @@ from pytest_bdd import (
 )
 
 from ..common_memory_steps import get_resource_address
+from ..utils.etag_header import (
+    etag_from_headers,
+)
 from ..utils.structured_api_call import structured_api_call
 
 
@@ -51,7 +54,9 @@ def calling_delete_with_identity(protocol, status_code, scenario_state, sapi_tes
     )
 
 
-def _calling_delete_returns_status_code(protocol, status_code, resource_address, scenario_state, previous_version=None) -> Any:
+def _calling_delete_returns_status_code(
+    protocol, status_code, resource_address, scenario_state, previous_version=None, if_match_etag=None
+) -> Any:
     def grpc_call():
         if previous_version:
             delete_request = scenario_state.sapi_test_client.fileobject_pb2(scenario_state.version_under_test["fileobject"]).DeleteRequest(
@@ -64,6 +69,8 @@ def _calling_delete_returns_status_code(protocol, status_code, resource_address,
             delete_request = scenario_state.sapi_test_client.fileobject_pb2(scenario_state.version_under_test["fileobject"]).DeleteRequest(
                 resource_address=resource_address
             )
+        if if_match_etag is not None:
+            delete_request.if_match_etag = if_match_etag
         try:
             return scenario_state.sapi_test_client.fileobject_grpc_client(scenario_state.version_under_test["fileobject"]).Delete(
                 delete_request
@@ -81,8 +88,10 @@ def _calling_delete_returns_status_code(protocol, status_code, resource_address,
                 params={"previous_version": scenario_state.previous_version},
             )
         else:
+            # The v1beta2 conditional is a query parameter.
+            params = {"if_match_etag": if_match_etag} if if_match_etag is not None else None
             return scenario_state.sapi_test_client.rest_client().delete_data_object(
-                resource_address, fileobject_version=scenario_state.version_under_test["fileobject"]
+                resource_address, fileobject_version=scenario_state.version_under_test["fileobject"], params=params
             )
 
     try:
@@ -93,3 +102,49 @@ def _calling_delete_returns_status_code(protocol, status_code, resource_address,
         raise
     except NotImplementedError:
         pytest.skip("Got unexpected NotImplementedError from service calling delete, skipping test")
+
+
+def _etag_from_memorized_stat(scenario_state, memory_name: str) -> str:
+    """Read the first-class etag out of a memorized stat response, on either transport."""
+    response = scenario_state.memorized_responses[memory_name]
+    headers = getattr(response, "headers", None)
+    if headers is not None:
+        return etag_from_headers(headers)
+    return response.resource_info.etag
+
+
+@when(
+    parsers.parse(
+        "calling '{protocol}' delete on memorized '{memory_name}' with the etag memorized as '{etag_alias}' returns '{status_code}'"
+    )
+)
+@then(
+    parsers.parse(
+        "calling '{protocol}' delete on memorized '{memory_name}' with the etag memorized as '{etag_alias}' returns '{status_code}'"
+    )
+)
+def calling_delete_with_memorized_if_match(protocol, memory_name, etag_alias, status_code, scenario_state, sapi_test_server_launch):
+    scenario_state.last_response = _calling_delete_returns_status_code(
+        protocol,
+        status_code,
+        get_resource_address(scenario_state, memory_name),
+        scenario_state,
+        if_match_etag=_etag_from_memorized_stat(scenario_state, etag_alias),
+    )
+
+
+@when(parsers.parse("calling '{protocol}' delete on memorized '{memory_name}' with if_match_etag '{etag}' returns '{status_code}'"))
+@then(parsers.parse("calling '{protocol}' delete on memorized '{memory_name}' with if_match_etag '{etag}' returns '{status_code}'"))
+def calling_delete_with_literal_if_match(protocol, memory_name, etag, status_code, scenario_state, sapi_test_server_launch):
+    scenario_state.last_response = _calling_delete_returns_status_code(
+        protocol, status_code, get_resource_address(scenario_state, memory_name), scenario_state, if_match_etag=etag
+    )
+
+
+@when(parsers.parse("calling '{protocol}' delete on memorized '{memory_name}' with an empty if_match_etag returns '{status_code}'"))
+@then(parsers.parse("calling '{protocol}' delete on memorized '{memory_name}' with an empty if_match_etag returns '{status_code}'"))
+def calling_delete_with_empty_if_match(protocol, memory_name, status_code, scenario_state, sapi_test_server_launch):
+    """An explicitly empty conditional is malformed, not "unconditional" -- same contract as if_match_source_etag."""
+    scenario_state.last_response = _calling_delete_returns_status_code(
+        protocol, status_code, get_resource_address(scenario_state, memory_name), scenario_state, if_match_etag=""
+    )

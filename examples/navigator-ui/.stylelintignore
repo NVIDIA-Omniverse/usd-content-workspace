@@ -1,3 +1,5 @@
 dist
 coverage
+docs/app/_build
+docs/app/_repo
 src/assets/tabler-icons/**/*.css

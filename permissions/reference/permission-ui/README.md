@@ -15,9 +15,9 @@ npm ci
 
 ## Local development
 
-1) Create `public/config/main.json` (see below)
+1. Create `public/config/main.json` (see below)
 
-2) Start the dev server:
+2. Start the dev server:
 
 ```bash
 npm run dev
@@ -30,17 +30,6 @@ The app will be available at `http://localhost:3180`.
 ```bash
 npm run build
 ```
-
-### Container image
-
-By default the `Dockerfile` serves the app from the public `nginxinc/nginx-unprivileged`
-image. Its `public-nginx` stage gives that image the layout the Helm chart expects: nginx
-reads `/usr/local/nginx/conf/nginx.conf`, serves `/var/www/html` on port 8080, and runs as
-the non-root user `nvs` (uid 1000). NVIDIA builds the published image with
-`--build-arg SERVE_IMAGE=<simple-nginx image>`, its own distroless nginx image with the
-same layout. To serve from another nginx image, pass `--build-arg SERVE_IMAGE=<image>`;
-the image must serve `/var/www/html` with the nginx config provided by the Helm chart.
-Also pass `--build-arg SERVE_USER=<user>` with a non-root user that exists in your image.
 
 ## Test
 
@@ -61,7 +50,7 @@ This file is **git-ignored** (see `.gitignore`), so each developer must create i
 - **`auth.redirectUri`**: Full URL where the identity provider redirects back after login. This app has a dedicated callback route at **`/openid`**.
 - **`auth.scope`**: Space-separated scopes requested from the identity provider. If omitted, defaults to `openid profile email`.
 - **`endpoints.backend`**: Base URL of the Permission Service backend. The UI calls endpoints under `/v1beta/...` relative to this base URL.
-- **`endpoints.userService`** *(optional)*: Base URL of the User Info Service. When set, the UI resolves policy principal identifiers to human-readable display names and enables user autocomplete in the policy form. The UI calls endpoints under `/api/v1alpha/...` relative to this base URL.
+- **`endpoints.userService`** _(optional)_: Base URL of the User Info Service. When set, the UI resolves policy principal identifiers to human-readable display names and enables user autocomplete in the policy form. The UI calls endpoints under `/api/v1alpha/...` relative to this base URL.
 
 ### Example `public/config/main.json`
 

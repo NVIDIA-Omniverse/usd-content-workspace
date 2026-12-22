@@ -15,7 +15,7 @@
 
 [package]
 name = "auto-discovery-service"
-version = "1.2.0"
+version = "1.3.1"
 edition = "2021"
 license = "Apache-2.0"
 
@@ -24,6 +24,8 @@ axum = "0.8"
 clap = { version = "4", features = ["derive", "env"] }
 futures-util = "0.3"
 http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 kube = { version = "4", features = ["runtime", "client", "derive", "ws"] }
 tower = { version = "0.5", features = ["util"] }
@@ -40,6 +42,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+tokio = { version = "1", features = ["test-util"] }
 
 [build-dependencies]
 tonic-prost-build = "0.14"

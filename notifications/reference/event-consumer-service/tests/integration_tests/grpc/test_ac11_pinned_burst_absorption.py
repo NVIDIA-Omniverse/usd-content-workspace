@@ -93,7 +93,7 @@ from nvidia.omniverse.notifications.consumer.v1beta.event_consumer_pb2 import (
     ConsumeNonDurableEventsRequest,
 )
 from tests.app.conftest import _make_pool_stats_by_pool
-from tests.app.rest.test_routes import METRICS_PATH
+from tests.app.rest.routes.rest_calls import METRICS_PATH
 from tests.integration_tests.conftest import (
     _create_raw_mock_messages_gen,
     assert_all_messages_streamed,

@@ -22,8 +22,10 @@ use permission_db::Meta;
 use serde_json::Value;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::RwLock;
 
 pub type PrincipalKey = Option<Principal>;
 pub type ActionKey = Option<Action>;
@@ -332,9 +334,28 @@ impl Caches {
     }
 }
 
+/// Evaluation cache whose writes are guarded by an invalidation generation, so
+/// a decision computed from data read before an invalidation is never stored
+/// after it.
 #[derive(Debug)]
 pub struct EvaluationCache {
     cache: Cache<EvaluationCacheKey, EvaluationCacheValue>,
+    generation: AtomicU64,
+    generation_lock: RwLock<()>,
+}
+
+/// Snapshot of the evaluation cache's invalidation generation, taken before an
+/// evaluation reads metadata or policies and passed to [`EvaluationCache::set`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EvaluationGeneration(u64);
+
+/// Outcome of [`EvaluationCache::set`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EvaluationCacheWrite {
+    /// The decision was stored.
+    Stored,
+    /// The cache was invalidated before the insert, so nothing was stored.
+    Skipped,
 }
 
 impl EvaluationCache {
@@ -344,7 +365,15 @@ impl EvaluationCache {
             .time_to_live(ttl)
             .support_invalidation_closures()
             .build();
-        Self { cache }
+        Self {
+            cache,
+            generation: AtomicU64::new(0),
+            generation_lock: RwLock::new(()),
+        }
+    }
+
+    pub fn generation(&self) -> EvaluationGeneration {
+        EvaluationGeneration(self.generation.load(Ordering::SeqCst))
     }
 
     #[tracing::instrument(level = "debug")]
@@ -357,15 +386,29 @@ impl EvaluationCache {
         self.cache.get(key).await
     }
 
+    /// Stores a decision unless the cache was invalidated after `generation`
+    /// was taken. An invalidation cannot start while the insert is in progress,
+    /// so a stored decision is always removed by the next invalidation.
     #[tracing::instrument(level = "debug")]
-    pub async fn set(&self, key: EvaluationCacheKey, value: EvaluationCacheValue) {
+    pub async fn set(
+        &self,
+        key: EvaluationCacheKey,
+        value: EvaluationCacheValue,
+        generation: EvaluationGeneration,
+    ) -> EvaluationCacheWrite {
+        let _generation_lock = self.generation_lock.read().await;
+        if self.generation() != generation {
+            return EvaluationCacheWrite::Skipped;
+        }
         self.cache.insert(key, value).await;
+        EvaluationCacheWrite::Stored
     }
 
     #[tracing::instrument(level = "debug")]
-    pub fn invalidate(&self, key: &InvalidationKey) {
+    pub async fn invalidate(&self, key: &InvalidationKey) {
         let (invalidated_principal, invalidated_action, invalidated_resource) = key.clone();
 
+        self.advance_generation().await;
         self.cache
             .invalidate_entries_if(move |cache_key, _| {
                 let invalidated = match (
@@ -391,9 +434,15 @@ impl EvaluationCache {
             .unwrap();
     }
 
+    async fn advance_generation(&self) {
+        let _generation_lock = self.generation_lock.write().await;
+        self.generation.fetch_add(1, Ordering::SeqCst);
+    }
+
     #[tracing::instrument(level = "debug")]
-    pub fn invalidate_service(&self, service: &str) {
+    pub async fn invalidate_service(&self, service: &str) {
         let invalidated_service = service.to_string();
+        self.advance_generation().await;
         self.cache
             .invalidate_entries_if(move |cache_key, _| match cache_key.action() {
                 Some(action) if action.service == invalidated_service => true,
@@ -406,7 +455,8 @@ impl EvaluationCache {
     }
 
     #[tracing::instrument(level = "debug")]
-    pub fn invalidate_all(&self) {
+    pub async fn invalidate_all(&self) {
+        self.advance_generation().await;
         self.cache.invalidate_all();
     }
 
@@ -419,10 +469,19 @@ pub type MetadataCacheKey = (MetadataService, Option<MetadataResourceType>);
 pub type MetadataService = String;
 pub type MetadataResourceType = String;
 
+/// Service metadata cache. Every invalidation advances a generation counter, so
+/// metadata read from storage before an invalidation is never cached after it.
 #[derive(Debug)]
 pub struct MetadataCache {
     cache: Cache<MetadataCacheKey, Meta>,
+    generation: AtomicU64,
+    generation_lock: RwLock<()>,
 }
+
+/// Snapshot of the metadata cache's invalidation generation, taken before
+/// metadata is read from storage and passed to [`MetadataCache::set`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MetadataGeneration(u64);
 
 impl MetadataCache {
     pub fn new(ttl: Duration, max_capacity: u64) -> Self {
@@ -431,7 +490,11 @@ impl MetadataCache {
             .max_capacity(max_capacity)
             .support_invalidation_closures()
             .build();
-        Self { cache }
+        Self {
+            cache,
+            generation: AtomicU64::new(0),
+            generation_lock: RwLock::new(()),
+        }
     }
 
     #[tracing::instrument(level = "debug")]
@@ -439,23 +502,45 @@ impl MetadataCache {
         self.cache.get(key).await
     }
 
+    /// Caches `value` read from storage after `generation` was captured with
+    /// [`MetadataCache::generation`]. The value is dropped when an invalidation
+    /// happened since then. An invalidation cannot start while the insert is in
+    /// progress, so a cached value is always removed by the next invalidation.
     #[tracing::instrument(level = "debug")]
-    pub async fn set(&self, key: MetadataCacheKey, value: Meta) {
+    pub async fn set(&self, key: MetadataCacheKey, value: Meta, generation: MetadataGeneration) {
+        let _generation_lock = self.generation_lock.read().await;
+        if self.generation() != generation {
+            return;
+        }
         self.cache.insert(key, value).await;
+    }
+
+    /// Returns the current invalidation generation. Capture it before reading
+    /// the metadata that is passed to [`MetadataCache::set`].
+    pub fn generation(&self) -> MetadataGeneration {
+        MetadataGeneration(self.generation.load(Ordering::SeqCst))
     }
 
     #[tracing::instrument(level = "debug")]
     pub async fn invalidate(&self, key: &MetadataCacheKey) {
+        self.advance_generation().await;
         self.cache.invalidate(key).await;
     }
 
+    async fn advance_generation(&self) {
+        let _generation_lock = self.generation_lock.write().await;
+        self.generation.fetch_add(1, Ordering::SeqCst);
+    }
+
     #[tracing::instrument(level = "debug")]
-    pub fn invalidate_all(&self) {
+    pub async fn invalidate_all(&self) {
+        self.advance_generation().await;
         self.cache.invalidate_all();
     }
 
     #[tracing::instrument(level = "debug")]
-    pub fn invalidate_service(&self, service: &str) {
+    pub async fn invalidate_service(&self, service: &str) {
+        self.advance_generation().await;
         let invalidated_service = service.to_string();
         self.cache
             .invalidate_entries_if(move |cache_key, _| {
@@ -473,8 +558,10 @@ impl MetadataCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use permission_db::{ResourceTypeMeta, ServiceMeta};
     use serde_json::json;
     use std::collections::hash_map::DefaultHasher;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     fn eval_cache(capacity: u64, ttl: Duration) -> EvaluationCache {
         EvaluationCache::new(capacity, ttl)
@@ -562,7 +649,9 @@ mod tests {
 
         assert_ne!(admin_key, member_key);
 
-        cache.set(admin_key.clone(), allow()).await;
+        cache
+            .set(admin_key.clone(), allow(), cache.generation())
+            .await;
         assert_eq!(cache.get(&admin_key).await, Some(allow()));
         assert_eq!(
             cache.get(&member_key).await,
@@ -573,8 +662,8 @@ mod tests {
 
     #[test]
     fn context_key_equates_objects_regardless_of_member_order() {
-        let a = json!({ "ip": "10.0.0.1", "mfa": true });
-        let b = json!({ "mfa": true, "ip": "10.0.0.1" });
+        let a = json!({ "ip": "192.0.2.1", "mfa": true });
+        let b = json!({ "mfa": true, "ip": "192.0.2.1" });
         assert_eq!(context_key(Some(&a)), context_key(Some(&b)));
     }
 
@@ -616,8 +705,8 @@ mod tests {
 
     #[test]
     fn context_key_distinguishes_different_values() {
-        let a = json!({ "ip": "10.0.0.1" });
-        let b = json!({ "ip": "10.0.0.2" });
+        let a = json!({ "ip": "192.0.2.1" });
+        let b = json!({ "ip": "192.0.2.2" });
         assert_ne!(context_key(Some(&a)), context_key(Some(&b)));
     }
 
@@ -642,7 +731,7 @@ mod tests {
         let action = Some(action("storage", "read"));
         let resource = Some(resource("file", "secret.txt"));
 
-        let trusted_context = json!({ "ip": "10.0.0.1", "mfa": true });
+        let trusted_context = json!({ "ip": "192.0.2.1", "mfa": true });
         let untrusted_context = json!({ "ip": "203.0.113.7", "mfa": false });
 
         let trusted_key = EvaluationCacheKey::new(
@@ -660,7 +749,9 @@ mod tests {
 
         assert_ne!(trusted_key, untrusted_key);
 
-        cache.set(trusted_key.clone(), allow()).await;
+        cache
+            .set(trusted_key.clone(), allow(), cache.generation())
+            .await;
 
         assert_eq!(cache.get(&trusted_key).await, Some(allow()));
         assert_eq!(
@@ -669,7 +760,9 @@ mod tests {
             "untrusted context must not reuse trusted context's cached decision"
         );
 
-        cache.set(untrusted_key.clone(), deny()).await;
+        cache
+            .set(untrusted_key.clone(), deny(), cache.generation())
+            .await;
         assert_eq!(cache.get(&trusted_key).await, Some(allow()));
         assert_eq!(cache.get(&untrusted_key).await, Some(deny()));
     }
@@ -696,7 +789,9 @@ mod tests {
             context_key(Some(&with_context)),
         );
 
-        cache.set(key_no_context.clone(), deny()).await;
+        cache
+            .set(key_no_context.clone(), deny(), cache.generation())
+            .await;
 
         assert_eq!(cache.get(&key_no_context).await, Some(deny()));
         assert_eq!(cache.get(&key_with_context).await, None);
@@ -714,25 +809,303 @@ mod tests {
             principal.clone(),
             action.clone(),
             resource.clone(),
-            context_key(Some(&json!({ "ip": "10.0.0.1" }))),
+            context_key(Some(&json!({ "ip": "192.0.2.1" }))),
         );
         let key_b = EvaluationCacheKey::new(
             principal.clone(),
             action.clone(),
             resource.clone(),
-            context_key(Some(&json!({ "ip": "10.0.0.2" }))),
+            context_key(Some(&json!({ "ip": "192.0.2.2" }))),
         );
 
-        cache.set(key_a.clone(), allow()).await;
-        cache.set(key_b.clone(), deny()).await;
+        cache.set(key_a.clone(), allow(), cache.generation()).await;
+        cache.set(key_b.clone(), deny(), cache.generation()).await;
         cache.cache.run_pending_tasks().await;
         assert_eq!(cache.entry_count(), 2);
 
         let invalidation: InvalidationKey = (principal, action, resource);
-        cache.invalidate(&invalidation);
+        cache.invalidate(&invalidation).await;
         cache.cache.run_pending_tasks().await;
 
         assert_eq!(cache.get(&key_a).await, None);
         assert_eq!(cache.get(&key_b).await, None);
+    }
+
+    fn alice_read_key() -> EvaluationCacheKey {
+        EvaluationCacheKey::new(
+            Some(principal("alice")),
+            Some(action("storage", "read")),
+            Some(resource("file", "secret.txt")),
+            context_key(None),
+        )
+    }
+
+    #[tokio::test]
+    async fn set_stores_decision_when_no_invalidation_intervened() {
+        let cache = eval_cache(100, Duration::from_secs(60));
+        let key = alice_read_key();
+        let generation = cache.generation();
+
+        cache.set(key.clone(), allow(), generation).await;
+
+        assert_eq!(cache.get(&key).await, Some(allow()));
+    }
+
+    #[tokio::test]
+    async fn set_skips_decision_computed_before_matching_invalidation() {
+        let cache = eval_cache(100, Duration::from_secs(60));
+        let key = alice_read_key();
+        let generation = cache.generation();
+
+        cache
+            .invalidate(&(Some(principal("alice")), None, None))
+            .await;
+        cache.set(key.clone(), allow(), generation).await;
+
+        assert_eq!(cache.get(&key).await, None);
+    }
+
+    #[tokio::test]
+    async fn set_skips_decision_computed_before_service_invalidation() {
+        let cache = eval_cache(100, Duration::from_secs(60));
+        let key = alice_read_key();
+        let generation = cache.generation();
+
+        cache.invalidate_service("storage").await;
+        cache.set(key.clone(), allow(), generation).await;
+
+        assert_eq!(cache.get(&key).await, None);
+    }
+
+    #[tokio::test]
+    async fn set_skips_decision_computed_before_full_flush() {
+        let cache = eval_cache(100, Duration::from_secs(60));
+        let key = alice_read_key();
+        let generation = cache.generation();
+
+        cache.invalidate_all().await;
+        cache.set(key.clone(), allow(), generation).await;
+
+        assert_eq!(cache.get(&key).await, None);
+    }
+
+    #[tokio::test]
+    async fn set_skips_decision_computed_before_unrelated_invalidation() {
+        let cache = eval_cache(100, Duration::from_secs(60));
+        let key = alice_read_key();
+        let generation = cache.generation();
+
+        cache
+            .invalidate(&(Some(principal("bob")), None, None))
+            .await;
+        cache.set(key.clone(), allow(), generation).await;
+
+        assert_eq!(cache.get(&key).await, None);
+    }
+
+    #[tokio::test]
+    async fn set_stores_decision_computed_after_invalidation() {
+        let cache = eval_cache(100, Duration::from_secs(60));
+        let key = alice_read_key();
+
+        cache.invalidate_all().await;
+        let generation = cache.generation();
+        cache.set(key.clone(), allow(), generation).await;
+
+        assert_eq!(cache.get(&key).await, Some(allow()));
+    }
+
+    #[tokio::test]
+    async fn set_reports_stored_for_current_snapshot() {
+        let cache = eval_cache(100, Duration::from_secs(60));
+
+        let write = cache
+            .set(alice_read_key(), allow(), cache.generation())
+            .await;
+
+        assert_eq!(write, EvaluationCacheWrite::Stored);
+    }
+
+    #[tokio::test]
+    async fn set_reports_skipped_for_stale_snapshot() {
+        let cache = eval_cache(100, Duration::from_secs(60));
+        let generation = cache.generation();
+
+        cache.invalidate_all().await;
+        let write = cache.set(alice_read_key(), allow(), generation).await;
+
+        assert_eq!(write, EvaluationCacheWrite::Skipped);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn set_never_keeps_a_decision_older_than_a_concurrent_invalidation() {
+        let cache = Arc::new(eval_cache(100, Duration::from_secs(60)));
+        let key = alice_read_key();
+
+        for iteration in 0..2_000 {
+            let generation = cache.generation();
+            let arrivals = Arc::new(AtomicUsize::new(0));
+            let writer_done = Arc::new(AtomicBool::new(false));
+            let writer = tokio::spawn({
+                let cache = Arc::clone(&cache);
+                let arrivals = Arc::clone(&arrivals);
+                let writer_done = Arc::clone(&writer_done);
+                let key = key.clone();
+                async move {
+                    wait_for_both(&arrivals).await;
+                    cache.set(key, allow(), generation).await;
+                    writer_done.store(true, Ordering::SeqCst);
+                }
+            });
+            let invalidator = tokio::spawn({
+                let cache = Arc::clone(&cache);
+                let arrivals = Arc::clone(&arrivals);
+                let key = key.clone();
+                async move {
+                    wait_for_both(&arrivals).await;
+                    for _ in 0..iteration % 200 {
+                        std::hint::spin_loop();
+                    }
+                    cache.invalidate_all().await;
+                    loop {
+                        let writer_finished = writer_done.load(Ordering::SeqCst);
+                        assert_eq!(
+                            cache.get(&key).await,
+                            None,
+                            "iteration {iteration} exposed a decision computed before the \
+                             invalidation"
+                        );
+                        if writer_finished {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                }
+            });
+            writer.await.unwrap();
+            invalidator.await.unwrap();
+
+            assert_eq!(
+                cache.get(&key).await,
+                None,
+                "iteration {iteration} kept a decision computed before the invalidation"
+            );
+        }
+    }
+
+    /// Spins until both racing tasks have arrived, so they start within
+    /// nanoseconds of each other instead of a task wake-up apart.
+    async fn wait_for_both(arrivals: &AtomicUsize) {
+        arrivals.fetch_add(1, Ordering::SeqCst);
+        let mut spins = 0u32;
+        while arrivals.load(Ordering::SeqCst) < 2 {
+            spins += 1;
+            if spins.is_multiple_of(4_096) {
+                tokio::task::yield_now().await;
+            } else {
+                std::hint::spin_loop();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn metadata_set_keeps_value_without_invalidation() {
+        let cache = metadata_cache();
+
+        let generation = cache.generation();
+        cache.set(file_meta_key(), file_meta(), generation).await;
+
+        assert_eq!(cache.get(&file_meta_key()).await, Some(file_meta()));
+    }
+
+    fn metadata_cache() -> MetadataCache {
+        MetadataCache::new(Duration::from_secs(60), 100)
+    }
+
+    fn file_meta_key() -> MetadataCacheKey {
+        ("storage".to_string(), Some("file".to_string()))
+    }
+
+    fn file_meta() -> Meta {
+        Meta {
+            service: ServiceMeta::new("storage"),
+            resource: ResourceTypeMeta::new("storage", "file"),
+        }
+    }
+
+    /// Metadata read before an invalidation is not cached after it, so a
+    /// concurrent metadata write cannot be undone by an in-flight request; the
+    /// next read, with a fresh generation, is cached again.
+    #[tokio::test]
+    async fn metadata_set_drops_value_read_before_invalidation() {
+        for invalidation in ["key", "service", "all"] {
+            let cache = metadata_cache();
+
+            let generation = cache.generation();
+            match invalidation {
+                "key" => cache.invalidate(&file_meta_key()).await,
+                "service" => cache.invalidate_service("storage").await,
+                _ => cache.invalidate_all().await,
+            }
+            cache.set(file_meta_key(), file_meta(), generation).await;
+            assert_eq!(cache.get(&file_meta_key()).await, None, "{invalidation}");
+
+            cache
+                .set(file_meta_key(), file_meta(), cache.generation())
+                .await;
+            assert_eq!(
+                cache.get(&file_meta_key()).await,
+                Some(file_meta()),
+                "{invalidation}"
+            );
+        }
+    }
+
+    /// Metadata read before an invalidation is never visible after the
+    /// invalidation returns, not even while the racing insert is in progress.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn metadata_set_never_exposes_value_older_than_a_concurrent_invalidation() {
+        let cache = Arc::new(metadata_cache());
+
+        for iteration in 0..2_000 {
+            let generation = cache.generation();
+            let arrivals = Arc::new(AtomicUsize::new(0));
+            let writer_done = Arc::new(AtomicBool::new(false));
+            let writer = tokio::spawn({
+                let cache = Arc::clone(&cache);
+                let arrivals = Arc::clone(&arrivals);
+                let writer_done = Arc::clone(&writer_done);
+                async move {
+                    wait_for_both(&arrivals).await;
+                    cache.set(file_meta_key(), file_meta(), generation).await;
+                    writer_done.store(true, Ordering::SeqCst);
+                }
+            });
+            let invalidator = tokio::spawn({
+                let cache = Arc::clone(&cache);
+                let arrivals = Arc::clone(&arrivals);
+                async move {
+                    wait_for_both(&arrivals).await;
+                    for _ in 0..iteration % 200 {
+                        std::hint::spin_loop();
+                    }
+                    cache.invalidate_service("storage").await;
+                    loop {
+                        let writer_finished = writer_done.load(Ordering::SeqCst);
+                        assert_eq!(
+                            cache.get(&file_meta_key()).await,
+                            None,
+                            "iteration {iteration} exposed metadata read before the invalidation"
+                        );
+                        if writer_finished {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                }
+            });
+            writer.await.unwrap();
+            invalidator.await.unwrap();
+        }
     }
 }

@@ -5,6 +5,12 @@
 import pytest
 
 from notification_common.scaler.scaler_settings import ScalerSettings
+from tests.conftest import refused_fields
+
+POLL_INTERVAL_FIELDS = (
+    "scaler_poll_interval_hot_seconds",
+    "scaler_poll_interval_cold_seconds",
+)
 
 
 class TestScalerSettings:
@@ -12,22 +18,20 @@ class TestScalerSettings:
     Shipped defaults and field validators for the autoscaler.
 
     ``scaler_min_replicas`` is 3 and ``scaler_scale_down_cooldown_seconds`` is
-    1800 because of the 2026-08-11 sapi-bravo incident: the fleet spent roughly
-    an hour oscillating between 2 and 4 replicas against a real need of about 9
-    pods, so every burst was paid for by re-climbing from a hole the previous
+    1800 because of the 2026-08-11 incident: the fleet spent roughly an hour
+    oscillating between 2 and 4 replicas against a real need of about 9 pods,
+    so every burst was paid for by re-climbing from a hole the previous
     scale-down had just dug. A 3-pod floor stops the fleet digging that hole,
     and a 30-minute scale-down memory stops it re-digging one inside the same
-    load phase. Source of record: the service repo's
-    docs/runbooks/incident-2026-08-11-sapi-bravo-channel-exhaustion.md, and SDD
-    SR-5.5.
+    load phase.
 
     ``scaler_min_available_capacity`` is deliberately NOT retuned alongside
-    them: it is denominated in channel slots, and Epic t1.tj2.wi owns
-    re-expressing and re-sizing it. A future change to THAT number is that
-    Epic's intentional update.
+    them: it is denominated in channel slots, and re-expressing and re-sizing
+    it is separate work. A future change to THAT number is an intentional
+    update.
 
-    A failure on any of these values is expected from the Epic that owns it and
-    must be an intentional test update, not silent drift.
+    A failure on any of these values is expected from the change that retunes
+    it and must be an intentional test update, not silent drift.
     """
 
     def test_default_values(self):
@@ -107,7 +111,7 @@ class TestMinReplicasFloorValidator:
     next door is deliberately NOT enforced this way -- it is reported as a
     startup WARNING instead, see
     ``TestLogStartupConfig::test_a_floor_above_the_ceiling_is_reported_once``
-    in tests/scaler/test_autoscaler.py -- because a cross-field failure would
+    in tests/scaler/autoscaler/test_lifecycle.py -- because a cross-field failure would
     take the scaler down rather than degrade it. The stabilization-vs-window
     pair below is a second instance of that same policy, pinned by
     ``test_stabilization_default_is_at_least_the_window_default``.
@@ -143,6 +147,55 @@ class TestMinReplicasFloorValidator:
             ScalerSettings()
 
         assert "scaler_min_replicas must be at least 1" in str(exc.value)
+
+
+class TestMetricsTimeoutBound:
+    """
+    ``scaler_metrics_timeout_seconds`` is finite and above 0, checked at load.
+
+    aiohttp runs a timeout of 0 or less as no timeout, so one pod that never
+    answers would hold the poll forever, and an infinite timeout fails every
+    scrape. The value is set through the environment, as a deployment without
+    a chart sets it.
+    """
+
+    FIELD = "scaler_metrics_timeout_seconds"
+
+    def test_accepts_a_small_positive_value(self, setting_env):
+        setting_env(self.FIELD, "0.001")
+
+        assert ScalerSettings().scaler_metrics_timeout_seconds == 0.001
+
+    @pytest.mark.parametrize("value", ["0", "-1", "inf", "nan"])
+    def test_refuses_a_value_out_of_range_naming_the_field(self, setting_env, value):
+        setting_env(self.FIELD, value)
+
+        assert refused_fields(ScalerSettings) == [self.FIELD]
+
+
+class TestPollIntervalBounds:
+    """
+    Both poll intervals are finite and above 0, checked at load.
+
+    At 0 or less the loop spins, listing pods and scraping every one on each
+    pass, and an infinite interval never polls again. Each value is set through
+    the environment.
+    """
+
+    @pytest.mark.parametrize("field", POLL_INTERVAL_FIELDS)
+    def test_accepts_a_small_positive_value(self, setting_env, field):
+        setting_env(field, "0.001")
+
+        assert getattr(ScalerSettings(), field) == 0.001
+
+    @pytest.mark.parametrize("field", POLL_INTERVAL_FIELDS)
+    @pytest.mark.parametrize("value", ["0", "-1", "inf"])
+    def test_refuses_a_value_out_of_range_naming_the_field(
+        self, setting_env, field, value
+    ):
+        setting_env(field, value)
+
+        assert refused_fields(ScalerSettings) == [field]
 
 
 class TestRetunedAntiFlappingDefaults:
@@ -191,9 +244,9 @@ class TestScaleDownSmoothingSettings:
     cannot age into the trailing window and reverse the very scale-up that
     produced it.
 
-    Both are sized-for-the-profile defaults, not measured optima: Epic
-    t1.tj2.wi owns any retune. A failure here from that work is expected and
-    must be an intentional test update, not silent drift.
+    Both are sized-for-the-profile defaults, not measured optima, and may be
+    retuned. A failure here from a retune is expected and must be an
+    intentional test update, not silent drift.
 
     The field names are themselves the operator-facing contract. The service
     chart's channelPoolAutoscaling values map onto OMNI_EVENTS_<FIELD>, and

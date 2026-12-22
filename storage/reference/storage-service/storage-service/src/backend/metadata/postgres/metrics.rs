@@ -33,18 +33,8 @@ pub struct Metrics {
     pub query_metadata_batch_count: ResultMetrics,
     pub query_metadata_batch_batch_size: BoundUIntHistogram,
     pub query_metadata_batch_response_size: BoundUIntHistogram,
-    pub upsert_metadata_batch_latency: BoundTimerMetric,
-    pub upsert_metadata_batch_count: ResultMetrics,
-    pub upsert_metadata_batch_size: BoundUIntHistogram,
-    pub upsert_metadata_batch_response_size: BoundUIntHistogram,
-    pub update_metadata_batch_latency: BoundTimerMetric,
-    pub update_metadata_batch_count: ResultMetrics,
-    pub update_metadata_batch_size: BoundUIntHistogram,
-    pub update_metadata_batch_response_size: BoundUIntHistogram,
-    pub delete_metadata_batch_latency: BoundTimerMetric,
-    pub delete_metadata_batch_count: ResultMetrics,
-    pub delete_metadata_batch_size: BoundUIntHistogram,
-    pub delete_metadata_batch_response_size: BoundUIntHistogram,
+    pub write_entry: PipelineMetrics,
+    pub delete_entry: PipelineMetrics,
 }
 
 impl Metrics {
@@ -98,30 +88,8 @@ impl Metrics {
                 "query_metadata_batch",
                 backend_id,
             ),
-            upsert_metadata_batch_latency: bind_op_latency(op_latency, "upsert_metadata_batch", backend_id),
-            upsert_metadata_batch_count: bind_op_results(op_results, "upsert_metadata_batch", backend_id),
-            upsert_metadata_batch_size: bind_batch_size(op_batch_size, "upsert_metadata_batch", backend_id),
-            upsert_metadata_batch_response_size: bind_response_size(
-                op_response_size,
-                "upsert_metadata_batch",
-                backend_id,
-            ),
-            update_metadata_batch_count: bind_op_results(op_results, "update_metadata_batch", backend_id),
-            update_metadata_batch_latency: bind_op_latency(op_latency, "update_metadata_batch", backend_id),
-            update_metadata_batch_size: bind_batch_size(op_batch_size, "update_metadata_batch", backend_id),
-            update_metadata_batch_response_size: bind_response_size(
-                op_response_size,
-                "update_metadata_batch",
-                backend_id,
-            ),
-            delete_metadata_batch_count: bind_op_results(op_results, "delete_metadata_batch", backend_id),
-            delete_metadata_batch_latency: bind_op_latency(op_latency, "delete_metadata_batch", backend_id),
-            delete_metadata_batch_size: bind_batch_size(op_batch_size, "delete_metadata_batch", backend_id),
-            delete_metadata_batch_response_size: bind_response_size(
-                op_response_size,
-                "delete_metadata_batch",
-                backend_id,
-            ),
+            write_entry: PipelineMetrics::new(op_latency, op_results, op_batch_size, "write_entry", backend_id),
+            delete_entry: PipelineMetrics::new(op_latency, op_results, op_batch_size, "delete_entry", backend_id),
         }
     }
 }
@@ -129,6 +97,28 @@ impl Metrics {
 impl std::fmt::Debug for Metrics {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Metrics").finish_non_exhaustive()
+    }
+}
+
+pub struct PipelineMetrics {
+    pub latency: BoundTimerMetric,
+    pub count: ResultMetrics,
+    pub batch_size: BoundUIntHistogram,
+}
+
+impl PipelineMetrics {
+    fn new(
+        op_latency: &TimerMetric,
+        op_results: &UIntCounter,
+        op_batch_size: &UIntHistogram,
+        query: &'static str,
+        backend_id: &str,
+    ) -> Self {
+        Self {
+            latency: bind_op_latency(op_latency, query, backend_id),
+            count: bind_op_results(op_results, query, backend_id),
+            batch_size: bind_batch_size(op_batch_size, query, backend_id),
+        }
     }
 }
 

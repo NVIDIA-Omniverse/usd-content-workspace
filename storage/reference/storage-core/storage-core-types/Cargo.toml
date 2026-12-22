@@ -10,7 +10,7 @@ license.workspace = true
 name = "storage-core-types"
 repository.workspace = true
 rust-version.workspace = true
-version = "0.6.0-alpha.1"
+version = "0.6.0-alpha.2"
 
 [dependencies]
 http = "1.5.0"

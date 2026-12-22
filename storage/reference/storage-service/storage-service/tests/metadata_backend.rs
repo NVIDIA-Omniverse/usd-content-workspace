@@ -22,7 +22,7 @@ use crate::common::{
         UpdateMetadataBatchRequestEntry, UserMetadataValue,
     },
     env::get_env,
-    metrics::PostgresMetadataBackendMetrics,
+    metrics::{CacheMetrics, PostgresMetadataBackendMetrics},
     random::{get_random_path, get_random_path_item},
     service::Service,
     types::Interface,
@@ -811,7 +811,7 @@ async fn test_postgres_update_metadata_batch(
     assert_eq!(
         after_update,
         PostgresMetadataBackendMetrics {
-            upsert_metadata_batch_count: before_update.upsert_metadata_batch_count + expected_queries,
+            write_entry_count: before_update.write_entry_count + expected_queries,
             ..before_update
         }
     );
@@ -1073,7 +1073,7 @@ async fn test_postgres_delete_metadata_batch(
     assert_eq!(
         after_delete,
         PostgresMetadataBackendMetrics {
-            delete_metadata_batch_count: before_delete.delete_metadata_batch_count + 1,
+            delete_entry_count: before_delete.delete_entry_count + 1,
             ..before_delete
         }
     );
@@ -2006,6 +2006,126 @@ async fn test_metadata_cache_get_metadata_populates_key_cache(
     );
 }
 
+/// The metadata cache keys the resource address of a path that ends in a slash and the folder address of the path
+/// apart, although release 1.2.5 keys both by one resource URI: a read of both that the cache serves returns the value
+/// of each.
+#[rstest]
+#[serial(postgres_cache)]
+#[test_log::test(tokio::test)]
+async fn test_metadata_cache_keeps_the_resource_address_and_the_folder_address_of_a_path_apart(
+    postgres_cache_metadata_service: &Service,
+) {
+    use crate::common::clients::metadata::types::v1beta2::{
+        GetMetadataBatchRequest, ResourceLocation, ResourceLocationExt as _,
+    };
+
+    let client = postgres_cache_metadata_service
+        .metadata_v1beta2_client(Interface::Grpc)
+        .await;
+    let metrics = postgres_cache_metadata_service.metrics_client();
+    let uri = create_resource_uri();
+    let resource = ResourceLocation::resource_address(format!("{uri}/"));
+    let folder = ResourceLocation::folder_address(&uri);
+    let resource_etag = set_v1beta2_metadata_value(&client, resource.clone(), "resource").await;
+    let folder_etag = set_v1beta2_metadata_value(&client, folder.clone(), "folder").await;
+    let request = GetMetadataBatchRequest {
+        requests: vec![
+            create_v1beta2_get_metadata_batch_request_entry(resource),
+            create_v1beta2_get_metadata_batch_request_entry(folder),
+        ],
+    };
+    // Populate the cache.
+    client.get_metadata_batch_sorted(request.clone()).await.unwrap();
+    let backend_before = metrics.get_postgres_metadata_backend_metrics().await;
+    let cache_before = metrics.get_metadata_cache_metrics().await;
+
+    let response = client.get_metadata_batch_sorted(request).await.unwrap();
+
+    assert_eq!(
+        response.results,
+        [
+            create_v1beta2_get_metadata_batch_success_response_entry(0, "resource", resource_etag),
+            create_v1beta2_get_metadata_batch_success_response_entry(1, "folder", folder_etag),
+        ]
+    );
+    assert_eq!(metrics.get_postgres_metadata_backend_metrics().await, backend_before);
+    assert_eq!(
+        metrics.get_metadata_cache_metrics().await,
+        CacheMetrics {
+            cache_access: cache_before.cache_access + 2,
+            ..cache_before
+        }
+    );
+}
+
+/// The metadata cache keeps the queries of the resource address of a path that ends in a slash and of the folder
+/// address of the path apart, although release 1.2.5 keys both by one resource URI: queries of both that the cache
+/// serves return the value of each.
+#[rstest]
+#[serial(postgres_cache)]
+#[test_log::test(tokio::test)]
+async fn test_metadata_cache_keeps_the_queries_of_the_resource_address_and_the_folder_address_of_a_path_apart(
+    postgres_cache_metadata_service: &Service,
+) {
+    use crate::common::clients::metadata::types::v1beta2::{
+        QueryMetadataRequest, QueryMetadataResponseEntry, ResourceLocation, ResourceLocationExt as _, UserMetadataValue,
+    };
+
+    let client = postgres_cache_metadata_service
+        .metadata_v1beta2_client(Interface::Grpc)
+        .await;
+    let metrics = postgres_cache_metadata_service.metrics_client();
+    let uri = create_resource_uri();
+    let resource = QueryMetadataRequest {
+        resource_location: Some(ResourceLocation::resource_address(format!("{uri}/"))),
+        namespace: None,
+    };
+    let folder = QueryMetadataRequest {
+        resource_location: Some(ResourceLocation::folder_address(&uri)),
+        namespace: None,
+    };
+    let resource_etag =
+        set_v1beta2_metadata_value(&client, resource.resource_location.clone().unwrap(), "resource").await;
+    let folder_etag = set_v1beta2_metadata_value(&client, folder.resource_location.clone().unwrap(), "folder").await;
+    // Populate the cache.
+    client.query_metadata_sorted(resource.clone()).await.unwrap();
+    client.query_metadata_sorted(folder.clone()).await.unwrap();
+    let backend_before = metrics.get_postgres_metadata_backend_metrics().await;
+    let cache_before = metrics.get_metadata_cache_metrics().await;
+
+    let resource_response = client.query_metadata_sorted(resource).await.unwrap();
+    let folder_response = client.query_metadata_sorted(folder).await.unwrap();
+
+    assert_eq!(
+        resource_response.results,
+        [QueryMetadataResponseEntry {
+            user_metadata_key: "a".into(),
+            user_metadata: Some(UserMetadataValue {
+                value: Some(create_string_value("resource")),
+                etag: resource_etag,
+            }),
+        }]
+    );
+    assert_eq!(
+        folder_response.results,
+        [QueryMetadataResponseEntry {
+            user_metadata_key: "a".into(),
+            user_metadata: Some(UserMetadataValue {
+                value: Some(create_string_value("folder")),
+                etag: folder_etag,
+            }),
+        }]
+    );
+    assert_eq!(metrics.get_postgres_metadata_backend_metrics().await, backend_before);
+    assert_eq!(
+        metrics.get_metadata_cache_metrics().await,
+        CacheMetrics {
+            cache_access: cache_before.cache_access + 2,
+            ..cache_before
+        }
+    );
+}
+
 #[rstest]
 #[serial(postgres_cache)]
 #[test_log::test(tokio::test)]
@@ -2143,7 +2263,7 @@ async fn test_metadata_cache_update_metadata_invalidates_key_cache(
     assert_eq!(
         after_write_2,
         PostgresMetadataBackendMetrics {
-            upsert_metadata_batch_count: after_read_1.upsert_metadata_batch_count + 1,
+            write_entry_count: after_read_1.write_entry_count + 1,
             ..after_read_1
         }
     );
@@ -2244,7 +2364,7 @@ async fn test_metadata_cache_update_metadata_invalidates_query_cache(
     assert_eq!(
         after_write_2,
         PostgresMetadataBackendMetrics {
-            upsert_metadata_batch_count: after_read_1.upsert_metadata_batch_count + 1,
+            write_entry_count: after_read_1.write_entry_count + 1,
             ..after_read_1
         }
     );
@@ -2328,7 +2448,7 @@ async fn test_metadata_cache_delete_metadata_invalidates_key_cache(
     assert_eq!(
         after_write_2,
         PostgresMetadataBackendMetrics {
-            delete_metadata_batch_count: after_read_1.delete_metadata_batch_count + 1,
+            delete_entry_count: after_read_1.delete_entry_count + 1,
             ..after_read_1
         }
     );
@@ -2416,7 +2536,7 @@ async fn test_metadata_cache_delete_metadata_invalidates_query_cache(
     assert_eq!(
         after_write_2,
         PostgresMetadataBackendMetrics {
-            delete_metadata_batch_count: after_read_1.delete_metadata_batch_count + 1,
+            delete_entry_count: after_read_1.delete_entry_count + 1,
             ..after_read_1
         }
     );
@@ -2732,8 +2852,7 @@ async fn test_metadata_cache_update_metadata_batch_invalidates_key_cache(
     assert_eq!(
         after_write_2,
         PostgresMetadataBackendMetrics {
-            update_metadata_batch_count: after_read_1.update_metadata_batch_count + 1,
-            upsert_metadata_batch_count: after_read_1.upsert_metadata_batch_count + 1,
+            write_entry_count: after_read_1.write_entry_count + 1,
             ..after_read_1
         }
     );
@@ -2868,8 +2987,7 @@ async fn test_metadata_cache_update_metadata_batch_invalidates_query_cache(
     assert_eq!(
         after_update_2,
         PostgresMetadataBackendMetrics {
-            update_metadata_batch_count: after_query_1.update_metadata_batch_count + 1,
-            upsert_metadata_batch_count: after_query_1.upsert_metadata_batch_count + 1,
+            write_entry_count: after_query_1.write_entry_count + 1,
             ..after_query_1
         }
     );
@@ -3005,7 +3123,7 @@ async fn test_metadata_cache_delete_metadata_batch_invalidates_key_cache(
     assert_eq!(
         after_write_2,
         PostgresMetadataBackendMetrics {
-            delete_metadata_batch_count: after_read_1.delete_metadata_batch_count + 1,
+            delete_entry_count: after_read_1.delete_entry_count + 1,
             ..after_read_1
         }
     );
@@ -3161,7 +3279,7 @@ async fn test_metadata_cache_delete_metadata_batch_invalidates_query_cache(
     assert_eq!(
         after_write_2,
         PostgresMetadataBackendMetrics {
-            delete_metadata_batch_count: after_read_1.delete_metadata_batch_count + 1,
+            delete_entry_count: after_read_1.delete_entry_count + 1,
             ..after_read_1
         }
     );
@@ -3471,7 +3589,7 @@ async fn test_metadata_cache_update_metadata_batch_respects_namespace(
     assert_eq!(
         after_write_1,
         PostgresMetadataBackendMetrics {
-            upsert_metadata_batch_count: before_write.upsert_metadata_batch_count + 1,
+            write_entry_count: before_write.write_entry_count + 1,
             ..before_write
         }
     );
@@ -3600,7 +3718,7 @@ async fn test_metadata_cache_delete_metadata_batch_respects_namespace(
     assert_eq!(
         after_write_1,
         PostgresMetadataBackendMetrics {
-            delete_metadata_batch_count: before_write.delete_metadata_batch_count + 1,
+            delete_entry_count: before_write.delete_entry_count + 1,
             ..before_write
         }
     );
@@ -3866,7 +3984,6 @@ async fn test_batch_get_metadata_canonicalizes_uris(canon_metadata_service: &Ser
                 create_get_metadata_batch_resource_address_request_entry(&resource_address_canon, "a"),
                 create_get_metadata_batch_resource_identity_request_entry(&resource_address_canon, "a"),
                 create_get_metadata_batch_folder_address_request_entry(&resource_address_canon, "a"),
-                create_get_metadata_batch_resource_address_request_entry(&resource_identity_canon, "a"),
                 create_get_metadata_batch_resource_identity_request_entry(&resource_identity_canon, "a"),
                 create_get_metadata_batch_folder_address_request_entry(&resource_identity_canon, "a"),
                 create_get_metadata_batch_resource_address_request_entry(&folder_address_canon, "a"),
@@ -3896,17 +4013,102 @@ async fn test_batch_get_metadata_canonicalizes_uris(canon_metadata_service: &Ser
                 create_get_metadata_batch_success_response_entry(0, value_ra.clone(), &etag_ra),
                 create_get_metadata_batch_resource_uri_invalid_response_entry(1),
                 create_get_metadata_batch_success_response_entry(2, value_fa.clone(), &etag_fa),
-                create_get_metadata_batch_success_response_entry(3, value_ra.clone(), &etag_ra),
-                create_get_metadata_batch_success_response_entry(4, value_ri.clone(), &etag_ri),
+                create_get_metadata_batch_success_response_entry(3, value_ri.clone(), &etag_ri),
+                create_get_metadata_batch_success_response_entry(4, value_fa.clone(), &etag_fa),
                 create_get_metadata_batch_success_response_entry(5, value_fa.clone(), &etag_fa),
-                create_get_metadata_batch_success_response_entry(6, value_fa.clone(), &etag_fa),
-                create_get_metadata_batch_resource_uri_invalid_response_entry(7),
+                create_get_metadata_batch_resource_uri_invalid_response_entry(6),
+                create_get_metadata_batch_success_response_entry(7, value_fa.clone(), &etag_fa),
                 create_get_metadata_batch_success_response_entry(8, value_fa.clone(), &etag_fa),
                 create_get_metadata_batch_success_response_entry(9, value_fa.clone(), &etag_fa),
-                create_get_metadata_batch_success_response_entry(10, value_fa.clone(), &etag_fa),
-                create_get_metadata_batch_success_response_entry(11, value_ri.clone(), &etag_ri),
+                create_get_metadata_batch_success_response_entry(10, value_ri.clone(), &etag_ri),
             ]
         },
+    );
+}
+
+/// The content at a resource address reads what was written through any form of its address that canonicalizes alike:
+/// the address drops a query other than its version ID and decodes percent-encoded unreserved characters. The content
+/// at another version, at another etag, and the resource address itself are other locations.
+#[rstest]
+#[test_log::test(tokio::test)]
+async fn test_batch_get_metadata_canonicalizes_content_at_resource_address_uris(canon_metadata_service: &Service) {
+    use crate::common::clients::metadata::types::v1beta2::{
+        get_metadata_batch_response_entry, GetMetadataBatchRequest, GetMetadataBatchRequestEntry, ResourceLocation,
+        ResourceLocationExt as _, UpdateMetadataBatchRequest, UpdateMetadataBatchRequestEntry,
+    };
+
+    let client = canon_metadata_service.metadata_v1beta2_client(Interface::Grpc).await;
+    let address = create_resource_uri();
+    let (head, last) = address.split_at(address.len() - 1);
+    let encoded_address = format!("{head}%{:02X}", last.as_bytes()[0]);
+    client
+        .update_metadata_batch_sorted(UpdateMetadataBatchRequest {
+            requests: vec![
+                UpdateMetadataBatchRequestEntry {
+                    resource_location: Some(ResourceLocation::content_at_resource_address(&address, "\"e1\"")),
+                    user_metadata_key: "a".into(),
+                    user_metadata: Some(create_string_value("content")),
+                    expected_etag: None,
+                    namespace: None,
+                },
+                UpdateMetadataBatchRequestEntry {
+                    resource_location: Some(ResourceLocation::content_at_resource_address(
+                        format!("{address}?version-id=v1"),
+                        "\"e1\"",
+                    )),
+                    user_metadata_key: "a".into(),
+                    user_metadata: Some(create_string_value("versioned")),
+                    expected_etag: None,
+                    namespace: None,
+                },
+            ],
+        })
+        .await
+        .unwrap();
+    let entry = |location: ResourceLocation| GetMetadataBatchRequestEntry {
+        resource_location: Some(location),
+        user_metadata_key: "a".into(),
+        namespace: None,
+    };
+
+    let response = client
+        .get_metadata_batch_sorted(GetMetadataBatchRequest {
+            requests: vec![
+                entry(ResourceLocation::content_at_resource_address(
+                    format!("{address}?a=b&c=d"),
+                    "\"e1\"",
+                )),
+                entry(ResourceLocation::content_at_resource_address(
+                    &encoded_address,
+                    "\"e1\"",
+                )),
+                entry(ResourceLocation::content_at_resource_address(
+                    format!("{address}?a=b&version-id=v1&c=d"),
+                    "\"e1\"",
+                )),
+                entry(ResourceLocation::content_at_resource_address(&address, "\"e2\"")),
+                entry(ResourceLocation::resource_address(&address)),
+            ],
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(
+        response
+            .results
+            .into_iter()
+            .map(|result| match result.outcome {
+                Some(get_metadata_batch_response_entry::Outcome::Success(value)) => value.value,
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        [
+            Some(create_string_value("content")),
+            Some(create_string_value("content")),
+            Some(create_string_value("versioned")),
+            None,
+            None,
+        ],
     );
 }
 
@@ -3957,6 +4159,7 @@ async fn test_query_metadata_canonicalizes_uris(canon_metadata_service: &Service
         .await
         .unwrap();
 
+    // A resource address drops its etag query, so it reads the plain resource address rather than the identity.
     assert_eq!(query_response_2, QueryMetadataResponse::default());
 }
 
@@ -4748,6 +4951,63 @@ fn create_string_value(value: impl Into<String>) -> Value {
 
 fn create_resource_uri() -> String {
     get_env().unwrap_s3().resource_url(get_random_path())
+}
+
+/// Writes `value` as the value of the key `a` through a location of the Metadata API v1beta2 and returns its etag.
+async fn set_v1beta2_metadata_value(
+    client: &crate::common::clients::metadata::v1beta2::Client,
+    location: crate::common::clients::metadata::types::v1beta2::ResourceLocation,
+    value: &str,
+) -> String {
+    use crate::common::clients::metadata::types::v1beta2::{
+        update_metadata_batch_response_entry::Outcome, UpdateMetadataBatchRequest, UpdateMetadataBatchRequestEntry,
+    };
+
+    let response = client
+        .update_metadata_batch_sorted(UpdateMetadataBatchRequest {
+            requests: vec![UpdateMetadataBatchRequestEntry {
+                resource_location: Some(location),
+                user_metadata_key: "a".into(),
+                user_metadata: Some(create_string_value(value)),
+                expected_etag: None,
+                namespace: None,
+            }],
+        })
+        .await
+        .unwrap();
+
+    match &response.results[0].outcome {
+        Some(Outcome::Success(success)) => success.etag.clone(),
+        outcome => panic!("success outcome expected, got {outcome:?}"),
+    }
+}
+
+fn create_v1beta2_get_metadata_batch_request_entry(
+    location: crate::common::clients::metadata::types::v1beta2::ResourceLocation,
+) -> crate::common::clients::metadata::types::v1beta2::GetMetadataBatchRequestEntry {
+    crate::common::clients::metadata::types::v1beta2::GetMetadataBatchRequestEntry {
+        resource_location: Some(location),
+        user_metadata_key: "a".into(),
+        namespace: None,
+    }
+}
+
+fn create_v1beta2_get_metadata_batch_success_response_entry(
+    request_index: u32,
+    value: &str,
+    etag: String,
+) -> crate::common::clients::metadata::types::v1beta2::GetMetadataBatchResponseEntry {
+    use crate::common::clients::metadata::types::v1beta2::{
+        get_metadata_batch_response_entry::Outcome, GetMetadataBatchResponseEntry, UserMetadataValue,
+    };
+
+    GetMetadataBatchResponseEntry {
+        request_index,
+        outcome: Some(Outcome::Success(UserMetadataValue {
+            value: Some(create_string_value(value)),
+            etag,
+        })),
+    }
 }
 
 fn create_not_found_batch_error_entry() -> BatchErrorEntry {

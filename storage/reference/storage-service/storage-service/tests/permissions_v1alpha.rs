@@ -13,6 +13,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// v1alpha and v1beta keep the resource identity surface, deprecated in favour of v1beta2.
+#![allow(deprecated)]
+
 mod common;
 
 use std::ops::Deref;
@@ -30,7 +33,7 @@ use crate::common::clients::{
 };
 use crate::common::env::get_env;
 use crate::common::random::{get_random_alphanumeric_string, get_random_bytes, get_random_path};
-use crate::common::service::Service as StorageService;
+use crate::common::service::{Builder as StorageServiceBuilder, Service as StorageService};
 use crate::common::url::get_stat_query_pairs;
 
 use assert_matches::assert_matches;
@@ -45,6 +48,10 @@ use storage_service_test::mocks::permissions::{
 };
 
 use tonic::Code;
+
+const EXEMPT_NAMESPACE: &str = "exempt";
+
+const ROOT_S3_ENDPOINT: &str = "https://bucket.example";
 
 #[derive(Debug, Copy, Clone)]
 enum PermissionBackend {
@@ -217,6 +224,57 @@ impl StorageFixture {
     /// Build a fixture whose Azure endpoint either enforces the permission layer
     /// or opts out of it (`enable_az_permissions = false` for a public bucket).
     fn with_az_permissions(include_acl_in_all_keys: bool, enable_az_permissions: bool) -> Self {
+        Self::with_options(include_acl_in_all_keys, enable_az_permissions, |builder| builder)
+    }
+
+    /// Build a fixture whose metadata backend requires namespace permissions, except for the
+    /// `EXEMPT_NAMESPACE` namespace.
+    fn with_namespace_permissions(
+        include_acl_in_all_keys: bool,
+        enable_az_permissions: bool,
+        action_names: Option<serde_json::Value>,
+    ) -> Self {
+        Self::with_options(include_acl_in_all_keys, enable_az_permissions, |builder| {
+            let builder = builder.enable_metadata_namespace_permissions([EXEMPT_NAMESPACE]);
+            if let Some(action_names) = action_names.clone() {
+                builder.action_names(action_names)
+            } else {
+                builder
+            }
+        })
+    }
+
+    /// Build a fixture with an S3 endpoint at `ROOT_S3_ENDPOINT`, which has no path, bound to a
+    /// metadata backend that requires namespace permissions.
+    fn with_root_s3_namespace_permissions() -> Self {
+        Self::with_options(false, true, |builder| {
+            let env = get_env().unwrap_s3();
+
+            builder
+                .with_s3_config(serde_json::json!({
+                    "endpoints": {
+                        ROOT_S3_ENDPOINT: {
+                            "credentials": {
+                                "access_key": {
+                                    "access_key_id": &env.access_key_id,
+                                    "secret_access_key": &env.secret_access_key,
+                                },
+                            },
+                            "endpoint_url": env.endpoint_url(),
+                            "addressing_style": "path",
+                            "metadata_backend": "default",
+                        },
+                    },
+                }))
+                .enable_metadata_namespace_permissions(Vec::<String>::new())
+        })
+    }
+
+    fn with_options(
+        include_acl_in_all_keys: bool,
+        enable_az_permissions: bool,
+        configure: impl Fn(StorageServiceBuilder) -> StorageServiceBuilder,
+    ) -> Self {
         let rest_permission_context = Context::new();
         let rest_permission_service = RestPermissionService::new(rest_permission_context.clone());
 
@@ -224,16 +282,20 @@ impl StorageFixture {
         let grpc_permission_service = GrpcPermissionService::new(grpc_permission_context.clone());
 
         Self {
-            rest_storage_service: StorageService::builder()
-                .enable_az_with_permissions(true, enable_az_permissions)
-                .enable_postgres_metadata()
-                .enable_permissions("rest", rest_permission_service.endpoint_url(), include_acl_in_all_keys)
-                .start(),
-            grpc_storage_service: StorageService::builder()
-                .enable_az_with_permissions(true, enable_az_permissions)
-                .enable_postgres_metadata()
-                .enable_permissions("grpc", grpc_permission_service.endpoint_url(), include_acl_in_all_keys)
-                .start(),
+            rest_storage_service: configure(
+                StorageService::builder()
+                    .enable_az_with_permissions(true, enable_az_permissions)
+                    .enable_postgres_metadata()
+                    .enable_permissions("rest", rest_permission_service.endpoint_url(), include_acl_in_all_keys),
+            )
+            .start(),
+            grpc_storage_service: configure(
+                StorageService::builder()
+                    .enable_az_with_permissions(true, enable_az_permissions)
+                    .enable_postgres_metadata()
+                    .enable_permissions("grpc", grpc_permission_service.endpoint_url(), include_acl_in_all_keys),
+            )
+            .start(),
             _grpc_permission_service: grpc_permission_service,
             _rest_permission_service: rest_permission_service,
             rest_permission_context,
@@ -280,6 +342,43 @@ fn bypassed_storage_fixture() -> StorageFixture {
 #[once]
 fn bypassed_storage_fixture_with_injected_metadata_acls() -> StorageFixture {
     StorageFixture::with_az_permissions(true, false)
+}
+
+#[fixture]
+#[once]
+fn namespace_storage_fixture() -> StorageFixture {
+    StorageFixture::with_namespace_permissions(false, true, None)
+}
+
+#[fixture]
+#[once]
+fn namespace_storage_fixture_with_injected_metadata_acls() -> StorageFixture {
+    StorageFixture::with_namespace_permissions(true, true, None)
+}
+
+#[fixture]
+#[once]
+fn bypassed_namespace_storage_fixture() -> StorageFixture {
+    StorageFixture::with_namespace_permissions(false, false, None)
+}
+
+#[fixture]
+#[once]
+fn root_s3_namespace_storage_fixture() -> StorageFixture {
+    StorageFixture::with_root_s3_namespace_permissions()
+}
+
+#[fixture]
+#[once]
+fn namespace_storage_fixture_with_action_names() -> StorageFixture {
+    StorageFixture::with_namespace_permissions(
+        false,
+        true,
+        Some(serde_json::json!({
+            "get_metadata": "get-metadata",
+            "update_metadata": "update-metadata",
+        })),
+    )
 }
 
 #[rstest]
@@ -830,6 +929,118 @@ async fn test_fetch_write_type_info_returns_permission_denied_on_forbidden_actio
 #[ignore = "not yet fixed"]
 async fn test_fetch_write_type_info_returns_unauthorized_on_missing_header() {
     todo!();
+}
+
+#[rstest]
+#[case(PermissionBackend::Grpc, Interface::Grpc)]
+#[case(PermissionBackend::Rest, Interface::Rest)]
+#[test_log::test(tokio::test)]
+async fn test_get_optimistic_locking_support(
+    storage_fixture: &StorageFixture,
+    #[case] backend: PermissionBackend,
+    #[case] interface: Interface,
+) {
+    use crate::common::clients::fileobject::types::v1alpha::GetOptimisticLockingSupportRequest;
+
+    let service_set = storage_fixture.service_set(backend);
+    let rule_set = service_set.permission_context.new_rule_set();
+    let client = service_set.fileobject_v1alpha_client(interface).await;
+    let path = get_random_path();
+
+    // Allow write for the address. The query must succeed.
+    let resource_address = service_set.az_url_builder().path(path).to_string();
+    rule_set.allow_object_write(&resource_address);
+
+    let response = client
+        .get_optimistic_locking_support(GetOptimisticLockingSupportRequest { resource_address })
+        .await
+        .expect("optimistic locking support query failed");
+
+    assert!(response.supports_write);
+}
+
+#[rstest]
+#[case(PermissionBackend::Grpc, Interface::Grpc)]
+#[case(PermissionBackend::Rest, Interface::Rest)]
+#[test_log::test(tokio::test)]
+async fn test_get_optimistic_locking_support_returns_permission_denied_on_forbidden_action(
+    storage_fixture: &StorageFixture,
+    #[case] backend: PermissionBackend,
+    #[case] interface: Interface,
+) {
+    use crate::common::clients::fileobject::types::v1alpha::GetOptimisticLockingSupportRequest;
+
+    let service_set = storage_fixture.service_set(backend);
+    let rule_set = service_set.permission_context.new_rule_set();
+    let client = service_set.fileobject_v1alpha_client(interface).await;
+    let path = get_random_path();
+
+    // Allow only read for the address. The query needs write access, so it must fail.
+    let resource_address = service_set.az_url_builder().path(path).to_string();
+    rule_set.allow_object_read(&resource_address);
+
+    let status = client
+        .get_optimistic_locking_support(GetOptimisticLockingSupportRequest { resource_address })
+        .await
+        .expect_err("optimistic locking support query is expected to fail");
+
+    assert_eq!(status.code(), Code::PermissionDenied);
+}
+
+#[rstest]
+#[case(PermissionBackend::Grpc, Interface::Grpc)]
+#[case(PermissionBackend::Rest, Interface::Rest)]
+#[test_log::test(tokio::test)]
+async fn test_get_native_metadata_support(
+    storage_fixture: &StorageFixture,
+    #[case] backend: PermissionBackend,
+    #[case] interface: Interface,
+) {
+    use crate::common::clients::fileobject::types::v1alpha::GetNativeMetadataSupportRequest;
+
+    let service_set = storage_fixture.service_set(backend);
+    let rule_set = service_set.permission_context.new_rule_set();
+    let client = service_set.fileobject_v1alpha_client(interface).await;
+    let path = get_random_path();
+
+    // Allow write for the address. The query must succeed.
+    let resource_address = service_set.az_url_builder().path(path).to_string();
+    rule_set.allow_object_write(&resource_address);
+
+    let response = client
+        .get_native_metadata_support(GetNativeMetadataSupportRequest { resource_address })
+        .await
+        .expect("native metadata support query failed");
+
+    assert!(!response.supports_native_metadata);
+}
+
+#[rstest]
+#[case(PermissionBackend::Grpc, Interface::Grpc)]
+#[case(PermissionBackend::Rest, Interface::Rest)]
+#[test_log::test(tokio::test)]
+async fn test_get_native_metadata_support_returns_permission_denied_on_forbidden_action(
+    storage_fixture: &StorageFixture,
+    #[case] backend: PermissionBackend,
+    #[case] interface: Interface,
+) {
+    use crate::common::clients::fileobject::types::v1alpha::GetNativeMetadataSupportRequest;
+
+    let service_set = storage_fixture.service_set(backend);
+    let rule_set = service_set.permission_context.new_rule_set();
+    let client = service_set.fileobject_v1alpha_client(interface).await;
+    let path = get_random_path();
+
+    // Allow only read for the address. The query needs write access, so it must fail.
+    let resource_address = service_set.az_url_builder().path(path).to_string();
+    rule_set.allow_object_read(&resource_address);
+
+    let status = client
+        .get_native_metadata_support(GetNativeMetadataSupportRequest { resource_address })
+        .await
+        .expect_err("native metadata support query is expected to fail");
+
+    assert_eq!(status.code(), Code::PermissionDenied);
 }
 
 #[rstest]
@@ -2748,6 +2959,7 @@ async fn test_get_metadata_batch_applies_different_policies_to_objects_and_folde
         GetMetadataBatchResponse {
             results: vec![
                 create_get_metadata_batch_success_response_entry(0, value_1, etag_1),
+                // The address `<address>?etag=` keeps its own metadata apart from the content the identity names.
                 create_get_metadata_batch_not_found_response_entry(1),
                 create_get_metadata_batch_forbidden_response_entry(2),
                 create_get_metadata_batch_invalid_resource_uri_response_entry(3),
@@ -3693,11 +3905,11 @@ async fn test_list_services(
                 },
                 ServiceEntry {
                     service_name: "filefolder".into(),
-                    service_versions: vec!["v1alpha".into(), "v1beta".into()],
+                    service_versions: vec!["v1alpha".into(), "v1beta".into(), "v1beta2".into()],
                 },
                 ServiceEntry {
                     service_name: "fileobject".into(),
-                    service_versions: vec!["v1alpha".into(), "v1beta".into()],
+                    service_versions: vec!["v1alpha".into(), "v1beta".into(), "v1beta2".into()],
                 },
                 ServiceEntry {
                     service_name: "metadata".into(),
@@ -3705,7 +3917,7 @@ async fn test_list_services(
                 },
                 ServiceEntry {
                     service_name: "versioning".into(),
-                    service_versions: vec!["v1alpha".into(), "v1beta".into()],
+                    service_versions: vec!["v1alpha".into(), "v1beta".into(), "v1beta2".into()],
                 }
             ],
         }
@@ -3810,8 +4022,6 @@ async fn test_list_routes_lists_explicitly_allowed_routes(
     #[case] backend: PermissionBackend,
     #[case] interface: Interface,
 ) {
-    use crate::common::clients::capabilities::types::v1alpha::{route::RouteType, ListRoutesResponse, Route};
-
     let az_config = get_env().unwrap_azure();
     let storage_fixture = StorageFixture::new(false);
     let service_set = storage_fixture.service_set(backend);
@@ -3824,28 +4034,23 @@ async fn test_list_routes_lists_explicitly_allowed_routes(
         .await
         .expect("routes list failed");
 
-    assert_eq!(
-        response,
-        ListRoutesResponse {
-            items: vec![
-                Route {
-                    route_type: Some(RouteType::WildcardPattern("https://*.s3.*.amazonaws.com/**".into()))
-                },
-                Route {
-                    route_type: Some(RouteType::WildcardPattern("https://*.s3-*.amazonaws.com/**".into()))
-                },
-                Route {
-                    route_type: Some(RouteType::WildcardPattern("https://*.blob.core.windows.net/**".into()))
-                },
-                Route {
-                    route_type: Some(RouteType::WildcardPattern(format!(
-                        "https://{}.blob.core.windows.net/**",
-                        az_config.storage_account
-                    ))),
-                },
-            ],
-        }
-    );
+    assert!(response
+        .items
+        .contains(&create_wildcard_route("https://*.s3.*.amazonaws.com/**")));
+    assert!(response
+        .items
+        .contains(&create_wildcard_route("https://*.s3-*.amazonaws.com/**")));
+    assert!(response
+        .items
+        .contains(&create_wildcard_route("https://*.blob.core.windows.net/**")));
+    // The shared storage account holds other containers as well, all of them allowed by the rule.
+    assert!(response.items.contains(&create_wildcard_route(format!(
+        "{}**",
+        az_config.storage_container_url()
+    ))));
+    assert!(!response
+        .items
+        .contains(&create_wildcard_route(format!("{}**", az_config.storage_account_url()))));
 }
 
 #[rstest]
@@ -3868,8 +4073,8 @@ async fn test_bypassed_endpoint_route_listed_despite_deny_rule(bypassed_storage_
 
     assert!(response.items.contains(&Route {
         route_type: Some(RouteType::WildcardPattern(format!(
-            "https://{}.blob.core.windows.net/**",
-            az_env.storage_account
+            "{}**",
+            az_env.storage_container_url()
         ))),
     }));
 }
@@ -4462,6 +4667,908 @@ async fn test_query_metadata_doesnt_include_acl_in_nondefault_ns(
     );
 }
 
+#[rstest]
+#[case(PermissionBackend::Grpc, Interface::Grpc)]
+#[case(PermissionBackend::Rest, Interface::Rest)]
+#[test_log::test(tokio::test)]
+async fn test_namespace_permissions_allow_metadata_access_when_object_and_namespace_are_allowed(
+    namespace_storage_fixture: &StorageFixture,
+    #[case] backend: PermissionBackend,
+    #[case] interface: Interface,
+) {
+    use crate::common::clients::metadata::types::v1alpha::{
+        DeleteMetadataBatchRequest, DeleteMetadataBatchResponse, GetMetadataBatchRequest, GetMetadataBatchResponse,
+        ResponseEntryExt, UpdateMetadataBatchRequest,
+    };
+
+    let service_set = namespace_storage_fixture.service_set(backend);
+    let rule_set = service_set.permission_context.new_rule_set();
+    let client = service_set.metadata_v1alpha_client(interface).await;
+    let resource_uri = service_set.az_url_builder().path(get_random_path()).to_string();
+    let namespace = get_random_namespace();
+    rule_set.allow_object_read(&resource_uri);
+    rule_set.allow_object_write(&resource_uri);
+    rule_set.set_metadata_namespace_decision(&namespace, "read", Decision::Allow);
+    rule_set.set_metadata_namespace_decision(&namespace, "write", Decision::Allow);
+
+    let value = create_random_value();
+    let update_response = client
+        .update_metadata_batch_sorted(UpdateMetadataBatchRequest {
+            requests: vec![UpdateMetadataBatchRequestEntry {
+                resource_location: Some(ResourceLocation::resource_address(&resource_uri)),
+                user_metadata_key: "key".into(),
+                user_metadata: Some(value.clone()),
+                expected_etag: None,
+                namespace: Some(namespace.clone()),
+            }],
+        })
+        .await
+        .expect("metadata update failed");
+    let success = update_response.results[0].as_success();
+
+    let get_response = client
+        .get_metadata_batch_sorted(GetMetadataBatchRequest {
+            requests: vec![GetMetadataBatchRequestEntry {
+                resource_location: Some(ResourceLocation::resource_address(&resource_uri)),
+                user_metadata_key: "key".into(),
+                namespace: Some(namespace.clone()),
+            }],
+        })
+        .await
+        .expect("failed to fetch metadata");
+    assert_eq!(
+        get_response,
+        GetMetadataBatchResponse {
+            results: vec![create_get_metadata_batch_success_response_entry(
+                0,
+                value,
+                &success.etag
+            )],
+        }
+    );
+
+    let delete_response = client
+        .delete_metadata_batch_sorted(DeleteMetadataBatchRequest {
+            requests: vec![DeleteMetadataBatchRequestEntry {
+                resource_location: Some(ResourceLocation::resource_address(&resource_uri)),
+                user_metadata_key: "key".into(),
+                expected_etag: None,
+                namespace: Some(namespace.clone()),
+            }],
+        })
+        .await
+        .expect("metadata delete failed");
+    assert_eq!(
+        delete_response,
+        DeleteMetadataBatchResponse {
+            results: vec![create_delete_metadata_batch_success_response_entry(0)],
+        }
+    );
+
+    assert!(!service_set
+        .permission_context
+        .take_recorded_headers_for_resource_id(&namespace)
+        .is_empty());
+}
+
+#[rstest]
+#[case(PermissionBackend::Grpc, Interface::Grpc)]
+#[case(PermissionBackend::Rest, Interface::Rest)]
+#[test_log::test(tokio::test)]
+async fn test_namespace_permissions_get_metadata_batch_forbidden_namespace_or_object_is_rejected(
+    namespace_storage_fixture: &StorageFixture,
+    #[case] backend: PermissionBackend,
+    #[case] interface: Interface,
+) {
+    use crate::common::clients::metadata::types::v1alpha::{GetMetadataBatchRequest, GetMetadataBatchResponse};
+
+    let service_set = namespace_storage_fixture.service_set(backend);
+    let client = service_set.metadata_v1alpha_client(interface).await;
+    let allowed_uri_1 = service_set.az_url_builder().path(get_random_path()).to_string();
+    let allowed_uri_2 = service_set.az_url_builder().path(get_random_path()).to_string();
+    let forbidden_uri = service_set.az_url_builder().path(get_random_path()).to_string();
+    let allowed_namespace = get_random_namespace();
+    let denied_namespace = get_random_namespace();
+    let missing_namespace = get_random_namespace();
+
+    let (value_1, etag_1, value_2, etag_2) = {
+        let write_rule_set = service_set.permission_context.new_rule_set();
+        write_rule_set.set_metadata_namespace_decision(&allowed_namespace, "write", Decision::Allow);
+        let (value_1, etag_1) = service_set
+            .create_random_metadata_with_ns(
+                ResourceLocation::resource_address(&allowed_uri_1),
+                "key",
+                Some(&allowed_namespace),
+            )
+            .await;
+        let (value_2, etag_2) = service_set
+            .create_random_metadata_with_ns(
+                ResourceLocation::resource_address(&allowed_uri_2),
+                "key",
+                Some(&allowed_namespace),
+            )
+            .await;
+
+        (value_1, etag_1, value_2, etag_2)
+    };
+
+    let rule_set = service_set.permission_context.new_rule_set();
+    rule_set.allow_object_read(&allowed_uri_1);
+    rule_set.allow_object_read(&allowed_uri_2);
+    rule_set.forbid_object_read(&forbidden_uri);
+    rule_set.set_metadata_namespace_decision(&allowed_namespace, "read", Decision::Allow);
+    rule_set.set_metadata_namespace_decision(&denied_namespace, "read", Decision::Deny);
+
+    let create_entry = |uri: &str, namespace: &str| GetMetadataBatchRequestEntry {
+        resource_location: Some(ResourceLocation::resource_address(uri)),
+        user_metadata_key: "key".into(),
+        namespace: Some(namespace.into()),
+    };
+    let response = client
+        .get_metadata_batch_sorted(GetMetadataBatchRequest {
+            requests: vec![
+                create_entry(&allowed_uri_1, &denied_namespace),
+                create_entry(&allowed_uri_1, &allowed_namespace),
+                create_entry(&allowed_uri_1, &missing_namespace),
+                create_entry(&forbidden_uri, &allowed_namespace),
+                create_entry(&allowed_uri_2, &allowed_namespace),
+            ],
+        })
+        .await
+        .expect("failed to fetch metadata");
+
+    assert_eq!(
+        response,
+        GetMetadataBatchResponse {
+            results: vec![
+                create_get_metadata_batch_forbidden_response_entry(0),
+                create_get_metadata_batch_success_response_entry(1, value_1, etag_1),
+                create_get_metadata_batch_forbidden_response_entry(2),
+                create_get_metadata_batch_forbidden_response_entry(3),
+                create_get_metadata_batch_success_response_entry(4, value_2, etag_2),
+            ],
+        }
+    );
+}
+
+#[rstest]
+#[case(PermissionBackend::Grpc, Interface::Grpc)]
+#[case(PermissionBackend::Rest, Interface::Rest)]
+#[test_log::test(tokio::test)]
+async fn test_namespace_permissions_update_metadata_batch_forbidden_namespace_or_object_is_rejected(
+    namespace_storage_fixture: &StorageFixture,
+    #[case] backend: PermissionBackend,
+    #[case] interface: Interface,
+) {
+    use crate::common::clients::metadata::types::v1alpha::{
+        GetMetadataBatchRequest, ResponseEntryExt, UpdateMetadataBatchRequest,
+    };
+
+    let service_set = namespace_storage_fixture.service_set(backend);
+    let rule_set = service_set.permission_context.new_rule_set();
+    let client = service_set.metadata_v1alpha_client(interface).await;
+    let allowed_uri = service_set.az_url_builder().path(get_random_path()).to_string();
+    let forbidden_uri = service_set.az_url_builder().path(get_random_path()).to_string();
+    let allowed_namespace = get_random_namespace();
+    let denied_namespace = get_random_namespace();
+    let missing_namespace = get_random_namespace();
+    rule_set.allow_object_read(&allowed_uri);
+    rule_set.allow_object_write(&allowed_uri);
+    rule_set.forbid_object_write(&forbidden_uri);
+    rule_set.set_metadata_namespace_decision(&allowed_namespace, "read", Decision::Allow);
+    rule_set.set_metadata_namespace_decision(&allowed_namespace, "write", Decision::Allow);
+    rule_set.set_metadata_namespace_decision(&denied_namespace, "write", Decision::Deny);
+
+    let value_1 = create_random_value();
+    let value_2 = create_random_value();
+    let create_entry = |uri: &str, key: &str, namespace: &str, value: Value| UpdateMetadataBatchRequestEntry {
+        resource_location: Some(ResourceLocation::resource_address(uri)),
+        user_metadata_key: key.into(),
+        user_metadata: Some(value),
+        expected_etag: None,
+        namespace: Some(namespace.into()),
+    };
+    let response = client
+        .update_metadata_batch_sorted(UpdateMetadataBatchRequest {
+            requests: vec![
+                create_entry(&allowed_uri, "key-1", &allowed_namespace, value_1.clone()),
+                create_entry(&allowed_uri, "key-1", &denied_namespace, create_random_value()),
+                create_entry(&allowed_uri, "key-1", &missing_namespace, create_random_value()),
+                create_entry(&forbidden_uri, "key-1", &allowed_namespace, create_random_value()),
+                create_entry(&allowed_uri, "key-2", &allowed_namespace, value_2.clone()),
+            ],
+        })
+        .await
+        .expect("metadata update failed");
+
+    assert_eq!(response.results[1].as_error(), &create_forbidden_batch_error_entry());
+    assert_eq!(response.results[2].as_error(), &create_forbidden_batch_error_entry());
+    assert_eq!(response.results[3].as_error(), &create_forbidden_batch_error_entry());
+
+    let create_get_entry = |key: &str| GetMetadataBatchRequestEntry {
+        resource_location: Some(ResourceLocation::resource_address(&allowed_uri)),
+        user_metadata_key: key.into(),
+        namespace: Some(allowed_namespace.clone()),
+    };
+    let get_response = client
+        .get_metadata_batch_sorted(GetMetadataBatchRequest {
+            requests: vec![create_get_entry("key-1"), create_get_entry("key-2")],
+        })
+        .await
+        .expect("failed to fetch metadata");
+    assert_eq!(
+        get_response.results,
+        vec![
+            create_get_metadata_batch_success_response_entry(0, value_1, &response.results[0].as_success().etag),
+            create_get_metadata_batch_success_response_entry(1, value_2, &response.results[4].as_success().etag),
+        ]
+    );
+}
+
+#[rstest]
+#[case(PermissionBackend::Grpc, Interface::Grpc)]
+#[case(PermissionBackend::Rest, Interface::Rest)]
+#[test_log::test(tokio::test)]
+async fn test_namespace_permissions_delete_metadata_batch_forbidden_namespace_is_rejected(
+    namespace_storage_fixture: &StorageFixture,
+    #[case] backend: PermissionBackend,
+    #[case] interface: Interface,
+) {
+    use crate::common::clients::metadata::types::v1alpha::{
+        DeleteMetadataBatchRequest, DeleteMetadataBatchResponse, GetMetadataBatchRequest,
+    };
+
+    let service_set = namespace_storage_fixture.service_set(backend);
+    let client = service_set.metadata_v1alpha_client(interface).await;
+    let resource_uri = service_set.az_url_builder().path(get_random_path()).to_string();
+    let allowed_namespace = get_random_namespace();
+    let denied_namespace = get_random_namespace();
+
+    {
+        let write_rule_set = service_set.permission_context.new_rule_set();
+        write_rule_set.set_metadata_namespace_decision(&allowed_namespace, "write", Decision::Allow);
+        write_rule_set.set_metadata_namespace_decision(&denied_namespace, "write", Decision::Allow);
+        service_set
+            .create_random_metadata_with_ns(
+                ResourceLocation::resource_address(&resource_uri),
+                "key",
+                Some(&allowed_namespace),
+            )
+            .await;
+        service_set
+            .create_random_metadata_with_ns(
+                ResourceLocation::resource_address(&resource_uri),
+                "key",
+                Some(&denied_namespace),
+            )
+            .await;
+    }
+
+    let rule_set = service_set.permission_context.new_rule_set();
+    rule_set.allow_object_read(&resource_uri);
+    rule_set.allow_object_write(&resource_uri);
+    rule_set.set_metadata_namespace_decision(&allowed_namespace, "write", Decision::Allow);
+    rule_set.set_metadata_namespace_decision(&denied_namespace, "read", Decision::Allow);
+    rule_set.set_metadata_namespace_decision(&denied_namespace, "write", Decision::Deny);
+
+    let create_entry = |namespace: &str| DeleteMetadataBatchRequestEntry {
+        resource_location: Some(ResourceLocation::resource_address(&resource_uri)),
+        user_metadata_key: "key".into(),
+        expected_etag: None,
+        namespace: Some(namespace.into()),
+    };
+    let response = client
+        .delete_metadata_batch_sorted(DeleteMetadataBatchRequest {
+            requests: vec![create_entry(&denied_namespace), create_entry(&allowed_namespace)],
+        })
+        .await
+        .expect("metadata delete failed");
+    assert_eq!(
+        response,
+        DeleteMetadataBatchResponse {
+            results: vec![
+                create_delete_metadata_batch_forbidden_response_entry(0),
+                create_delete_metadata_batch_success_response_entry(1),
+            ],
+        }
+    );
+
+    // The rejected entry must not have been deleted.
+    let get_response = client
+        .get_metadata_batch_sorted(GetMetadataBatchRequest {
+            requests: vec![GetMetadataBatchRequestEntry {
+                resource_location: Some(ResourceLocation::resource_address(&resource_uri)),
+                user_metadata_key: "key".into(),
+                namespace: Some(denied_namespace.clone()),
+            }],
+        })
+        .await
+        .expect("failed to fetch metadata");
+    assert_matches!(
+        &get_response.results[0].outcome,
+        Some(get_metadata_batch_response_entry::Outcome::Success(_))
+    );
+}
+
+#[rstest]
+#[case(PermissionBackend::Grpc, Interface::Grpc)]
+#[case(PermissionBackend::Rest, Interface::Rest)]
+#[test_log::test(tokio::test)]
+async fn test_namespace_permissions_exempt_namespace_is_not_checked(
+    namespace_storage_fixture: &StorageFixture,
+    #[case] backend: PermissionBackend,
+    #[case] interface: Interface,
+) {
+    use crate::common::clients::metadata::types::v1alpha::{GetMetadataBatchRequest, GetMetadataBatchResponse};
+
+    let service_set = namespace_storage_fixture.service_set(backend);
+    let rule_set = service_set.permission_context.new_rule_set();
+    let client = service_set.metadata_v1alpha_client(interface).await;
+    let resource_uri = service_set.az_url_builder().path(get_random_path()).to_string();
+    rule_set.allow_object_read(&resource_uri);
+
+    let (value, etag) = service_set
+        .create_random_metadata_with_ns(
+            ResourceLocation::resource_address(&resource_uri),
+            "key",
+            Some(EXEMPT_NAMESPACE),
+        )
+        .await;
+
+    let response = client
+        .get_metadata_batch_sorted(GetMetadataBatchRequest {
+            requests: vec![GetMetadataBatchRequestEntry {
+                resource_location: Some(ResourceLocation::resource_address(&resource_uri)),
+                user_metadata_key: "key".into(),
+                namespace: Some(EXEMPT_NAMESPACE.into()),
+            }],
+        })
+        .await
+        .expect("failed to fetch metadata");
+
+    assert_eq!(
+        response,
+        GetMetadataBatchResponse {
+            results: vec![create_get_metadata_batch_success_response_entry(0, value, etag)],
+        }
+    );
+    assert!(service_set
+        .permission_context
+        .take_recorded_headers_for_resource_id(EXEMPT_NAMESPACE)
+        .is_empty());
+}
+
+#[rstest]
+#[case(PermissionBackend::Grpc, Interface::Grpc)]
+#[case(PermissionBackend::Rest, Interface::Rest)]
+#[test_log::test(tokio::test)]
+async fn test_namespace_permissions_absent_namespace_checks_default_namespace(
+    namespace_storage_fixture: &StorageFixture,
+    #[case] backend: PermissionBackend,
+    #[case] interface: Interface,
+) {
+    use crate::common::clients::metadata::types::v1alpha::{GetMetadataBatchRequest, GetMetadataBatchResponse};
+
+    let service_set = namespace_storage_fixture.service_set(backend);
+    let rule_set = service_set.permission_context.new_rule_set();
+    let client = service_set.metadata_v1alpha_client(interface).await;
+    let resource_uri = service_set.az_url_builder().path(get_random_path()).to_string();
+    rule_set.allow_object_read(&resource_uri);
+
+    // This is the only test that sets decisions for the default namespace in this fixture.
+    let request = GetMetadataBatchRequest {
+        requests: vec![
+            create_get_metadata_batch_resource_address_request_entry(&resource_uri, "key"),
+            create_get_metadata_batch_resource_address_request_entry(&resource_uri, "acl"),
+        ],
+    };
+    let response = client
+        .get_metadata_batch_sorted(request.clone())
+        .await
+        .expect("failed to fetch metadata");
+    assert_eq!(
+        response,
+        GetMetadataBatchResponse {
+            results: vec![
+                create_get_metadata_batch_forbidden_response_entry(0),
+                create_get_metadata_batch_forbidden_response_entry(1),
+            ],
+        }
+    );
+
+    rule_set.set_metadata_namespace_decision("default", "read", Decision::Allow);
+    let response = client
+        .get_metadata_batch_sorted(request)
+        .await
+        .expect("failed to fetch metadata");
+    assert_eq!(
+        response,
+        GetMetadataBatchResponse {
+            results: vec![
+                create_get_metadata_batch_not_found_response_entry(0),
+                create_get_metadata_batch_success_response_entry(1, create_acls_value(["read"]), ""),
+            ],
+        }
+    );
+}
+
+#[rstest]
+#[case(PermissionBackend::Grpc, Interface::Grpc)]
+#[case(PermissionBackend::Rest, Interface::Rest)]
+#[test_log::test(tokio::test)]
+async fn test_namespace_permissions_query_metadata_forbidden_namespace_is_rejected(
+    namespace_storage_fixture: &StorageFixture,
+    #[case] backend: PermissionBackend,
+    #[case] interface: Interface,
+) {
+    use crate::common::clients::metadata::types::v1alpha::QueryMetadataRequest;
+
+    let service_set = namespace_storage_fixture.service_set(backend);
+    let client = service_set.metadata_v1alpha_client(interface).await;
+    let resource_uri = service_set.az_url_builder().path(get_random_path()).to_string();
+    let namespace = get_random_namespace();
+
+    let (value, etag) = {
+        let write_rule_set = service_set.permission_context.new_rule_set();
+        write_rule_set.set_metadata_namespace_decision(&namespace, "write", Decision::Allow);
+        service_set
+            .create_random_metadata_with_ns(
+                ResourceLocation::resource_address(&resource_uri),
+                "key",
+                Some(&namespace),
+            )
+            .await
+    };
+
+    let rule_set = service_set.permission_context.new_rule_set();
+    rule_set.allow_object_read(&resource_uri);
+    rule_set.set_metadata_namespace_decision(&namespace, "read", Decision::Deny);
+    let request = QueryMetadataRequest {
+        resource_location: Some(ResourceLocation::resource_address(&resource_uri)),
+        namespace: Some(namespace.clone()),
+    };
+    let query_error = client.query_metadata_sorted(request.clone()).await.unwrap_err();
+    assert_eq!(query_error.code(), Code::PermissionDenied);
+
+    rule_set.set_metadata_namespace_decision(&namespace, "read", Decision::Allow);
+    let response = client.query_metadata_sorted(request).await.expect("query failed");
+    assert_eq!(
+        response.results,
+        vec![create_query_metadata_response_entry("key", value, etag)]
+    );
+}
+
+#[rstest]
+#[case(PermissionBackend::Grpc, Interface::Grpc)]
+#[case(PermissionBackend::Rest, Interface::Rest)]
+#[test_log::test(tokio::test)]
+async fn test_namespace_permissions_are_not_checked_when_disabled(
+    storage_fixture: &StorageFixture,
+    #[case] backend: PermissionBackend,
+    #[case] interface: Interface,
+) {
+    use crate::common::clients::metadata::types::v1alpha::{GetMetadataBatchRequest, GetMetadataBatchResponse};
+
+    let service_set = storage_fixture.service_set(backend);
+    let rule_set = service_set.permission_context.new_rule_set();
+    let client = service_set.metadata_v1alpha_client(interface).await;
+    let resource_uri = service_set.az_url_builder().path(get_random_path()).to_string();
+    let namespace = get_random_namespace();
+    rule_set.allow_object_read(&resource_uri);
+    rule_set.set_metadata_namespace_decision(&namespace, "read", Decision::Deny);
+
+    let response = client
+        .get_metadata_batch_sorted(GetMetadataBatchRequest {
+            requests: vec![GetMetadataBatchRequestEntry {
+                resource_location: Some(ResourceLocation::resource_address(&resource_uri)),
+                user_metadata_key: "key".into(),
+                namespace: Some(namespace.clone()),
+            }],
+        })
+        .await
+        .expect("failed to fetch metadata");
+
+    assert_eq!(
+        response,
+        GetMetadataBatchResponse {
+            results: vec![create_get_metadata_batch_not_found_response_entry(0)],
+        }
+    );
+    assert!(service_set
+        .permission_context
+        .take_recorded_headers_for_resource_id(&namespace)
+        .is_empty());
+}
+
+#[rstest]
+#[case(PermissionBackend::Grpc, Interface::Grpc)]
+#[case(PermissionBackend::Rest, Interface::Rest)]
+#[test_log::test(tokio::test)]
+async fn test_namespace_permissions_use_configured_action_names(
+    namespace_storage_fixture_with_action_names: &StorageFixture,
+    #[case] backend: PermissionBackend,
+    #[case] interface: Interface,
+) {
+    use crate::common::clients::metadata::types::v1alpha::{
+        GetMetadataBatchRequest, GetMetadataBatchResponse, ResponseEntryExt, UpdateMetadataBatchRequest,
+    };
+
+    let service_set = namespace_storage_fixture_with_action_names.service_set(backend);
+    let rule_set = service_set.permission_context.new_rule_set();
+    let client = service_set.metadata_v1alpha_client(interface).await;
+    let resource_uri = service_set.az_url_builder().path(get_random_path()).to_string();
+    let namespace = get_random_namespace();
+    rule_set.set_decision("object", &resource_uri, "get-metadata", Decision::Allow);
+    rule_set.set_decision("object", &resource_uri, "update-metadata", Decision::Allow);
+    rule_set.set_metadata_namespace_decision(&namespace, "read", Decision::Allow);
+    rule_set.set_metadata_namespace_decision(&namespace, "write", Decision::Allow);
+
+    let value = create_random_value();
+    let update_request = UpdateMetadataBatchRequest {
+        requests: vec![UpdateMetadataBatchRequestEntry {
+            resource_location: Some(ResourceLocation::resource_address(&resource_uri)),
+            user_metadata_key: "key".into(),
+            user_metadata: Some(value.clone()),
+            expected_etag: None,
+            namespace: Some(namespace.clone()),
+        }],
+    };
+    let get_request = GetMetadataBatchRequest {
+        requests: vec![GetMetadataBatchRequestEntry {
+            resource_location: Some(ResourceLocation::resource_address(&resource_uri)),
+            user_metadata_key: "key".into(),
+            namespace: Some(namespace.clone()),
+        }],
+    };
+
+    // Decisions for the default action names do not apply to the namespace.
+    let response = client
+        .update_metadata_batch_sorted(update_request.clone())
+        .await
+        .expect("metadata update failed");
+    assert_eq!(response.results[0].as_error(), &create_forbidden_batch_error_entry());
+
+    rule_set.set_metadata_namespace_decision(&namespace, "update-metadata", Decision::Allow);
+    let update_response = client
+        .update_metadata_batch_sorted(update_request)
+        .await
+        .expect("metadata update failed");
+    let success = update_response.results[0].as_success();
+
+    let response = client
+        .get_metadata_batch_sorted(get_request.clone())
+        .await
+        .expect("failed to fetch metadata");
+    assert_eq!(
+        response,
+        GetMetadataBatchResponse {
+            results: vec![create_get_metadata_batch_forbidden_response_entry(0)],
+        }
+    );
+
+    rule_set.set_metadata_namespace_decision(&namespace, "get-metadata", Decision::Allow);
+    let response = client
+        .get_metadata_batch_sorted(get_request)
+        .await
+        .expect("failed to fetch metadata");
+    assert_eq!(
+        response,
+        GetMetadataBatchResponse {
+            results: vec![create_get_metadata_batch_success_response_entry(
+                0,
+                value,
+                &success.etag
+            )],
+        }
+    );
+}
+
+#[test_log::test]
+fn test_namespace_permissions_without_permissions_layer_fail_to_start() {
+    use std::time::Duration;
+
+    let output = StorageService::builder()
+        .enable_s3(true)
+        .enable_postgres_metadata()
+        .enable_metadata_namespace_permissions(Vec::<String>::new())
+        .run_until_exit(Duration::from_secs(60));
+
+    assert!(!output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        format!("{stdout}{stderr}").contains("enables namespace permissions, but permissions are disabled"),
+        "unexpected output: {stdout}\n{stderr}"
+    );
+}
+
+#[rstest]
+#[case(PermissionBackend::Grpc, Interface::Grpc)]
+#[case(PermissionBackend::Rest, Interface::Rest)]
+#[test_log::test(tokio::test)]
+async fn test_namespace_permissions_query_metadata_with_injected_acls_forbidden_namespace_is_rejected(
+    namespace_storage_fixture_with_injected_metadata_acls: &StorageFixture,
+    #[case] backend: PermissionBackend,
+    #[case] interface: Interface,
+) {
+    use crate::common::clients::metadata::types::v1alpha::{QueryMetadataRequest, QueryMetadataResponse};
+
+    let service_set = namespace_storage_fixture_with_injected_metadata_acls.service_set(backend);
+    let rule_set = service_set.permission_context.new_rule_set();
+    let client = service_set.metadata_v1alpha_client(interface).await;
+    let resource_uri = service_set.az_url_builder().path(get_random_path()).to_string();
+    let request = QueryMetadataRequest {
+        resource_location: Some(ResourceLocation::resource_address(&resource_uri)),
+        namespace: None,
+    };
+    rule_set.allow_object_read(&resource_uri);
+    rule_set.set_metadata_namespace_decision("default", "read", Decision::Deny);
+
+    let query_error = client.query_metadata_sorted(request.clone()).await.unwrap_err();
+
+    assert_eq!(query_error.code(), Code::PermissionDenied);
+
+    rule_set.set_metadata_namespace_decision("default", "read", Decision::Allow);
+    let response = client.query_metadata_sorted(request).await.expect("query failed");
+
+    assert_eq!(
+        response,
+        QueryMetadataResponse {
+            results: vec![create_query_metadata_response_entry(
+                "acl",
+                create_acls_value(["read"]),
+                ""
+            )],
+        }
+    );
+}
+
+#[rstest]
+#[case(PermissionBackend::Grpc, Interface::Grpc)]
+#[case(PermissionBackend::Rest, Interface::Rest)]
+#[test_log::test(tokio::test)]
+async fn test_namespace_permissions_bypassed_endpoint_forbidden_namespace_is_rejected(
+    bypassed_namespace_storage_fixture: &StorageFixture,
+    #[case] backend: PermissionBackend,
+    #[case] interface: Interface,
+) {
+    use crate::common::clients::metadata::types::v1alpha::{
+        GetMetadataBatchRequest, GetMetadataBatchResponse, QueryMetadataRequest, ResponseEntryExt,
+        UpdateMetadataBatchRequest,
+    };
+
+    let service_set = bypassed_namespace_storage_fixture.service_set(backend);
+    let rule_set = service_set.permission_context.new_rule_set();
+    let client = service_set.metadata_v1alpha_client(interface).await;
+    let resource_uri = service_set.az_url_builder().path(get_random_path()).to_string();
+    let namespace = get_random_namespace();
+    rule_set.set_metadata_namespace_decision(&namespace, "read", Decision::Deny);
+    rule_set.set_metadata_namespace_decision(&namespace, "write", Decision::Deny);
+
+    let update_response = client
+        .update_metadata_batch_sorted(UpdateMetadataBatchRequest {
+            requests: vec![UpdateMetadataBatchRequestEntry {
+                resource_location: Some(ResourceLocation::resource_address(&resource_uri)),
+                user_metadata_key: "key".into(),
+                user_metadata: Some(create_random_value()),
+                expected_etag: None,
+                namespace: Some(namespace.clone()),
+            }],
+        })
+        .await
+        .expect("metadata update failed");
+    let get_response = client
+        .get_metadata_batch_sorted(GetMetadataBatchRequest {
+            requests: vec![GetMetadataBatchRequestEntry {
+                resource_location: Some(ResourceLocation::resource_address(&resource_uri)),
+                user_metadata_key: "key".into(),
+                namespace: Some(namespace.clone()),
+            }],
+        })
+        .await
+        .expect("failed to fetch metadata");
+    let query_error = client
+        .query_metadata_sorted(QueryMetadataRequest {
+            resource_location: Some(ResourceLocation::resource_address(&resource_uri)),
+            namespace: Some(namespace.clone()),
+        })
+        .await
+        .unwrap_err();
+
+    assert_eq!(
+        update_response.results[0].as_error(),
+        &create_forbidden_batch_error_entry()
+    );
+    assert_eq!(
+        get_response,
+        GetMetadataBatchResponse {
+            results: vec![create_get_metadata_batch_forbidden_response_entry(0)],
+        }
+    );
+    assert_eq!(query_error.code(), Code::PermissionDenied);
+}
+
+#[rstest]
+#[case(PermissionBackend::Grpc, Interface::Grpc)]
+#[case(PermissionBackend::Rest, Interface::Rest)]
+#[test_log::test(tokio::test)]
+async fn test_namespace_permissions_bypassed_endpoint_allowed_namespace_needs_no_object_rules(
+    bypassed_namespace_storage_fixture: &StorageFixture,
+    #[case] backend: PermissionBackend,
+    #[case] interface: Interface,
+) {
+    use crate::common::clients::metadata::types::v1alpha::{
+        GetMetadataBatchRequest, GetMetadataBatchResponse, QueryMetadataRequest, QueryMetadataResponse,
+        ResponseEntryExt, UpdateMetadataBatchRequest,
+    };
+
+    let service_set = bypassed_namespace_storage_fixture.service_set(backend);
+    let rule_set = service_set.permission_context.new_rule_set();
+    let client = service_set.metadata_v1alpha_client(interface).await;
+    let resource_uri = service_set.az_url_builder().path(get_random_path()).to_string();
+    let namespace = get_random_namespace();
+    let value = create_random_value();
+    rule_set.set_metadata_namespace_decision(&namespace, "read", Decision::Allow);
+    rule_set.set_metadata_namespace_decision(&namespace, "write", Decision::Allow);
+
+    let update_response = client
+        .update_metadata_batch_sorted(UpdateMetadataBatchRequest {
+            requests: vec![UpdateMetadataBatchRequestEntry {
+                resource_location: Some(ResourceLocation::resource_address(&resource_uri)),
+                user_metadata_key: "key".into(),
+                user_metadata: Some(value.clone()),
+                expected_etag: None,
+                namespace: Some(namespace.clone()),
+            }],
+        })
+        .await
+        .expect("metadata update failed");
+    let get_response = client
+        .get_metadata_batch_sorted(GetMetadataBatchRequest {
+            requests: vec![GetMetadataBatchRequestEntry {
+                resource_location: Some(ResourceLocation::resource_address(&resource_uri)),
+                user_metadata_key: "key".into(),
+                namespace: Some(namespace.clone()),
+            }],
+        })
+        .await
+        .expect("failed to fetch metadata");
+    let query_response = client
+        .query_metadata_sorted(QueryMetadataRequest {
+            resource_location: Some(ResourceLocation::resource_address(&resource_uri)),
+            namespace: Some(namespace.clone()),
+        })
+        .await
+        .expect("query failed");
+
+    let etag = &update_response.results[0].as_success().etag;
+    assert_eq!(
+        get_response,
+        GetMetadataBatchResponse {
+            results: vec![create_get_metadata_batch_success_response_entry(0, value.clone(), etag)],
+        }
+    );
+    assert_eq!(
+        query_response,
+        QueryMetadataResponse {
+            results: vec![create_query_metadata_response_entry("key", value, etag)],
+        }
+    );
+}
+
+#[rstest]
+#[case(ResourceLocation::folder_address(ROOT_S3_ENDPOINT))]
+#[case(ResourceLocation::folder_address(format!("{ROOT_S3_ENDPOINT}?x=1")))]
+#[case(ResourceLocation::folder_address(format!("{ROOT_S3_ENDPOINT}#f")))]
+#[case(ResourceLocation::resource_address(format!("{ROOT_S3_ENDPOINT}/")))]
+#[test_log::test(tokio::test)]
+async fn test_namespace_permissions_root_endpoint_uri_variants_forbidden_namespace_is_rejected(
+    root_s3_namespace_storage_fixture: &StorageFixture,
+    #[case] resource_location: ResourceLocation,
+    #[values(PermissionBackend::Grpc, PermissionBackend::Rest)] backend: PermissionBackend,
+) {
+    use crate::common::clients::metadata::types::v1alpha::{GetMetadataBatchRequest, GetMetadataBatchResponse};
+
+    let service_set = root_s3_namespace_storage_fixture.service_set(backend);
+    let rule_set = service_set.permission_context.new_rule_set();
+    let interface = match backend {
+        PermissionBackend::Grpc => Interface::Grpc,
+        PermissionBackend::Rest => Interface::Rest,
+    };
+    let client = service_set.metadata_v1alpha_client(interface).await;
+    let namespace = get_random_namespace();
+    let request = GetMetadataBatchRequest {
+        requests: vec![GetMetadataBatchRequestEntry {
+            resource_location: Some(resource_location),
+            user_metadata_key: "key".into(),
+            namespace: Some(namespace.clone()),
+        }],
+    };
+    let root_uri = format!("{ROOT_S3_ENDPOINT}/");
+    rule_set.allow_object_read(&root_uri);
+    rule_set.allow_folder_read(&root_uri);
+    rule_set.set_metadata_namespace_decision(&namespace, "read", Decision::Deny);
+
+    let response = client
+        .get_metadata_batch_sorted(request.clone())
+        .await
+        .expect("failed to fetch metadata");
+
+    assert_eq!(
+        response,
+        GetMetadataBatchResponse {
+            results: vec![create_get_metadata_batch_forbidden_response_entry(0)],
+        }
+    );
+    assert!(!service_set
+        .permission_context
+        .take_recorded_headers_for_resource_id(&namespace)
+        .is_empty());
+
+    rule_set.set_metadata_namespace_decision(&namespace, "read", Decision::Allow);
+    let response = client
+        .get_metadata_batch_sorted(request)
+        .await
+        .expect("failed to fetch metadata");
+
+    assert_eq!(
+        response,
+        GetMetadataBatchResponse {
+            results: vec![create_get_metadata_batch_not_found_response_entry(0)],
+        }
+    );
+}
+
+#[rstest]
+#[case::without_suffix("")]
+#[case::with_query("?x=1")]
+#[case::with_fragment("#f")]
+#[test_log::test(tokio::test)]
+async fn test_namespace_permissions_root_endpoint_empty_path_object_is_rejected(
+    root_s3_namespace_storage_fixture: &StorageFixture,
+    #[case] suffix: &str,
+    #[values(PermissionBackend::Grpc, PermissionBackend::Rest)] backend: PermissionBackend,
+) {
+    use crate::common::clients::metadata::types::v1alpha::{GetMetadataBatchRequest, GetMetadataBatchResponse};
+
+    let service_set = root_s3_namespace_storage_fixture.service_set(backend);
+    let rule_set = service_set.permission_context.new_rule_set();
+    let interface = match backend {
+        PermissionBackend::Grpc => Interface::Grpc,
+        PermissionBackend::Rest => Interface::Rest,
+    };
+    let client = service_set.metadata_v1alpha_client(interface).await;
+    let namespace = get_random_namespace();
+    let root_uri = format!("{ROOT_S3_ENDPOINT}/");
+    rule_set.allow_object_read(&root_uri);
+    rule_set.allow_folder_read(&root_uri);
+    rule_set.set_metadata_namespace_decision(&namespace, "read", Decision::Allow);
+
+    let response = client
+        .get_metadata_batch_sorted(GetMetadataBatchRequest {
+            requests: vec![GetMetadataBatchRequestEntry {
+                resource_location: Some(ResourceLocation::resource_address(format!(
+                    "{ROOT_S3_ENDPOINT}{suffix}"
+                ))),
+                user_metadata_key: "key".into(),
+                namespace: Some(namespace),
+            }],
+        })
+        .await
+        .expect("failed to fetch metadata");
+
+    assert_eq!(
+        response,
+        GetMetadataBatchResponse {
+            results: vec![create_get_metadata_batch_invalid_resource_uri_response_entry(0)],
+        }
+    );
+}
+
+fn get_random_namespace() -> String {
+    format!("ns-{}", get_random_alphanumeric_string(16))
+}
+
 fn create_acls_value(permissions: impl IntoIterator<Item = impl Into<String>>) -> Value {
     use storage_service_protos::google::protobuf::{value::Kind, ListValue};
 
@@ -4713,5 +5820,13 @@ fn create_random_value() -> Value {
 
     Value {
         kind: Some(Kind::StringValue(get_random_alphanumeric_string(32))),
+    }
+}
+
+fn create_wildcard_route(pattern: impl Into<String>) -> crate::common::clients::capabilities::types::v1alpha::Route {
+    use crate::common::clients::capabilities::types::v1alpha::{route::RouteType, Route};
+
+    Route {
+        route_type: Some(RouteType::WildcardPattern(pattern.into())),
     }
 }

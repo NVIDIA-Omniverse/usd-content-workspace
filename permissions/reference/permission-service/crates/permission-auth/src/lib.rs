@@ -32,6 +32,7 @@ use std::time::Duration;
 use time::OffsetDateTime;
 use tokio::sync::RwLock;
 
+pub mod access_token;
 pub mod claim_rules;
 pub mod config;
 #[cfg(feature = "grpc")]
@@ -88,28 +89,18 @@ pub async fn verify_user_token(
             let mut principal = decode_token_with_jwks(token, &jwks, config, cache).await?;
 
             if let AuthType::JwtWithUserInfo = &config.authentication_type {
-                let userinfo_endpoint = if let Some(openid) = &config.openid_response {
-                    &openid.userinfo_endpoint
-                } else {
-                    return Err(AuthError::InvalidInput(
-                        "userinfo_endpoint is not specified.".to_string(),
-                    ));
-                };
-
-                let userinfo = fetch_userinfo(token, client, userinfo_endpoint).await?;
+                let userinfo = fetch_verified_userinfo(token, config, client, cache).await?;
                 if principal.id.is_empty() {
-                    let claim = &config.principal_id_claim;
-                    if let Some(Value::String(id)) = userinfo.get(claim.as_str()) {
-                        principal.id = id.clone();
-                    } else if claim != "sub" {
-                        if let Some(Value::String(id)) = userinfo.get("sub") {
-                            principal.id = id.clone();
+                    match resolve_principal_id(|claim| userinfo.get(claim), config) {
+                        Some(id) => principal.id = id,
+                        None => {
+                            tracing::debug!(
+                                "Missing or empty userinfo '{}' and 'sub' attributes",
+                                config.principal_id_claim
+                            );
+                            cache_invalid_token(token, cache, config).await;
+                            return Err(AuthError::Unauthorized());
                         }
-                    }
-                    if principal.id.is_empty() {
-                        tracing::debug!("Unable to get userinfo '{}' or 'sub'", claim);
-                        cache_invalid_token(token, cache, config).await;
-                        return Err(AuthError::Unauthorized());
                     }
                 }
 
@@ -120,6 +111,8 @@ pub async fn verify_user_token(
                 } else {
                     principal.info = Some(Value::Object(userinfo));
                 }
+            } else {
+                ensure_principal_id(&principal, config)?;
             }
 
             Ok(cache_valid_token(&token_key, principal, cache, config).await)
@@ -131,16 +124,57 @@ pub async fn verify_user_token(
     }
 }
 
+/// Fetches `userinfo` for the token and records the token in the negative
+/// cache only when the IdP rejects it as invalid.
+async fn fetch_verified_userinfo(
+    token: &str,
+    config: &AuthConfig,
+    client: &HttpClient,
+    cache: &AuthCache,
+) -> Result<Map<String, Value>, AuthError> {
+    let userinfo_endpoint = if let Some(openid) = &config.openid_response {
+        &openid.userinfo_endpoint
+    } else {
+        return Err(AuthError::InvalidInput(
+            "userinfo_endpoint is not specified.".to_string(),
+        ));
+    };
+
+    match request_userinfo(token, client, userinfo_endpoint).await {
+        Ok(userinfo) => Ok(userinfo),
+        Err(UserinfoError::InvalidToken) => {
+            cache_invalid_token(token, cache, config).await;
+            Err(AuthError::Unauthorized())
+        }
+        Err(UserinfoError::Failed(err)) => Err(err),
+    }
+}
+
+/// Fetches `userinfo` for the token.
+///
+/// Returns `Unauthorized` when the IdP rejects the token, `Forbidden` on
+/// `403`, and `NetworkError` when the IdP is unreachable, answers `429` or
+/// `5xx`, or returns an unreadable body.
 #[tracing::instrument(level = "debug", skip(client, token))]
 pub async fn fetch_userinfo(
     token: &str,
     client: &HttpClient,
     userinfo_endpoint: &str,
 ) -> Result<Map<String, Value>, AuthError> {
+    request_userinfo(token, client, userinfo_endpoint)
+        .await
+        .map_err(AuthError::from)
+}
+
+async fn request_userinfo(
+    token: &str,
+    client: &HttpClient,
+    userinfo_endpoint: &str,
+) -> Result<Map<String, Value>, UserinfoError> {
     if userinfo_endpoint.is_empty() {
-        return Err(AuthError::InvalidInput(
+        return Err(UserinfoError::Failed(AuthError::InvalidInput(
             "userinfo_endpoint is not specified.".to_string(),
-        ));
+        )));
     }
 
     let response = client
@@ -150,27 +184,59 @@ pub async fn fetch_userinfo(
         .await
         .map_err(|err| {
             tracing::error!("Failed to get userinfo: {:?}", err);
-            AuthError::InternalError("failed to get userinfo".to_string())
+            UserinfoError::Failed(AuthError::NetworkError(
+                "failed to get userinfo".to_string(),
+            ))
         })?;
 
-    if response.status().is_success() {
-        let json = response.json().await.map_err(|err| {
+    let status = response.status();
+    if status.is_success() {
+        return response.json().await.map_err(|err| {
             tracing::error!("Failed to parse userinfo response: {:?}", err);
-            AuthError::InternalError("failed to parse userinfo response".to_string())
-        })?;
-        Ok(json)
-    } else {
-        let status = response.status();
-        let text = response.text().await.map_err(|err| {
-            tracing::error!("Failed to parse userinfo error: {:?}", err);
-            AuthError::InternalError("failed to parse userinfo error".to_string())
-        })?;
+            UserinfoError::Failed(AuthError::NetworkError(
+                "failed to parse userinfo response".to_string(),
+            ))
+        });
+    }
 
-        tracing::warn!("Fetch userinfo request returned HTTP {} {}", status, text);
-        match status {
-            StatusCode::FORBIDDEN => Err(AuthError::Forbidden()),
-            _ => Err(AuthError::Unauthorized()),
+    let text = response.text().await.unwrap_or_else(|err| {
+        tracing::warn!("Failed to read userinfo error response: {:?}", err);
+        String::new()
+    });
+    tracing::warn!("Fetch userinfo request returned HTTP {} {}", status, text);
+    Err(userinfo_status_error(status))
+}
+
+/// Failure of a `userinfo` request, split by whether the token itself was
+/// rejected and may therefore be negative-cached.
+enum UserinfoError {
+    InvalidToken,
+    Failed(AuthError),
+}
+
+impl From<UserinfoError> for AuthError {
+    fn from(err: UserinfoError) -> Self {
+        match err {
+            UserinfoError::InvalidToken => AuthError::Unauthorized(),
+            UserinfoError::Failed(err) => err,
         }
+    }
+}
+
+/// Classifies a non-success `userinfo` status. Only `401` marks the token as
+/// invalid; `429` and `5xx` mean the IdP is unavailable, and any other status
+/// is rejected without being cached.
+fn userinfo_status_error(status: StatusCode) -> UserinfoError {
+    match status {
+        StatusCode::UNAUTHORIZED => UserinfoError::InvalidToken,
+        StatusCode::FORBIDDEN => UserinfoError::Failed(AuthError::Forbidden()),
+        _ if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() => {
+            UserinfoError::Failed(AuthError::NetworkError(format!(
+                "userinfo returned HTTP {}",
+                status
+            )))
+        }
+        _ => UserinfoError::Failed(AuthError::Unauthorized()),
     }
 }
 
@@ -389,29 +455,15 @@ async fn opaque_auth_check(
     client: &HttpClient,
     cache: &AuthCache,
 ) -> Result<AuthPrincipal, AuthError> {
-    let userinfo_endpoint = if let Some(openid) = &config.openid_response {
-        &openid.userinfo_endpoint
-    } else {
-        return Err(AuthError::InvalidInput(
-            "userinfo_endpoint is not specified.".to_string(),
-        ));
+    let userinfo = fetch_verified_userinfo(token, config, client, cache).await?;
+    let token_data = TokenData {
+        header: Default::default(),
+        claims: convert_claims_from_userinfo(userinfo, config),
     };
-
-    match fetch_userinfo(token, client, userinfo_endpoint).await {
-        Ok(userinfo) => {
-            let token_data = TokenData {
-                header: Default::default(),
-                claims: convert_claims_from_userinfo(userinfo, config),
-            };
-            enforce_required_claims(token, &token_data.claims, config, cache).await?;
-            create_principal(token_data, config)
-        }
-        Err(AuthError::Unauthorized()) => {
-            cache_invalid_token(token, cache, config).await;
-            Err(AuthError::Unauthorized())
-        }
-        Err(err) => Err(err),
-    }
+    enforce_required_claims(token, &token_data.claims, config, cache).await?;
+    let principal = create_principal(token_data, config);
+    ensure_principal_id(&principal, config)?;
+    Ok(principal)
 }
 
 fn convert_claims_from_userinfo(
@@ -443,6 +495,18 @@ async fn enforce_required_claims(
             Err(AuthError::Unauthorized())
         }
     }
+}
+
+/// Rejects a principal whose id could not be resolved from its claims.
+fn ensure_principal_id(principal: &AuthPrincipal, config: &AuthConfig) -> Result<(), AuthError> {
+    if principal.id.is_empty() {
+        tracing::debug!(
+            "Missing or empty '{}' and 'sub' attributes",
+            config.principal_id_claim
+        );
+        return Err(AuthError::Unauthorized());
+    }
+    Ok(())
 }
 
 async fn decode_principal_from_key(
@@ -486,7 +550,7 @@ async fn decode_principal_from_key(
     match decode::<HashMap<String, Value>>(token, &decoding_key, &validation) {
         Ok(decoded_token) => {
             enforce_required_claims(token, &decoded_token.claims, config, cache).await?;
-            create_principal(decoded_token, config)
+            Ok(create_principal(decoded_token, config))
         }
         Err(err) => {
             tracing::debug!("Failed to decode token: {:?}", err);
@@ -655,11 +719,13 @@ async fn decode_token_with_jwks(
     }
 }
 
+/// Builds the principal from verified claims. The id is empty when the claims
+/// carry none; callers reject such a principal or resolve its id elsewhere.
 #[tracing::instrument(level = "debug", skip(token_data, config))]
 fn create_principal(
     token_data: TokenData<HashMap<String, Value>>,
     config: &AuthConfig,
-) -> Result<AuthPrincipal, AuthError> {
+) -> AuthPrincipal {
     let exp = token_data
         .claims
         .get("exp")
@@ -669,25 +735,24 @@ fn create_principal(
 
     // The principal id is sourced from the configured claim, falling back
     // to `sub` only when the configured claim is something else. Empty
-    // strings are treated as "missing" and rejected.
-    let claim = &config.principal_id_claim;
-    let id = match read_claim(&token_data.claims, claim) {
-        Some(id) => id,
-        None if claim != "sub" => match read_claim(&token_data.claims, "sub") {
-            Some(id) => id,
-            None => {
-                tracing::debug!("Missing or empty JWT '{}' and 'sub' attributes", claim);
-                return Err(AuthError::Unauthorized());
-            }
-        },
-        None => {
-            tracing::debug!("Missing or empty JWT 'sub' attribute");
-            return Err(AuthError::Unauthorized());
-        }
-    };
+    // strings are treated as "missing".
+    let id = resolve_principal_id(|claim| token_data.claims.get(claim), config).unwrap_or_default();
 
     let info = serde_json::to_value(token_data.claims.clone()).ok();
-    Ok(AuthPrincipal { id, info, exp })
+    AuthPrincipal { id, info, exp }
+}
+
+/// Reads the principal id from the configured `principal_id_claim`, falling
+/// back to `sub`. Returns `None` when neither carries a meaningful value.
+fn resolve_principal_id<'a>(
+    claim_value: impl Fn(&str) -> Option<&'a Value>,
+    config: &AuthConfig,
+) -> Option<String> {
+    let claim = config.principal_id_claim.as_str();
+    read_claim(claim_value(claim)).or_else(|| match claim {
+        "sub" => None,
+        _ => read_claim(claim_value("sub")),
+    })
 }
 
 /// Reads a JWT claim that is expected to carry a meaningful string value.
@@ -696,8 +761,8 @@ fn create_principal(
 /// and not empty. A missing claim, a non-string value, or an empty
 /// string are all reported as `None` so that callers can treat them
 /// uniformly as "not provided".
-fn read_claim(claims: &HashMap<String, Value>, claim: &str) -> Option<String> {
-    match claims.get(claim) {
+fn read_claim(value: Option<&Value>) -> Option<String> {
+    match value {
         Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
         _ => None,
     }
@@ -847,6 +912,8 @@ mod tests {
     use super::*;
     use crate::claim_rules::parse_claim_rules;
     use serde_json::json;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[tokio::test]
     async fn enforce_required_claims_accepts_satisfying_claims_without_caching() {
@@ -1024,5 +1091,115 @@ mod tests {
 
     fn now_plus(seconds: i64) -> i64 {
         OffsetDateTime::now_utc().unix_timestamp() + seconds
+    }
+
+    #[tokio::test]
+    async fn fetch_userinfo_rejects_token_on_identity_provider_rejection() {
+        for status in [300, 304, 400, 401, 404, 405] {
+            let result = fetch_userinfo_answered_with(ResponseTemplate::new(status)).await;
+
+            assert!(
+                matches!(result, Err(AuthError::Unauthorized())),
+                "HTTP {status}: {result:?}"
+            );
+        }
+    }
+
+    async fn fetch_userinfo_answered_with(
+        response: ResponseTemplate,
+    ) -> Result<Map<String, Value>, AuthError> {
+        let idp = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/userinfo"))
+            .respond_with(response)
+            .mount(&idp)
+            .await;
+
+        fetch_userinfo(
+            "token",
+            &HttpClient::new(),
+            &format!("{}/userinfo", idp.uri()),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn fetch_userinfo_reports_forbidden() {
+        let result = fetch_userinfo_answered_with(ResponseTemplate::new(403)).await;
+
+        assert!(matches!(result, Err(AuthError::Forbidden())));
+    }
+
+    #[tokio::test]
+    async fn fetch_userinfo_reports_unavailable_identity_provider() {
+        for status in [429, 500, 502, 503, 504] {
+            let result = fetch_userinfo_answered_with(ResponseTemplate::new(status)).await;
+
+            assert!(
+                matches!(result, Err(AuthError::NetworkError(_))),
+                "HTTP {status}: {result:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_userinfo_reports_unparsable_userinfo_as_unavailable() {
+        let result =
+            fetch_userinfo_answered_with(ResponseTemplate::new(200).set_body_string("not json"))
+                .await;
+
+        assert!(matches!(result, Err(AuthError::NetworkError(_))));
+    }
+
+    #[tokio::test]
+    async fn fetch_userinfo_reports_unreachable_identity_provider() {
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+
+        let result = fetch_userinfo(
+            "token",
+            &HttpClient::new(),
+            &format!("http://127.0.0.1:{port}/userinfo"),
+        )
+        .await;
+
+        assert!(matches!(result, Err(AuthError::NetworkError(_))));
+    }
+
+    #[tokio::test]
+    async fn fetch_userinfo_follows_redirects() {
+        let idp = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/userinfo"))
+            .respond_with(ResponseTemplate::new(302).insert_header("location", "/moved"))
+            .mount(&idp)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/moved"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"sub": "user-1"})))
+            .mount(&idp)
+            .await;
+
+        let userinfo = fetch_userinfo(
+            "token",
+            &HttpClient::new(),
+            &format!("{}/userinfo", idp.uri()),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(userinfo.get("sub"), Some(&json!("user-1")));
+    }
+
+    #[tokio::test]
+    async fn fetch_userinfo_reports_redirect_loop_as_unavailable() {
+        let result = fetch_userinfo_answered_with(
+            ResponseTemplate::new(302).insert_header("location", "/userinfo"),
+        )
+        .await;
+
+        assert!(matches!(result, Err(AuthError::NetworkError(_))));
     }
 }

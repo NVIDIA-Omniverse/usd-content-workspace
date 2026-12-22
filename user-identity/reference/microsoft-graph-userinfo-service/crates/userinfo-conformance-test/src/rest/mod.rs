@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! REST conformance tests for the public `/api/v1alpha/...` endpoints.
+//! REST conformance tests for the public `/api/v1beta/...` endpoints.
 
 pub mod groups;
 pub mod users;

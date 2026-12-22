@@ -40,10 +40,11 @@ pub trait Match: Send + Sync + 'static {
     /// usual, it is just not advertised.
     fn filter_top_level_address(&self, address: &str) -> bool;
 
-    /// The wildcard routes this backend advertises in `ListRoutes`. Serving is unaffected: a
-    /// backend hidden from routes stays fully configured and is reachable through a
+    /// Whether a route pattern produced by this backend is advertised in `ListRoutes`, that is,
+    /// whether it does not belong to an endpoint hidden from routes. Serving is unaffected: an
+    /// endpoint hidden from routes stays fully configured and is reachable through a
     /// url-remapper alias.
-    fn iter_wildcard_routes(&self) -> impl Iterator<Item = &str>;
+    fn filter_route(&self, pattern: &str) -> bool;
 }
 
 /// A chain of storage backends.

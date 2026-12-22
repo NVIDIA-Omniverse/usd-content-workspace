@@ -84,13 +84,15 @@ spec:
     # /events/stream and /events/stream-durable paths. These routes
     # also carry the httpProxy.streaming load-balancing strategy and
     # retry policy, so a pod's capacity refusal raised before any
-    # response commits is re-placed by a fresh load-balancer
-    # selection that can land on another pod, with bounded retries
-    # exhausting into the documented 503. The catch-all route below
-    # deliberately carries no load-balancing strategy, and its retry
-    # policy (httpProxy.unary) is a different, much narrower one: it
-    # retries only failures Envoy raised before the request reached an
-    # application at all.
+    # response commits, or a stream open Envoy could not deliver to the
+    # selected pod at all (connect-failure, refused-stream), is
+    # re-placed by a fresh load-balancer selection that can land on
+    # another pod, with bounded retries exhausting into the documented
+    # 503. The catch-all route below deliberately carries no
+    # load-balancing strategy, and its retry policy (httpProxy.unary)
+    # is a narrower one: it retries only failures Envoy raised before
+    # the request reached an application at all, never a capacity
+    # refusal.
     - conditions:
         - prefix: /api/v1beta/events/stream
       timeoutPolicy:
@@ -121,13 +123,15 @@ spec:
     # clients maintain long-lived connections for real-time event
     # delivery. These routes also carry the httpProxy.streaming
     # load-balancing strategy and retry policy, so a pod's capacity
-    # refusal that leaves as a trailers-only RESOURCE_EXHAUSTED is
-    # re-placed by a fresh load-balancer selection that can land on
-    # another pod, with bounded retries exhausting into the documented
-    # RESOURCE_EXHAUSTED. The catch-all route below deliberately carries
-    # no load-balancing strategy, and its retry policy (httpProxy.unary)
-    # is a different, much narrower one: it retries only failures Envoy
-    # raised before the request reached an application at all.
+    # refusal that leaves as a trailers-only RESOURCE_EXHAUSTED, or a
+    # stream open Envoy could not deliver to the selected pod at all
+    # (connect-failure, refused-stream), is re-placed by a fresh
+    # load-balancer selection that can land on another pod, with bounded
+    # retries exhausting into the documented RESOURCE_EXHAUSTED. The
+    # catch-all route below deliberately carries no load-balancing
+    # strategy, and its retry policy (httpProxy.unary) is a narrower
+    # one: it retries only failures Envoy raised before the request
+    # reached an application at all, never a capacity refusal.
     #
     # Every streaming RPC gets its OWN entry below, and that is not
     # redundancy. Contour matches a prefix condition as a plain STRING

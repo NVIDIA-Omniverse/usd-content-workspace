@@ -32,7 +32,7 @@ One of the most important decisions when consuming events is whether to use a **
 - Good for applications with many concurrent users (each gets their own temporary queue)
 
 **Disadvantages:**
-- **Events occurring while disconnected are lost**
+- **Events published while you are disconnected are lost** once the reconnect grace window (20 seconds by default) has passed; reconnect within it, with your reconnect token, to receive them
 - Not suitable for critical event processing
 
 **Example use cases:**
@@ -593,7 +593,7 @@ for response in responses:
 - When updating filters, you **must** provide both `filter_groups` (new filters) and `previous_filter_groups` (old filters)
 - If `filter_groups` equals `previous_filter_groups` as you sent them, the server issues no bind or unbind call, and the request is acknowledged with `unchanged` set to `true`
 - The server uses `previous_filter_groups` to determine which bindings to remove when updating the queue
-- `applied_filter_groups` is a verbatim copy of the acknowledged request's `filter_groups`: the server holds no filter state and cannot read the queue's bindings back from the broker, so it echoes what you sent rather than reporting what the broker holds
+- `applied_filter_groups` is a verbatim copy of the acknowledged request's `filter_groups`: the server holds no filter state and does not read a non-durable queue's bindings back from the broker, so it echoes what you sent rather than reporting what the broker holds
 - `unchanged` describes the request the server received rather than the queue's state. It does not confirm that the queue's bindings match `applied_filter_groups`, and a `false` value does not promise that any bind or unbind call was issued — a request that re-sends the same groups reordered, or with a group repeated, differs as sent and still changes no bindings
 - The first response on the stream carries an acknowledgement when the opening request named a filter set the server acted on: a fresh connect, acknowledged with `unchanged` `false`, and a reconnect naming `filter_groups` and `previous_filter_groups` together, acknowledged with `unchanged` set according to whether the two were equal as sent. A reconnect carrying only the token names no set and is not acknowledged, and a reconnect naming `filter_groups` without `previous_filter_groups` is rejected with `INVALID_ARGUMENT`
 - A mid-stream request that names neither `filter_groups` nor `previous_filter_groups` is ignored and never acknowledged; a rejected update ends the stream with `INVALID_ARGUMENT` and is not acknowledged either. Nor is an update still in flight when the stream ends with a terminal error, as it does when the broker cancels the consumer (see [Handle Disconnections Gracefully](#2-handle-disconnections-gracefully)): the stream ends and the update is never acknowledged
@@ -623,9 +623,14 @@ Queue creation is ensure-exists (idempotent): if you supply a `queue_id` that al
 
 Branch on the status code to tell the two apart. In both cases the response body returns the `queue_id`.
 
-**Pick an id that is unique across the whole deployment.** Queue ids share a single namespace, so ensure-exists attaches you to an existing queue with your id no matter who created it or which `filter_groups` you send — you get that queue with its existing filters and `created: false`. Two callers that pick the same id share one queue: each receives the other's events, and either can delete it. Use a UUID, or a namespaced convention such as `<service-name>-<purpose>` (`thumbnailer-uploads`, say). Never use a bare generic word like `events`.
+**Pick an id that is unique across the whole deployment.** Queue ids share a single namespace, so ensure-exists attaches you to an existing queue with your id, provided you are permitted to create it, no matter who created it or which `filter_groups` you send — you get that queue with its existing filters and `created: false`. Two callers that pick the same id and are both permitted it share one queue: each receives the other's events, and either can delete it if permitted to. Use a UUID, or a namespaced convention such as `<service-name>-<purpose>` (`thumbnailer-uploads`, say). Never use a bare generic word like `events`. The service logs queue ids as they are, so keep personal data out of them.
 
-**Per-queue isolation is not enforced.** The three durable-queue permissions are deployment-wide rather than per-queue: a principal granted `consume-durable-queues` can consume from any durable queue whose id it knows, one granted `delete-durable-queues` can delete any of them, and `create-durable-queues` authorizes both creating a queue and updating the filters of any existing one. A `queue_id` is configuration, not a secret that protects a queue — ask your operator to grant these permissions to the service accounts that consume events rather than to broad user groups.
+An existing queue keeps its existing filters. To change them, follow the call with a filter update that sends your stored record of the queue's filters; see [Updating Durable Queue Filters](#updating-durable-queue-filters).
+
+**Authorization.** Three permissions govern durable queues: `create-durable-queues` (creating a queue, attaching to an existing one, and updating a queue's filters), `consume-durable-queues` and `delete-durable-queues`. Each operation is checked before the queue is looked up, so a refused call gets `403` / `PERMISSION_DENIED` whether or not the queue exists.
+
+- **By default** these permissions are deployment-wide: any authenticated principal that knows a durable queue's id can create (attach to), consume from, update or delete that queue if it holds the deployment-wide permission, and receives only the events its own event permissions allow. A `queue_id` is configuration, not a secret that protects a queue — ask your operator to grant these permissions to the service accounts that consume events rather than to broad user groups.
+- **Where the deployment enforces per-queue authorization**, each check names the queue as `DurableQueue::"<queue_id>"`, and a principal can do each of these only if a permission-service policy grants it that permission on that queue, or on every queue; knowing the id grants nothing by itself. A create that omits `queue_id` is checked against the id the server assigns, so it needs a grant covering every queue; if your grants name your queues, supply your own `queue_id`. See [Per-Queue Authorization](permissions.md#per-queue-authorization).
 
 **Server-generated `queue_id`** (omit `queue_id` from the body):
 
@@ -750,6 +755,8 @@ Queue ids share one deployment-wide namespace, so this must be the id of a queue
 curl -N GET "https://your-consumer-service.example.com/api/v1beta/events/stream-durable?queue_id=durable-queue-abc123xyz" \
   -H "Authorization: Bearer YOUR_TOKEN"
 ```
+
+The `consume-durable-queues` check runs before the stream opens: a caller it refuses gets an HTTP `403` response, whether or not the queue exists, and only a permitted caller gets the `404` for a queue that does not exist.
 
 **Python Example**:
 
@@ -915,6 +922,8 @@ except grpc.RpcError as e:
         print("Token expired, reconnecting...")
 ```
 
+The auto-acknowledging streams (`ConsumeDurableEvents` and the REST `stream-durable` endpoint) acknowledge each message shortly after sending it. Messages still unacknowledged when the stream ends are redelivered, and each such redelivery counts against the message's [redelivery limit](#bounded-redelivery-and-the-dead-letter-queue).
+
 ### Durable Queue Lifetime
 
 A durable queue ends in one of two ways: you delete it with `DeleteDurableQueue`, or the service deletes it after it has gone without an attached consumer for the deployment's **idle window** — 24 hours by default, configurable by the operator. When a queue is deleted this way, any messages it still holds are discarded; they are not moved to the dead-letter queue.
@@ -987,7 +996,7 @@ The practical implications for a consumer are:
 - **Nack deliberately, and with backoff.** Nacking is the right response to a *transient* failure, and the wrong response to a permanent one — a message your handler will never accept is better acknowledged and recorded on your side than retried until the deployment dead-letters it. When you do nack, delay first: the budget is small, and retrying at full speed is how you exhaust it.
 - **The durable queue is bounded.** A slow or stalled consumer cannot grow the queue without limit — once the queue reaches its configured maximum length, the oldest overflow messages are dead-lettered rather than retained indefinitely.
 
-The concrete redelivery limit, message TTL, and maximum-length values are configured by the deployment and are not surfaced to consumers through the consuming RPCs; ask your operator for the limit in force if you are tuning a retry strategy against it. Operators with the appropriate permission can inspect, replay, discard, or leave dead-lettered messages through a dedicated management RPC — see [Managing the Dead-Letter Queue (Operators)](#managing-the-dead-letter-queue-operators) below.
+The concrete redelivery limit, message TTL, and maximum-length values are configured by the deployment and are not surfaced to consumers through the consuming RPCs. The redelivery limit is 10 by default, but a deployment can change it; ask your operator for the limit in force if you are tuning a retry strategy against it. Operators with the appropriate permission can inspect, replay, discard, or leave dead-lettered messages through a dedicated management RPC — see [Managing the Dead-Letter Queue (Operators)](#managing-the-dead-letter-queue-operators) below.
 
 ### Managing the Dead-Letter Queue (Operators)
 
@@ -1004,7 +1013,7 @@ The sections above describe how messages *arrive* in the dead-letter queue (DLQ)
 1. The client opens the stream with an initial (empty) request.
 2. The server streams dead-lettered messages to the client, one per `dead_lettered_event` response, each carrying triage metadata.
 3. The client replies with per-message actions — `ACTION_REPLAY`, `ACTION_DISCARD`, or `ACTION_LEAVE` — keyed by the message's session-scoped `delivery_tag`.
-4. For each action the operator sends, the server streams back an `action_outcome` response reporting what happened, correlated by the same `delivery_tag`.
+4. For each action on a message the session holds, the server streams back an `action_outcome` response reporting what happened, correlated by the same `delivery_tag`.
 
 The dead-letter queue is global rather than scoped to a single durable queue, so a single management session surfaces dead-lettered messages from across the deployment.
 
@@ -1014,47 +1023,59 @@ The dead-letter queue is global rather than scoped to a single durable queue, so
 
 Each `dead_lettered_event` carries metadata to support triage:
 
-- **`reason`** — why the message was dead-lettered: `REASON_DELIVERY_LIMIT` (exceeded its redelivery limit), `REASON_EXPIRED` (outlived the queue's configured message TTL), or `REASON_MAXLEN` (evicted when the queue reached its configured maximum length).
+- **`reason`** — why the message was dead-lettered: `REASON_DELIVERY_LIMIT` (exceeded its redelivery limit), `REASON_EXPIRED` (outlived the queue's configured message TTL), or `REASON_MAXLEN` (evicted when the queue reached its configured maximum length). A message published straight to the dead-letter exchange carries no `x-death` record, so it has `REASON_UNSPECIFIED`, an empty `origin_queue`, and no `dead_lettered_at`.
 - **`origin_queue`** — the name of the durable queue the message was dead-lettered from.
 - **`delivery_count`** — the number of times the broker attempted delivery before dead-lettering.
 - **`dead_lettered_at`** — the timestamp when the message was dead-lettered.
-- **`event`** — the dead-lettered event itself, carrying its `event_type`, `principal_identity`, and `message` payload.
-- **`resource_id`** — the resource id associated with the dead-lettered event.
+- **`event`** — the dead-lettered event itself, carrying its `event_type`, `principal_identity`, and `message` payload. Not set when `undecodable_body` is set.
+- **`resource_id`** — the resource id associated with the dead-lettered event. Empty when `undecodable_body` is set.
 - **`delivery_tag`** — the session-scoped tag used to act on this message (see the caveat below).
+- **`undecodable_body`** — set only when the server could not decode the message's body into an event. It carries `size_bytes`, the body's size, and `problem`, why it could not be decoded: `PROBLEM_NOT_UTF8`, `PROBLEM_NOT_JSON`, `PROBLEM_NOT_AN_OBJECT`, `PROBLEM_INVALID_STRING`, `PROBLEM_PARSER_LIMIT`, or `PROBLEM_UNSPECIFIED`. The body itself is never returned. Such a message reaches the dead-letter queue by expiring or overflowing on a durable queue before a consumer takes it, or by being published straight to the dead-letter exchange; the browse shows it like any other dead-lettered message.
 
 #### Actions: ACTION_REPLAY, ACTION_DISCARD, ACTION_LEAVE
 
 The operator replies with an action per `delivery_tag`:
 
-- **`ACTION_REPLAY`** — republishes the message to its origin queue. Replay is confirm-gated and no-loss: the dead-letter copy is removed only after the publish to the origin queue is confirmed. A replay that cannot be confirmed never drops the message — the dead-letter copy is left in place and the server reports an `OUTCOME_REPLAY_FAILED` outcome.
+- **`ACTION_REPLAY`** — republishes the message to its origin queue. Replay is confirm-gated and no-loss: the dead-letter copy is removed only after the publish to the origin queue is confirmed. A replay that cannot be confirmed never drops the message — the dead-letter copy is left in place and the server reports an `OUTCOME_REPLAY_FAILED` outcome. A replay of a message whose `undecodable_body` is set is refused with `OUTCOME_REPLAY_REFUSED`, because the message could never be delivered from its origin queue; discard it or leave it instead.
 - **`ACTION_DISCARD`** — acknowledges the message and drops it from the dead-letter queue.
 - **`ACTION_LEAVE`** — leaves the message in place in the dead-letter queue for later triage.
 
 #### Action-outcome reports
 
-The server-to-client stream carries two kinds of message, modeled as a response `oneof payload` with two arms: a `dead_lettered_event` (a browse item, described above) and an `action_outcome` (a report). Every action the operator sends produces exactly one correlated `action_outcome`, keyed by `delivery_tag`, so the operator can observe the result of every action rather than relying on server-side logs.
+The server-to-client stream carries two kinds of message, modeled as a response `oneof payload` with two arms: a `dead_lettered_event` (a browse item, described above) and an `action_outcome` (a report). Each `ACTION_REPLAY`, `ACTION_DISCARD`, or `ACTION_LEAVE` on a delivery tag the session still holds produces exactly one correlated `action_outcome`, keyed by `delivery_tag`, so the operator can observe its result rather than relying on server-side logs. An action on a tag the session does not hold, because the tag is unknown or was already actioned, produces no `action_outcome`, and neither does an `ACTION_UNSPECIFIED` action or an action value the server does not recognize.
 
 An `action_outcome` carries:
 
 - **`delivery_tag`** — the session-scoped tag identifying which dead-lettered message the outcome pertains to (matches the tag the operator sent).
-- **`outcome`** — one of `OUTCOME_REPLAYED`, `OUTCOME_DISCARDED`, `OUTCOME_LEFT`, `OUTCOME_ORIGIN_QUEUE_DELETED`, or `OUTCOME_REPLAY_FAILED`.
-- **`detail`** — a human-readable note with additional context (for example, the name of the missing origin queue for an `OUTCOME_ORIGIN_QUEUE_DELETED` outcome).
+- **`outcome`** — one of `OUTCOME_REPLAYED`, `OUTCOME_DISCARDED`, `OUTCOME_LEFT`, `OUTCOME_ORIGIN_QUEUE_DELETED`, `OUTCOME_REPLAY_FAILED`, or `OUTCOME_REPLAY_REFUSED`.
+- **`detail`** — a human-readable note with additional context, such as the class of the failure for an `OUTCOME_REPLAY_FAILED` outcome or why the replay was refused for an `OUTCOME_REPLAY_REFUSED` outcome. It may be empty. The origin queue a replay targets is not repeated here; it is the `origin_queue` of the `dead_lettered_event` that carried the same `delivery_tag`.
 
 The `outcome` values are:
 
 - **`OUTCOME_REPLAYED`** — the message was successfully republished to its origin queue and the dead-letter copy was removed after the publish confirm.
 - **`OUTCOME_DISCARDED`** — the message was acknowledged and dropped from the dead-letter queue.
 - **`OUTCOME_LEFT`** — the message was left in place in the dead-letter queue for later triage.
-- **`OUTCOME_ORIGIN_QUEUE_DELETED`** — an `ACTION_REPLAY` could not proceed because the origin queue no longer exists (see below). This outcome is no-loss.
-- **`OUTCOME_REPLAY_FAILED`** — an `ACTION_REPLAY` could not be confirmed. This outcome is no-loss: the dead-letter copy is left in place exactly as for an `ACTION_LEAVE`, so the message is never dropped on a failed replay.
+- **`OUTCOME_ORIGIN_QUEUE_DELETED`** — an `ACTION_REPLAY` could not proceed because the origin queue no longer exists, or because the message's `origin_queue` is empty (see below). This outcome is no-loss.
+- **`OUTCOME_REPLAY_FAILED`** — an `ACTION_REPLAY` could not be confirmed, for example because the broker rejected the republish. This outcome is no-loss: the dead-letter copy is left in place exactly as for an `ACTION_LEAVE`, so the message is never dropped on a failed replay.
+- **`OUTCOME_REPLAY_REFUSED`** — an `ACTION_REPLAY` was refused because the message's `undecodable_body` is set. Nothing changed: the session still holds the message under the same `delivery_tag`, so follow up with `ACTION_DISCARD` or `ACTION_LEAVE` on that tag. If the stream ends first, the message returns to the dead-letter queue like any other message the session holds.
 
-**Origin-queue-deleted handling.** A `ACTION_REPLAY` of a message whose origin queue has been deleted does **not** lose the message. The replay cannot proceed because there is no viable target, so the server leaves the dead-letter copy in place (exactly the `ACTION_LEAVE` semantics) and reports an `OUTCOME_ORIGIN_QUEUE_DELETED` outcome on the stream — the condition is reported to the operator, not silently swallowed. To obtain a viable replay target, re-create the origin queue and replay the message again.
+`outcome` values may be added. A client whose generated code predates a value receives it as a number its code does not name; treat any outcome value your code does not recognize as "not applied": the requested action did not take effect.
 
-**Scope.** `ACTION_REPLAY` returns a message to the exact queue it dead-lettered from. The target comes from the message's own broker metadata rather than from the request, so a replay cannot be redirected to another queue. The `event-consumer-service:inspect-and-replay-all-dlq` permission is coarse: it grants deployment-wide dead-letter visibility and action by design; finer-grained scoping is deferred. When a replayed message is subsequently re-consumed, it still runs the existing per-event authorization check.
+**Origin-queue-deleted handling.** An `ACTION_REPLAY` of a message whose origin queue has been deleted does **not** lose the message. The replay cannot proceed because there is no viable target, so the server leaves the dead-letter copy in place (exactly the `ACTION_LEAVE` semantics) and reports an `OUTCOME_ORIGIN_QUEUE_DELETED` outcome on the stream — the condition is reported to the operator, not silently swallowed. To obtain a viable replay target, re-create the origin queue and replay the message again.
+
+After an `OUTCOME_ORIGIN_QUEUE_DELETED` or an `OUTCOME_REPLAY_FAILED`, the message goes back to the dead-letter queue and is streamed again at once, possibly to the same session, so a loop that replays every entry must not replay it blindly: re-create the origin queue first, or discard the message.
+
+**A message with no origin queue cannot be replayed.** A message published straight to the dead-letter exchange has an empty `origin_queue`, so it has no replay target, even when its `event` is set. An `ACTION_REPLAY` of it reports `OUTCOME_ORIGIN_QUEUE_DELETED` and leaves it in place; re-creating a queue cannot help. Discard it or leave it.
+
+**A session holds a bounded number of messages.** Each dead-lettered message the server streams to a session stays held by that session until an action on it gets an outcome other than `OUTCOME_REPLAY_REFUSED`, or until the stream ends. A message whose replay was refused stays held, and so does a message you send no action for. While the session holds as many messages as the deployment allows, the server streams no new `dead_lettered_event`. Act on every message you receive, or end the stream to return the messages it holds to the dead-letter queue. The bound is set by `OMNI_EVENTS_DEAD_LETTER_BROWSE_PREFETCH_COUNT` (Helm `rabbitmq.dead_letter_browse_prefetch_count`, 10 by default); ask your operator for the value in force.
+
+**Scope.** `ACTION_REPLAY` returns a message to the exact queue it dead-lettered from. The target comes from the message's own broker metadata rather than from the request, so a replay cannot be redirected to another queue. The `event-consumer-service:inspect-and-replay-all-dlq` permission is coarse: it grants deployment-wide dead-letter visibility and action by design, and it stays deployment-wide in both modes, including where [per-queue authorization](permissions.md#per-queue-authorization) is enforced. When a replayed message is subsequently re-consumed, it still runs the existing per-event authorization check.
 
 **Session delivery tags are live-only.** A `delivery_tag` is valid only within the live stream that produced it. Tags are not persisted and must not be reused across reconnects. If the stream drops, re-open a new management session; the server re-presents the still-dead-lettered messages with fresh tags.
 
 #### gRPC Python Example
+
+The example replays each dead-lettered event that has an origin queue, and discards each message whose body could not be decoded or that has no origin queue. It ends the session on the first replay that does not take effect. Closing the request stream alone does not end the session, which keeps streaming dead-lettered messages, so the example also cancels the call. It reads `undecodable_body`, so it needs Python code generated from a proto that defines that field.
 
 ```python
 import grpc
@@ -1090,6 +1111,17 @@ responses = stub.ManageDeadLetteredEvents(request_stream(), metadata=metadata)
 
 Request = event_consumer_pb2.ManageDeadLetteredEventsRequest
 Response = event_consumer_pb2.ManageDeadLetteredEventsResponse
+DeadLetteredEvent = Response.DeadLetteredEvent
+Outcome = Response.ActionOutcome.Outcome
+
+def enum_name(enum_type, value):
+    # The server can send an enum value newer than your generated code, and
+    # Name() raises ValueError for a value the code does not name. An outcome
+    # value you do not recognize means the action did not take effect.
+    try:
+        return enum_type.Name(value)
+    except ValueError:
+        return f"UNRECOGNIZED({value})"
 
 for response in responses:
     # The response oneof has two arms: dead_lettered_event and action_outcome.
@@ -1097,29 +1129,51 @@ for response in responses:
 
     if arm == 'dead_lettered_event':
         dle = response.dead_lettered_event
-        print(f"Dead-lettered: tag={dle.delivery_tag} "
-              f"reason={Response.DeadLetteredEvent.Reason.Name(dle.reason)} "
-              f"origin_queue={dle.origin_queue} "
-              f"event_type={dle.event.event_type} "
-              f"resource_id={dle.resource_id}")
+        reason = enum_name(DeadLetteredEvent.Reason, dle.reason)
 
-        # Decide what to do and reply, keyed by the session delivery tag.
-        entry = Request.ActionEntry(
-            delivery_tag=dle.delivery_tag,
-            action=Request.ACTION_REPLAY,
-        )
+        if dle.HasField('undecodable_body'):
+            # The body could not be decoded into an event, so there is no
+            # event to inspect and a replay would be refused. Discard it.
+            body = dle.undecodable_body
+            problem = enum_name(DeadLetteredEvent.UndecodableBody.Problem, body.problem)
+            print(f"Undecodable: tag={dle.delivery_tag} reason={reason} "
+                  f"origin_queue={dle.origin_queue} "
+                  f"size_bytes={body.size_bytes} problem={problem}")
+            action = Request.ACTION_DISCARD
+        elif not dle.origin_queue:
+            # Published straight to the dead-letter exchange: there is no
+            # origin queue to replay to. Discard it.
+            print(f"No origin queue: tag={dle.delivery_tag} reason={reason} "
+                  f"event_type={dle.event.event_type}")
+            action = Request.ACTION_DISCARD
+        else:
+            print(f"Dead-lettered: tag={dle.delivery_tag} reason={reason} "
+                  f"origin_queue={dle.origin_queue} "
+                  f"event_type={dle.event.event_type} "
+                  f"resource_id={dle.resource_id}")
+            action = Request.ACTION_REPLAY
+
+        # Reply, keyed by the session delivery tag.
+        entry = Request.ActionEntry(delivery_tag=dle.delivery_tag, action=action)
         action_queue.put([entry])
 
     elif arm == 'action_outcome':
         outcome = response.action_outcome
-        name = Response.ActionOutcome.Outcome.Name(outcome.outcome)
+        name = enum_name(Outcome, outcome.outcome)
         print(f"Outcome for tag={outcome.delivery_tag}: {name} "
               f"({outcome.detail})")
 
-        if outcome.outcome == Response.ActionOutcome.Outcome.OUTCOME_ORIGIN_QUEUE_DELETED:
-            # The message was NOT lost: the dead-letter copy is left in place.
-            # Re-create the origin queue, then replay again.
-            print("Origin queue is gone; re-create it before replaying.")
+        if (outcome.outcome in (Outcome.OUTCOME_ORIGIN_QUEUE_DELETED,
+                                Outcome.OUTCOME_REPLAY_FAILED)
+                or outcome.outcome not in Outcome.values()):
+            # The replay did not take effect. The message was NOT lost: it is
+            # back in the dead-letter queue, which streams it again at once,
+            # possibly to this session, so replaying every entry would loop.
+            # End the session; re-create the origin queue first, or discard it.
+            print("Replay did not take effect; ending the session.")
+            action_queue.put(None)  # Close the request stream.
+            responses.cancel()      # End the session; held messages return to the DLQ.
+            break
 ```
 
 ### Step 3: Delete Durable Queue
@@ -1161,7 +1215,28 @@ print("Queue deleted successfully")
 
 ### Updating Durable Queue Filters
 
-You can update filters on an existing durable queue without deleting it.
+You can change the filters on an existing durable queue without deleting it, so the messages it already holds stay there.
+
+Send the complete set of filters the queue should have as `new_filter_groups`, and your stored record of the filters it has now as `current_filter_groups`. What the update does with them depends on whether the deployment uses the RabbitMQ management API, which its operator turns on or leaves off (the default). Your client cannot tell which, so always send both: a client that does works against every deployment.
+
+**Without the management API (the default)**, the update moves the queue from `current_filter_groups` to `new_filter_groups`:
+
+- `current_filter_groups` must exactly match the queue's real filters. The service binds the filters `new_filter_groups` adds to it, and unbinds the filters it has that `new_filter_groups` lacks.
+- A filter the queue has that `current_filter_groups` leaves out stays in place, and the queue keeps receiving its events. Naming a filter the queue does not have removes nothing.
+- An empty or omitted `current_filter_groups` removes nothing; over REST, omitting the field is rejected with `422`. An empty `new_filter_groups` is accepted, and removes every filter `current_filter_groups` names.
+- An unknown `queue_id` returns `404` (`NOT_FOUND` over gRPC).
+
+**With the management API**, the update replaces the queue's whole filter set:
+
+- `current_filter_groups` is ignored. The service reads the queue's current filters from the message broker, so afterwards the queue receives exactly the events `new_filter_groups` selects, and nothing that only an earlier filter selected.
+- At least one filter group is required. An empty `new_filter_groups` is rejected (`422` over REST, `INVALID_ARGUMENT` over gRPC).
+- Updates of the same queue are not serialized. Two at once can leave a mix of both filter sets; the next update leaves exactly its own filters.
+- A `500` (`INTERNAL` over gRPC) whose message says the queue's current filters could not be read means nothing was changed. Retry the update. This error does not confirm that the queue exists: if the retry returns `404`, the queue is gone.
+- To make an existing queue's filters match the ones your application stores — after a restart, say — call `CreateDurableQueue` with your `queue_id` and filter groups (which creates the queue if it is missing and otherwise leaves it as it is), then update it with the same filter groups.
+
+In both modes, repeating the same update changes nothing. A `500` (`INTERNAL` over gRPC) may have applied part of the update, leaving a mix of old and new filters; repeat the same update to finish it. With the management API, the read-failure `500` above is the exception and changed nothing.
+
+**Keep a durable record of each queue's filters.** The service stores no filters, and without the management API nothing can read a queue's filters back from the broker, so the service cannot work out on its own what to remove. Store the filter groups you create the queue with, replace the record with `new_filter_groups` once an update succeeds, and send exactly that record as `current_filter_groups`. Every client that updates the same queue must use the same record. To reset a queue whose real filters you do not know, delete and re-create it (the messages it holds are lost), or ask the operator to turn on the management API.
 
 Queue ids share one deployment-wide namespace, so this must be the id of a queue that was created by (or for) your client. Pick ids as described under [Step 1](#step-1-create-a-durable-queue).
 
@@ -1202,13 +1277,17 @@ curl -X PATCH "https://your-consumer-service.example.com/api/v1beta/queues/durab
 request = event_consumer_pb2.UpdateDurableQueueRequest(
     queue_id=queue_id
 )
-for fg in current_filters:
+# Your stored record of the queue's filters, and the filters it should have
+for fg in stored_filters:
     request.current_filter_groups.append(fg)
 for fg in new_filters:
     request.new_filter_groups.append(fg)
 metadata = [('authorization', f'Bearer {YOUR_TOKEN}')]
 
 response = stub.UpdateDurableQueue(request, metadata=metadata)
+
+# The update succeeded: the new filters are now the stored record
+stored_filters = list(new_filters)
 ```
 
 ## Resource Filtering
@@ -1444,7 +1523,7 @@ def consume_with_retry(stub, queue_id, get_token_func):
 | 422 / INVALID_ARGUMENT | A `queue_id` that does not match `^[A-Za-z0-9._-]{1,200}$`, or a reconnect token that is not 1 to 200 printable ASCII characters (no spaces, control characters, or non-ASCII), whether it arrives as the `reconnect_token` query parameter, in the `Last-Event-ID` header, or in the gRPC request field. Applies on every operation that accepts one, not just creation | Correct the value — the request is rejected before it reaches the broker. Send a reconnect token back exactly as the server issued it |
 | 404 / NOT_FOUND | Queue not found (durable) — either the queue_id is wrong, or the queue was auto-deleted after going unconsumed for the idle window | Verify queue_id, then recreate the queue with the same id and filters — see [Durable Queue Lifetime](#durable-queue-lifetime) |
 | 500 / INTERNAL — `Internal Server Error: The broker cancelled this stream's consumer. Reconnect to resume consuming.` | The broker cancelled this stream's consumer, or killed the channel it lived on — commonly an acknowledgement timeout on a slow consumer, or a broker-side leader change. Applies to every consume stream: durable, non-durable, and dead-letter management | Reconnect and resume consuming; do **not** recreate the queue. The queue normally survives with its buffered messages, and messages that were in flight unacknowledged are redelivered after you reconnect. This error does not by itself confirm that the queue survived: if the queue no longer exists, the reconnect returns `NOT_FOUND` / `404`, and the recovery for a queue that is gone applies — see [Handle Disconnections Gracefully](#2-handle-disconnections-gracefully) |
-| 503 / RESOURCE_EXHAUSTED | Service temporarily overloaded | Retry with exponential backoff |
+| 503 / RESOURCE_EXHAUSTED | No capacity for the request right now, for example while the service is under load or a server is shutting down during a rollout. The detail is `Channel pool is exhausted`, with no suggested retry delay | Retry with exponential backoff. The refusal comes before anything is changed, so any request is safe to retry. (After a dropped connection, by contrast, a create may already have succeeded: supply your own `queue_id` so that a retried create cannot leave an extra queue behind.) |
 | — / UNAVAILABLE | Connection lost (e.g. load balancer idle timeout) | Reconnect automatically |
 
 ## Best Practices
@@ -1489,7 +1568,7 @@ consumer lives on (on durable queues, an acknowledgement timeout on a slow
 consumer is the usual cause). The stream ends with an error when this happens,
 so handle it: a client that ignores the error and keeps waiting on the stream
 receives no further events. The check runs while the stream is idle, so the
-error can arrive up to about 15 seconds after the loss on a default deployment.
+error can arrive up to about 17 seconds after the loss on a default deployment.
 
 Two errors are distinguished, because they call for opposite recoveries. How
 each one reaches you depends on the protocol: on gRPC the stream terminates
@@ -1519,7 +1598,11 @@ resolves and you resume with the buffered backlog intact. Once the window
 lapses the queue is gone and reconnecting with the token returns `NOT_FOUND`
 again — **start a fresh stream with your `filter_groups` and no
 `reconnect_token`**, which creates a new queue. Events published while the
-queue was gone are not recoverable.
+queue was gone are not recoverable. The same applies when the broker node that
+holds a non-durable queue restarts: reconnecting during the outage returns
+`NOT_FOUND`, and the events the queue held are lost. A reconnect after the node
+is back can succeed, but the events from before the restart are still lost,
+and nothing on the stream says so.
 
 ```python
 try:

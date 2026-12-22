@@ -14,7 +14,7 @@
 // limitations under the License.
 
 import { describe, expect, it } from "vitest";
-import { decodePathName, getFileExtension, getParents, getPathName, join } from "./url";
+import { decodePathName, getFileExtension, getParents, getPathName, join, toUrlPathname } from "./url";
 
 describe("decodePathName", () => {
   it("decodes URI-encoded path segments", () => {
@@ -80,6 +80,21 @@ describe("getFileExtension function", () => {
   it("does not throw on names containing literal percent signs", () => {
     expect(getFileExtension("https://host/container/object%25%25.jpg")).toBe("JPG");
     expect(getFileExtension("https://host/container/100%25.txt")).toBe("TXT");
+  });
+});
+
+describe("toUrlPathname", () => {
+  it("strips the scheme and host from an absolute URL", () => {
+    expect(toUrlPathname("https://ovc2sevan.blob.core.windows.net/ovc2sevan/fidot/mipgencache")).toBe(
+      "/ovc2sevan/fidot/mipgencache"
+    );
+    expect(toUrlPathname("omniverse://server/bucket/folder")).toBe("/bucket/folder");
+  });
+
+  it("returns the input unchanged when it is not a valid absolute URL", () => {
+    expect(toUrlPathname("/Test/ABC")).toBe("/Test/ABC");
+    expect(toUrlPathname("Test/ABC")).toBe("Test/ABC");
+    expect(toUrlPathname("")).toBe("");
   });
 });
 

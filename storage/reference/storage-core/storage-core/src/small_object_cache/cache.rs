@@ -728,17 +728,24 @@ impl CachedSize for SmallObjectCacheEntry {
     fn cached_size(&self) -> u32 {
         let bytes_total = self.bytes.as_ref().map(Bytes::len).unwrap_or(0);
         let native_metadata = storage_core_util::api_types::native_metadata_size(&self.resource_info.native_metadata);
-        let raw =
-            std::mem::size_of::<Self>() + bytes_total + self.resource_info.encoded_identity.len() + native_metadata;
+        let raw = std::mem::size_of::<Self>()
+            + bytes_total
+            + self.resource_info.encoded_identity.len()
+            + self.resource_info.resource_address.len()
+            + self
+                .resource_info
+                .versioned_resource_address
+                .as_ref()
+                .map_or(0, String::len)
+            + self.resource_info.etag.len()
+            + native_metadata;
         u32::try_from(raw).unwrap_or(u32::MAX)
     }
 }
 
 impl CachedValue for SmallObjectCacheEntry {
-    // Bumped to 4: `resource_info` now carries native_metadata (postcard-safe, prost-encoded
-    // values), a wire-incompatible shape change for any Redis (L2) entries written under
-    // schema = 3.
-    const SCHEMA: u32 = 4;
+    // v5: ResourceInfo now carries first-class address, versioned address, and etag fields.
+    const SCHEMA: u32 = 5;
 }
 
 impl From<SmallObjectCacheEntry> for Result<BoxStream<ReadPart>> {
@@ -834,6 +841,9 @@ mod tests {
             match &self.response {
                 GatedResponse::Body { declared_size, chunks } => {
                     let mut parts = vec![Ok(ReadPart::ResourceInfo(ResourceInfo {
+                        resource_address: String::new(),
+                        versioned_resource_address: None,
+                        etag: String::new(),
                         native_metadata: Default::default(),
                         encoded_identity: resource_identity,
                         data_object_size: Some(*declared_size),
@@ -846,6 +856,9 @@ mod tests {
                 GatedResponse::StreamError { code } => {
                     let parts = vec![
                         Ok(ReadPart::ResourceInfo(ResourceInfo {
+                            resource_address: String::new(),
+                            versioned_resource_address: None,
+                            etag: String::new(),
                             native_metadata: Default::default(),
                             encoded_identity: resource_identity,
                             data_object_size: Some(3),
@@ -1034,6 +1047,9 @@ mod tests {
     fn implicit_redirect_stream(resource_identity: String, call: usize) -> BoxStream<ReadPart> {
         let parts: Vec<Result<ReadPart>> = vec![
             Ok(ReadPart::ResourceInfo(ResourceInfo {
+                resource_address: String::new(),
+                versioned_resource_address: None,
+                etag: String::new(),
                 native_metadata: Default::default(),
                 encoded_identity: resource_identity,
                 data_object_size: Some(3),
@@ -1052,6 +1068,9 @@ mod tests {
         let size = bytes.len() as u64;
         Box::pin(futures::stream::iter([
             Ok(ReadPart::ResourceInfo(ResourceInfo {
+                resource_address: String::new(),
+                versioned_resource_address: None,
+                etag: String::new(),
                 native_metadata: Default::default(),
                 encoded_identity: resource_identity,
                 data_object_size: Some(size),
@@ -1107,6 +1126,9 @@ mod tests {
                 move |_hint| async move {
                     let parts: Vec<Result<ReadPart>> = vec![
                         Ok(ReadPart::ResourceInfo(ResourceInfo {
+                            resource_address: String::new(),
+                            versioned_resource_address: None,
+                            etag: String::new(),
                             native_metadata: Default::default(),
                             encoded_identity: stream_identity,
                             data_object_size: Some(3),
@@ -1168,6 +1190,9 @@ mod tests {
             SmallObjectCacheEntry {
                 bytes: None,
                 resource_info: ResourceInfo {
+                    resource_address: String::new(),
+                    versioned_resource_address: None,
+                    etag: String::new(),
                     native_metadata: Default::default(),
                     encoded_identity: resource_identity.clone(),
                     data_object_size: Some(3),
@@ -1448,6 +1473,9 @@ mod tests {
                     second_calls.fetch_add(1, Ordering::SeqCst);
                     Ok(Box::pin(futures::stream::iter([
                         Ok(ReadPart::ResourceInfo(ResourceInfo {
+                            resource_address: String::new(),
+                            versioned_resource_address: None,
+                            etag: String::new(),
                             native_metadata: Default::default(),
                             encoded_identity: second_identity,
                             data_object_size: Some(3),
@@ -1685,6 +1713,9 @@ mod tests {
             .read_internal(identity.clone(), ApiVersion::V1Beta, 0, move |_hint| async move {
                 Ok(Box::pin(futures::stream::iter([
                     Ok(ReadPart::ResourceInfo(ResourceInfo {
+                        resource_address: String::new(),
+                        versioned_resource_address: None,
+                        etag: String::new(),
                         native_metadata: Default::default(),
                         encoded_identity: response_identity,
                         data_object_size: None,

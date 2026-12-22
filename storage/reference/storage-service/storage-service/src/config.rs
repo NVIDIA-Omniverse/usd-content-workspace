@@ -14,7 +14,7 @@
 // limitations under the License.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::{AddrParseError, IpAddr, SocketAddr},
     path::PathBuf,
     str::FromStr,
@@ -30,8 +30,13 @@ use url::Url;
 
 use crate::common::{endpoint::EndpointUrl, secret::Secret};
 use crate::{
-    backend::metadata, backend::permissions::PermissionsConfig, backend::url_normalizer::UrlNormalizerConfig,
-    common::url_remapper::UrlRemapperConfig, pubsub::notification,
+    access_log::{filter::OperationFilterConfig, headers::CapturedHeaderName},
+    backend::metadata,
+    backend::permissions::PermissionsConfig,
+    backend::resource_attribution,
+    backend::url_normalizer::UrlNormalizerConfig,
+    common::url_remapper::UrlRemapperConfig,
+    pubsub::notification,
     pubsub::synthetic_dir_events::SyntheticDirEventsConfig,
 };
 
@@ -53,6 +58,7 @@ const REDIS_DEFAULT_RECONNECT_JITTER: Duration = Duration::from_millis(50);
 #[derive(Deserialize, Debug, Default)]
 #[serde(default)]
 pub struct Config {
+    pub access_log: AccessLogConfig,
     pub rest: RestConfig,
     pub grpc: GrpcConfig,
     pub grpc_probe_service: GrpcProbeServiceConfig,
@@ -68,6 +74,7 @@ pub struct Config {
     pub egress_throttle: egress_throttle::Config,
     pub stat_cache: stat_cache::Config,
     pub metadata_cache: metadata::cache::config::Config,
+    pub resource_attribution: resource_attribution::Config,
     pub notification_client: NotificationServiceClientConfig,
     pub permissions: PermissionsConfig,
     pub list_cache: list_cache::Config,
@@ -75,6 +82,15 @@ pub struct Config {
     pub manifest: manifest::Config,
     pub redis: Option<RedisServiceConfig>,
     pub metrics: MetricsConfig,
+}
+
+#[derive(Clone, Deserialize, Debug, Default)]
+#[serde(default)]
+pub struct AccessLogConfig {
+    pub enabled: bool,
+    pub structured: bool,
+    pub headers: HashMap<String, CapturedHeaderName>,
+    pub operations: OperationFilterConfig,
 }
 
 /// `[metrics]` configuration section.
@@ -92,14 +108,14 @@ pub struct MetricsConfig {
 #[serde(default)]
 pub struct IngressThrottleConfig {
     pub enabled: bool,
-    pub concurrency_limit: usize,
+    pub max_concurrency: usize,
 }
 
 impl Default for IngressThrottleConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            concurrency_limit: 8192,
+            max_concurrency: 8192,
         }
     }
 }
@@ -345,6 +361,10 @@ pub struct MetadataBackendConfig {
     #[cfg(feature = "dynamodb")]
     pub dynamodb: Option<DynamoDBMetadataBackendConfig>,
     pub postgres: Option<PostgresMetadataBackendConfig>,
+    /// Whether metadata requests to this backend also require the `MetadataNamespace` permission.
+    pub namespace_permissions_enabled: bool,
+    /// Namespaces that skip the `MetadataNamespace` permission check.
+    pub namespace_permissions_exempt_namespaces: HashSet<String>,
 }
 
 #[cfg(feature = "cosmosdb")]
@@ -450,6 +470,9 @@ pub struct AzureBlobEndpointConfig {
     /// `ListTopLevelAddresses`). Defaults to true. A hidden backend stays fully
     /// configured but is reachable only through a url-remapper alias.
     pub list_in_routes: bool,
+    /// Whether `ListRoutes` advertises a single route for the storage account or a route for
+    /// each of its containers. Defaults to a route for each container.
+    pub routes_granularity: azure::secrets::RoutesGranularity,
 }
 
 impl Default for AzureBlobEndpointConfig {
@@ -464,6 +487,7 @@ impl Default for AzureBlobEndpointConfig {
             permissions_enabled: true,
             list_in_top_level_addresses: true,
             list_in_routes: true,
+            routes_granularity: azure::secrets::RoutesGranularity::Container,
         }
     }
 }

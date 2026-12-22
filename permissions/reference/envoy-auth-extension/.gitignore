@@ -1,0 +1,27 @@
+# sync me with .dockerignore
+
+_*/
+.DS_Store
+/.idea
+/.vscode
+/build
+/target
+/codecov
+/scratch
+/generated
+
+*.tgz
+*.profraw
+
+.env
+helm/values-local.yaml
+
+# git only
+.netrc
+http-client.private.env.json
+
+# devcontainer
+.cargo-cache/
+
+# sapi-osrb review summary; never committed
+attributions-sources.csv

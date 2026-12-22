@@ -17,19 +17,24 @@ from a unified service crate, plus a standalone conversion worker. Shared busine
 
 The task-polling surface (`POST`/`GET`/`DELETE /v1alpha/tasks[/{task_id}]`) was removed with the
 Python task-queue retirement; `POST /v1alpha/thumbnails` triggers generation directly and reports
-per-specification failures synchronously in the response — there's no task to poll. OpenAPI output
-is generated to `thumbnail.openapi.yaml`.
+per-specification failures in the response — there's no task to poll. With the default
+`SYNCHRONOUS_MODE=false`, that response describes dispatch acceptance. Clients query associations
+to discover thumbnails as they become available. An empty result can mean work is pending or failed.
+With `SYNCHRONOUS_MODE=true` (Helm `synchronousMode: true`), generation and
+association complete inline without worker or Notifications. Both modes return HTTP `202` / gRPC `OK`
+with only a `failed` list for full or partial success. OpenAPI output is generated to `thumbnail.openapi.yaml`.
 
 ### gRPC API (`crates/service/src/grpc/mod.rs`)
 
 `nvidia.omniverse.thumbnail.v1alpha.ThumbnailService` methods:
 
 - `CreateThumbnails`
+- `GetThumbnails`
 - `AssociateThumbnail`
 - `DisassociateThumbnail`
 
 `GetThumbnailTask` and `CancelThumbnailTask` were removed along with the HTTP task-polling surface.
-There is no gRPC equivalent of `GET /v1alpha/thumbnails` — that query stays REST-only.
+`GetThumbnails` is the gRPC counterpart of `GET /v1alpha/thumbnails`.
 
 Protobuf sources for this API live in `proto/nvidia/omniverse/thumbnail/v1alpha/`. The
 schemas of the services this one calls are not copied into this repository; they are
@@ -78,12 +83,12 @@ specification omits that field (`crates/common/src/generation.rs`); `THUMBNAIL_S
 drives fan-out — when a request/event omits `specifications` entirely, the service generates one
 thumbnail per configured size, not a single default size.
 
-Optional: `GENERATED_THUMBNAIL_PRINCIPAL_IDENTITY` may be set to the deployed thumbnail writer
-(`task-worker`) principal recorded on storage events, for the storage-event recursion guard.
+In async mode, set the optional `GENERATED_THUMBNAIL_PRINCIPAL_IDENTITY` to the `task-worker`
+writer principal if Storage includes it in CREATE events.
 Currently inert in every environment — storage does not yet propagate the writer principal onto
 CREATE events — so template-output shape matching carries the whole guard regardless of whether
 this is set; see **Generated-output recursion prevention** below and
-`docs/adr/0001-thumbnail-storage.md`. Not exposed as a Helm value (see ADR 0001); inject via
+the [destination path guide](docs/service/docs/destination-path-template.md). Not exposed as a Helm value; inject via
 `thumbnailService.extraVars` if an environment needs it.
 
 ### Auth mode (exactly one mode must be enabled)
@@ -176,12 +181,11 @@ list path instead trims and drops blank entries before joining — see
 
 ## Thumbnail destination path template
 
-`THUMBNAIL_PATH_TEMPLATE` replaces the legacy fixed `THUMBNAIL_ADDRESS` prefix: the service resolves
-one exact, absolute output address per generated thumbnail from this template and sends it as
-`destination_resource_address` on every generation request (event-driven, HTTP, and gRPC all go
-through the same dispatch path in `crates/common/src/work_events/dispatch.rs`). `task-worker` writes
-the actual blob but no longer derives or falls back to any address of its own — it writes exactly
-where it's told.
+`THUMBNAIL_PATH_TEMPLATE` replaces the legacy fixed `THUMBNAIL_ADDRESS` prefix. The service
+resolves one absolute output address per thumbnail for REST, gRPC, and storage-event generation.
+In async mode, it publishes that address as `destination_resource_address` in the generate event,
+and `task-worker` writes the blob there. In sync mode, the API service writes to the resolved
+address and associates the thumbnail before returning success.
 
 Supported variables:
 
@@ -259,7 +263,7 @@ which layout is configured:
 2. **Template-output shape matching** — skips CREATE events whose address matches
    `THUMBNAIL_PATH_TEMPLATE`'s rendered shape.
 
-See `docs/adr/0001-thumbnail-storage.md` for full rationale.
+See the [destination path guide](docs/service/docs/destination-path-template.md) for the full behavior and limitations.
 
 ## Local Development
 
@@ -357,15 +361,16 @@ For deployment architecture and values guidance, see:
 - `crates/common`: shared domain logic — auth, storage client, work-event dispatch, notifications, error types
 - `crates/service`: unified HTTP + gRPC service crate (`server` binary)
 - `crates/task-worker`: the conversion worker; consumes generate work, converts, uploads, associates
+- `crates/thumbnail-image-generation`: shared download/conversion/upload orchestration used by the worker and inline service generation
 - `crates/thumbnail-convert`: source bytes + resolved spec → thumbnail bytes (no transport dependencies)
 - `crates/auth`: shared auth interceptor / OIDC discovery helpers
 - `crates/proto/*`: generated protobuf/tonic crates (thumbnail, storage, notifications, discovery)
 - `proto/`: protobuf source definitions
-- `helm/thumbnail-service/`: Helm chart for both Deployments
+- `helm/thumbnail-service/`: Helm chart for async service/worker Deployments or a standalone sync service
 - `docs/api/`, `docs/service/`: the publishable documentation sets — the public Thumbnail API specification and
   the operator guide for this reference implementation — as Markdown sources under each set's `docs/`, readable
   as-is. NVIDIA builds the rendered documentation site from them internally (same layout as `permission-service/docs/`)
-- `docs/`: PRD, SDD, ADRs, and engineering/test/doc guides
+- `docs/`: engineering, test and doc guides
 - `openspec/`: capability specs and in-flight change proposals
 - `scripts/`: dev and CI utility scripts
 - `scripts-notifications/`: helper scripts for notification service integration

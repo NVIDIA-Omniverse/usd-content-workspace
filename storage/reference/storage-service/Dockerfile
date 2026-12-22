@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-ARG FROM_IMAGE="nvcr.io/nvidia/distroless/cc:v4.1.5"
+ARG FROM_IMAGE="nvcr.io/nvidia/distroless/cc:v4.2.6@sha256:103a0945e7183dcebf03ab09a64c97eb7f08b237f9f5befda07ef9fe054073b5"
 ARG BUILD_IMAGE="rust:1.96.1-bookworm"
 
 # Path of this component inside the build context: "." when building from this
@@ -30,25 +30,47 @@ ARG COMPONENT_DIR
 
 WORKDIR /root/source/${COMPONENT_DIR}
 
-RUN apt-get update && apt-get install --no-install-recommends --yes pbzip2
+RUN apt-get update && apt-get install --no-install-recommends --yes jq pbzip2
+
 
 # build the storage service
+# The optional cargo_credentials secret is Cargo's credentials file for registries that
+# require authentication; a build that resolves everything without one omits it.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/root/.cache/target \
     --mount=type=bind,source=.,target=/root/source \
+    --mount=type=secret,id=cargo_credentials,target=/usr/local/cargo/credentials.toml \
     CARGO_TARGET_DIR=/root/.cache/target \
     cargo build --workspace --release \
         && mkdir /app \
         && cp /root/.cache/target/release/storage-service /app/
 
 # vendor all 3rd party crates for the open-source license review
+# `cargo vendor` skips path dependencies. When built from the repository root the
+# workspace takes storage-core, the Azure SDK fork and url-normalizer by path, so
+# copy the source of every path package that is not a workspace member into the
+# vendor directory as <name>-<version>, the layout `cargo vendor` uses. Built from
+# this directory alone there are no such packages and nothing is copied.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/root/.cache/target \
     --mount=type=bind,source=.,target=/root/source \
+    --mount=type=secret,id=cargo_credentials,target=/usr/local/cargo/credentials.toml \
     CARGO_TARGET_DIR=/root/.cache/target \
     cargo vendor /root/.cache/vendor --color never --locked --versioned-dirs \
+        && cargo metadata --format-version 1 --color never --locked > /tmp/metadata.json \
+        && jq -r '.workspace_members as $ws | .packages[] \
+                  | select(.source == null and (.id | IN($ws[]) | not)) \
+                  | "\(.name)-\(.version) \(.manifest_path)"' /tmp/metadata.json > /tmp/path-packages \
+        && while read -r dir manifest; do \
+               echo "vendoring path package $dir" \
+               && mkdir "/root/.cache/vendor/$dir" \
+               && tar -C "$(dirname "$manifest")" --exclude=./target --exclude=.git \
+                      -cf "/tmp/$dir.tar" . \
+               && tar -C "/root/.cache/vendor/$dir" -xf "/tmp/$dir.tar" \
+               || exit 1; \
+           done < /tmp/path-packages \
         && for f in /root/.cache/vendor/storage-core-*/src/s3/service.rs; do \
                if [ -e "$f" ]; then sed -i '/^#\[cfg(test)\]/,$d' "$f"; fi; \
            done \

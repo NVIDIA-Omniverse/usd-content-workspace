@@ -3,33 +3,53 @@
 
 # usd-content-workspace
 
-usd-content-workspace is the service foundation of Omniverse Content Services: APIs, reference services, conformance suites, and client examples for storage, permissions, user identity, metadata, notifications, endpoint discovery, and thumbnails on existing storage.
+usd-content-workspace groups API specifications, reference implementations, tests and client examples by capability so teams can manage shared content on existing storage.
 
 ## Primary Docs
 
-- README.md: product overview, component map, system requirements, licensing
-- AGENTS.md: coding-agent guide, expert role, ground rules, repo layout, skill routing
-- skills/usd-content-workspace-expert/SKILL.md: expert skill for choosing, connecting to, deploying, and implementing services
-- skills/usd-content-workspace-expert/references/README.md: expert reference index (versions, stack, APIs, deployment, operations, development, testing)
-- docs/README.md: documentation index
+- [Omniverse Content Services skill](https://github.com/NVIDIA/skills/blob/main/skills/omniverse-content-services/SKILL.md) and [companion repositories](docs/overview/content_services.md#how-the-repositories-fit-together)
+- [Deploy to configured EKS and AKS clusters](skills/usd-content-workspace-expert/references/deploy-managed-kubernetes.md)
+- [product overview, component map, system requirements, licensing](README.md)
+- [coding-agent guide, expert role, ground rules, repo layout, skill routing](AGENTS.md)
+- [expert skill for choosing, connecting to, deploying, and implementing services](skills/usd-content-workspace-expert/SKILL.md)
+- [v0.2 workspace skills and service build, configuration and test table](skills/README.md)
+- [expert reference index (versions, stack, APIs, deployment, operations, development, testing)](skills/usd-content-workspace-expert/references/index.md)
+- [documentation index](docs/README.md)
+- [service versions declared in this checkout](docs/overview/service_versions.md)
 
 ## Core Workflows
 
-- Component map: docs/overview/components.md
-- Choosing components: docs/getting_started/choosing_components.md
-- Connecting to a deployment: docs/getting_started/connect.md
-- Deploying a service: docs/getting_started/deploy.md
-- Implementing a compatible service: docs/getting_started/implement.md
-- Running Discovery, Storage, and Metadata as local processes: skills/local-process-stack/SKILL.md
-- Storage API contract map: storage/api/skills/storage-api-contract-map/SKILL.md
-- Storage Service docs map: storage/reference/storage-service/skills/storage-service/SKILL.md
-- User Info Service docs map: user-identity/reference/microsoft-graph-userinfo-service/skills/userinfo-service-docs-map/SKILL.md
+- [Overview](docs/overview/content_services.md)
+- [Capabilities](docs/getting_started/choosing_components.md)
+- [Repo layout](docs/overview/components.md)
+- [Connecting to a deployment](docs/getting_started/connect.md)
+- [Build an Executable](docs/getting_started/local.md)
+- [Local Developer Deployment](docs/getting_started/dev-cluster.md)
+- [Test the core on kind (optional developer lab)](docs/getting_started/full/lab.md)
+- [Full Deployment](docs/getting_started/deploy.md)
+- [Build reference images](docs/getting_started/full/build.md)
+- [USD Search experimental Kubernetes deployment](docs/getting_started/full/usd-search.md)
+- [Live Edit companion source and deployment](docs/getting_started/full/live-edit.md)
+- [Deployment validation](docs/getting_started/full/integration-tests.md)
+- [Troubleshooting](docs/getting_started/full/troubleshooting.md)
+- [Customizing API implementations](docs/getting_started/customize.rst)
+- [Storage API implementation](docs/getting_started/implement.md)
+- [Running Discovery, Storage, and Metadata as local processes](skills/usd-content-workspace-expert/references/deploy-local-process.md)
+- [Storage API contract map](storage/api/skills/storage-api-contract-map/SKILL.md)
+- [Storage Service docs map](storage/reference/storage-service/skills/storage-service/SKILL.md)
+- [Permission Service docs map](permissions/reference/permission-service/skills/permission-service-docs/SKILL.md)
+- [Navigator CLI operations](examples/navigator-cli/.agents/skills/storage-navigator-cli/SKILL.md)
+- [User Info Service docs map](user-identity/reference/microsoft-graph-userinfo-service/skills/userinfo-service-docs-map/SKILL.md)
+
+## Validate a checkout
+
+Before an authorized build, verify the [host prerequisites](docs/getting_started/full/build.md#prepare-the-build-host). Use only the dedicated context for the [disposable cluster](docs/getting_started/full/lab.md). Require a catalog entry, a byte-for-byte file comparison and a metadata read-back. For a shared deployment, follow [identity and integration checks](docs/getting_started/full/integration-tests.md). On a failure, capture a redacted error and use [Troubleshooting](docs/getting_started/full/troubleshooting.md) before retrying.
 
 ## Constraints
 
 - Agents explain and recommend by default; build, install, or deploy only when asked.
 - Component directories are released snapshots; change components in their source projects.
 - Each component keeps its own version, toolchain, and deployment requirements.
-- Naming: this stack is usd-content-workspace (the earlier name "Omniverse Storage APIs" is retired); "ovstorage" means only the client-side library.
+- Omniverse Storage APIs is the product name. usd-content-workspace is the repository. ovstorage refers to the client-side library.
 - Prebuilt containers and Helm charts: https://catalog.ngc.nvidia.com/orgs/nvidia/teams/omniverse/collections/storage_apis (catalog name and URL will change)
 - Services are reference implementations; deployments are modular and any service can be replaced by one that implements the same contract.

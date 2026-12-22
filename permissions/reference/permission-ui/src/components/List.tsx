@@ -1,19 +1,18 @@
-/*
- * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
- * SPDX-License-Identifier: Apache-2.0
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+// SPDX-FileCopyrightText: Copyright 2026 NVIDIA CORPORATION & AFFILIATES
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 import {
   ActionIcon,
   Group,
@@ -37,7 +36,12 @@ export interface ListProps {
   label?: React.ReactNode;
   placeholder?: React.ReactNode;
   renderHeaders?: () => React.ReactNode;
-  renderItem?: (value: string, index: number) => React.ReactNode;
+  renderItem?: (
+    value: string,
+    index: number,
+    error?: React.ReactNode,
+  ) => React.ReactNode;
+  getItemError?: (value: string, index: number) => React.ReactNode;
   value?: string[];
   onAdd?: (value: string) => void;
   onChange?: (value: string[]) => void;
@@ -52,7 +56,13 @@ export function List({
   inputPlaceholder,
   placeholder = "No items added.",
   renderHeaders = () => null,
-  renderItem = (value: string) => <Table.Td>{value}</Table.Td>,
+  renderItem = (value: string, _index: number, error?: React.ReactNode) => (
+    <Table.Td>
+      {value}
+      <ListItemError error={error} />
+    </Table.Td>
+  ),
+  getItemError,
   value = [],
   onAdd,
   onChange,
@@ -99,31 +109,37 @@ export function List({
 
       {value.length > 0 ? (
         <Table
-          className={clsx(styles.values, error && styles.error)}
+          className={clsx(styles.values, error && styles.invalid)}
           withTableBorder
         >
           {renderHeaders()}
           <Table.Tbody>
-            {value.map((value, index) => (
-              <Table.Tr key={value}>
-                {renderItem(value, index)}
-                <Table.Td w={30} miw={30}>
-                  <ActionIcon
-                    title={`Remove ${value}`}
-                    color={"red"}
-                    disabled={disabled}
-                    variant={"light"}
-                    onClick={(event) => {
-                      event.preventDefault();
-                      event.stopPropagation();
-                      deleteItem(value, index);
-                    }}
-                  >
-                    <IconTrashFilled size={16} />
-                  </ActionIcon>
-                </Table.Td>
-              </Table.Tr>
-            ))}
+            {value.map((value, index) => {
+              const itemError = getItemError?.(value, index);
+              return (
+                <Table.Tr
+                  key={value}
+                  className={clsx(itemError && styles.invalidItem)}
+                >
+                  {renderItem(value, index, itemError)}
+                  <Table.Td w={30} miw={30}>
+                    <ActionIcon
+                      title={`Remove ${value}`}
+                      color={"red"}
+                      disabled={disabled}
+                      variant={"light"}
+                      onClick={(event) => {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        deleteItem(value, index);
+                      }}
+                    >
+                      <IconTrashFilled size={16} />
+                    </ActionIcon>
+                  </Table.Td>
+                </Table.Tr>
+              );
+            })}
           </Table.Tbody>
         </Table>
       ) : (
@@ -160,4 +176,12 @@ export function List({
       )}
     </Stack>
   );
+}
+
+export function ListItemError({ error }: { error?: React.ReactNode }) {
+  return error ? (
+    <Text className={styles.error} size={"xs"}>
+      {error}
+    </Text>
+  ) : null;
 }

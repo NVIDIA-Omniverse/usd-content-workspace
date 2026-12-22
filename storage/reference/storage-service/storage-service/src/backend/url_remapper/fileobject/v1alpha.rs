@@ -13,6 +13,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// v1alpha and v1beta keep the resource identity surface, deprecated in favour of v1beta2.
+#![allow(deprecated)]
+
 use bytes::Bytes;
 use futures::StreamExt;
 use storage_core::traits::{fileobject::v1alpha::*, BoxFuture, BoxStream, Request, Result, StreamingOptions};
@@ -221,6 +224,46 @@ impl<T: Metadata, S: FileObject> FileObject for UrlRemapperService<T, S> {
 
         self.inner
             .is_read_only(request.map(|_| IsReadOnlyRequest {
+                resource_address: address,
+            }))
+            .await
+    }
+
+    async fn get_optimistic_locking_support(
+        &self,
+        request: Request<GetOptimisticLockingSupportRequest>,
+    ) -> Result<GetOptimisticLockingSupportResponse> {
+        let RewriteResult::Mapped(address, _rule_tag) = self
+            .mapper
+            .fwd_rewrite_versioned_url(&request.get_ref().resource_address, RewriteMode::Precise)
+            .await
+            .map_err(UrlRewriteError::into_invalid_argument_error)?
+        else {
+            return self.inner.get_optimistic_locking_support(request).await;
+        };
+
+        self.inner
+            .get_optimistic_locking_support(request.map(|_| GetOptimisticLockingSupportRequest {
+                resource_address: address,
+            }))
+            .await
+    }
+
+    async fn get_native_metadata_support(
+        &self,
+        request: Request<GetNativeMetadataSupportRequest>,
+    ) -> Result<GetNativeMetadataSupportResponse> {
+        let RewriteResult::Mapped(address, _rule_tag) = self
+            .mapper
+            .fwd_rewrite_versioned_url(&request.get_ref().resource_address, RewriteMode::Precise)
+            .await
+            .map_err(UrlRewriteError::into_invalid_argument_error)?
+        else {
+            return self.inner.get_native_metadata_support(request).await;
+        };
+
+        self.inner
+            .get_native_metadata_support(request.map(|_| GetNativeMetadataSupportRequest {
                 resource_address: address,
             }))
             .await

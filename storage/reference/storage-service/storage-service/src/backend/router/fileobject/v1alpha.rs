@@ -13,6 +13,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// v1alpha and v1beta keep the resource identity surface, deprecated in favour of v1beta2.
+#![allow(deprecated)]
+
 use futures::{future::BoxFuture, FutureExt};
 use storage_core::traits::{fileobject::v1alpha::*, BoxStream, Bytes, Request, Result, StreamingOptions};
 use tonic::async_trait;
@@ -58,6 +61,36 @@ impl<A: FileObject, SA: Match, B: FileObject> FileObject for Service<ServiceRout
             self.head.service.is_read_only(request)
         } else {
             self.tail.is_read_only(request)
+        }
+    }
+
+    fn get_optimistic_locking_support<'a: 'r, 'r>(
+        &'a self,
+        request: Request<GetOptimisticLockingSupportRequest>,
+    ) -> BoxFuture<'a, Result<GetOptimisticLockingSupportResponse>> {
+        if self
+            .head
+            .selector
+            .match_resource_address(&request.get_ref().resource_address)
+        {
+            self.head.service.get_optimistic_locking_support(request)
+        } else {
+            self.tail.get_optimistic_locking_support(request)
+        }
+    }
+
+    fn get_native_metadata_support<'a: 'r, 'r>(
+        &'a self,
+        request: Request<GetNativeMetadataSupportRequest>,
+    ) -> BoxFuture<'a, Result<GetNativeMetadataSupportResponse>> {
+        if self
+            .head
+            .selector
+            .match_resource_address(&request.get_ref().resource_address)
+        {
+            self.head.service.get_native_metadata_support(request)
+        } else {
+            self.tail.get_native_metadata_support(request)
         }
     }
 
@@ -255,6 +288,20 @@ impl FileObject for Dummy {
         Err(Error::UnsupportedAddress.into())
     }
 
+    async fn get_optimistic_locking_support(
+        &self,
+        _request: Request<GetOptimisticLockingSupportRequest>,
+    ) -> Result<GetOptimisticLockingSupportResponse> {
+        Err(Error::UnsupportedAddress.into())
+    }
+
+    async fn get_native_metadata_support(
+        &self,
+        _request: Request<GetNativeMetadataSupportRequest>,
+    ) -> Result<GetNativeMetadataSupportResponse> {
+        Err(Error::UnsupportedAddress.into())
+    }
+
     async fn read(&self, _request: Request<ReadRequest>) -> Result<BoxStream<ReadResponse>> {
         Err(Error::UnsupportedIdentity.into())
     }
@@ -328,6 +375,6 @@ impl FileObject for Dummy {
     }
 }
 
-fn rejected_future<'a, T: Send + 'static>(error: Error) -> BoxFuture<'a, Result<T>> {
+pub(super) fn rejected_future<'a, T: Send + 'static>(error: Error) -> BoxFuture<'a, Result<T>> {
     futures::future::ready(Err(error.into())).boxed()
 }

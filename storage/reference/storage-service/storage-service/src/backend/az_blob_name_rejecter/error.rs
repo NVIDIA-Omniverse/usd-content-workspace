@@ -32,12 +32,6 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("azure blob resource location is missing"))]
-    ResourceLocationMissing {
-        #[snafu(provide, implicit)]
-        location: Location,
-    },
-
     #[snafu(display("azure blob folder address is missing"))]
     FolderAddressMissing {
         #[snafu(provide, implicit)]
@@ -77,7 +71,6 @@ impl StorageErrorExt for Error {
         match self {
             Self::DFALookup { .. } => StatusCode::INTERNAL_SERVER_ERROR,
             Self::ResourceIdentityMissing { .. }
-            | Self::ResourceLocationMissing { .. }
             | Self::FolderAddressMissing { .. }
             | Self::ResourceAddressInvalid { .. }
             | Self::FolderAddressInvalid { .. }
@@ -91,7 +84,6 @@ impl StorageErrorExt for Error {
         match self {
             Self::DFALookup { .. } => Status::internal("unexpected error"),
             Self::ResourceIdentityMissing { .. }
-            | Self::ResourceLocationMissing { .. }
             | Self::FolderAddressMissing { .. }
             | Self::ResourceAddressInvalid { .. }
             | Self::FolderAddressInvalid { .. }

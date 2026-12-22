@@ -10,10 +10,10 @@ problems these signals point to.
 It builds on the roles and data flow in
 {ref}`Directory Synchronization and Data Freshness <userinfo-service-directory-synchronization-directory-synchronization-and-data-freshness>`, the telemetry in
 {ref}`Observability <userinfo-service-observability-observability>`, and the deployment steps in
-{ref}`User Info Service Configuration <userinfo-service-deployment-configuration>`. For the availability behavior behind an
+{ref}`User Info Service Configuration <userinfo-service-deployment-user-info-service-configuration>`. For the availability behavior behind an
 outage of one component, see {ref}`Scaling and High Availability <userinfo-service-scaling-scaling-and-high-availability>`.
 
-(userinfo-service-troubleshooting-health-and-readiness)=
+(userinfo-service-troubleshooting-health-and-readiness-probes)=
 ## Health and Readiness Probes
 
 Every instance exposes HTTP liveness and readiness probes on the REST port. **Readers** also
@@ -37,7 +37,10 @@ means differs by role.
   failing readiness probe never restarts a container.
 - **gRPC health (readers only).** On reader pods, the gRPC port exposes the standard gRPC Health
   Checking Protocol. The service reports `NOT_SERVING` until the reader is ready and `SERVING`
-  afterward, mirroring the readiness probe for gRPC clients and gRPC-aware load balancers.
+  afterward, mirroring the readiness probe for gRPC clients and gRPC-aware load balancers. The
+  status is reported under both served service names,
+  `nvidia.omniverse.userinfo.v1beta.UserInfoService` and
+  `nvidia.omniverse.userinfo.v1alpha.UserInfoService`.
 
 The most common readiness symptom is the writer taking a long time to become ready on a large
 directory: when the store does not yet hold a complete directory, the writer reports ready only
@@ -45,12 +48,12 @@ after its first full synchronization finishes, which can take hours when members
 synchronization is enabled. This does not cause a restart — Kubernetes restarts a container only
 when its liveness probe fails, and the writer keeps passing liveness while it synchronizes — and
 because the writer is not part of the Kubernetes Service, an unready writer affects no traffic. See
-{ref}`Memory and CPU Sizing <userinfo-service-scaling-sizing>` for how directory size affects the
+{ref}`Memory and CPU Sizing <userinfo-service-scaling-memory-and-cpu-sizing>` for how directory size affects the
 first synchronization. Readers, by contrast, become ready in seconds by loading whatever the store
 already holds. A reader that starts before the writer has saved a complete directory becomes ready
 but serves an empty or partial directory until a later reload picks up the saved data, so a ready
 reader does not by itself mean the directory is populated; see
-{ref}`Diagnosing Common Problems <userinfo-service-troubleshooting-diagnosing>` for what to check.
+{ref}`Diagnosing Common Problems <userinfo-service-troubleshooting-diagnosing-common-problems>` for what to check.
 
 (userinfo-service-troubleshooting-error-responses)=
 ## Error Responses
@@ -80,11 +83,14 @@ warning level, so both surface on dashboards; the expected client-side statuses 
 in aggregate.
 
 Token validation itself is performed by the platform's authentication gateway in front of the
-service; a `401` from the service means the request reached it without a usable token or with one
-whose subject does not match a directory record, not that a specific token was rejected by
-internal validation.
+service; a `401` from the service means the request reached it without a usable token, for example
+with no bearer token or with a token that carries no readable subject (`oid`) claim, or, when
+Permission Service integration is enabled, that the Permission Service rejected the token when the
+service forwarded it. It does not mean that a specific token was rejected by internal validation. A
+token whose subject matches no directory record returns `404` from the current-user endpoint, not
+`401`.
 
-(userinfo-service-troubleshooting-partial-failures)=
+(userinfo-service-troubleshooting-why-some-requests-fail-while-others-keep-working)=
 ## Why Some Requests Fail While Others Keep Working
 
 Whether a request depends on the identity provider being reachable is decided entirely by where
@@ -111,7 +117,7 @@ others untouched.
   permission checks and keep working. See
   {ref}`Authorization with the Permission Service <userinfo-service-authorization-authorization-with-the-permission-service>`.
 
-(userinfo-service-troubleshooting-diagnosing)=
+(userinfo-service-troubleshooting-diagnosing-common-problems)=
 ## Diagnosing Common Problems
 
 The signals above localize most problems to a role and a cause:
@@ -123,7 +129,7 @@ The signals above localize most problems to a role and a cause:
   metrics (`directory.snapshot.users`, `directory.snapshot.groups`) and reload logs show the
   expected counts. After the writer finishes, each reader picks up the complete directory within
   one reload interval. See
-  {ref}`How Readers Load and Refresh the Replica <userinfo-service-directory-synchronization-how-readers-refresh>`.
+  {ref}`How Readers Load and Refresh the Replica <userinfo-service-directory-synchronization-how-readers-load-and-refresh-the-replica>`.
 - **An instance does not become ready.** A reader in the synchronized deployment that cannot
   connect to the shared store at startup exits instead of becoming ready, and Kubernetes restarts
   it; repeated reader restarts therefore point to the store address, credentials, or network path —
@@ -131,6 +137,12 @@ The signals above localize most problems to a role and a cause:
   {ref}`Database Configuration <userinfo-service-database-database-configuration>`. If the writer is
   unready long after startup, it does not yet hold a complete directory — check the writer's
   synchronization logs and metrics for progress or repeated cycle failures.
+- **Pods exit at startup with a `configuration error` about access-log operations.** With access
+  logging enabled, the reader and writer refuse to start when an access-log operation list names an
+  operation the service does not publish, or when both the include and the exclude list are set.
+  The message names the unknown entry and lists the published names; correct the entry, or keep
+  only one list. See
+  {ref}`Filtering Operations <userinfo-service-access-logs-filtering-operations>`.
 - **Requests return `429` or `502`.** These come from the identity provider and appear only on
   requests served live from it — live mode, or a data category that is not cached. Check the
   Microsoft Graph client metrics and the writer's synchronization logs for throttling or provider
@@ -139,11 +151,11 @@ The signals above localize most problems to a role and a cause:
 - **Requests return `500` with authorization enabled.** A fail-closed `internal_error` most often
   means the Permission Service is unreachable or misconfigured. Confirm its address and that it
   holds policies for the configured service name; see
-  {ref}`Permission Service Integration <userinfo-service-deployment-permission-service>`.
+  {ref}`Permission Service Integration <userinfo-service-deployment-permission-service-integration>`.
 - **Data looks stale or differs between callers.** This is expected for the service's
   eventually-consistent model: a change becomes visible only after the writer's next cycle saves
   it and each reader's next reload picks it up, and readers reload independently. See
-  {ref}`Data Freshness and Eventual Consistency <userinfo-service-directory-synchronization-data-freshness>`.
+  {ref}`Data Freshness and Eventual Consistency <userinfo-service-directory-synchronization-data-freshness-and-eventual-consistency>`.
 
 In every case, the per-instance logs carry the detailed cause behind a generic client message,
 and the request and Microsoft Graph client metrics show whether errors are concentrated on a
@@ -168,7 +180,7 @@ Because a readiness failure never restarts a container, the writer's first full 
 can take as long as the directory requires without any probe change; the readiness settings do not
 need to grow with directory size.
 
-(userinfo-service-troubleshooting-helm)=
+(userinfo-service-troubleshooting-configuring-probes-in-the-helm-chart)=
 ### Configuring Probes in the Helm Chart
 
 Add the probe settings to `userinfo-values.yaml`. The example below restates the chart's default
@@ -190,7 +202,7 @@ readinessProbe:
 ```
 
 Install or upgrade the release with the same commands used for the synchronized directory
-deployment in {ref}`User Info Service Configuration <userinfo-service-deployment-configuration>`.
+deployment in {ref}`User Info Service Configuration <userinfo-service-deployment-user-info-service-configuration>`.
 
 (userinfo-service-troubleshooting-references)=
 ## References

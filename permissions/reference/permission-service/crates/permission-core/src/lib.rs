@@ -21,7 +21,8 @@ use cedar_policy::{
 };
 use garde::Validate;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Number, Value};
+use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::{Debug, Display, Formatter};
 use std::str::FromStr;
@@ -40,8 +41,8 @@ pub struct Action {
     #[garde(length(max = 255), pattern("^[a-zA-Z0-9_.:/-]+$"))]
     pub name: String,
 
-    #[schema(max_length = 255, pattern = "^[a-zA-Z0-9_.:/-]+$")]
-    #[garde(length(max = 255), pattern("^[a-zA-Z0-9_.:/-]+$"))]
+    #[schema(max_length = 255, pattern = "^[a-zA-Z0-9_./-]+$")]
+    #[garde(length(max = 255), pattern("^[a-zA-Z0-9_./-]+$"))]
     pub service: String,
 }
 
@@ -123,10 +124,22 @@ impl FromStr for Principal {
     }
 }
 
+/// Cedar entity type of the principal a request is evaluated as.
+pub const PRINCIPAL_ENTITY_TYPE: &str = "Principal";
+
 /// Cedar entity type used to model group membership on the principal. A policy
 /// head `principal in Group::"<id>"` is the first-class form of the
 /// `principal.groups.contains("<id>")` membership condition.
-const GROUP_ENTITY_TYPE: &str = "Group";
+pub const GROUP_ENTITY_TYPE: &str = "Group";
+
+/// Cedar entity type of the action a request is evaluated for.
+pub const ACTION_ENTITY_TYPE: &str = "Action";
+
+/// Whether an entity type names a resource: any type other than the principal,
+/// group, and action types the service builds requests with.
+pub fn is_resource_entity_type(kind: &str) -> bool {
+    ![PRINCIPAL_ENTITY_TYPE, GROUP_ENTITY_TYPE, ACTION_ENTITY_TYPE].contains(&kind)
+}
 
 #[derive(
     Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema, Validate,
@@ -165,14 +178,38 @@ pub struct Resource {
     #[schema(max_length = 2048, pattern = "^[^\\x00-\\x1F\\x22\\x5C]+$")]
     pub id: String,
 
-    #[garde(length(max = 255), pattern("^[a-zA-Z0-9_.:/-]+$"))]
+    #[garde(
+        length(max = 255),
+        pattern("^[A-Za-z_][A-Za-z0-9_]*(::[A-Za-z_][A-Za-z0-9_]*)*$"),
+        custom(validate_entity_type_name)
+    )]
     #[serde(rename = "type")]
-    #[schema(max_length = 255, pattern = "^[a-zA-Z0-9_.:/-]+$")]
+    #[schema(
+        max_length = 255,
+        pattern = "^[A-Za-z_][A-Za-z0-9_]*(::[A-Za-z_][A-Za-z0-9_]*)*$"
+    )]
     pub kind: String,
 
     #[garde(skip)]
     pub data: Option<Value>,
 }
+
+/// Accepts only names that Cedar parses as an entity type. The field's pattern
+/// checks the syntax; this rejects Cedar's reserved words in any `::` component.
+pub fn validate_entity_type_name(value: &str, _context: &()) -> garde::Result {
+    if value
+        .split("::")
+        .any(|component| CEDAR_RESERVED_WORDS.contains(&component))
+    {
+        return Err(garde::Error::new("not a valid Cedar entity type name"));
+    }
+    Ok(())
+}
+
+/// Cedar's `RESERVED` identifiers, which cannot appear in an entity type name.
+const CEDAR_RESERVED_WORDS: [&str; 10] = [
+    "true", "false", "if", "then", "else", "in", "like", "has", "is", "__cedar",
+];
 
 impl Display for Resource {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
@@ -189,6 +226,17 @@ impl FromStr for Resource {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         if s.is_empty() || s == "NULL" {
             return Ok(Resource::default());
+        }
+
+        if let Some((kind, id)) = s
+            .split_once("::\"")
+            .and_then(|(kind, rest)| rest.strip_suffix('"').map(|id| (kind, id)))
+        {
+            return Ok(Resource {
+                kind: kind.to_owned(),
+                id: id.to_string(),
+                data: None,
+            });
         }
 
         let parts: Vec<&str> = s.splitn(2, "::").collect();
@@ -446,11 +494,27 @@ pub fn principal_groups(principal: &Principal, groups_claim: &str) -> Vec<String
 /// equals the id, so an exact request on a hierarchy node matches inclusively.
 /// A non-URL id yields no ancestors.
 pub fn resource_hierarchy_ancestors(parent_kind: &str, encoded_id: &str) -> Vec<Resource> {
+    let mut ancestors = Vec::new();
+    visit_resource_hierarchy_ancestor_ids(encoded_id, |id| {
+        ancestors.push(Resource {
+            id: id.to_string(),
+            kind: parent_kind.to_string(),
+            data: None,
+        });
+    });
+    ancestors
+}
+
+/// Calls `visit` with the id of every folder-hierarchy ancestor of a URL-shaped
+/// resource id, in the order and form of [`resource_hierarchy_ancestors`],
+/// without allocating the ids. Lets callers share one ancestor between the
+/// resources of the same folder.
+pub fn visit_resource_hierarchy_ancestor_ids(encoded_id: &str, mut visit: impl FnMut(&str)) {
     let Ok(url) = Url::parse(encoded_id) else {
-        return Vec::new();
+        return;
     };
     if url.host_str().is_none() {
-        return Vec::new();
+        return;
     }
 
     // `encoded_id` is already the canonical form produced by
@@ -461,32 +525,26 @@ pub fn resource_hierarchy_ancestors(parent_kind: &str, encoded_id: &str) -> Vec<
     // containing folder. A trailing `/` makes the id its own deepest ancestor;
     // a non-folder leaf segment has no trailing `/` and is naturally excluded.
     // Slicing avoids cloning and re-serializing the whole `Url` on every level.
-    let origin = &url[..Position::BeforePath];
-    let path = url.path();
-
-    let mut ancestors = Vec::new();
-    for (offset, byte) in path.bytes().enumerate() {
-        if byte != b'/' {
-            continue;
+    let serialized = url.as_str();
+    let path_start = url[..Position::BeforePath].len();
+    for (offset, byte) in url.path().bytes().enumerate() {
+        if byte == b'/' {
+            visit(&serialized[..path_start + offset + 1]);
         }
-        let mut id = String::with_capacity(origin.len() + offset + 1);
-        id.push_str(origin);
-        id.push_str(&path[..=offset]);
-        ancestors.push(Resource {
-            id,
-            kind: parent_kind.to_string(),
-            data: None,
-        });
     }
-    ancestors
 }
 
 /// Builds the Cedar `EntityUid` parents for a request resource from the
 /// hierarchy ancestors produced by [`resource_hierarchy_ancestors`]. Callers
 /// build this once per request and reuse it across the per-policy evaluation
 /// loop.
-pub fn build_resource_parents(ancestors: &[Resource]) -> Result<Vec<EntityUid>, PolicyErr> {
-    ancestors.iter().map(parse_resource).collect()
+pub fn build_resource_parents<R: Borrow<Resource>>(
+    ancestors: &[R],
+) -> Result<Vec<EntityUid>, PolicyErr> {
+    ancestors
+        .iter()
+        .map(|ancestor| parse_resource(ancestor.borrow()))
+        .collect()
 }
 
 /// Parses the `Group` entity type name once and caches it, since it is reused
@@ -513,7 +571,7 @@ fn parse_principal(principal: &Principal) -> Result<EntityUid, PolicyErr> {
         msg: format!("Failed to parse the principal {}. {}", principal, err),
         kind: PolicyErrKind::InvalidPrincipal,
     })?;
-    let type_name = EntityTypeName::from_str("Principal").unwrap();
+    let type_name = EntityTypeName::from_str(PRINCIPAL_ENTITY_TYPE).unwrap();
     let entity = EntityUid::from_type_name_and_id(type_name, id);
     Ok(entity)
 }
@@ -524,7 +582,7 @@ fn parse_action(action: &Action) -> Result<EntityUid, PolicyErr> {
         msg: format!("Failed to parse the action {}. {}", action, err),
         kind: PolicyErrKind::InvalidAction,
     })?;
-    let type_name = EntityTypeName::from_str("Action").unwrap();
+    let type_name = EntityTypeName::from_str(ACTION_ENTITY_TYPE).unwrap();
     let entity = EntityUid::from_type_name_and_id(type_name, id);
     Ok(entity)
 }
@@ -548,13 +606,43 @@ fn parse_context(
     builder: RequestBuilder<UnsetSchema>,
     context: Value,
 ) -> Result<RequestBuilder<UnsetSchema>, PolicyErr> {
-    if let Ok(context) = Context::from_json_value(context, None) {
+    if let Ok(context) = Context::from_json_value(whole_numbers_as_integers(context), None) {
         Ok(builder.context(context))
     } else {
         Err(PolicyErr {
             msg: "Failed to parse request context.".to_string(),
             kind: PolicyErrKind::InvalidContext,
         })
+    }
+}
+
+fn whole_numbers_as_integers(value: Value) -> Value {
+    match value {
+        Value::Number(number) => Value::Number(whole_number_as_integer(number)),
+        Value::Array(values) => {
+            Value::Array(values.into_iter().map(whole_numbers_as_integers).collect())
+        }
+        Value::Object(fields) => Value::Object(
+            fields
+                .into_iter()
+                .map(|(key, value)| (key, whole_numbers_as_integers(value)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+fn whole_number_as_integer(number: Number) -> Number {
+    match number.as_f64() {
+        Some(n)
+            if number.is_f64()
+                && n.fract() == 0.0
+                && n >= i64::MIN as f64
+                && n < i64::MAX as f64 =>
+        {
+            Number::from(n as i64)
+        }
+        _ => number,
     }
 }
 
@@ -622,7 +710,9 @@ fn create_restricted_expression(value: &Value) -> Option<RestrictedExpression> {
     match value {
         Value::Null => None,
         Value::Bool(bool) => Some(RestrictedExpression::new_bool(*bool)),
-        Value::Number(number) => number.as_i64().map(RestrictedExpression::new_long),
+        Value::Number(number) => whole_number_as_integer(number.clone())
+            .as_i64()
+            .map(RestrictedExpression::new_long),
         Value::String(string) => Some(RestrictedExpression::new_string(string.clone())),
         Value::Array(array) => {
             let mut values = vec![];
@@ -871,7 +961,7 @@ fn infer_action_scope(constraint: ActionConstraint) -> Option<Action> {
 #[tracing::instrument(level = "debug")]
 fn parse_action_entity(entity: &EntityUid) -> Option<Action> {
     let type_name = entity.type_name().to_string();
-    if type_name != "Action" {
+    if type_name != ACTION_ENTITY_TYPE {
         return None;
     }
     let raw: &str = entity.id().as_ref();
@@ -882,30 +972,32 @@ fn parse_action_entity(entity: &EntityUid) -> Option<Action> {
 /// (`resource in Type::"url/"`) resource scopes from a resource constraint.
 /// Only one is ever set: `==` yields the exact scope, `in` yields the
 /// hierarchy prefix scope (already URL-encoded and trailing-slash normalized by
-/// [`encode_resource_constraint`]). Other forms leave both unset.
+/// [`encode_resource_constraint`]), and `is <T> in` yields it when its id is in
+/// that normalized form. Other forms leave both unset.
 #[tracing::instrument(level = "debug")]
 fn infer_resource_scopes(constraint: ResourceConstraint) -> (Option<Resource>, Option<Resource>) {
     match constraint {
-        ResourceConstraint::Eq(entity) => {
-            let id: &str = entity.id().as_ref();
-            let resource = Resource {
-                id: id.to_string(),
-                kind: entity.type_name().to_string(),
-                data: None,
-            };
-            (Some(resource), None)
-        }
-        ResourceConstraint::In(entity) => {
-            let id: &str = entity.id().as_ref();
-            let prefix = Resource {
-                id: id.to_string(),
-                kind: entity.type_name().to_string(),
-                data: None,
-            };
-            (None, Some(prefix))
+        ResourceConstraint::Eq(entity) => (Some(scope_resource(&entity)), None),
+        ResourceConstraint::In(entity) => (None, Some(scope_resource(&entity))),
+        ResourceConstraint::IsIn(_, entity) if is_normalized_hierarchy_entity(&entity) => {
+            (None, Some(scope_resource(&entity)))
         }
         _ => (None, None),
     }
+}
+
+fn scope_resource(entity: &EntityUid) -> Resource {
+    let id: &str = entity.id().as_ref();
+    Resource {
+        id: id.to_string(),
+        kind: entity.type_name().to_string(),
+        data: None,
+    }
+}
+
+fn is_normalized_hierarchy_entity(entity: &EntityUid) -> bool {
+    let id: &str = entity.id().as_ref();
+    normalize_hierarchy_id(id).is_ok_and(|normalized| normalized == id)
 }
 
 #[tracing::instrument(level = "debug")]
@@ -951,6 +1043,14 @@ fn encode_resource_constraint(value: &mut Value) -> Result<(), PolicyErr> {
                     _ => {}
                 }
             }
+            if op == "is" {
+                if let Some(entity_val) = resource_obj
+                    .get_mut("in")
+                    .and_then(|in_val| in_val.get_mut("entity"))
+                {
+                    encode_type_hierarchy_entity_id(entity_val);
+                }
+            }
         }
     }
     Ok(())
@@ -979,29 +1079,49 @@ fn encode_entity_id(value: &mut Value) -> Result<(), PolicyErr> {
 fn encode_hierarchy_entity_id(value: &mut Value) -> Result<(), PolicyErr> {
     if let Value::Object(entity_obj) = value {
         if let Some(Value::String(id)) = entity_obj.get_mut("id") {
-            let url = Url::parse(id).ok().filter(|u| u.has_host());
-            if url.is_none() {
-                return Err(PolicyErr {
-                    msg: format!(
-                        "Resource hierarchy scope \"{}\" must be a valid URL \
-                         (e.g. resource in Type::\"https://host/path/\").",
-                        id
-                    ),
-                    kind: PolicyErrKind::InvalidResource,
-                });
-            }
-
-            let mut encoded = encode_resource_url(id).map_err(|err| PolicyErr {
-                msg: format!("Failed to encode resource URL: {}", err),
-                kind: PolicyErrKind::InvalidResource,
-            })?;
-            if !encoded.ends_with('/') {
-                encoded.push('/');
-            }
-            *id = encoded;
+            *id = normalize_hierarchy_id(id)?;
         }
     }
     Ok(())
+}
+
+/// Returns the URL-encoded, trailing-slash form of a hierarchy scope id, or an
+/// error when the id is not an absolute URL that can be encoded.
+fn normalize_hierarchy_id(id: &str) -> Result<String, PolicyErr> {
+    let url = Url::parse(id).ok().filter(|u| u.has_host());
+    if url.is_none() {
+        return Err(PolicyErr {
+            msg: format!(
+                "Resource hierarchy scope \"{}\" must be a valid URL \
+                 (e.g. resource in Type::\"https://host/path/\").",
+                id
+            ),
+            kind: PolicyErrKind::InvalidResource,
+        });
+    }
+
+    let mut encoded = encode_resource_url(id).map_err(|err| PolicyErr {
+        msg: format!("Failed to encode resource URL: {}", err),
+        kind: PolicyErrKind::InvalidResource,
+    })?;
+    if !encoded.ends_with('/') {
+        encoded.push('/');
+    }
+    Ok(encoded)
+}
+
+/// Normalizes the entity id of a `resource is <T> in <Type>::"<url>"`
+/// constraint like a `resource in` hierarchy scope when the id is a URL that
+/// can be normalized, and leaves any other id unchanged.
+#[tracing::instrument(level = "debug")]
+fn encode_type_hierarchy_entity_id(value: &mut Value) {
+    if let Value::Object(entity_obj) = value {
+        if let Some(Value::String(id)) = entity_obj.get_mut("id") {
+            if let Ok(normalized) = normalize_hierarchy_id(id) {
+                *id = normalized;
+            }
+        }
+    }
 }
 
 #[tracing::instrument(level = "info", skip(policy))]

@@ -15,26 +15,30 @@
 
 """FileObjectService implementation for gRPC.
 
-This module implements the FileObjectService from the Storage API, which
-provides core file operations:
-- Read: Download file content by resource identity
-- ReadFromAddress: Download file content by resource address
-- Write: Upload file content (body, redirect, or multipart)
-- Delete: Remove a file
-- Stat: Get file metadata
-- Enumerate: Recursively list files in a directory tree
-- Copy: Copy a file (v1alpha only)
-- Move: Move/rename a file (v1alpha only)
+This module implements the FileObjectService of the v1alpha, v1beta and v1beta2 Storage APIs. One factory,
+make_fileobject_service_servicer(), builds the servicer for each version; the RPCs it registers per version are:
 
-The service supports multiple upload methods:
+- every version: Enumerate, Stat, FetchWriteTypeInfo, Write, CompleteRedirectUpload, UploadPart,
+  CompleteMultipartUpload, AbortMultipartUpload, Delete
+- read by resource address: the RPC is named ReadFromAddress in v1alpha and v1beta and Read in v1beta2. One
+  handler serves both names; it answers with ReadFromAddressResponse in v1alpha/v1beta and ReadResponse in
+  v1beta2, and a versioned address reads that exact version.
+- v1alpha and v1beta only: the deprecated Read by resource identity
+- v1alpha only: the deprecated Copy (source by resource identity) and Move with the previous_version
+  preconditions, and GetOptimisticLockingSupport, GetNativeMetadataSupport, IsReadOnly
+- v1beta2 only: Copy and Move by resource address, with the if_match_*etag preconditions
+
+Write supports three upload methods:
 - Body: Small files streamed directly in the gRPC request
 - Redirect: Medium files uploaded via HTTP redirect
 - Multipart: Large files uploaded in multiple parts
 
-Version management is automatic - each write creates a new immutable version.
+On versioned storage each write creates a new immutable version; on unversioned storage a write replaces the
+object and the previous instance is gone.
 """
 
 import contextlib
+import logging
 import os
 import uuid
 from urllib.parse import quote_plus
@@ -44,6 +48,11 @@ from local_filesystem_service.backends.storage_backend_interface import (
     REDIRECT_NATIVE_METADATA_HEADER,
     EtagMismatchError,
     FolderMode,
+    folder_destination_error,
+)
+from local_filesystem_service.error_status import (
+    FOLDER_DESTINATION_ERRORS,
+    error_status,
 )
 from local_filesystem_service.filesystem import (
     NativeMetadataSupportAddressStatus,
@@ -53,10 +62,16 @@ from local_filesystem_service.filesystem import (
     is_read_only,
     is_versioning_enabled,
 )
+from local_filesystem_service.filesystem.file_system_provider import (
+    NoVersionFoundException,
+)
 from local_filesystem_service.grpc_service.message_helpers import (
+    etag_for_identity,
     metadata_message,
     native_metadata_from_proto,
     resource_info,
+    resource_info_for_identity,
+    resource_info_from_metadata,
 )
 from local_filesystem_service.native_metadata import (
     NativeMetadataUnsupportedError,
@@ -69,6 +84,8 @@ from nvidia.omniverse.storage.fileobject.v1alpha import (
 from nvidia.omniverse.storage.fileobject.v1alpha import (
     fileobject_service_pb2 as fileobject_service_pb2_v1alpha,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def check_optimistic_locking_support(context, operation_name: str = "This operation"):
@@ -132,13 +149,10 @@ def abort_on_previous_version_not_latest(resource_address, previous_version: str
         the client's view of the resource state is current.
     """
     backend = get_backend()
-    # Check that the specified version is still the latest!
+    # Check that the specified version is still the latest! is_version_latest() compares the versions the identities
+    # name, so an identity minted before a server-side encoding change still matches, as it does at commit time.
     try:
-        # Get current latest version
-        current_version_info = backend.stat(resource_address)
-        current_identity = current_version_info.resource_identity
-
-        if current_identity != previous_version:
+        if not backend.is_version_latest(resource_address, previous_version):
             context.abort(
                 grpc.StatusCode.FAILED_PRECONDITION,
                 details="specified previous version is not latest version",
@@ -148,6 +162,71 @@ def abort_on_previous_version_not_latest(resource_address, previous_version: str
             grpc.StatusCode.FAILED_PRECONDITION,
             details="specified previous version, but no version was found at the address",
         )
+
+
+def has_field(message, field_name: str) -> bool:
+    """HasField() for a field that only some API versions declare: previous_version is absent from v1beta2."""
+    return field_name in message.DESCRIPTOR.fields_by_name and message.HasField(field_name)
+
+
+def if_match_etag_of(message, context, field_name: str = "if_match_etag"):
+    """Return the supplied if_match etag, or None when the field was not set at all.
+
+    Presence, not truthiness. An explicitly empty token is a malformed request -- the caller meant to make the
+    operation conditional and supplied nothing to condition on -- and must not silently degrade into an
+    unconditional write or delete. if_match_source_etag already rejects the empty string this way; this keeps
+    the rest of the surface consistent with it. The field is absent entirely on v1alpha and v1beta messages, where
+    conditional operations do not exist.
+    """
+    if field_name not in message.DESCRIPTOR.fields_by_name or not message.HasField(field_name):
+        return None
+    value = getattr(message, field_name)
+    if not value:
+        context.abort(
+            grpc.StatusCode.INVALID_ARGUMENT,
+            details=f"{field_name} must not be empty; omit it to perform the operation unconditionally",
+        )
+    return value
+
+
+def abort_on_if_match_mismatch(resource_address: str, if_match_etag: str, context) -> str:
+    """Address+etag optimistic-locking pre-check: abort with FAILED_PRECONDITION unless the ETag currently at
+    resource_address matches if_match_etag. This is the etag-based counterpart to
+    abort_on_previous_version_not_latest, used for the if_match_etag fields on Read/Write/Delete/Copy/Move.
+
+    It answers early (before an upload starts, with the right status for a missing, folder or read-denied
+    address); mutating operations still hand the etag itself to the backend, which re-checks it at commit.
+    Returns the checked identity, which only the reads and the v1beta2 Copy source pin use: to serve the
+    instance that was checked.
+    """
+    backend = get_backend()
+    try:
+        current_identity = backend.stat(resource_address).resource_identity
+    except FileNotFoundError:
+        context.abort(
+            grpc.StatusCode.FAILED_PRECONDITION,
+            details="if_match_etag was specified, but no object was found at the address",
+        )
+    except PermissionError as e:
+        # stat() raises more than FileNotFoundError. Without these the caller sees INTERNAL for a read-denied
+        # source, where the deprecated identity-based operations return PERMISSION_DENIED for the same object.
+        # The OS message is "[Errno 13] Permission denied: <server path>", so report the address the caller
+        # already knows and keep the server's filesystem layout in the log.
+        logger.info("if_match precondition denied on %s: %s", resource_address, e)
+        context.abort(grpc.StatusCode.PERMISSION_DENIED, details=f"permission denied on {resource_address}")
+    except IsADirectoryError as e:
+        context.abort(
+            grpc.StatusCode.NOT_FOUND if backend.folder_mode() == FolderMode.HYBRID else grpc.StatusCode.INVALID_ARGUMENT,
+            details=str(e),
+        )
+    except ValueError as e:
+        context.abort(grpc.StatusCode.INVALID_ARGUMENT, details=str(e))
+    if etag_for_identity(current_identity) != if_match_etag:
+        context.abort(
+            grpc.StatusCode.FAILED_PRECONDITION,
+            details="if_match_etag does not match the current etag at the resource address",
+        )
+    return current_identity
 
 
 def abort_on_native_metadata_not_usable(resource_address: str, native_metadata: dict, backend, context) -> None:
@@ -178,6 +257,29 @@ def abort_on_native_metadata_support_query_not_authorized(resource_address: str,
         )
 
 
+def abort_if_destination_is_folder(destination_resource_address: str, fail_if_exists: bool, context) -> None:
+    """The early answer for a v1beta2 Copy or Move onto a folder, before the etag pre-checks: folder_destination_error()
+    decides, FOLDER_DESTINATION_ERRORS gives the status. The backend applies the same rule under its write lock."""
+    error = folder_destination_error(get_backend(), destination_resource_address, fail_if_exists)
+    if error is not None:
+        abort_with_status(error, FOLDER_DESTINATION_ERRORS, context)
+
+
+def abort_if_legacy_destination_is_folder(destination_resource_address: str, context) -> None:
+    """The deprecated v1alpha Copy and Move keep answering a folder destination with INVALID_ARGUMENT, as they did
+    before the backend refused it with IsADirectoryError / FileExistsError. Same rule, folder_destination_error()."""
+    if folder_destination_error(get_backend(), destination_resource_address, fail_if_exists=False) is not None:
+        context.abort(grpc.StatusCode.INVALID_ARGUMENT, details=f"Cannot write to folder addresses: {destination_resource_address}")
+
+
+def abort_with_status(error: BaseException, table, context) -> None:
+    """Abort with the gRPC code the shared table gives the error; re-raise an error the table does not cover."""
+    status = error_status(error, table)
+    if status is None:
+        raise error
+    context.abort(status.grpc_code, str(error))
+
+
 def make_fileobject_service_servicer(
     STATIC_DIR: str,
     REDIRECT_HOST: str,
@@ -190,8 +292,9 @@ def make_fileobject_service_servicer(
     """Create a dynamic FileObjectService servicer for gRPC.
 
     This factory function creates a gRPC servicer class that implements the
-    FileObjectService interface with all core file operations. It adapts to
-    different API versions (v1alpha includes Copy/Move, v1beta does not).
+    FileObjectService interface of one API version. Which RPCs it registers for
+    which version is listed in the module docstring and set in the methods
+    table at the end of this function.
 
     Args:
         STATIC_DIR: Base directory for file storage and temporary uploads.
@@ -200,9 +303,12 @@ def make_fileobject_service_servicer(
         pb2_version: The fileobject service protobuf module containing request/response types.
         pb2_grpc_version: The fileobject gRPC module containing the servicer base class.
         redirect_port: Port number for HTTP redirect endpoints.
-        version_tag: API version string ('v1alpha' or 'v1beta').
-                    - v1alpha includes Copy and Move methods
+        version_tag: API version string ('v1alpha', 'v1beta' or 'v1beta2').
+                    - v1alpha adds the deprecated Copy and Move by identity and the capability queries
+                      (GetOptimisticLockingSupport, GetNativeMetadataSupport, IsReadOnly)
                     - v1beta includes only stable operations
+                    - v1beta2 drops the identity-based Read, adds the address+etag surface (if_match_etag, and
+                      Copy/Move by address), and names the read by address Read instead of ReadFromAddress
 
     Returns:
         An instance of a dynamically created FileObjectServiceServicer class
@@ -221,8 +327,8 @@ def make_fileobject_service_servicer(
             context: gRPC ServicerContext for the request.
 
         Yields:
-            EnumerateResponse messages, each containing a batch of AddressInfo
-            items with resource addresses and metadata.
+            EnumerateResponse messages, each containing a batch of AddressInfo items (v1alpha, v1beta) or
+            ResourceInfo items (v1beta2) with resource addresses and metadata.
 
         Raises:
             grpc.RpcError with:
@@ -243,10 +349,25 @@ def make_fileobject_service_servicer(
         if get_backend().is_file(request.resource_address):
             context.abort(grpc.StatusCode.NOT_FOUND, "Cannot enumerate file addresses")
 
+        # v1beta2 reports every entry as a ResourceInfo; v1alpha and v1beta as an AddressInfo.
+        reports_resource_info = not hasattr(fileobject_version, "AddressInfo")
         for entries in get_backend().enumerate(request.resource_address):
             # Each entry is already a ListEntry with resource_address and metadata
             address_infos = []
             for entry in entries:
+                if reports_resource_info:
+                    if not entry.metadata:
+                        continue
+                    try:
+                        identity = entry.resource_identity or get_backend().create_identity_from_resource_address(entry.resource_address)
+                        address_infos.append(
+                            resource_info_from_metadata(fileobject_version, identity, entry.metadata, entry.resource_address)
+                        )
+                    except (FileNotFoundError, NoVersionFoundException):
+                        # Removed, or still being written, between listing and describing it: a v1beta2 entry needs
+                        # an etag, so the object is left out rather than aborting the stream.
+                        pass
+                    continue
                 # Convert to the gRPC response format
                 ai = fileobject_version.AddressInfo(
                     resource_address=entry.resource_address,
@@ -392,22 +513,27 @@ def make_fileobject_service_servicer(
                 f"download preference {request.download_preference} is not a valid input",
             )
 
-    def ReadFromAddress(self, request, context):
-        """Download file content by resource address (latest version).
+    # v1alpha and v1beta answer ReadFromAddress with ReadFromAddressResponse; v1beta2, which has no identity-based
+    # read, calls the same operation Read and answers with ReadResponse.
+    read_from_address_response = getattr(pb2_version, "ReadFromAddressResponse", None) or pb2_version.ReadResponse
 
-        Retrieves the latest version of a file by its resource address.
+    def ReadFromAddress(self, request, context):
+        """Download file content by resource address: ReadFromAddress in v1alpha/v1beta, Read in v1beta2.
+
+        A plain address reads the latest version; a versioned address reads that exact version.
         Supports both direct body streaming and HTTP redirect for downloads.
 
         Args:
-            request: ReadFromAddressRequest containing:
+            request: ReadFromAddressRequest (v1alpha/v1beta) or ReadRequest (v1beta2) containing:
                     - resource_address: File address to download
                     - download_preference: BODY (stream in response) or
                                           REDIRECT (provide HTTP download URL)
             context: gRPC ServicerContext for the request.
 
         Yields:
-            ReadFromAddressResponse messages containing:
-            - First response: resource_info with identity and metadata
+            ReadFromAddressResponse (v1alpha/v1beta) or ReadResponse (v1beta2) messages containing:
+            - First response: resource_info with metadata (v1alpha/v1beta also the identity, v1beta2 the
+              addresses and etag)
             - Subsequent responses (if BODY): chunks of file content
             - Or single redirect response (if REDIRECT): download URL
 
@@ -418,8 +544,8 @@ def make_fileobject_service_servicer(
             - PERMISSION_DENIED: If read permission is denied
 
         Note:
-            This always returns the latest version. Use Read with a specific
-            identity to retrieve historical versions.
+            An unversioned address returns the latest version; a versioned address
+            returns that version.
         """
         if not get_backend().is_address_valid(request.resource_address):
             context.abort(
@@ -437,15 +563,41 @@ def make_fileobject_service_servicer(
             )
 
         backend = get_backend()
+        # v1beta2: optionally pin the read to an exact instance via if_match_etag (v1beta2 field). When set,
+        # capture the checked identity and serve resource_info, the body, and any redirect FROM that pinned
+        # version, so a concurrent write landing after the check cannot stream a newer version.
+        rfa_if_match = if_match_etag_of(request, context)
+        if rfa_if_match and not backend.exists(request.resource_address):
+            # A supplied precondition turns "there is nothing here" into a precondition failure, not a
+            # NOT_FOUND: the caller asked whether this address still holds exactly version E, and it does not.
+            # Delete answers the same question the same way, and the published 412/FAILED_PRECONDITION
+            # contract says so explicitly.
+            context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                details="if_match_etag was specified, but no object was found at the address",
+            )
         if backend.exists(request.resource_address):
             try:
                 backend.check_read_permission_on_address(request.resource_address)
-                yield pb2_version.ReadFromAddressResponse(
-                    resource_info=resource_info(
-                        fileobject_version,
-                        request.resource_address,
-                        native_metadata_support_scope=request.resource_address,
-                        backend=backend,
+                pinned_identity = abort_on_if_match_mismatch(request.resource_address, rfa_if_match, context) if rfa_if_match else None
+                # Describe the pinned instance by its identity rather than re-resolving a versioned address:
+                # resource_info() would otherwise be handed the versioned URL, and resource_address must stay
+                # the plain address a later Write/Delete/Move can be given.
+                yield read_from_address_response(
+                    resource_info=(
+                        resource_info_for_identity(
+                            fileobject_version,
+                            pinned_identity,
+                            request.resource_address,
+                            backend,
+                        )
+                        if pinned_identity
+                        else resource_info(
+                            fileobject_version,
+                            request.resource_address,
+                            native_metadata_support_scope=request.resource_address,
+                            backend=backend,
+                        )
                     )
                 )
                 if request.download_preference in [
@@ -455,18 +607,29 @@ def make_fileobject_service_servicer(
                     request.download_preference == pb2_version.DownloadPreference.DOWNLOAD_PREFERENCE_REDIRECT
                     and not backend.supports_redirect_download()
                 ):
-                    for chunk in backend.read_from_address(request.resource_address):
-                        yield pb2_version.ReadFromAddressResponse(chunk=fileobject_version.Chunk(chunk=chunk))
-                elif request.download_preference == pb2_version.DownloadPreference.DOWNLOAD_PREFERENCE_REDIRECT:
-                    url = backend.construct_redirect_url(request.resource_address, REDIRECT_HOST, redirect_port)
-                    yield pb2_version.ReadFromAddressResponse(
-                        redirect=fileobject_version.Redirect(redirect_target_url=url, additional_headers=[])
+                    body_chunks = (
+                        backend.read_from_identity(pinned_identity)
+                        if pinned_identity
+                        else backend.read_from_address(request.resource_address)
                     )
+                    for chunk in body_chunks:
+                        yield read_from_address_response(chunk=fileobject_version.Chunk(chunk=chunk))
+                elif request.download_preference == pb2_version.DownloadPreference.DOWNLOAD_PREFERENCE_REDIRECT:
+                    url = (
+                        backend.construct_redirect_url_for_identity(pinned_identity, REDIRECT_HOST, redirect_port)
+                        if pinned_identity
+                        else backend.construct_redirect_url(request.resource_address, REDIRECT_HOST, redirect_port)
+                    )
+                    yield read_from_address_response(redirect=fileobject_version.Redirect(redirect_target_url=url, additional_headers=[]))
                 else:
                     context.abort(
                         grpc.StatusCode.INVALID_ARGUMENT,
                         f"download preference {request.download_preference} is not a valid input",
                     )
+            except FileNotFoundError as e:
+                # The object went away after it was checked and described (a concurrent delete, or on unversioned
+                # storage an overwrite that removes the instance a pinned read resolved to): it is gone.
+                context.abort(code=grpc.StatusCode.NOT_FOUND, details=str(e))
             except (PermissionError, IsADirectoryError) as e:
                 context.abort(code=grpc.StatusCode.PERMISSION_DENIED, details=str(e))
         else:
@@ -477,6 +640,7 @@ def make_fileobject_service_servicer(
         expected_head_version: str | None,
         fail_if_exists: bool = False,
         native_metadata: dict | None = None,
+        if_match_etag: str | None = None,
     ) -> pb2_version.CreateMultipartUploadResponse:
         """Create a new multipart upload session.
 
@@ -490,6 +654,7 @@ def make_fileobject_service_servicer(
                 with ALREADY_EXISTS when a resource exists at the destination.
             native_metadata: Optional native metadata to persist with the
                 completed object version.
+            if_match_etag: Optional ETag the destination must still have when the upload completes.
 
         Returns:
             CreateMultipartUploadResponse containing:
@@ -502,7 +667,7 @@ def make_fileobject_service_servicer(
         new_upload_id = str(uuid.uuid4())
         backend.create_upload_session(new_upload_id, native_metadata=native_metadata)
         return pb2_version.CreateMultipartUploadResponse(
-            upload_id=backend.encode_upload_id(new_upload_id, expected_head_version, fail_if_exists),
+            upload_id=backend.encode_upload_id(new_upload_id, expected_head_version, fail_if_exists, if_match_etag=if_match_etag),
             first_part_write_redirect=_redirect_for_part(new_upload_id, resource_address, 0),
             minimum_size_per_part=0,
             maximum_size_per_part=4 * 1024 * 1024,
@@ -646,6 +811,7 @@ def make_fileobject_service_servicer(
         file = None
         write_fail_if_exists = False
         previous_version = None
+        write_if_match = None
         native_metadata = {}
         try:
             with contextlib.ExitStack() as exit_stack:
@@ -686,33 +852,30 @@ def make_fileobject_service_servicer(
                         # leak version info on a malformed request.
                         write_fail_if_exists = bool(request.params.HasField("fail_if_exists") and request.params.fail_if_exists)
 
-                        if request.params.HasField("previous_version") and write_fail_if_exists:
+                        # v1beta2: the address+etag optimistic-locking precondition. v1alpha and v1beta have
+                        # previous_version instead, so at most one of the two exists on a request.
+                        write_if_match = if_match_etag_of(request.params, context)
+                        write_has_previous_version = has_field(request.params, "previous_version")
+
+                        # Every mutual-exclusion check first, so a request carrying conflicting tokens fails with a
+                        # deterministic INVALID_ARGUMENT rather than with whatever the destination's state happens
+                        # to produce -- and without leaking version info about a malformed request.
+                        if write_has_previous_version and write_fail_if_exists:
                             context.abort(
                                 grpc.StatusCode.INVALID_ARGUMENT,
                                 details="fail_if_exists and previous_version are mutually exclusive",
                             )
                             return
-
-                        if request.params.HasField("previous_version"):
-                            previous_version = request.params.previous_version.encoded_identity
-                            # Check if backend supports optimistic locking
-                            check_optimistic_locking_support(context, "Write operation")
-
-                            # Check that the specified version is still the latest!
-                            abort_on_previous_version_not_latest(
-                                request.params.destination_resource_address,
-                                previous_version,
-                                context,
+                        if write_if_match and write_fail_if_exists:
+                            context.abort(
+                                grpc.StatusCode.INVALID_ARGUMENT,
+                                details="if_match_etag is mutually exclusive with fail_if_exists",
                             )
+                            return
 
-                        if write_fail_if_exists:
-                            backend = get_backend()
-                            if not backend.get_optimistic_locking_support().write_fail_if_exists:
-                                context.abort(
-                                    grpc.StatusCode.UNIMPLEMENTED,
-                                    details=f"Write operation with fail_if_exists is not supported by {type(backend).__name__} backend.",
-                                )
-
+                        # Then address validity, before any precondition touches the backend: stat() on a
+                        # foreign-scheme address raises ValueError, which would escape as INTERNAL from the
+                        # precondition helpers even though the address itself is what is wrong.
                         if not get_backend().is_address_valid(request.params.destination_resource_address):
                             context.abort(
                                 grpc.StatusCode.INVALID_ARGUMENT,
@@ -724,6 +887,46 @@ def make_fileobject_service_servicer(
                                 grpc.StatusCode.INVALID_ARGUMENT,
                                 f"Cannot write to individual version address: {request.params.destination_resource_address}",
                             )
+
+                        if write_has_previous_version:
+                            previous_version = request.params.previous_version.encoded_identity
+                            # Check if backend supports optimistic locking
+                            check_optimistic_locking_support(context, "Write operation")
+
+                            # Check that the specified version is still the latest!
+                            abort_on_previous_version_not_latest(
+                                request.params.destination_resource_address,
+                                previous_version,
+                                context,
+                            )
+
+                        if write_if_match:
+                            # The operation-specific flag, not the generic any-op helper: REST checks
+                            # get_optimistic_locking_support().write here, so a backend advertising e.g.
+                            # delete-only locking would otherwise accept a conditional write over gRPC and
+                            # reject the identical request over REST. Delete and the v1beta2 Copy/Move
+                            # all check their own flag too.
+                            backend = get_backend()
+                            if not backend.get_optimistic_locking_support().write:
+                                context.abort(
+                                    grpc.StatusCode.UNIMPLEMENTED,
+                                    details=f"Write with if_match_etag is not supported by {type(backend).__name__} backend.",
+                                )
+                            # Pre-check only; the etag itself is carried to the commit (body / redirect / multipart)
+                            # and re-checked there, so a concurrent write cannot slip past it.
+                            abort_on_if_match_mismatch(
+                                request.params.destination_resource_address,
+                                write_if_match,
+                                context,
+                            )
+
+                        if write_fail_if_exists:
+                            backend = get_backend()
+                            if not backend.get_optimistic_locking_support().write_fail_if_exists:
+                                context.abort(
+                                    grpc.StatusCode.UNIMPLEMENTED,
+                                    details=f"Write operation with fail_if_exists is not supported by {type(backend).__name__} backend.",
+                                )
 
                         # Check if backend supports redirect/multipart uploads
                         backend = get_backend()
@@ -790,6 +993,7 @@ def make_fileobject_service_servicer(
                                 resource_address=destination_address,
                                 previous_version=previous_version,
                                 fail_if_exists=write_fail_if_exists,
+                                if_match_etag=write_if_match,
                             )
                             upload_route = f"/upload-token/{redirect_upload_token}/" if redirect_upload_token is not None else "/upload/"
                             url = f"{REDIRECT_HOST}:{redirect_port}{upload_route}" + quote_plus(destination_address.replace("\\", "/"))
@@ -816,6 +1020,7 @@ def make_fileobject_service_servicer(
                                     previous_version,
                                     fail_if_exists=write_fail_if_exists,
                                     native_metadata=native_metadata,
+                                    if_match_etag=write_if_match,
                                 )
                             )
                             return
@@ -867,12 +1072,13 @@ def make_fileobject_service_servicer(
                             # Now copy the temporary file into the content and versions directories
                             with backend.safe_open(path, "rb") as f:
                                 data = f.read()
-                                backend.write_version(
+                                written_identity = backend.write_version(
                                     destination_address,
                                     data,
                                     previous_version=previous_version,
                                     fail_if_exists=write_fail_if_exists,
                                     native_metadata=native_metadata,
+                                    if_match_etag=write_if_match,
                                 )
                         finally:
                             # Clean up the unique temp file
@@ -881,18 +1087,22 @@ def make_fileobject_service_servicer(
                     else:
                         # Other backends (e.g., Nucleus): write accumulated content directly
                         data = bytes(file_content)
-                        get_backend().write_version(
+                        written_identity = get_backend().write_version(
                             destination_address,
                             data,
                             previous_version=previous_version,
                             fail_if_exists=write_fail_if_exists,
                             native_metadata=native_metadata,
+                            if_match_etag=write_if_match,
                         )
 
+                    # Describe the version this request just created, not whatever is at head now. Re-statting
+                    # the address loses the race against a concurrent writer: the 201 would carry B's etag and
+                    # versioned address, and A's next conditional write would silently overwrite B.
                     yield pb2_version.WriteResponse(
-                        resource_info=resource_info(
+                        resource_info=resource_info_for_identity(
                             fileobject_version,
-                            destination_address,
+                            written_identity,
                             native_metadata_support_scope=destination_address,
                         )
                     )
@@ -966,17 +1176,19 @@ def make_fileobject_service_servicer(
         try:
             result = backend.complete_redirect_upload(request.destination_resource_address, headers_dict)
 
-            metadata = metadata_message(
+            # v1beta2: redirect-mode writes must report resource_address + etag like every other producer, or the
+            # client has to Stat head to get an if_match_etag -- which under a concurrent writer returns another
+            # version's. Build it from the identity just written, exactly as the Copy and Move operations do, so
+            # resource_address is the plain address and the version URL lands in versioned_resource_address;
+            # url_from_identity() keeps the ";N" suffix and must not be used for resource_address.
+            info = resource_info_for_identity(
                 fileobject_version,
-                result.metadata,
-                native_metadata_support_scope=request.destination_resource_address,
-                backend=backend,
+                result.resource_identity,
+                request.destination_resource_address,
+                backend,
             )
-            resource_identity = fileobject_version.ResourceIdentity(encoded_identity=result.resource_identity)
 
-            return pb2_version.CompleteRedirectUploadResponse(
-                resource_info=fileobject_version.ResourceInfo(resource_identity=resource_identity, metadata=metadata)
-            )
+            return pb2_version.CompleteRedirectUploadResponse(resource_info=info)
         except ValueError as e:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
         except FileNotFoundError as e:
@@ -994,7 +1206,7 @@ def make_fileobject_service_servicer(
             WriteRedirectProperties with:
             - redirect_target_url: HTTP URL for uploading this part
             - method: POST
-            - completion_header_names: ['local-file'] to be returned after upload
+            - completion_header_names: ['x-nvidia-storage-part-receipt'] to be returned after upload
             - additional_headers: Demo headers
         """
         backend = get_backend()
@@ -1100,6 +1312,7 @@ def make_fileobject_service_servicer(
         assembled_data = bytearray()
 
         upload_id, previous_version, fail_if_exists = backend.decode_upload_id(request.upload_id)
+        if_match_etag = backend.decode_upload_if_match_etag(request.upload_id)
         if not backend.upload_session_exists(upload_id):
             context.abort(
                 grpc.StatusCode.FAILED_PRECONDITION,
@@ -1122,6 +1335,8 @@ def make_fileobject_service_servicer(
 
             # Check that the specified version is still the latest!
             abort_on_previous_version_not_latest(request.destination_resource_address, previous_version, context)
+        if if_match_etag is not None:
+            abort_on_if_match_mismatch(request.destination_resource_address, if_match_etag, context)
 
         # Assemble the parts into the final file
         i = 0
@@ -1133,29 +1348,20 @@ def make_fileobject_service_servicer(
                     details=f"invalid part_number {part.part_number}, expected {i}",
                 )
             i += 1
-            header_name = "local-file"
-            found = False
-            for header in part.headers:
-                if header.name == header_name:
-                    found = True
-                    source_file = header.value
-                    with backend.safe_open(source_file, "rb") as input_file:
-                        data = input_file.read()
-                        assembled_data.extend(data)
-                    break
-            if not found:
-                context.abort(
-                    grpc.StatusCode.INVALID_ARGUMENT,
-                    f"part {part.part_number} is missing the required header {header_name}",
-                )
+            completion_headers = {header.name: header.value for header in part.headers}
+            try:
+                assembled_data.extend(backend.read_upload_part(upload_id, part.part_number, completion_headers))
+            except (ValueError, FileNotFoundError) as e:
+                context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
 
         try:
-            backend.write_version(
+            written_identity = backend.write_version(
                 request.destination_resource_address,
                 assembled_data,
                 previous_version=previous_version,
                 fail_if_exists=fail_if_exists,
                 native_metadata=native_metadata,
+                if_match_etag=if_match_etag,
             )
         except FileExistsError as e:
             context.abort(grpc.StatusCode.ALREADY_EXISTS, details=str(e))
@@ -1164,10 +1370,11 @@ def make_fileobject_service_servicer(
             context.abort(grpc.StatusCode.FAILED_PRECONDITION, details=str(e))
             return
         backend.cleanup_upload_session(upload_id)
+        # Bound to the version this upload created, not to the destination head: see Write above.
         return pb2_version.CompleteMultipartUploadResponse(
-            resource_info=resource_info(
+            resource_info=resource_info_for_identity(
                 fileobject_version,
-                request.destination_resource_address,
+                written_identity,
                 native_metadata_support_scope=request.destination_resource_address,
                 backend=backend,
             )
@@ -1245,8 +1452,22 @@ def make_fileobject_service_servicer(
                 details=f"Cannot delete individual version address: {request.resource_address}",
             )
 
-        # Idempotent: deleting a non-existent object still succeeds.
+        # v1beta2: the address+etag precondition (v1alpha and v1beta have previous_version instead). Validated
+        # before the exists / is_file checks, as it is on Write, so a malformed token always fails with
+        # INVALID_ARGUMENT instead of with whatever the target's state happens to produce (FAILED_PRECONDITION for
+        # a missing object, "not a file" for a folder).
+        delete_if_match = if_match_etag_of(request, context)
+
+        # Idempotent: deleting a non-existent object still succeeds -- but not when the caller supplied a
+        # concurrency token. A client holding etag E that issues Delete(X, if_match_etag=E) after someone else
+        # removed X must be able to tell "I deleted the version I checked" from "the world changed under me",
+        # so the precondition is evaluated before the idempotent return.
         if not get_backend().exists(request.resource_address):
+            if delete_if_match:
+                context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    details="if_match_etag was specified, but no object was found at the address",
+                )
             return pb2_version.DeleteResponse()
 
         if not get_backend().is_file(request.resource_address):
@@ -1255,24 +1476,42 @@ def make_fileobject_service_servicer(
                 details=f"Failed to remove {request.resource_address}, not a file",
             )
 
-        if request.HasField("previous_version"):
+        delete_previous_version = None
+        if has_field(request, "previous_version"):
             # Check if backend supports optimistic locking
             check_optimistic_locking_support(context, "Delete operation")
 
             # Check that the specified version is still the latest!
+            delete_previous_version = request.previous_version.encoded_identity
             abort_on_previous_version_not_latest(
                 request.resource_address,
-                request.previous_version.encoded_identity,
+                delete_previous_version,
                 context,
             )
 
-        if is_versioning_enabled():
-            # Versioned storage keeps prior versions readable by identity after delete.
-            get_backend().remove_by_address(request.resource_address)
-        else:
-            # Unversioned storage has no history: hard-delete so identity reads of the removed
-            # object fail with NOT_FOUND.
-            get_backend().obliterate(request.resource_address)
+        if delete_if_match:
+            backend = get_backend()
+            if not backend.get_optimistic_locking_support().delete:
+                context.abort(
+                    grpc.StatusCode.UNIMPLEMENTED,
+                    details=f"Delete with if_match_etag is not supported by {type(backend).__name__} backend.",
+                )
+            abort_on_if_match_mismatch(request.resource_address, delete_if_match, context)
+
+        # Hand the precondition itself to the backend so it is re-evaluated in the same critical section as the
+        # removal. A pre-check alone would let a write landing between the check and the removal be deleted.
+        try:
+            if is_versioning_enabled():
+                # Versioned storage keeps prior versions readable by identity after delete.
+                get_backend().remove_by_address(
+                    request.resource_address, previous_version=delete_previous_version, if_match_etag=delete_if_match
+                )
+            else:
+                # Unversioned storage has no history: hard-delete so identity reads of the removed
+                # object fail with NOT_FOUND.
+                get_backend().obliterate(request.resource_address, previous_version=delete_previous_version, if_match_etag=delete_if_match)
+        except EtagMismatchError as e:
+            context.abort(grpc.StatusCode.FAILED_PRECONDITION, details=str(e))
         return pb2_version.DeleteResponse()
 
     def Copy(self, request: fileobject_service_pb2_v1alpha.CopyRequest, context):
@@ -1337,6 +1576,7 @@ def make_fileobject_service_servicer(
                 grpc.StatusCode.INVALID_ARGUMENT,
                 details=f"Cannot copy to individual version address: {request.destination_resource_address}",
             )
+        abort_if_legacy_destination_is_folder(request.destination_resource_address, context)
 
         copy_fail_if_exists = bool(request.HasField("fail_if_exists") and request.fail_if_exists)
 
@@ -1378,7 +1618,110 @@ def make_fileobject_service_servicer(
             context.abort(grpc.StatusCode.ALREADY_EXISTS, details=str(e))
         except PermissionError as e:
             context.abort(grpc.StatusCode.PERMISSION_DENIED, details=str(e))
-        except (FileNotFoundError, ValueError) as e:
+        except (FileNotFoundError, ValueError, IsADirectoryError) as e:
+            # IsADirectoryError: a folder appeared at the destination after the pre-check.
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, details=str(e))
+        except grpc.RpcError:
+            raise
+        except Exception as e:
+            context.abort(grpc.StatusCode.INTERNAL, details=f"Copy failed: {e}")
+
+    def CopyV1Beta2(self, request, context):
+        """Copy a file object identified by a source resource_address (v1 address+etag replacement for Copy).
+
+        Address+etag counterpart to Copy: the source is named by resource_address rather than a ResourceIdentity,
+        optimistic locking on the destination uses if_match_destination_etag, and the response returns a ResourceInfo.
+        """
+        abort_if_read_only(context, "Copy")
+        backend = get_backend()
+
+        source_address = request.source_resource_address
+        # if_match_source_etag is optional, but an explicitly empty one is a malformed request: absence means
+        # "do not pin", emptiness means nothing.
+        if request.HasField("if_match_source_etag") and not request.if_match_source_etag:
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT, details="if_match_source_etag must not be empty; omit it to copy the current source"
+            )
+        if not backend.is_address_valid(source_address):
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, details=f"Invalid source address: {source_address}")
+        # Pin the source to the requested etag; FAILED_PRECONDITION if the source no longer matches. Keep the
+        # checked identity: copying from the bare address would re-resolve head, so a write landing between the
+        # check and the copy would be copied instead (the TOCTOU the if_match_source_etag contract rules out).
+        # Evaluated before the missing-source check: a conditional operation against an address that holds
+        # nothing is a precondition failure, not a not-found. NOT_FOUND stays the answer without a precondition.
+        pinned_source = source_address
+        source_pinned = request.HasField("if_match_source_etag")
+        if source_pinned:
+            pinned_source = backend.url_from_identity(abort_on_if_match_mismatch(source_address, request.if_match_source_etag, context))
+        if not backend.exists(source_address):
+            context.abort(grpc.StatusCode.NOT_FOUND, details="Source resource not found")
+        if backend.is_dir(source_address):
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, details="Cannot copy folders, only files")
+
+        if not backend.is_address_valid(request.destination_resource_address):
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                details=f"{request.destination_resource_address} is not a valid destination address",
+            )
+        if backend.is_version_address(request.destination_resource_address):
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                details=f"Cannot copy to individual version address: {request.destination_resource_address}",
+            )
+
+        # if_match_destination_etag and fail_if_exists share the destination_precondition oneof, so the wire
+        # format already makes them mutually exclusive: no INVALID_ARGUMENT check is reachable here.
+        fail_if_exists = bool(request.HasField("fail_if_exists") and request.fail_if_exists)
+        # An explicitly empty destination etag is a malformed request (INVALID_ARGUMENT) whatever the destination
+        # holds, so it is rejected before the folder check, as over REST; the folder check still runs before the
+        # destination etag is matched.
+        destination_if_match = if_match_etag_of(request, context, "if_match_destination_etag")
+        abort_if_destination_is_folder(request.destination_resource_address, fail_if_exists, context)
+        if destination_if_match:
+            if not backend.get_optimistic_locking_support().copy:
+                context.abort(
+                    grpc.StatusCode.UNIMPLEMENTED,
+                    details=f"Copy with if_match_destination_etag is not supported by {type(backend).__name__} backend.",
+                )
+            abort_on_if_match_mismatch(request.destination_resource_address, destination_if_match, context)
+        if fail_if_exists and not backend.get_optimistic_locking_support().copy_fail_if_exists:
+            context.abort(
+                grpc.StatusCode.UNIMPLEMENTED,
+                details=f"Copy with fail_if_exists is not supported by {type(backend).__name__} backend.",
+            )
+
+        try:
+            # The destination etag goes down to the backend so the precondition is re-evaluated in the same
+            # critical section as the write, not merely pre-checked here.
+            new_identity = backend.copy(
+                pinned_source,
+                request.destination_resource_address,
+                fail_if_exists=fail_if_exists,
+                destination_if_match_etag=destination_if_match,
+            )
+            # Bind the response to the newly created version (new_identity), not the destination head, so
+            # resource_address/etag/metadata all describe the same instance even under a concurrent write.
+            return pb2_version.CopyResponse(
+                resource_info=resource_info_for_identity(fileobject_version, new_identity, request.destination_resource_address, backend),
+            )
+        except EtagMismatchError as e:
+            # The destination changed between the pre-check and the commit; the precondition still holds.
+            context.abort(grpc.StatusCode.FAILED_PRECONDITION, details=str(e))
+        except FileExistsError as e:
+            context.abort(grpc.StatusCode.ALREADY_EXISTS, details=str(e))
+        except IsADirectoryError as e:
+            # A folder appeared at the destination after the pre-check: the backend's folder_destination_error().
+            abort_with_status(e, FOLDER_DESTINATION_ERRORS, context)
+        except PermissionError as e:
+            context.abort(grpc.StatusCode.PERMISSION_DENIED, details=str(e))
+        except FileNotFoundError as e:
+            if source_pinned:
+                # The pinned version disappeared after the pre-check (an unversioned backend drops superseded
+                # versions on overwrite): the source the caller asserted is gone, so the precondition failed.
+                context.abort(grpc.StatusCode.FAILED_PRECONDITION, details=f"the pinned source version no longer exists: {e}")
+            # The source went away after the pre-check (e.g. a concurrent delete): not found, as the pre-check answers.
+            context.abort(grpc.StatusCode.NOT_FOUND, details=str(e))
+        except ValueError as e:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, details=str(e))
         except grpc.RpcError:
             raise
@@ -1453,6 +1796,7 @@ def make_fileobject_service_servicer(
             context.abort(error_code_to_send, details="Cannot move directories")
 
         # Check source_previous_version if specified
+        checked_source = None
         if request.HasField("source_previous_version"):
             # Check if backend supports optimistic locking
             check_optimistic_locking_support(context, "Move operation")
@@ -1463,8 +1807,10 @@ def make_fileobject_service_servicer(
             except ValueError:
                 context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"Invalid source_previous_version given: {request.source_previous_version}")
 
+            # is_version_latest() compares the versions the identities name, not the encoded strings, so an
+            # identity issued before identities became storage-root-relative still matches an unchanged source.
             try:
-                current_info = backend.stat(request.source_resource_address)
+                is_latest = backend.is_version_latest(request.source_resource_address, request.source_previous_version.encoded_identity)
             except FileNotFoundError:
                 context.abort(
                     grpc.StatusCode.FAILED_PRECONDITION,
@@ -1476,11 +1822,14 @@ def make_fileobject_service_servicer(
                     details=f"Invalid source_previous_version: {e}",
                 )
 
-            if current_info.resource_identity != request.source_previous_version.encoded_identity:
+            if not is_latest:
                 context.abort(
                     grpc.StatusCode.FAILED_PRECONDITION,
                     details="source_previous_version no longer matches current version at source_resource_address",
                 )
+            # Carried into the backend so the check is re-evaluated under the write lock, as the v1beta2 Move
+            # does with if_match_source_etag: the pre-check above alone leaves the same race open here.
+            checked_source = request.source_previous_version.encoded_identity
 
         # Validate destination address
         if not backend.is_address_valid(request.destination_resource_address):
@@ -1488,6 +1837,7 @@ def make_fileobject_service_servicer(
                 grpc.StatusCode.INVALID_ARGUMENT,
                 details=f"{request.destination_resource_address} is not a valid destination address",
             )
+        abort_if_legacy_destination_is_folder(request.destination_resource_address, context)
 
         move_fail_if_exists = bool(request.HasField("fail_if_exists") and request.fail_if_exists)
 
@@ -1499,6 +1849,7 @@ def make_fileobject_service_servicer(
             return
 
         # Check destination_previous_version if specified
+        checked_destination_version = None
         if request.HasField("destination_previous_version"):
             # Check if backend supports optimistic locking
             check_optimistic_locking_support(context, "Move operation")
@@ -1508,6 +1859,7 @@ def make_fileobject_service_servicer(
                 request.destination_previous_version.encoded_identity,
                 context,
             )
+            checked_destination_version = request.destination_previous_version.encoded_identity
 
         if move_fail_if_exists and not backend.get_optimistic_locking_support().move_fail_if_exists:
             context.abort(
@@ -1521,11 +1873,16 @@ def make_fileobject_service_servicer(
                 source_resource_address=request.source_resource_address,
                 destination_resource_address=request.destination_resource_address,
                 fail_if_exists=move_fail_if_exists,
+                destination_previous_version=checked_destination_version,
+                source_previous_version=checked_source,
             )
 
             return fileobject_service_pb2_v1alpha.MoveResponse(
                 resource_identity=fileobject_pb2_v1alpha.ResourceIdentity(encoded_identity=result_identity)
             )
+        except EtagMismatchError as e:
+            # The source changed between the pre-check and the commit; the precondition still holds.
+            context.abort(grpc.StatusCode.FAILED_PRECONDITION, details=str(e))
         except FileExistsError as e:
             context.abort(grpc.StatusCode.ALREADY_EXISTS, details=str(e))
         except FileNotFoundError as e:
@@ -1533,6 +1890,101 @@ def make_fileobject_service_servicer(
         except PermissionError as e:
             context.abort(grpc.StatusCode.PERMISSION_DENIED, details=str(e))
         except OSError as e:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, details=str(e))
+
+    def MoveV1Beta2(self, request, context):
+        """Move a file object by source resource_address (v1 address+etag replacement for Move).
+
+        Address+etag counterpart to Move: if_match_source_etag is an optional precondition on the source, optimistic locking
+        on the destination uses if_match_destination_etag, and the response returns the destination's ResourceInfo.
+        """
+        abort_if_read_only(context, "Move")
+        backend = get_backend()
+
+        if not request.source_resource_address:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, details="source_resource_address is required")
+        # if_match_source_etag is an optional precondition; an explicitly empty one is malformed.
+        if request.HasField("if_match_source_etag") and not request.if_match_source_etag:
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                details="if_match_source_etag must not be empty; omit it to move the current source",
+            )
+        if backend.is_version_address(request.source_resource_address) or backend.is_version_address(request.destination_resource_address):
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, details="Cannot move from/to an individual version address")
+        if not backend.is_address_valid(request.source_resource_address):
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, details="Invalid source resource address")
+        # if_match_source_etag asserts the source has not changed; FAILED_PRECONDITION if it no longer matches.
+        # Evaluated before the missing-source check: a conditional operation against an address that holds nothing
+        # is a precondition failure, not a not-found. NOT_FOUND stays the answer without a precondition.
+        source_if_match = request.if_match_source_etag if request.HasField("if_match_source_etag") else None
+        if source_if_match is not None:
+            abort_on_if_match_mismatch(request.source_resource_address, source_if_match, context)
+        if not backend.exists(request.source_resource_address):
+            context.abort(grpc.StatusCode.NOT_FOUND, details="Source file not found")
+        if backend.is_dir(request.source_resource_address):
+            error_code_to_send = (
+                grpc.StatusCode.NOT_FOUND if backend.folder_mode() == FolderMode.HYBRID else grpc.StatusCode.INVALID_ARGUMENT
+            )
+            context.abort(error_code_to_send, details="Cannot move directories")
+        if not backend.is_address_valid(request.destination_resource_address):
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                details=f"{request.destination_resource_address} is not a valid destination address",
+            )
+
+        # if_match_destination_etag and fail_if_exists share the destination_precondition oneof, so the wire
+        # format already makes them mutually exclusive: no INVALID_ARGUMENT check is reachable here.
+        fail_if_exists = bool(request.HasField("fail_if_exists") and request.fail_if_exists)
+        # An explicitly empty destination etag is a malformed request (INVALID_ARGUMENT) whatever the destination
+        # holds, so it is rejected before the folder check, as over REST; the folder check still runs before the
+        # destination etag is matched.
+        destination_if_match = if_match_etag_of(request, context, "if_match_destination_etag")
+        abort_if_destination_is_folder(request.destination_resource_address, fail_if_exists, context)
+        if destination_if_match:
+            if not backend.get_optimistic_locking_support().move:
+                context.abort(
+                    grpc.StatusCode.UNIMPLEMENTED,
+                    details=f"Move with if_match_destination_etag is not supported by {type(backend).__name__} backend.",
+                )
+            abort_on_if_match_mismatch(request.destination_resource_address, destination_if_match, context)
+        if fail_if_exists and not backend.get_optimistic_locking_support().move_fail_if_exists:
+            context.abort(
+                grpc.StatusCode.UNIMPLEMENTED,
+                details=f"Move with fail_if_exists is not supported by {type(backend).__name__} backend.",
+            )
+
+        try:
+            # Both etags go down to the backend so the preconditions are re-evaluated in the same critical
+            # section as the write, not merely pre-checked here. Without the source one a write landing between
+            # the check and the move is moved away and removed while the caller gets OK.
+            result_identity = backend.move(
+                source_resource_address=request.source_resource_address,
+                destination_resource_address=request.destination_resource_address,
+                fail_if_exists=fail_if_exists,
+                destination_if_match_etag=destination_if_match,
+                source_if_match_etag=source_if_match,
+            )
+            # Bind the response to the newly created version (result_identity), not the destination head.
+            return pb2_version.MoveResponse(
+                resource_info=resource_info_for_identity(
+                    fileobject_version, result_identity, request.destination_resource_address, backend
+                ),
+            )
+        except EtagMismatchError as e:
+            # The source or destination changed between the pre-check and the commit; the precondition holds.
+            context.abort(grpc.StatusCode.FAILED_PRECONDITION, details=str(e))
+        except FileExistsError as e:
+            context.abort(grpc.StatusCode.ALREADY_EXISTS, details=str(e))
+        except FileNotFoundError as e:
+            context.abort(grpc.StatusCode.NOT_FOUND, details=str(e))
+        except PermissionError as e:
+            context.abort(grpc.StatusCode.PERMISSION_DENIED, details=str(e))
+        except IsADirectoryError as e:
+            # A folder appeared at the destination after the pre-check: the backend's folder_destination_error().
+            abort_with_status(e, FOLDER_DESTINATION_ERRORS, context)
+        except OSError as e:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, details=str(e))
+        except ValueError as e:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, details=str(e))
 
     def GetOptimisticLockingSupport(self, request, context):
@@ -1571,8 +2023,6 @@ def make_fileobject_service_servicer(
     methods = {
         "Enumerate": Enumerate,
         "Stat": Stat,
-        "Read": Read,
-        "ReadFromAddress": ReadFromAddress,
         "FetchWriteTypeInfo": FetchWriteTypeInfo,
         "Write": Write,
         "CompleteRedirectUpload": CompleteRedirectUpload,
@@ -1581,6 +2031,14 @@ def make_fileobject_service_servicer(
         "AbortMultipartUpload": AbortMultipartUpload,
         "Delete": Delete,
     }
+    if version_tag == "v1beta2":
+        # v1beta2 has no identity, so its address-based read, copy and move carry the plain names.
+        methods["Read"] = ReadFromAddress
+        methods["Copy"] = CopyV1Beta2
+        methods["Move"] = MoveV1Beta2
+    else:
+        methods["Read"] = Read
+        methods["ReadFromAddress"] = ReadFromAddress
     if version_tag == "v1alpha":
         methods["Copy"] = Copy
         methods["Move"] = Move

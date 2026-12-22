@@ -104,10 +104,9 @@ mod tests {
     /// `thumbnail-convert`'s own published list rather than a copy of it: a
     /// third hand-maintained list would be one more thing to drift.
     ///
-    /// `thumbnail-convert` is a dev-dependency only. It must not become a real
-    /// one — `thumbnail-common` is linked by `server`, and depending on it in
-    /// either direction would put image codecs on the API deployment, which is
-    /// the whole reason that crate is a leaf.
+    /// `thumbnail-convert` stays a dev-dependency so `thumbnail-common`'s
+    /// production dependency graph remains codec-free. The server links codecs
+    /// separately through `thumbnail-image-generation` for its inline mode.
     #[test]
     fn the_allowlist_is_exactly_the_decodable_set() {
         let mut allowed: Vec<&str> = ALLOWED_EXTENSIONS.iter().copied().collect();

@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright 2026 NVIDIA CORPORATION & AFFILIATES
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -12,6 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+
 # Default values for permission-ui.
 # This is a YAML-formatted file.
 # Declare variables to be passed into your templates.
@@ -26,7 +27,6 @@ image:
 
   # Overrides the image tag whose default is the chart appVersion.
   tag: ""
-
 
 ## OpenID IDP and related auth settings.
 ## Only OpenID integration supported at this point
@@ -64,45 +64,95 @@ userService:
   # derived from the httpProxy FQDN, similar to config.endpoints.backend.
   endpoint: ""
 
-
-# Enable external ingress via Contour's `httpproxy` objects
+## External ingress via Contour's httpproxy objects
+## No authExtension: browsers must load the static UI before the user signs in,
+## and the permission service authorizes every API call by its access token.
 httpProxy:
+  ## @param httpProxy.enabled Enable the ingress HTTP proxy
   enabled: false
 
-  # Final ingress hostname will be composed as "<host>.<domain>".
+  ## FQDN configuration for the ingress
+  ## Final ingress hostname will be composed as "<host>.<domain>"
   fqdn:
-    host:   "web.permissions"
+    ## @param httpProxy.fqdn.host Host component of the FQDN
+    ## The UI is served on the "web." subdomain of the permission service host ("permissions").
+    host: "web.permissions"
+
+    ## @param httpProxy.fqdn.domain Domain component of the FQDN
     domain: "nodomain.none"
 
-  # The prefix for all routes of this service,
-  # e.g. if a route is available on /v1/myroute and this path equals to /api,
-  # the route will become on /api/v1/myroute
+  ## @param httpProxy.path The prefix for all routes of this service
+  ## If a route is available on /v1/myroute and this path equals /api,
+  ## the route will become /api/v1/myroute
   path: "/"
 
+  ## TLS configuration for the ingress
   tls:
+    ## @param httpProxy.tls.enabled Enable TLS for the HTTP proxy
     enabled: false
 
-    secretName: "" # Name of secret containing the TLS cert
+    ## @param httpProxy.tls.secretName Name of the secret containing the TLS cert
+    secretName: ""
 
-    # If enabled, will create a Certificate resource for CertManager,
-    # using either default TLS secret name or one above
-    # (httpProxy.tls.secretName) if specified.
-    #
-    # This secret will be added as tls.secretName of the httpProxy CR for
-    # Contour.
-    #
+    ## CertManager integration for automatic certificate provisioning
+    ## If enabled, will create a Certificate resource for CertManager, using
+    ## either the default TLS secret name or httpProxy.tls.secretName if
+    ## specified. This secret will be added as tls.secretName of the httpProxy
+    ## CR for Contour.
     certManager:
+      ## @param httpProxy.tls.certManager.enabled Enable CertManager integration
       enabled: false
+
+      ## Issuer reference for CertManager
       issuerRef:
-        # Issuer name and kind must be set correctly if enabling certManager
-        # certificates
+        ## @param httpProxy.tls.certManager.issuerRef.name Name of the issuer
+        ## Required if certManager.enabled is true.
         name: my-issuer
+
+        ## @param httpProxy.tls.certManager.issuerRef.kind Kind of the issuer
+        ## Required if certManager.enabled is true.
         kind: my-issuer-kind
 
-  # Additional annotations for HTTPProxy CRD
+  ## CORS policy configuration
+  ## Verbatim CORSPolicy setting of Contour's HTTPProxy object
+  corsPolicy:
+    ## @param httpProxy.corsPolicy.allowCredentials Allow credentials in CORS
+    ## If true, allowOrigin cannot use wildcard.
+    allowCredentials: false
+
+    ## @param httpProxy.corsPolicy.allowOrigin Allowed origins for CORS requests
+    ## Use specific origins if allowCredentials is true.
+    allowOrigin:
+      - "*"
+
+    ## @param httpProxy.corsPolicy.allowHeaders Allowed headers for CORS requests
+    allowHeaders:
+      - "*"
+
+    ## @param httpProxy.corsPolicy.allowMethods Allowed HTTP methods for CORS
+    allowMethods:
+      - "GET"
+
+    ## @param httpProxy.corsPolicy.exposeHeaders Exposed headers for CORS requests that clients are allowed to read
+    exposeHeaders:
+      - "*"
+
+  ## @param httpProxy.annotations
+  ## Annotations added to the HTTPProxy CRD
   annotations: {}
 
-imagePullSecrets: []
+  timeoutPolicy:
+    ## @param httpProxy.timeoutPolicy.response
+    ## Timeout for receiving a response from the server after processing
+    ## a request from client. Applies to both httpProxy -> backend and client -> httpProxy connections.
+    response: "10s"
+
+    ## @param httpProxy.timeoutPolicy.idle Timeout for idle connections
+    ## Timeout for how long the proxy should wait while there is
+    ## no activity during single request/response (for HTTP/1.1) or
+    ## stream (for HTTP/2)
+    idle: "10s"
+
 nameOverride: ""
 fullnameOverride: ""
 
@@ -111,19 +161,24 @@ serviceAccount:
   create: true
   # Automatically mount a ServiceAccount's API credentials?
   automount: true
-  # Annotations to add to the service account
+  ## @param serviceAccount.annotations Annotations to add to the ServiceAccount.
   annotations: {}
   # The name of the service account to use.
   # If not set and create is true, a name is generated using the fullname template
   name: ""
 
+## @param podAnnotations Annotations added to all pods.
 podAnnotations: {}
+## @param podLabels Extra labels added to all pods.
+## Merged on top of the chart's common labels; must not collide with selector labels.
 podLabels: {}
 
-podSecurityContext: {}
+podSecurityContext:
+  {}
   # fsGroup: 2000
 
-securityContext: {}
+securityContext:
+  {}
   # capabilities:
   #   drop:
   #   - ALL
@@ -134,8 +189,20 @@ securityContext: {}
 service:
   type: ClusterIP
   port: 8080
+  ## @param service.annotations Annotations to add to the Service.
+  annotations: {}
 
-resources: {}
+## @param resources Resource requests and limits for the permission-ui container.
+## Kubernetes uses `requests` to schedule the pod and `limits` to cap its usage;
+## both must be set for CPU and memory so the pod is schedulable and bounded.
+## https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: 500m
+    memory: 256Mi
   # We usually recommend not to specify default resources and to leave this as a conscious
   # choice for the user. This also increases chances charts run on environments with little
   # resources, such as Minikube. If you do want to specify resources, uncomment the following
@@ -155,13 +222,6 @@ readinessProbe:
   httpGet:
     path: /
     port: http
-
-autoscaling:
-  enabled: false
-  minReplicas: 1
-  maxReplicas: 100
-  targetCPUUtilizationPercentage: 80
-  # targetMemoryUtilizationPercentage: 80
 
 # Additional volumes on the output Deployment definition.
 volumes: []

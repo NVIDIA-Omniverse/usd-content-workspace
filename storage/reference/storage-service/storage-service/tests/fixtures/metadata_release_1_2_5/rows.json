@@ -1,0 +1,767 @@
+{
+  "image": "storage-service:1.2.5",
+  "image_digest": "sha256:e922288d51087aefef0f4813166ccc20319a7ac4be3f0feefce8538cb020b146",
+  "commit": "05ea4fb7f9f70148bf54fdc17413ff3383bfc339",
+  "endpoint": "https://s3.us-west-2.amazonaws.com/sapi-fixture",
+  "stored": [
+    {
+      "case": "b01",
+      "api": "v1beta_grpc_batch",
+      "location": "resource_identity",
+      "request_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=%22e1%22",
+      "row": {
+        "resource_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=%22e1%22",
+        "resource_uri_hash": "626c616b65333ac5c96d312a92758ff6298dfcb40b1cbcaae1dd7c18c3ad607062563493e7eb6f",
+        "namespace": "default",
+        "metadata_key": "fx-b01",
+        "metadata_value": "1a05732d623031",
+        "etag": "\"a6185f79-0c40-4790-a8da-d9f13e8c9669\""
+      }
+    },
+    {
+      "case": "b03",
+      "api": "v1beta_grpc_batch",
+      "location": "resource_identity",
+      "request_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=a+b",
+      "plus_decoded_by_release": true,
+      "row": {
+        "resource_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=a%20b",
+        "resource_uri_hash": "626c616b65333a3f77bb1de8af40982a01a0fc92e9b926ebca267696f1d0830070f4977c3e9ee9",
+        "namespace": "default",
+        "metadata_key": "fx-b03",
+        "metadata_value": "1a05732d623033",
+        "etag": "\"b469e088-173b-4f86-ba41-6ad7fe9ab699\""
+      }
+    },
+    {
+      "case": "b04",
+      "api": "v1beta_grpc_batch",
+      "location": "resource_identity",
+      "request_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=a%20b",
+      "row": {
+        "resource_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=a%20b",
+        "resource_uri_hash": "626c616b65333a3f77bb1de8af40982a01a0fc92e9b926ebca267696f1d0830070f4977c3e9ee9",
+        "namespace": "default",
+        "metadata_key": "fx-b04",
+        "metadata_value": "1a05732d623034",
+        "etag": "\"ea69b399-844c-4987-9c22-647f281fed2b\""
+      }
+    },
+    {
+      "case": "b05",
+      "api": "v1beta_grpc_batch",
+      "location": "resource_identity",
+      "request_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=%21x%21",
+      "row": {
+        "resource_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=!x!",
+        "resource_uri_hash": "626c616b65333acf31a71b9579a7565366c1b5bd5287676e191080bf6ee94641c8bd663f17eb3e",
+        "namespace": "default",
+        "metadata_key": "fx-b05",
+        "metadata_value": "1a05732d623035",
+        "etag": "\"4c82b368-17d8-4661-99e4-83d5c4e33d32\""
+      }
+    },
+    {
+      "case": "b06",
+      "api": "v1beta_grpc_batch",
+      "location": "resource_identity",
+      "request_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=a%2bb",
+      "row": {
+        "resource_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=a%2Bb",
+        "resource_uri_hash": "626c616b65333a9b86bd7d63beee944731aa2103ea49b0eb20ecf70661cf748afda0df60a2ef5f",
+        "namespace": "default",
+        "metadata_key": "fx-b06",
+        "metadata_value": "1a05732d623036",
+        "etag": "\"0282e185-b1a9-408c-b4c5-7a88238fba33\""
+      }
+    },
+    {
+      "case": "b07",
+      "api": "v1beta_grpc_batch",
+      "location": "resource_identity",
+      "request_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=a%2Bb",
+      "row": {
+        "resource_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=a%2Bb",
+        "resource_uri_hash": "626c616b65333a9b86bd7d63beee944731aa2103ea49b0eb20ecf70661cf748afda0df60a2ef5f",
+        "namespace": "default",
+        "metadata_key": "fx-b07",
+        "metadata_value": "1a05732d623037",
+        "etag": "\"b44add10-6435-403a-bb41-9492efbd6219\""
+      }
+    },
+    {
+      "case": "b08",
+      "api": "v1beta_grpc_batch",
+      "location": "resource_identity",
+      "request_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=0x8DC9F2A1B3C4D5E",
+      "row": {
+        "resource_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=0x8DC9F2A1B3C4D5E",
+        "resource_uri_hash": "626c616b65333a2735c0712e5a4adca2c10dfadcdc73124f1d837455af024df7bb2e5fe24bcb16",
+        "namespace": "default",
+        "metadata_key": "fx-b08",
+        "metadata_value": "1a05732d623038",
+        "etag": "\"fc4f29f2-f6eb-435f-9326-1ea0cd7b20c9\""
+      }
+    },
+    {
+      "case": "b09",
+      "api": "v1beta_grpc_batch",
+      "location": "resource_identity",
+      "request_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=W/%22e3%22",
+      "row": {
+        "resource_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=W/%22e3%22",
+        "resource_uri_hash": "626c616b65333afda264e6d6d8f93e5e3e9b600e4a6d69e4e68742103776d8181e877713cca682",
+        "namespace": "default",
+        "metadata_key": "fx-b09",
+        "metadata_value": "1a05732d623039",
+        "etag": "\"4854b949-cbb1-4826-9907-838d8f5e9313\""
+      }
+    },
+    {
+      "case": "b10",
+      "api": "v1beta_grpc_batch",
+      "location": "resource_identity",
+      "request_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=%22d41d8cd98f00b204e9800998ecf8427e-2%22",
+      "row": {
+        "resource_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=%22d41d8cd98f00b204e9800998ecf8427e-2%22",
+        "resource_uri_hash": "626c616b65333a24c4d531335bdf964444a18adc925f591afadf488c44ad5303c2cf3ea4fccaf7",
+        "namespace": "default",
+        "metadata_key": "fx-b10",
+        "metadata_value": "1a05732d623130",
+        "etag": "\"6226e70e-b242-4c7e-8cad-b79316ff4dcb\""
+      }
+    },
+    {
+      "case": "b11",
+      "api": "v1beta_grpc_batch",
+      "location": "resource_identity",
+      "request_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=x%26y%3Dz%23w",
+      "etag_decoded_by_release": true,
+      "row": {
+        "resource_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=x&y=z%23w",
+        "resource_uri_hash": "626c616b65333a04c27e47e5b0c25674e9bb3cfa4ee74588e7e6d732bd6cb3525c00dd65c3d5d7",
+        "namespace": "default",
+        "metadata_key": "fx-b11",
+        "metadata_value": "1a05732d623131",
+        "etag": "\"c18d065a-c755-45ad-82ae-af2f1532c17d\""
+      }
+    },
+    {
+      "case": "b12",
+      "api": "v1beta_grpc_batch",
+      "location": "resource_identity",
+      "request_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=%7Etilde%2Fslash%3Fq",
+      "row": {
+        "resource_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=~tilde/slash?q",
+        "resource_uri_hash": "626c616b65333ad047b4de048ab980b2608e3d24e2073c9079b1b0beebd575d15374f815e26dc1",
+        "namespace": "default",
+        "metadata_key": "fx-b12",
+        "metadata_value": "1a05732d623132",
+        "etag": "\"139d6530-f50a-4643-9c55-c2392d685270\""
+      }
+    },
+    {
+      "case": "b20",
+      "api": "v1beta_grpc_batch",
+      "location": "resource_identity",
+      "request_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?version-id=v123&etag=0x8DC1",
+      "row": {
+        "resource_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=0x8DC1",
+        "resource_uri_hash": "626c616b65333a245d2ba14a1631e7ea3ffc5279f4e4c5c0602db8b1ff6c00cf3677e6b1d268b5",
+        "namespace": "default",
+        "metadata_key": "fx-b20",
+        "metadata_value": "1a05732d623230",
+        "etag": "\"1b5c8d2b-7f75-4022-8124-0ffd4e569244\""
+      }
+    },
+    {
+      "case": "b21",
+      "api": "v1beta_grpc_batch",
+      "location": "resource_identity",
+      "request_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=0x8DC1&version-id=v123",
+      "row": {
+        "resource_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=0x8DC1",
+        "resource_uri_hash": "626c616b65333a245d2ba14a1631e7ea3ffc5279f4e4c5c0602db8b1ff6c00cf3677e6b1d268b5",
+        "namespace": "default",
+        "metadata_key": "fx-b21",
+        "metadata_value": "1a05732d623231",
+        "etag": "\"5abeba71-bdd6-4ddd-abdf-cf9d04ddb89b\""
+      }
+    },
+    {
+      "case": "b22",
+      "api": "v1beta_grpc_batch",
+      "location": "resource_identity",
+      "request_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?version-id=v456&etag=0x8DC1",
+      "row": {
+        "resource_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=0x8DC1",
+        "resource_uri_hash": "626c616b65333a245d2ba14a1631e7ea3ffc5279f4e4c5c0602db8b1ff6c00cf3677e6b1d268b5",
+        "namespace": "default",
+        "metadata_key": "fx-b22",
+        "metadata_value": "1a05732d623232",
+        "etag": "\"e9402b6a-f7ec-4223-b31f-7c0d5e501064\""
+      }
+    },
+    {
+      "case": "b23",
+      "api": "v1beta_grpc_batch",
+      "location": "resource_identity",
+      "request_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?version-id=3HL4kqtJlcpXroDTDmJ%2BrmSpXd3dIbrHY&etag=%22e1%22",
+      "row": {
+        "resource_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=%22e1%22",
+        "resource_uri_hash": "626c616b65333ac5c96d312a92758ff6298dfcb40b1cbcaae1dd7c18c3ad607062563493e7eb6f",
+        "namespace": "default",
+        "metadata_key": "fx-b23",
+        "metadata_value": "1a05732d623233",
+        "etag": "\"13afcab4-a207-47e6-8e1a-c55998e8d421\""
+      }
+    },
+    {
+      "case": "b24",
+      "api": "v1beta_grpc_batch",
+      "location": "resource_identity",
+      "request_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=%22e1%22&version-id=3HL4kqtJlcpXroDTDmJ%2BrmSpXd3dIbrHY",
+      "row": {
+        "resource_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=%22e1%22",
+        "resource_uri_hash": "626c616b65333ac5c96d312a92758ff6298dfcb40b1cbcaae1dd7c18c3ad607062563493e7eb6f",
+        "namespace": "default",
+        "metadata_key": "fx-b24",
+        "metadata_value": "1a05732d623234",
+        "etag": "\"1a2eba7f-7751-4bf2-8f0e-75dddeec64e8\""
+      }
+    },
+    {
+      "case": "b25",
+      "api": "v1beta_grpc_batch",
+      "location": "resource_identity",
+      "request_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?foo&etag=e5&bar=1",
+      "row": {
+        "resource_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=e5",
+        "resource_uri_hash": "626c616b65333ae0dfd028e5e3cffb49386759d24ebeddf4286cf1dbd21f12cae4cf4b264828c8",
+        "namespace": "default",
+        "metadata_key": "fx-b25",
+        "metadata_value": "1a05732d623235",
+        "etag": "\"88a204e6-0196-4092-aa8d-607d29f91588\""
+      }
+    },
+    {
+      "case": "b26",
+      "api": "v1beta_grpc_batch",
+      "location": "resource_identity",
+      "request_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=e6&etag=e7",
+      "row": {
+        "resource_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=e6",
+        "resource_uri_hash": "626c616b65333a65ee43e17d13b5ed7213c344ee6e5f95b53643de2134a443e9b1cc5339046ccc",
+        "namespace": "default",
+        "metadata_key": "fx-b26",
+        "metadata_value": "1a05732d623236",
+        "etag": "\"91e58391-4b9e-4f2d-b585-0ea3f1f94100\""
+      }
+    },
+    {
+      "case": "b30",
+      "api": "v1beta_grpc_batch",
+      "location": "resource_identity",
+      "request_uri": "https://S3.US-West-2.AmazonAWS.com/sapi-fixture/Dir%20One/a%2Bb%c3%a9.usd?etag=%22e2%22",
+      "row": {
+        "resource_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/Dir%20One/a+b%C3%A9.usd?etag=%22e2%22",
+        "resource_uri_hash": "626c616b65333a2e7413d148230a819d8b45fecbf0845845dc918f10fe40b6781150e28e3e23e7",
+        "namespace": "default",
+        "metadata_key": "fx-b30",
+        "metadata_value": "1a05732d623330",
+        "etag": "\"4e692248-84a8-4325-bf7f-645f57fb0e33\""
+      }
+    },
+    {
+      "case": "b31",
+      "api": "v1beta_grpc_batch",
+      "location": "resource_identity",
+      "request_uri": "HTTPS://s3.us-west-2.amazonaws.com/sapi-fixture/%41%42c%2fd%3Fe.usd?etag=e8",
+      "row": {
+        "resource_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/ABc/d%3Fe.usd?etag=e8",
+        "resource_uri_hash": "626c616b65333aeab1885acba1301e2dda45159976f06807afa10d6a9f7921b4f59ca534d9ef92",
+        "namespace": "default",
+        "metadata_key": "fx-b31",
+        "metadata_value": "1a05732d623331",
+        "etag": "\"78405565-bd46-45ec-9eca-a2d55d2897f6\""
+      }
+    },
+    {
+      "case": "b32",
+      "api": "v1beta_grpc_batch",
+      "location": "resource_identity",
+      "request_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/a+b/c%20d/~e!f.usd?etag=e9",
+      "row": {
+        "resource_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/a+b/c%20d/~e!f.usd?etag=e9",
+        "resource_uri_hash": "626c616b65333a9570b9cc7174e8c049c1e50f5cbc168b221d6f23d91f089c9661e2d643823d4b",
+        "namespace": "default",
+        "metadata_key": "fx-b32",
+        "metadata_value": "1a05732d623332",
+        "etag": "\"28c8b691-5310-4f41-aa0a-aec14298605f\""
+      }
+    },
+    {
+      "case": "b34",
+      "api": "v1beta_grpc_batch",
+      "location": "resource_identity",
+      "request_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=e11#frag",
+      "row": {
+        "resource_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=e11",
+        "resource_uri_hash": "626c616b65333a9ee262f48473f056ff9bb14c1e7ae71a99f7ce34a37b64e0c5826f78abdd1c7a",
+        "namespace": "default",
+        "metadata_key": "fx-b34",
+        "metadata_value": "1a05732d623334",
+        "etag": "\"40ee850d-feb0-4347-88a5-1db2da8585f1\""
+      }
+    },
+    {
+      "case": "b40",
+      "api": "v1beta_grpc_batch",
+      "location": "resource_address",
+      "request_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd",
+      "row": {
+        "resource_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd",
+        "resource_uri_hash": "626c616b65333adf0e1fd3dda97f6d67bd9fd57176715d17d0ee501c2176e282f136f01af72c31",
+        "namespace": "default",
+        "metadata_key": "fx-b40",
+        "metadata_value": "1a05732d623430",
+        "etag": "\"571a8876-ca0e-4296-b4d0-f52c0f49b977\""
+      }
+    },
+    {
+      "case": "b41",
+      "api": "v1beta_grpc_batch",
+      "location": "resource_address",
+      "request_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=%22e1%22",
+      "row": {
+        "resource_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd",
+        "resource_uri_hash": "626c616b65333adf0e1fd3dda97f6d67bd9fd57176715d17d0ee501c2176e282f136f01af72c31",
+        "namespace": "default",
+        "metadata_key": "fx-b41",
+        "metadata_value": "1a05732d623431",
+        "etag": "\"b9d4a12d-3b7a-4bf2-9eb6-d8f20fcb4c13\""
+      }
+    },
+    {
+      "case": "b42",
+      "api": "v1beta_grpc_batch",
+      "location": "resource_address",
+      "request_uri": "https://S3.US-West-2.AmazonAWS.com/sapi-fixture/Dir%20One/a%2Bb%c3%a9.usd",
+      "row": {
+        "resource_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/Dir%20One/a+b%C3%A9.usd",
+        "resource_uri_hash": "626c616b65333a4a7ed47f3b8658ca1f77ebb94f3dd35ef629bc83de4e7e4d85f5f053ff1f9dc9",
+        "namespace": "default",
+        "metadata_key": "fx-b42",
+        "metadata_value": "1a05732d623432",
+        "etag": "\"cf7c2a1f-4364-4a59-8b38-9eef292b64e6\""
+      }
+    },
+    {
+      "case": "b43",
+      "api": "v1beta_grpc_batch",
+      "location": "folder_address",
+      "request_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/dir/",
+      "row": {
+        "resource_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/dir/",
+        "resource_uri_hash": "626c616b65333add390c091d1b91ca7221e9fedc1f8b910cc1fd921dea5d46366cf9d9279c224a",
+        "namespace": "default",
+        "metadata_key": "fx-b43",
+        "metadata_value": "1a05732d623433",
+        "etag": "\"ac1bc82e-f8ff-41e6-b1bc-6eb109874b40\""
+      }
+    },
+    {
+      "case": "b44",
+      "api": "v1beta_grpc_batch",
+      "location": "folder_address",
+      "request_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/dir",
+      "row": {
+        "resource_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/dir/",
+        "resource_uri_hash": "626c616b65333add390c091d1b91ca7221e9fedc1f8b910cc1fd921dea5d46366cf9d9279c224a",
+        "namespace": "default",
+        "metadata_key": "fx-b44",
+        "metadata_value": "1a05732d623434",
+        "etag": "\"1efa6518-d228-4b6d-be16-dafa71e2cac6\""
+      }
+    },
+    {
+      "case": "b45",
+      "api": "v1beta_grpc_batch",
+      "location": "resource_address",
+      "request_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/dir/",
+      "row": {
+        "resource_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/dir/",
+        "resource_uri_hash": "626c616b65333add390c091d1b91ca7221e9fedc1f8b910cc1fd921dea5d46366cf9d9279c224a",
+        "namespace": "default",
+        "metadata_key": "fx-b45",
+        "metadata_value": "1a05732d623435",
+        "etag": "\"05bf8205-b565-4b61-be8b-f97221c8dda0\""
+      }
+    },
+    {
+      "case": "b50",
+      "api": "v1beta_grpc_batch",
+      "location": "resource_identity",
+      "request_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=%22e1%22",
+      "namespace": "fixture-ns",
+      "row": {
+        "resource_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=%22e1%22",
+        "resource_uri_hash": "626c616b65333ac5c96d312a92758ff6298dfcb40b1cbcaae1dd7c18c3ad607062563493e7eb6f",
+        "namespace": "fixture-ns",
+        "metadata_key": "fx-b50",
+        "metadata_value": "1a05732d623530",
+        "etag": "\"4b3f9f29-b0e4-4eda-affe-4e361af2ff7d\""
+      }
+    },
+    {
+      "case": "b60",
+      "api": "v1beta_grpc_batch",
+      "location": "resource_identity",
+      "request_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=%22e1%22",
+      "row": {
+        "resource_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=%22e1%22",
+        "resource_uri_hash": "626c616b65333ac5c96d312a92758ff6298dfcb40b1cbcaae1dd7c18c3ad607062563493e7eb6f",
+        "namespace": "default",
+        "metadata_key": "fx-b60",
+        "metadata_value": "110000000000404540",
+        "etag": "\"da2b530d-8f57-40de-baf6-215b55e31e0c\""
+      }
+    },
+    {
+      "case": "b61",
+      "api": "v1beta_grpc_batch",
+      "location": "resource_identity",
+      "request_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=%22e1%22",
+      "row": {
+        "resource_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=%22e1%22",
+        "resource_uri_hash": "626c616b65333ac5c96d312a92758ff6298dfcb40b1cbcaae1dd7c18c3ad607062563493e7eb6f",
+        "namespace": "default",
+        "metadata_key": "fx-b61",
+        "metadata_value": "2001",
+        "etag": "\"2c8d32f3-395e-4b87-b6a2-b9d2f58d0075\""
+      }
+    },
+    {
+      "case": "b62",
+      "api": "v1beta_grpc_batch",
+      "location": "resource_identity",
+      "request_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=%22e1%22",
+      "row": {
+        "resource_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=%22e1%22",
+        "resource_uri_hash": "626c616b65333ac5c96d312a92758ff6298dfcb40b1cbcaae1dd7c18c3ad607062563493e7eb6f",
+        "namespace": "default",
+        "metadata_key": "fx-b62",
+        "metadata_value": "2a1a0a0e0a016e120911000000000000f03f0a080a016b12031a0176",
+        "etag": "\"1d8a1c7f-98f0-452f-9f60-79951b14fcb8\""
+      }
+    },
+    {
+      "case": "b63",
+      "api": "v1beta_grpc_batch",
+      "location": "resource_identity",
+      "request_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=%22e1%22",
+      "row": {
+        "resource_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=%22e1%22",
+        "resource_uri_hash": "626c616b65333ac5c96d312a92758ff6298dfcb40b1cbcaae1dd7c18c3ad607062563493e7eb6f",
+        "namespace": "default",
+        "metadata_key": "fx-b63",
+        "metadata_value": "32140a031a01780a091100000000000000400a020800",
+        "etag": "\"87538e51-84e3-4272-b3d9-aa220626942e\""
+      }
+    },
+    {
+      "case": "b64",
+      "api": "v1beta_grpc_batch",
+      "location": "resource_identity",
+      "request_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=%22e1%22",
+      "row": {
+        "resource_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=%22e1%22",
+        "resource_uri_hash": "626c616b65333ac5c96d312a92758ff6298dfcb40b1cbcaae1dd7c18c3ad607062563493e7eb6f",
+        "namespace": "default",
+        "metadata_key": "fx-b64",
+        "metadata_value": "0800",
+        "etag": "\"c7dbbf0a-d6e3-4c28-9697-fdc5a1c85dde\""
+      }
+    },
+    {
+      "case": "a01",
+      "api": "v1alpha_grpc_batch",
+      "location": "resource_identity",
+      "request_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=%22e1%22",
+      "row": {
+        "resource_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=%22e1%22",
+        "resource_uri_hash": "626c616b65333ac5c96d312a92758ff6298dfcb40b1cbcaae1dd7c18c3ad607062563493e7eb6f",
+        "namespace": "default",
+        "metadata_key": "fx-a01",
+        "metadata_value": "1a05732d613031",
+        "etag": "\"89c53d07-ae46-4e1b-b641-58fa299dfa00\""
+      }
+    },
+    {
+      "case": "a03",
+      "api": "v1alpha_grpc_batch",
+      "location": "resource_identity",
+      "request_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?version-id=v123&etag=0x8DC1",
+      "row": {
+        "resource_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=0x8DC1",
+        "resource_uri_hash": "626c616b65333a245d2ba14a1631e7ea3ffc5279f4e4c5c0602db8b1ff6c00cf3677e6b1d268b5",
+        "namespace": "default",
+        "metadata_key": "fx-a03",
+        "metadata_value": "1a05732d613033",
+        "etag": "\"6a287201-11a3-4740-853f-f74abcb5938c\""
+      }
+    },
+    {
+      "case": "a04",
+      "api": "v1alpha_grpc_batch",
+      "location": "resource_identity",
+      "request_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=0x8DC1&version-id=v123",
+      "row": {
+        "resource_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=0x8DC1",
+        "resource_uri_hash": "626c616b65333a245d2ba14a1631e7ea3ffc5279f4e4c5c0602db8b1ff6c00cf3677e6b1d268b5",
+        "namespace": "default",
+        "metadata_key": "fx-a04",
+        "metadata_value": "1a05732d613034",
+        "etag": "\"b731ef10-8d37-4849-abe8-c1f6c1eaf713\""
+      }
+    },
+    {
+      "case": "a05",
+      "api": "v1alpha_grpc_batch",
+      "location": "resource_identity",
+      "request_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=a+b%2b%21",
+      "plus_decoded_by_release": true,
+      "row": {
+        "resource_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=a%20b%2B!",
+        "resource_uri_hash": "626c616b65333aad7bf1ce340db2424865e314421d4e210209d1e3253632f104eb6d6210736892",
+        "namespace": "default",
+        "metadata_key": "fx-a05",
+        "metadata_value": "1a05732d613035",
+        "etag": "\"df1e4c42-3f85-4cb2-83ad-26c1a45dee88\""
+      }
+    },
+    {
+      "case": "a06",
+      "api": "v1alpha_grpc_batch",
+      "location": "resource_address",
+      "request_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd",
+      "row": {
+        "resource_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd",
+        "resource_uri_hash": "626c616b65333adf0e1fd3dda97f6d67bd9fd57176715d17d0ee501c2176e282f136f01af72c31",
+        "namespace": "default",
+        "metadata_key": "fx-a06",
+        "metadata_value": "1a05732d613036",
+        "etag": "\"e5f26438-2d3b-4310-8907-273f0553af83\""
+      }
+    },
+    {
+      "case": "a07",
+      "api": "v1alpha_grpc_batch",
+      "location": "folder_address",
+      "request_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/dir",
+      "row": {
+        "resource_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/dir/",
+        "resource_uri_hash": "626c616b65333add390c091d1b91ca7221e9fedc1f8b910cc1fd921dea5d46366cf9d9279c224a",
+        "namespace": "default",
+        "metadata_key": "fx-a07",
+        "metadata_value": "1a05732d613037",
+        "etag": "\"23650621-6491-4e8b-bc36-189ff41c25b7\""
+      }
+    },
+    {
+      "case": "s01",
+      "api": "v1alpha_grpc_single",
+      "location": "uri",
+      "request_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=%22e1%22",
+      "row": {
+        "resource_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=%22e1%22",
+        "resource_uri_hash": "626c616b65333ac5c96d312a92758ff6298dfcb40b1cbcaae1dd7c18c3ad607062563493e7eb6f",
+        "namespace": "default",
+        "metadata_key": "fx-s01",
+        "metadata_value": "1a05732d733031",
+        "etag": "\"8d122837-6e23-4fbf-8803-a427c2c2ed5e\""
+      }
+    },
+    {
+      "case": "s03",
+      "api": "v1alpha_grpc_single",
+      "location": "uri",
+      "request_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?version-id=v123&etag=0x8DC1",
+      "row": {
+        "resource_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=0x8DC1",
+        "resource_uri_hash": "626c616b65333a245d2ba14a1631e7ea3ffc5279f4e4c5c0602db8b1ff6c00cf3677e6b1d268b5",
+        "namespace": "default",
+        "metadata_key": "fx-s03",
+        "metadata_value": "1a05732d733033",
+        "etag": "\"ee82025a-6b37-4d2e-b6c1-de1fdc839394\""
+      }
+    },
+    {
+      "case": "s04",
+      "api": "v1alpha_grpc_single",
+      "location": "uri",
+      "request_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=0x8DC1&version-id=v123",
+      "row": {
+        "resource_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=0x8DC1",
+        "resource_uri_hash": "626c616b65333a245d2ba14a1631e7ea3ffc5279f4e4c5c0602db8b1ff6c00cf3677e6b1d268b5",
+        "namespace": "default",
+        "metadata_key": "fx-s04",
+        "metadata_value": "1a05732d733034",
+        "etag": "\"86cc3480-2a62-4a0b-95ac-73507108da9e\""
+      }
+    },
+    {
+      "case": "s05",
+      "api": "v1alpha_grpc_single",
+      "location": "uri",
+      "request_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd",
+      "row": {
+        "resource_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd",
+        "resource_uri_hash": "626c616b65333adf0e1fd3dda97f6d67bd9fd57176715d17d0ee501c2176e282f136f01af72c31",
+        "namespace": "default",
+        "metadata_key": "fx-s05",
+        "metadata_value": "1a05732d733035",
+        "etag": "\"55875b89-ea36-45a3-936f-48cebc9acc22\""
+      }
+    },
+    {
+      "case": "s06",
+      "api": "v1alpha_grpc_single",
+      "location": "uri",
+      "request_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?version-id=v123",
+      "row": {
+        "resource_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd",
+        "resource_uri_hash": "626c616b65333adf0e1fd3dda97f6d67bd9fd57176715d17d0ee501c2176e282f136f01af72c31",
+        "namespace": "default",
+        "metadata_key": "fx-s06",
+        "metadata_value": "1a05732d733036",
+        "etag": "\"c10d9da0-2a61-445b-9613-aad241928e36\""
+      }
+    },
+    {
+      "case": "s07",
+      "api": "v1alpha_grpc_single",
+      "location": "uri",
+      "request_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/dir/",
+      "row": {
+        "resource_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/dir/",
+        "resource_uri_hash": "626c616b65333add390c091d1b91ca7221e9fedc1f8b910cc1fd921dea5d46366cf9d9279c224a",
+        "namespace": "default",
+        "metadata_key": "fx-s07",
+        "metadata_value": "1a05732d733037",
+        "etag": "\"2a93e4a9-143b-4937-b3c5-86c4bdfd5c05\""
+      }
+    },
+    {
+      "case": "s08",
+      "api": "v1alpha_grpc_single",
+      "location": "uri",
+      "request_uri": "https://S3.US-West-2.AmazonAWS.com/sapi-fixture/Dir%20One/a%2Bb%c3%a9.usd?etag=a+b",
+      "plus_decoded_by_release": true,
+      "row": {
+        "resource_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/Dir%20One/a+b%C3%A9.usd?etag=a%20b",
+        "resource_uri_hash": "626c616b65333a188afb45753a6753660b012324c54d060a1824b18a68bb8ccca26493af4dc98f",
+        "namespace": "default",
+        "metadata_key": "fx-s08",
+        "metadata_value": "1a05732d733038",
+        "etag": "\"cca285f0-b73c-4009-8678-5e34bbdae23b\""
+      }
+    },
+    {
+      "case": "r01",
+      "api": "v1beta_rest_batch",
+      "location": "resource_identity",
+      "request_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=%22e1%22",
+      "row": {
+        "resource_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=%22e1%22",
+        "resource_uri_hash": "626c616b65333ac5c96d312a92758ff6298dfcb40b1cbcaae1dd7c18c3ad607062563493e7eb6f",
+        "namespace": "default",
+        "metadata_key": "fx-r01",
+        "metadata_value": "1a05732d723031",
+        "etag": "\"985e54aa-fc43-41d7-bea1-746bb914c8d7\""
+      }
+    },
+    {
+      "case": "r02",
+      "api": "v1beta_rest_batch",
+      "location": "resource_identity",
+      "request_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?version-id=v123&etag=0x8DC1",
+      "row": {
+        "resource_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=0x8DC1",
+        "resource_uri_hash": "626c616b65333a245d2ba14a1631e7ea3ffc5279f4e4c5c0602db8b1ff6c00cf3677e6b1d268b5",
+        "namespace": "default",
+        "metadata_key": "fx-r02",
+        "metadata_value": "1a05732d723032",
+        "etag": "\"94c9b343-97cd-4b93-b8fe-8e8cff3a596b\""
+      }
+    }
+  ],
+  "rejected": [
+    {
+      "case": "b02",
+      "api": "v1beta_grpc_batch",
+      "location": "resource_identity",
+      "request_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=\"e1\"",
+      "metadata_key": "fx-b02",
+      "error": {
+        "code": "invalid_argument",
+        "message": "resource uri is invalid"
+      }
+    },
+    {
+      "case": "b33",
+      "api": "v1beta_grpc_batch",
+      "location": "resource_identity",
+      "request_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd#frag?etag=e10",
+      "metadata_key": "fx-b33",
+      "error": {
+        "code": "invalid_argument",
+        "message": "resource uri is invalid"
+      }
+    },
+    {
+      "case": "b90",
+      "api": "v1beta_grpc_batch",
+      "location": "resource_identity",
+      "request_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd",
+      "metadata_key": "fx-b90",
+      "error": {
+        "code": "invalid_argument",
+        "message": "resource uri is invalid"
+      }
+    },
+    {
+      "case": "b91",
+      "api": "v1beta_grpc_batch",
+      "location": "resource_identity",
+      "request_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?version-id=v123",
+      "metadata_key": "fx-b91",
+      "error": {
+        "code": "invalid_argument",
+        "message": "resource uri is invalid"
+      }
+    },
+    {
+      "case": "a02",
+      "api": "v1alpha_grpc_batch",
+      "location": "resource_identity",
+      "request_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=\"e1\"",
+      "metadata_key": "fx-a02",
+      "error": {
+        "code": "invalid_argument",
+        "message": "resource uri is invalid"
+      }
+    },
+    {
+      "case": "s02",
+      "api": "v1alpha_grpc_single",
+      "location": "uri",
+      "request_uri": "https://s3.us-west-2.amazonaws.com/sapi-fixture/obj.usd?etag=\"e1\"",
+      "metadata_key": "fx-s02",
+      "error": {
+        "code": "invalid_argument",
+        "message": "resource uri is invalid"
+      }
+    }
+  ]
+}

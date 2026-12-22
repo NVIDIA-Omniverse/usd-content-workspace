@@ -124,12 +124,6 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("resource location is missing"))]
-    RequestResourceLocationMissing {
-        #[snafu(provide, implicit)]
-        location: Location,
-    },
-
     #[snafu(display("continuation handle is invalid"))]
     InvalidContinuationHandle {
         #[snafu(provide, implicit)]
@@ -173,7 +167,6 @@ impl StorageErrorExt for Error {
             | Self::RequestResourceIdentityMissing { .. }
             | Self::RequestFolderAddressMissing { .. }
             | Self::MetadataKeyNotEditable { .. }
-            | Self::RequestResourceLocationMissing { .. }
             | Self::InvalidContinuationHandle { .. } => StatusCode::BAD_REQUEST,
             Self::ResponseResourceUrlInvalid { .. }
             | Self::PermissionRequestFailed { .. }
@@ -195,7 +188,6 @@ impl StorageErrorExt for Error {
             | Self::RequestResourceIdentityMissing { .. }
             | Self::RequestFolderAddressMissing { .. }
             | Self::MetadataKeyNotEditable { .. }
-            | Self::RequestResourceLocationMissing { .. }
             | Self::InvalidContinuationHandle { .. } => Status::invalid_argument(self.to_string()),
             Self::ResponseResourceUrlInvalid { .. }
             | Self::PermissionRequestFailed { .. }

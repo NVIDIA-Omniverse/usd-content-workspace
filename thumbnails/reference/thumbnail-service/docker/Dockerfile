@@ -44,8 +44,7 @@ RUN cargo build --locked \
 # source-code distribution actually happening, and this archive -- copied into
 # the published images below -- is how that obligation is discharged. Removing it
 # to save image size would remove the basis on which every dependency is
-# approved, and no test would fail. See docs/oss-compliance.md and
-# openspec/specs/oss-license-compliance.
+# approved, and no test would fail.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/root/.cache/target \
@@ -58,9 +57,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # ---------------------------------------------------------------------------
 # task-worker — the conversion executor.
 #
-# Its own image rather than a second process in the service image: image codecs
-# and their memory profile have no business on the API deployment, and the two
-# scale on completely different signals. Built with `--target task-worker`.
+# Its own image rather than a second process in the service image: asynchronous
+# deployments scale the API and conversion worker independently. The service
+# also links image generation for synchronous mode. Built with `--target task-worker`.
 #
 # Declared before the service stage on purpose: the last stage in the file is
 # what `docker build` produces without an explicit `--target`, and that must stay
@@ -72,7 +71,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # CA certificates, and libssl.so.3/libcrypto.so.3 for the dynamically linked
 # binaries. The Rust builder remains unchanged.
 # ---------------------------------------------------------------------------
-FROM nvcr.io/nvidia/distroless/cc:v4.1.4 AS task-worker
+FROM nvcr.io/nvidia/distroless/cc:v4.2.2 AS task-worker
 
 LABEL maintainer="NVIDIA"
 LABEL org.opencontainers.image.title="Thumbnail Task Worker"
@@ -97,7 +96,7 @@ CMD ["/app/task-worker"]
 # ---------------------------------------------------------------------------
 # server — REST and gRPC. Default build target.
 # ---------------------------------------------------------------------------
-FROM nvcr.io/nvidia/distroless/cc:v4.1.4 AS server
+FROM nvcr.io/nvidia/distroless/cc:v4.2.2 AS server
 
 LABEL maintainer="NVIDIA"
 LABEL org.opencontainers.image.title="Thumbnail Service"

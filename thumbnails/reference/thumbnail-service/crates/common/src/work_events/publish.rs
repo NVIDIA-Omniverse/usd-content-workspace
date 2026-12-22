@@ -32,6 +32,7 @@ use notifications_proto::nvidia::omniverse::notifications::publisher::v1beta::{
 
 use super::retry::is_retryable_tonic_code;
 use super::{GenerateWorkMessage, GENERATE_EVENT_TYPE};
+use crate::access_log_config::redact_address_for_log;
 use crate::outbound::OutboundClients;
 
 /// Why a generate event was not durably accepted by event aggregation.
@@ -98,7 +99,7 @@ pub async fn publish_generate_event(
     // Captured here rather than at build time, and authoritative over whatever the
     // message carried: the parent the worker joins must be the span that actually
     // published, or queue dwell lands on the wrong request.
-    let mut body = message.to_struct();
+    let mut body = message.to_struct_with_forwarded_headers(crate::forward::worker_wire_headers());
     super::CapturedTraceContext::capture().replace_in(&mut body.fields);
 
     let event = Event {
@@ -114,8 +115,8 @@ pub async fn publish_generate_event(
     };
 
     debug!(
-        destination = %message.destination_resource_address,
-        source = %message.source.resource_address,
+        destination = %redact_address_for_log(&message.destination_resource_address),
+        source = %redact_address_for_log(&message.source.resource_address),
         width = message.specification.width,
         height = message.specification.height,
         "Publishing generate work event"
@@ -135,6 +136,7 @@ pub async fn publish_generate_event(
             .service
             .outbound_request_timeout,
     );
+    crate::forward::apply(&mut publish);
     let response = match client.publish_event(publish).await {
         Ok(response) => response,
         Err(status) if status.code() == Code::Unauthenticated => {
@@ -149,7 +151,10 @@ pub async fn publish_generate_event(
                     .service
                     .outbound_request_timeout,
             );
-            client.publish_event(reissue).await?
+            {
+                crate::forward::apply(&mut reissue);
+                client.publish_event(reissue).await?
+            }
         }
         Err(status) => return Err(status.into()),
     };
@@ -157,14 +162,14 @@ pub async fn publish_generate_event(
     match response.into_inner().result {
         Some(result) if result.success => {
             info!(
-                destination = %message.destination_resource_address,
+                destination = %redact_address_for_log(&message.destination_resource_address),
                 "Generate work event published"
             );
             Ok(())
         }
         Some(result) => {
             error!(
-                destination = %message.destination_resource_address,
+                destination = %redact_address_for_log(&message.destination_resource_address),
                 reason = %result.failure_reason,
                 "Event aggregation reported the generate event as not published"
             );

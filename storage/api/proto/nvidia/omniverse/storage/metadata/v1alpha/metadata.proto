@@ -20,13 +20,17 @@ import "google/protobuf/struct.proto";
 import "nvidia/omniverse/storage/filefolder/v1alpha/filefolder_service.proto";
 import "nvidia/omniverse/storage/fileobject/v1alpha/fileobject.proto";
 
+option deprecated = true;
 option go_package = "pb.api.nvidia.com/omniverse/storage/metadata/v1alpha;storage";
 option java_multiple_files = true;
 option java_outer_classname = "MetadataProto";
 option java_package = "com.nvidia.omniverse.storage.metadata.v1alpha";
 
+// Deprecated: superseded by the standalone metadata API (metadata-protos); will not be carried into v1beta2/v1.
 // The MetadataService provides methods to set and retrieve metadata for data objects.
 service MetadataService {
+  option deprecated = true;
+
   // Get metadata for a specific URI
   rpc GetMetadata(GetMetadataRequest) returns (GetMetadataResponse);
 

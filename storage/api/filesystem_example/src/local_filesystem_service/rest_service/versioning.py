@@ -25,15 +25,18 @@ import asyncio
 from typing import (
     Annotated,
     Optional,
+    cast,
 )
 
 from fastapi import HTTPException
 from local_filesystem_service.backends.storage_backend_interface import (
     VersionsOrder as BackendVersionsOrder,
 )
+from local_filesystem_service.etag import etag_for_identity
 from local_filesystem_service.filesystem import (
     get_backend,
     is_versioning_enabled,
+    versioned_resource_address,
 )
 from local_filesystem_service.native_metadata import native_metadata_for_response
 from pydantic import WithJsonSchema
@@ -44,16 +47,22 @@ from .rest_messages import (
     PAGE_HANDLE_TYPE,
     RESOURCE_ADDRESS_TYPE,
     EnumerateVersionsResponse,
+    EnumerateVersionsResponseV1Beta2,
     HTTPValidationError,
     IsVersionedResponse,
     Metadata,
+    MetadataV1Beta2,
     ResourceInfo,
+    ResourceInfoV1Beta2,
     VersionInfo,
+    VersionInfoV1Beta2,
     VersionsOrder,
 )
 from .routes import (
+    ENCODED_SEGMENT,
     versioning_service_alpha,
     versioning_service_beta,
+    versioning_service_beta2,
 )
 from .utils import is_served_resource_address as _is_served_resource_address
 
@@ -158,9 +167,35 @@ async def enumerate_versions_beta(
         - Version addresses (containing version IDs) cannot be enumerated
         - Only files (not folders) can have versions
         - The versions_order field indicates how versions are sorted
-        - v1beta excludes resource_address from VersionInfo (unlike v1alpha)
+        - v1beta reports the versioned address of each version in VersionInfo.resource_address (its v1beta2
+          versioned_resource_address), and leaves it unset on storage without versions
     """
     return await _enumerate_versions(resource_address, max_page_size, continuation_handle, False)
+
+
+@versioning_service_beta2.get(
+    f"/{{resource_address:{ENCODED_SEGMENT}}}/versions",
+    responses={
+        status.HTTP_200_OK: {
+            "description": "Success response.",
+        },
+        status.HTTP_422_UNPROCESSABLE_ENTITY: {"content": {"application/json": HTTPValidationError.model_json_schema()}},
+    },
+)
+async def enumerate_versions_beta2(
+    resource_address: RESOURCE_ADDRESS_TYPE,
+    max_page_size: Annotated[Optional[int], WithJsonSchema(MAX_PAGE_SIZE_SCHEMA)] = 1000,
+    continuation_handle: PAGE_HANDLE_TYPE = None,
+) -> EnumerateVersionsResponseV1Beta2:
+    """Enumerate all versions of a resource (v1beta2).
+
+    As v1beta, but each version's ResourceInfo also reports the plain resource_address, the etag and the
+    versioned_resource_address that names this particular version -- the one to pass to ReadFromAddress.
+    """
+    return cast(
+        EnumerateVersionsResponseV1Beta2,
+        await _enumerate_versions(resource_address, max_page_size, continuation_handle, False, first_class=True),
+    )
 
 
 async def _enumerate_versions(
@@ -168,6 +203,7 @@ async def _enumerate_versions(
     max_page_size: Optional[int],
     continuation_handle: Optional[str],
     is_alpha: bool,
+    first_class: bool = False,
 ) -> EnumerateVersionsResponse:
     """Internal implementation of version enumeration.
 
@@ -178,7 +214,9 @@ async def _enumerate_versions(
         resource_address: Address of the resource to enumerate
         max_page_size: Maximum number of versions per page
         continuation_handle: Pagination token
-        is_alpha: Whether to include resource_address in VersionInfo (v1alpha only)
+        is_alpha: v1alpha reports the backend version address in VersionInfo.resource_address, v1beta the
+            versioned_resource_address() of the version (None on storage without versions)
+        first_class: Whether to report the v1beta2 resource_address, etag and versioned_resource_address
 
     Returns:
         EnumerateVersionsResponse with paginated version list
@@ -223,6 +261,7 @@ async def _enumerate_versions(
             versions = versions[:page_size]  # Trim to page_size
 
         entries = []
+        beta2_entries = []
         for item in versions:
             support_scope = getattr(item.metadata, "native_metadata_support_scope", None) or resource_address
             metadata = Metadata(
@@ -234,7 +273,26 @@ async def _enumerate_versions(
                     backend=backend,
                 ),
             )
-            if is_alpha:
+            if first_class:
+                # v1beta2: the version's ResourceInfo carries the plain address of the object plus, where the
+                # storage keeps versions, the versioned address of this particular version, to feed back into Read.
+                item_plain = backend.address_from_identity(item.resource_identity)
+                beta2_entries.append(
+                    VersionInfoV1Beta2(
+                        resource_info=ResourceInfoV1Beta2(
+                            # The v1beta2 Metadata has no native_metadata.
+                            metadata=MetadataV1Beta2(
+                                data_object_size=metadata.data_object_size,
+                                last_modified_timestamp=metadata.last_modified_timestamp,
+                            ),
+                            resource_address=item_plain,
+                            versioned_resource_address=versioned_resource_address(backend, item.resource_identity, item.resource_address),
+                            etag=etag_for_identity(item.resource_identity),
+                        ),
+                        sorting_key=item.sorting_key,
+                    )
+                )
+            elif is_alpha:
                 # Alpha is adding the resource address field
                 entries.append(
                     VersionInfo(
@@ -247,6 +305,8 @@ async def _enumerate_versions(
                     )
                 )
             else:
+                # v1beta: the versioned address of this version, the one v1beta2 reports as its
+                # versioned_resource_address; unset on storage without versions.
                 entries.append(
                     VersionInfo(
                         resource_info=ResourceInfo(
@@ -254,10 +314,17 @@ async def _enumerate_versions(
                             metadata=metadata,
                         ),
                         sorting_key=item.sorting_key,
+                        resource_address=versioned_resource_address(backend, item.resource_identity, item.resource_address),
                     )
                 )
 
         next_handle = str(start_index + page_size) if has_more else None
+        if first_class:
+            return EnumerateVersionsResponseV1Beta2(
+                items=beta2_entries,
+                next_continuation_handle=next_handle,
+                versions_order=versions_order_mapping[versions_order],
+            )
         return EnumerateVersionsResponse(
             items=entries,
             next_continuation_handle=next_handle,

@@ -18,7 +18,9 @@ use crate::traits::{
 
 use super::super::{
     error,
-    fileobject::{encode_list_versions_page_markers, ListObjectVersionsPageResponse, ListVersionsMarkerMode},
+    fileobject::{
+        encode_list_versions_page_markers, has_folder_marker, ListObjectVersionsPageResponse, ListVersionsMarkerMode,
+    },
     resource::{Address, Identity, WrappedResourceInfo},
     service::Storage,
 };
@@ -178,7 +180,10 @@ impl FileFolderTrait for Storage {
                         })
                         .collect();
 
-                    let is_empty = subfolder_addresses.is_empty() && entries.is_empty();
+                    // An explicitly created folder with no children still exists: its marker is here.
+                    let is_empty = subfolder_addresses.is_empty()
+                        && entries.is_empty()
+                        && !has_folder_marker(output.versions(), &prefix);
 
                     Ok(ListObjectVersionsPageResponse {
                         response: ListStatResponseWithContinueToken {

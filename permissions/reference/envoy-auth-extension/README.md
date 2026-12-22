@@ -2,7 +2,7 @@
 
 A gRPC service that implements the [Envoy external authorization API](https://www.envoyproxy.io/docs/envoy/latest/api-v3/service/auth/v3/external_auth.proto) (`envoy.service.auth.v3.Authorization/Check`). It is deployed as a [Contour](https://projectcontour.io/) `ExtensionService`, allowing Envoy to delegate per-request authentication to this service before proxying traffic to upstream backends.
 
-For every incoming request, Envoy calls this service's `Check` RPC. The service inspects the `Authorization: Bearer <token>` header, verifies the token against a configured OpenID provider, and returns an allow (`200 OK`) or deny (`401 Unauthorized` / `403 Forbidden`) response.
+For every incoming request, Envoy calls this service's `Check` RPC. The service inspects the `Authorization: Bearer <token>` header (or, when enabled, a configured cookie; see [Cookie Authentication](#cookie-authentication)), verifies the token against a configured OpenID provider, and returns an allow (`200 OK`) or deny (`401 Unauthorized` / `403 Forbidden`) response.
 
 ## How It Works
 
@@ -29,7 +29,7 @@ sequenceDiagram
 ```
 
 1. Envoy receives a request and issues a `Check` RPC to this service.
-2. The service extracts the bearer token from the `authorization` header.
+2. The service extracts the bearer token from the `authorization` header or, when the header is absent and cookie authentication is enabled, from the first configured cookie that has a value.
 3. The token is verified using the configured strategy (`jwt`, `opaque`, or `jwtuserinfo`), then its claims are checked against the optional required-claim rules (see [Required Claims](#required-claims)). Verified results are cached in an in-memory `AuthCache` with a configurable TTL and size; JWKS keys are cached with their own TTL.
 4. On success, the service returns `OK` and Envoy proxies the request upstream.
    On failure, it returns `401` (unauthenticated) or `403` (forbidden).
@@ -40,11 +40,11 @@ The service also exposes standard gRPC [health checking](https://grpc.io/docs/gu
 
 | Path | Description |
 | --- | --- |
-| `crates/envoy-auth-ext/` | The service crate (binary + library). |
-| `crates/envoy-auth-ext/src/main.rs` | Entry point: CLI parsing, OTEL setup, runtime bootstrap. |
-| `crates/envoy-auth-ext/src/lib.rs` | `AuthServer` construction and gRPC server wiring. |
-| `crates/envoy-auth-ext/src/handlers/grpc.rs` | The `Authorization/Check` implementation. |
-| `crates/envoy-auth-ext/src/settings/` | Configuration structs and file parsing. |
+| `crates/envoy-auth-extension/` | The service crate (binary + library). |
+| `crates/envoy-auth-extension/src/main.rs` | Entry point: CLI parsing, OTEL setup, runtime bootstrap. |
+| `crates/envoy-auth-extension/src/lib.rs` | `AuthServer` construction and gRPC server wiring. |
+| `crates/envoy-auth-extension/src/handlers/grpc.rs` | The `Authorization/Check` implementation. |
+| `crates/envoy-auth-extension/src/settings/` | Configuration structs and file parsing. |
 | `helm/` | Helm chart for Kubernetes/Contour deployment. |
 | `docker/` | Dockerfile and local `docker compose` stack (Envoy + OTEL gateway). |
 | `proto/vendor/` | Vendored Envoy and Google protobuf definitions compiled by `build.rs`. |
@@ -90,10 +90,10 @@ Layering is: built-in defaults first, then values from the supplied file.
 
 ```shell
 # Run with a config file
-envoy-auth-ext --config docker/envoy-ext-config.toml
+envoy-auth-extension --config docker/envoy-ext-config.toml
 
 # Generate a config file pre-populated with the current defaults
-envoy-auth-ext --generate config.toml
+envoy-auth-extension --generate config.toml
 ```
 
 Example configuration (`docker/envoy-ext-config.toml`):
@@ -108,6 +108,7 @@ username_claims = ["preferred_username"]  # JWT claims tried in order; first pre
 initial_connection_window_size = 65535
 initial_stream_window_size = 65535
 max_decoding_message_size = 4194304
+tcp_nodelay = true            # disable Nagle's algorithm on connections from Envoy
 
 [auth]
 authentication_type = "jwt"   # jwt | opaque | jwtuserinfo
@@ -118,6 +119,10 @@ principal_id_claim = "sub"    # verified claim used as the principal id
 jwt_leeway = 60               # clock skew in seconds tolerated for `exp` / `nbf`; keep within 0-300
 token_cache_size = 2048
 openid_configuration = "https://login.microsoftonline.com/<tenant>/v2.0/.well-known/openid-configuration"
+
+[auth.cookies]
+enabled = false               # read the token from a cookie when there is no Authorization header
+names = ["access-token"]      # cookie names tried in order; required when enabled; see Cookie Authentication
 
 [auth.jwks_ttl]
 secs = 3600
@@ -136,7 +141,7 @@ secs = 15
 secs = 90
 ```
 
-When deployed via Helm, these values are rendered into a `ConfigMap` from the `openId` and `config` sections of `values.yaml`.
+When deployed via Helm, these values are rendered into a `ConfigMap` from the `openId`, `config`, and `grpc` sections of `values.yaml`.
 
 ### Rate Limiting
 
@@ -179,6 +184,27 @@ openId:
       value: "admins"
 ```
 
+### Cookie Authentication
+
+Clients that cannot send the `Authorization` header, such as browser applications with cookie-based sessions, can present the access token in a cookie. The feature is provided by the `permission-auth` crate and is disabled by default; enable it with `[auth.cookies]` (Helm: `openId.cookies`):
+
+```yaml
+openId:
+  cookies:
+    enabled: true
+    names:
+      - "session_access_token"
+      - "access-token"
+```
+
+- A present `Authorization` header always decides. It must be in the `Bearer <token>` format, and a rejected or non-`Bearer` header is never retried with a cookie.
+- Without the header, the service reads the `cookie` header that Envoy passes in the `Check` request and uses the first cookie in `names` order that has a non-empty value. Names match exactly, including case, a value in double quotes is used without the quotes, and for a repeated name the first occurrence wins.
+- A cookie token is verified exactly like a bearer token: the same `openId.maxTokenLength` cap, caches, signature, audience, issuer, and required-claim checks apply.
+- Enabling cookies with an empty `names` list fails: the chart refuses to render, and the service exits at startup. The startup error names the crate's `ENABLE_ACCESS_TOKEN_COOKIES` and `ACCESS_TOKEN_COOKIES` environment variables; for this service, set `auth.cookies.enabled` and `auth.cookies.names` in the config file instead.
+- Envoy joins `Cookie` headers that HTTP/2 splits into several fields with `; ` before calling this service, so split cookies are read correctly. A non-compliant HTTP/1 client that sends several `Cookie` lines has them joined with `,` by the ext_authz filter; a token next to that join is not recognized, and the request is rejected.
+- The service only reads cookies and never sets them. The application that issues the cookie owns its `Domain`, `Path`, `Secure`, `HttpOnly`, and `SameSite` attributes.
+- Browser applications served from another origin also need the upstream `HTTPProxy` CORS policy to allow credentials with explicit origins. This chart does not create an `HTTPProxy`.
+
 ## Run Locally
 
 A `docker compose` stack runs Envoy, this service, and an OTEL gateway together:
@@ -200,7 +226,7 @@ CURRENT_TOKEN=<token> tools/check-grpc.sh
 Build the container image from the repository root:
 
 ```shell
-docker build -t envoy-auth-ext:latest -f docker/envoy-auth-ext.Dockerfile .
+docker build -t envoy-auth-extension:latest -f docker/envoy-auth-extension.Dockerfile .
 ```
 
 Push it to a registry your cluster can pull from, and set `image.repository` and

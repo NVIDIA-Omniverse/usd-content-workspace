@@ -1,0 +1,723 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Per-component release gates.
+#
+# One always-reported check per released component, "release-gate <component>",
+# meant to be the required checks on main. Each gate covers only what a
+# release of that component publishes: its container images (built with
+# docker-image.yml, with the same health checks the per-component workflows
+# run) and its Helm charts (helm lint and helm template with helm-chart.yml,
+# with the placeholder values public-build.yml uses).
+#
+# Nothing here runs a test suite. The per-component workflows and
+# public-build.yml keep running their tests as before; they are just not what
+# blocks a merge. That way a component whose snapshot has red tests, or a
+# component that is broken on main, does not block another component's release
+# pull request.
+#
+# The gates do not use workflow-level path filters, because a required check
+# that never starts blocks the pull request forever. Instead the `changes` job
+# works out which components the change touches, the build jobs of untouched
+# components are skipped, and every gate still reports: success for an
+# untouched component, and for a touched one the result of its own jobs.
+#
+# A component counts as touched when anything in its build context changes.
+# For storage-service that includes storage-core, url-normalizer and the
+# azure-sdk fork, which it builds from the repository root, so a storage-core
+# release pull request is also gated on storage-service still building.
+
+name: release-gates
+
+on:
+  pull_request:
+  merge_group:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # Which components this change touches. Prefix match on the changed paths;
+  # every component also counts as touched when this workflow, docker-image.yml
+  # or the shared health-check library changes.
+  changes:
+    name: changed components
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      storage-service: ${{ steps.detect.outputs.storage-service }}
+      permission-service: ${{ steps.detect.outputs.permission-service }}
+      permission-ui: ${{ steps.detect.outputs.permission-ui }}
+      auto-discovery-service: ${{ steps.detect.outputs.auto-discovery-service }}
+      microsoft-graph-userinfo-service: ${{ steps.detect.outputs.microsoft-graph-userinfo-service }}
+      storage-navigator: ${{ steps.detect.outputs.storage-navigator }}
+      thumbnail-service: ${{ steps.detect.outputs.thumbnail-service }}
+      envoy-auth-extension: ${{ steps.detect.outputs.envoy-auth-extension }}
+      event-consumer-service: ${{ steps.detect.outputs.event-consumer-service }}
+      event-aggregation-service: ${{ steps.detect.outputs.event-aggregation-service }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # pull_request checks out the test merge commit, whose first parent is
+          # the base branch head: HEAD^1..HEAD is exactly what the PR changes.
+          fetch-depth: 2
+
+      - name: Detect changed components
+        id: detect
+        env:
+          EVENT: ${{ github.event_name }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          MERGE_GROUP_BASE: ${{ github.event.merge_group.base_sha }}
+        run: |
+          # component|path-prefix ...
+          map=$(cat <<'EOF'
+          storage-service|.github/workflows/release-gates.yml .github/workflows/docker-image.yml .github/workflows/helm-chart.yml .github/health/lib.sh storage/reference/storage-service/ storage/reference/storage-core/ common/url-normalizer/ storage/reference/externals/azure-sdk/ .dockerignore .github/health/storage-service.sh
+          permission-service|.github/workflows/release-gates.yml .github/workflows/docker-image.yml .github/workflows/helm-chart.yml .github/health/lib.sh permissions/reference/permission-service/ .github/health/permission-service.sh
+          permission-ui|.github/workflows/release-gates.yml .github/workflows/docker-image.yml .github/workflows/helm-chart.yml .github/health/lib.sh permissions/reference/permission-ui/ .github/health/web-ui.sh .github/health/permission-ui.sh
+          auto-discovery-service|.github/workflows/release-gates.yml .github/workflows/docker-image.yml .github/workflows/helm-chart.yml .github/health/lib.sh discovery/reference/discovery-service/operator/ .github/health/auto-discovery-service.sh
+          microsoft-graph-userinfo-service|.github/workflows/release-gates.yml .github/workflows/docker-image.yml .github/workflows/helm-chart.yml .github/health/lib.sh user-identity/reference/microsoft-graph-userinfo-service/ .github/health/microsoft-graph-userinfo-service.sh
+          storage-navigator|.github/workflows/release-gates.yml .github/workflows/docker-image.yml .github/workflows/helm-chart.yml .github/health/lib.sh examples/navigator-ui/ .github/health/web-ui.sh .github/health/storage-navigator.sh
+          thumbnail-service|.github/workflows/release-gates.yml .github/workflows/docker-image.yml .github/workflows/helm-chart.yml .github/health/lib.sh thumbnails/reference/thumbnail-service/ .github/health/thumbnail-service.sh
+          envoy-auth-extension|.github/workflows/release-gates.yml .github/workflows/docker-image.yml .github/workflows/helm-chart.yml .github/health/lib.sh permissions/reference/envoy-auth-extension/ .github/health/envoy-auth-extension.sh
+          event-consumer-service|.github/workflows/release-gates.yml .github/workflows/docker-image.yml .github/workflows/helm-chart.yml .github/health/lib.sh notifications/reference/event-consumer-service/ notifications/reference/common/ .github/health/event-consumer-service.sh
+          event-aggregation-service|.github/workflows/release-gates.yml .github/workflows/docker-image.yml .github/workflows/helm-chart.yml .github/health/lib.sh notifications/reference/event-aggregation-service/ notifications/reference/common/ .github/health/event-aggregation-service.sh
+          EOF
+          )
+
+          all=false
+          case "$EVENT" in
+            pull_request) base=HEAD^1 ;;
+            merge_group)  base=$MERGE_GROUP_BASE ;;
+            push)         base=$PUSH_BEFORE ;;
+            *)            all=true ;;
+          esac
+          if [ "$all" = false ]; then
+            if [ -z "$base" ] || [ "$base" = 0000000000000000000000000000000000000000 ]; then
+              all=true
+            elif ! git cat-file -e "$base^{commit}" 2>/dev/null \
+                 && ! git fetch --no-tags --depth=1 origin "$base"; then
+              echo "::warning::Cannot fetch $base; treating every component as changed."
+              all=true
+            fi
+          fi
+          if [ "$all" = true ]; then
+            echo "Event $EVENT: every component is checked."
+            changed=""
+          else
+            changed=$(git diff --name-only "$base" HEAD)
+            echo "::group::$(printf '%s\n' "$changed" | grep -c .) changed paths"
+            printf '%s\n' "$changed"
+            echo "::endgroup::"
+          fi
+
+          while IFS='|' read -r component prefixes; do
+            hit=$all
+            if [ "$hit" = false ]; then
+              for prefix in $prefixes; do
+                if printf '%s\n' "$changed" | awk -v p="$prefix" 'index($0, p) == 1 { f = 1 } END { exit !f }'; then
+                  hit=true
+                  break
+                fi
+              done
+            fi
+            echo "$component=$hit" >> "$GITHUB_OUTPUT"
+            echo "$component: $hit"
+          done <<< "$map"
+
+  # ----------------------------------------------------------- storage-service
+  storage-service-images:
+    name: image ${{ matrix.component }}${{ matrix.target && format(' ({0})', matrix.target) || '' }}
+    needs: changes
+    if: needs.changes.outputs.storage-service == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - component: 'storage-service'
+            build-context: ''
+            dockerfile: 'storage/reference/storage-service/Dockerfile'
+            cargo-manifest-dir: 'storage/reference/storage-service'
+            build-args: 'COMPONENT_DIR=storage/reference/storage-service'
+            build-contexts: ''
+            target: ''
+            health-check: '.github/health/storage-service.sh'
+    uses: ./.github/workflows/docker-image.yml
+    with:
+      component: ${{ matrix.component }}
+      build-context: ${{ matrix.build-context }}
+      dockerfile: ${{ matrix.dockerfile }}
+      cargo-manifest-dir: ${{ matrix.cargo-manifest-dir }}
+      build-args: ${{ matrix.build-args }}
+      build-contexts: ${{ matrix.build-contexts }}
+      target: ${{ matrix.target }}
+      health-check: ${{ matrix.health-check }}
+
+  storage-service-charts:
+    name: chart ${{ matrix.chart }}
+    needs: changes
+    if: needs.changes.outputs.storage-service == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - chart: storage/reference/storage-service/helm
+            values: ''
+    uses: ./.github/workflows/helm-chart.yml
+    with:
+      chart: ${{ matrix.chart }}
+      values: ${{ matrix.values }}
+
+  # -------------------------------------------------------- permission-service
+  permission-service-images:
+    name: image ${{ matrix.component }}${{ matrix.target && format(' ({0})', matrix.target) || '' }}
+    needs: changes
+    if: needs.changes.outputs.permission-service == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - component: 'permission-service'
+            build-context: 'permissions/reference/permission-service'
+            dockerfile: 'permissions/reference/permission-service/docker/Dockerfile'
+            cargo-manifest-dir: ''
+            build-args: ''
+            build-contexts: ''
+            target: ''
+            health-check: '.github/health/permission-service.sh'
+          - component: 'permission-smoke-test'
+            build-context: 'permissions/reference/permission-service'
+            dockerfile: 'permissions/reference/permission-service/docker/Dockerfile.smoke-test'
+            cargo-manifest-dir: ''
+            build-args: ''
+            build-contexts: ''
+            target: ''
+            health-check: ''
+          - component: 'permission-service-conformance-test'
+            build-context: 'permissions/reference/permission-service'
+            dockerfile: 'permissions/reference/permission-service/docker/Dockerfile.conformance-test'
+            cargo-manifest-dir: ''
+            build-args: ''
+            build-contexts: ''
+            target: ''
+            health-check: ''
+    uses: ./.github/workflows/docker-image.yml
+    with:
+      component: ${{ matrix.component }}
+      build-context: ${{ matrix.build-context }}
+      dockerfile: ${{ matrix.dockerfile }}
+      cargo-manifest-dir: ${{ matrix.cargo-manifest-dir }}
+      build-args: ${{ matrix.build-args }}
+      build-contexts: ${{ matrix.build-contexts }}
+      target: ${{ matrix.target }}
+      health-check: ${{ matrix.health-check }}
+
+  permission-service-charts:
+    name: chart ${{ matrix.chart }}
+    needs: changes
+    if: needs.changes.outputs.permission-service == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - chart: permissions/reference/permission-service/helm/permission-service
+            values: ''
+          - chart: permissions/reference/permission-service/helm/permission-service-conformance-test
+            values: ''
+    uses: ./.github/workflows/helm-chart.yml
+    with:
+      chart: ${{ matrix.chart }}
+      values: ${{ matrix.values }}
+
+  # ------------------------------------------------------------- permission-ui
+  permission-ui-images:
+    name: image ${{ matrix.component }}${{ matrix.target && format(' ({0})', matrix.target) || '' }}
+    needs: changes
+    if: needs.changes.outputs.permission-ui == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - component: 'permission-ui'
+            build-context: 'permissions/reference/permission-ui'
+            dockerfile: 'permissions/reference/permission-ui/Dockerfile'
+            cargo-manifest-dir: ''
+            build-args: ''
+            build-contexts: ''
+            target: ''
+            health-check: '.github/health/permission-ui.sh'
+    uses: ./.github/workflows/docker-image.yml
+    with:
+      component: ${{ matrix.component }}
+      build-context: ${{ matrix.build-context }}
+      dockerfile: ${{ matrix.dockerfile }}
+      cargo-manifest-dir: ${{ matrix.cargo-manifest-dir }}
+      build-args: ${{ matrix.build-args }}
+      build-contexts: ${{ matrix.build-contexts }}
+      target: ${{ matrix.target }}
+      health-check: ${{ matrix.health-check }}
+    secrets:
+      NGC_PULL_API_KEY: ${{ secrets.NGC_PULL_API_KEY }}
+
+  permission-ui-charts:
+    name: chart ${{ matrix.chart }}
+    needs: changes
+    if: needs.changes.outputs.permission-ui == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - chart: permissions/reference/permission-ui/helm/permission-ui
+            values: ''
+    uses: ./.github/workflows/helm-chart.yml
+    with:
+      chart: ${{ matrix.chart }}
+      values: ${{ matrix.values }}
+
+  # ---------------------------------------------------- auto-discovery-service
+  auto-discovery-service-images:
+    name: image ${{ matrix.component }}${{ matrix.target && format(' ({0})', matrix.target) || '' }}
+    needs: changes
+    if: needs.changes.outputs.auto-discovery-service == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - component: 'auto-discovery-service'
+            build-context: 'discovery/reference/discovery-service/operator'
+            dockerfile: 'discovery/reference/discovery-service/operator/Dockerfile'
+            cargo-manifest-dir: ''
+            build-args: ''
+            build-contexts: ''
+            target: ''
+            health-check: '.github/health/auto-discovery-service.sh'
+    uses: ./.github/workflows/docker-image.yml
+    with:
+      component: ${{ matrix.component }}
+      build-context: ${{ matrix.build-context }}
+      dockerfile: ${{ matrix.dockerfile }}
+      cargo-manifest-dir: ${{ matrix.cargo-manifest-dir }}
+      build-args: ${{ matrix.build-args }}
+      build-contexts: ${{ matrix.build-contexts }}
+      target: ${{ matrix.target }}
+      health-check: ${{ matrix.health-check }}
+
+  auto-discovery-service-charts:
+    name: chart ${{ matrix.chart }}
+    needs: changes
+    if: needs.changes.outputs.auto-discovery-service == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - chart: discovery/reference/discovery-service/operator/helm/auto-discovery-service
+            values: ''
+    uses: ./.github/workflows/helm-chart.yml
+    with:
+      chart: ${{ matrix.chart }}
+      values: ${{ matrix.values }}
+
+  # ------------------------------------------ microsoft-graph-userinfo-service
+  microsoft-graph-userinfo-service-images:
+    name: image ${{ matrix.component }}${{ matrix.target && format(' ({0})', matrix.target) || '' }}
+    needs: changes
+    if: needs.changes.outputs.microsoft-graph-userinfo-service == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - component: 'microsoft-graph-userinfo-service'
+            build-context: 'user-identity/reference/microsoft-graph-userinfo-service'
+            dockerfile: 'user-identity/reference/microsoft-graph-userinfo-service/Dockerfile'
+            cargo-manifest-dir: ''
+            build-args: ''
+            build-contexts: ''
+            target: ''
+            health-check: '.github/health/microsoft-graph-userinfo-service.sh'
+          - component: 'microsoft-graph-userinfo-smoke-test'
+            build-context: 'user-identity/reference/microsoft-graph-userinfo-service'
+            dockerfile: 'user-identity/reference/microsoft-graph-userinfo-service/Dockerfile.smoke-test'
+            cargo-manifest-dir: ''
+            build-args: ''
+            build-contexts: ''
+            target: ''
+            health-check: ''
+          - component: 'userinfo-conformance-test'
+            build-context: 'user-identity/reference/microsoft-graph-userinfo-service'
+            dockerfile: 'user-identity/reference/microsoft-graph-userinfo-service/Dockerfile.conformance-test'
+            cargo-manifest-dir: ''
+            build-args: ''
+            build-contexts: ''
+            target: ''
+            health-check: ''
+    uses: ./.github/workflows/docker-image.yml
+    with:
+      component: ${{ matrix.component }}
+      build-context: ${{ matrix.build-context }}
+      dockerfile: ${{ matrix.dockerfile }}
+      cargo-manifest-dir: ${{ matrix.cargo-manifest-dir }}
+      build-args: ${{ matrix.build-args }}
+      build-contexts: ${{ matrix.build-contexts }}
+      target: ${{ matrix.target }}
+      health-check: ${{ matrix.health-check }}
+
+  microsoft-graph-userinfo-service-charts:
+    name: chart ${{ matrix.chart }}
+    needs: changes
+    if: needs.changes.outputs.microsoft-graph-userinfo-service == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - chart: user-identity/reference/microsoft-graph-userinfo-service/helm/microsoft-graph-userinfo-service
+            values: >-
+              --set providers.cache.postgres.host=postgres
+          - chart: user-identity/reference/microsoft-graph-userinfo-service/helm/userinfo-conformance-test
+            values: ''
+    uses: ./.github/workflows/helm-chart.yml
+    with:
+      chart: ${{ matrix.chart }}
+      values: ${{ matrix.values }}
+
+  # --------------------------------------------------------- storage-navigator
+  storage-navigator-images:
+    name: image ${{ matrix.component }}${{ matrix.target && format(' ({0})', matrix.target) || '' }}
+    needs: changes
+    if: needs.changes.outputs.storage-navigator == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - component: 'storage-navigator'
+            build-context: 'examples/navigator-ui'
+            dockerfile: 'examples/navigator-ui/Dockerfile'
+            cargo-manifest-dir: ''
+            build-args: ''
+            build-contexts: ''
+            target: ''
+            health-check: '.github/health/storage-navigator.sh'
+    uses: ./.github/workflows/docker-image.yml
+    with:
+      component: ${{ matrix.component }}
+      build-context: ${{ matrix.build-context }}
+      dockerfile: ${{ matrix.dockerfile }}
+      cargo-manifest-dir: ${{ matrix.cargo-manifest-dir }}
+      build-args: ${{ matrix.build-args }}
+      build-contexts: ${{ matrix.build-contexts }}
+      target: ${{ matrix.target }}
+      health-check: ${{ matrix.health-check }}
+    secrets:
+      NGC_PULL_API_KEY: ${{ secrets.NGC_PULL_API_KEY }}
+
+  storage-navigator-charts:
+    name: chart ${{ matrix.chart }}
+    needs: changes
+    if: needs.changes.outputs.storage-navigator == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - chart: examples/navigator-ui/helm/storage-navigator
+            values: ''
+    uses: ./.github/workflows/helm-chart.yml
+    with:
+      chart: ${{ matrix.chart }}
+      values: ${{ matrix.values }}
+
+  # --------------------------------------------------------- thumbnail-service
+  thumbnail-service-images:
+    name: image ${{ matrix.component }}${{ matrix.target && format(' ({0})', matrix.target) || '' }}
+    needs: changes
+    if: needs.changes.outputs.thumbnail-service == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - component: 'thumbnail-service'
+            build-context: 'thumbnails/reference/thumbnail-service'
+            dockerfile: 'thumbnails/reference/thumbnail-service/docker/Dockerfile'
+            cargo-manifest-dir: ''
+            build-args: ''
+            build-contexts: ''
+            target: 'server'
+            health-check: '.github/health/thumbnail-service.sh'
+          - component: 'thumbnail-service'
+            build-context: 'thumbnails/reference/thumbnail-service'
+            dockerfile: 'thumbnails/reference/thumbnail-service/docker/Dockerfile'
+            cargo-manifest-dir: ''
+            build-args: ''
+            build-contexts: ''
+            target: 'task-worker'
+            health-check: ''
+          - component: 'thumbnail-conformance-test'
+            build-context: 'thumbnails/reference/thumbnail-service'
+            dockerfile: 'thumbnails/reference/thumbnail-service/Dockerfile.conformance-test'
+            cargo-manifest-dir: ''
+            build-args: ''
+            build-contexts: ''
+            target: ''
+            health-check: ''
+    uses: ./.github/workflows/docker-image.yml
+    with:
+      component: ${{ matrix.component }}
+      build-context: ${{ matrix.build-context }}
+      dockerfile: ${{ matrix.dockerfile }}
+      cargo-manifest-dir: ${{ matrix.cargo-manifest-dir }}
+      build-args: ${{ matrix.build-args }}
+      build-contexts: ${{ matrix.build-contexts }}
+      target: ${{ matrix.target }}
+      health-check: ${{ matrix.health-check }}
+
+  thumbnail-service-charts:
+    name: chart ${{ matrix.chart }}
+    needs: changes
+    if: needs.changes.outputs.thumbnail-service == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - chart: thumbnails/reference/thumbnail-service/helm/thumbnail-service
+            values: >-
+              --set thumbnailPathTemplate=https://example.blob.core.windows.net/c/{resource_address_md5}/{width}x{height}/{resource_filename}.{output_encoding}
+              --set thumbnailSizes=256x256
+              --set notifications.eventConsumer.endpoint=notifications:50051
+              --set notifications.eventConsumer.resourcePrefixes[0]=https://account.blob.core.windows.net/container/
+              --set serviceIdentity.accessTokenFile.enabled=true
+              --set serviceIdentity.accessTokenFile.provisionerSidecar.container.image=sidecar:latest
+              --set storage.endpoint=storage:50001
+          - chart: thumbnails/reference/thumbnail-service/helm/thumbnail-conformance-test
+            values: >-
+              --set conformanceTest.restUrl=http://thumbnail-service:8080
+              --set conformanceTest.grpcUrl=http://thumbnail-service:50051
+              --set conformanceTest.sourceFile=s3://example/sample.usd
+    uses: ./.github/workflows/helm-chart.yml
+    with:
+      chart: ${{ matrix.chart }}
+      values: ${{ matrix.values }}
+
+  # ------------------------------------------------------ envoy-auth-extension
+  envoy-auth-extension-images:
+    name: image ${{ matrix.component }}${{ matrix.target && format(' ({0})', matrix.target) || '' }}
+    needs: changes
+    if: needs.changes.outputs.envoy-auth-extension == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - component: 'envoy-auth-extension'
+            build-context: 'permissions/reference/envoy-auth-extension'
+            dockerfile: 'permissions/reference/envoy-auth-extension/docker/envoy-auth-extension.Dockerfile'
+            cargo-manifest-dir: ''
+            build-args: ''
+            build-contexts: ''
+            target: ''
+            health-check: '.github/health/envoy-auth-extension.sh'
+    uses: ./.github/workflows/docker-image.yml
+    with:
+      component: ${{ matrix.component }}
+      build-context: ${{ matrix.build-context }}
+      dockerfile: ${{ matrix.dockerfile }}
+      cargo-manifest-dir: ${{ matrix.cargo-manifest-dir }}
+      build-args: ${{ matrix.build-args }}
+      build-contexts: ${{ matrix.build-contexts }}
+      target: ${{ matrix.target }}
+      health-check: ${{ matrix.health-check }}
+
+  envoy-auth-extension-charts:
+    name: chart ${{ matrix.chart }}
+    needs: changes
+    if: needs.changes.outputs.envoy-auth-extension == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - chart: permissions/reference/envoy-auth-extension/helm
+            values: ''
+    uses: ./.github/workflows/helm-chart.yml
+    with:
+      chart: ${{ matrix.chart }}
+      values: ${{ matrix.values }}
+
+  # ---------------------------------------------------- event-consumer-service
+  event-consumer-service-images:
+    name: image ${{ matrix.component }}${{ matrix.target && format(' ({0})', matrix.target) || '' }}
+    needs: changes
+    if: needs.changes.outputs.event-consumer-service == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - component: 'event-consumer-service'
+            build-context: 'notifications/reference/event-consumer-service'
+            dockerfile: 'notifications/reference/event-consumer-service/Dockerfile'
+            cargo-manifest-dir: ''
+            build-args: ''
+            build-contexts: 'common=notifications/reference/common'
+            target: ''
+            health-check: '.github/health/event-consumer-service.sh'
+          - component: 'event-consumer-conformance-tests'
+            build-context: 'notifications/reference/event-consumer-service'
+            dockerfile: 'notifications/reference/event-consumer-service/conformance_tests/Dockerfile'
+            cargo-manifest-dir: ''
+            build-args: ''
+            build-contexts: ''
+            target: ''
+            health-check: ''
+    uses: ./.github/workflows/docker-image.yml
+    with:
+      component: ${{ matrix.component }}
+      build-context: ${{ matrix.build-context }}
+      dockerfile: ${{ matrix.dockerfile }}
+      cargo-manifest-dir: ${{ matrix.cargo-manifest-dir }}
+      build-args: ${{ matrix.build-args }}
+      build-contexts: ${{ matrix.build-contexts }}
+      target: ${{ matrix.target }}
+      health-check: ${{ matrix.health-check }}
+
+  event-consumer-service-charts:
+    name: chart ${{ matrix.chart }}
+    needs: changes
+    if: needs.changes.outputs.event-consumer-service == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - chart: notifications/reference/event-consumer-service/helm/event-consumer-service
+            values: >-
+              --set principalSource=disabled
+              --set policyHook.enabled=false
+          - chart: notifications/reference/event-consumer-service/helm/event-consumer-conformance-tests
+            values: ''
+    uses: ./.github/workflows/helm-chart.yml
+    with:
+      chart: ${{ matrix.chart }}
+      values: ${{ matrix.values }}
+
+  # ------------------------------------------------- event-aggregation-service
+  event-aggregation-service-images:
+    name: image ${{ matrix.component }}${{ matrix.target && format(' ({0})', matrix.target) || '' }}
+    needs: changes
+    if: needs.changes.outputs.event-aggregation-service == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - component: 'event-aggregation-service'
+            build-context: 'notifications/reference/event-aggregation-service'
+            dockerfile: 'notifications/reference/event-aggregation-service/Dockerfile'
+            cargo-manifest-dir: ''
+            build-args: ''
+            build-contexts: 'common=notifications/reference/common'
+            target: ''
+            health-check: '.github/health/event-aggregation-service.sh'
+          - component: 'event-aggregation-conformance-tests'
+            build-context: 'notifications/reference/event-aggregation-service'
+            dockerfile: 'notifications/reference/event-aggregation-service/conformance_tests/Dockerfile'
+            cargo-manifest-dir: ''
+            build-args: ''
+            build-contexts: ''
+            target: ''
+            health-check: ''
+    uses: ./.github/workflows/docker-image.yml
+    with:
+      component: ${{ matrix.component }}
+      build-context: ${{ matrix.build-context }}
+      dockerfile: ${{ matrix.dockerfile }}
+      cargo-manifest-dir: ${{ matrix.cargo-manifest-dir }}
+      build-args: ${{ matrix.build-args }}
+      build-contexts: ${{ matrix.build-contexts }}
+      target: ${{ matrix.target }}
+      health-check: ${{ matrix.health-check }}
+
+  event-aggregation-service-charts:
+    name: chart ${{ matrix.chart }}
+    needs: changes
+    if: needs.changes.outputs.event-aggregation-service == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - chart: notifications/reference/event-aggregation-service/helm/event-aggregation-service
+            values: >-
+              --set principalSource=disabled
+          - chart: notifications/reference/event-aggregation-service/helm/event-aggregation-conformance-tests
+            values: ''
+    uses: ./.github/workflows/helm-chart.yml
+    with:
+      chart: ${{ matrix.chart }}
+      values: ${{ matrix.values }}
+
+  # ----------------------------------------------------------------- gates
+  # One check per component, always reported. It passes when the component is
+  # untouched, and otherwise only when every image and chart job of that
+  # component succeeded -- so a red component blocks its own pull requests
+  # and nobody else's. These names are what the branch ruleset requires.
+  gate:
+    name: release-gate ${{ matrix.component }}
+    if: always()
+    needs:
+      - changes
+      - storage-service-images
+      - storage-service-charts
+      - permission-service-images
+      - permission-service-charts
+      - permission-ui-images
+      - permission-ui-charts
+      - auto-discovery-service-images
+      - auto-discovery-service-charts
+      - microsoft-graph-userinfo-service-images
+      - microsoft-graph-userinfo-service-charts
+      - storage-navigator-images
+      - storage-navigator-charts
+      - thumbnail-service-images
+      - thumbnail-service-charts
+      - envoy-auth-extension-images
+      - envoy-auth-extension-charts
+      - event-consumer-service-images
+      - event-consumer-service-charts
+      - event-aggregation-service-images
+      - event-aggregation-service-charts
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        component:
+          - storage-service
+          - permission-service
+          - permission-ui
+          - auto-discovery-service
+          - microsoft-graph-userinfo-service
+          - storage-navigator
+          - thumbnail-service
+          - envoy-auth-extension
+          - event-consumer-service
+          - event-aggregation-service
+    steps:
+      - name: Evaluate
+        env:
+          COMPONENT: ${{ matrix.component }}
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          result() { jq -r --arg j "$1" '.[$j].result // "missing"' <<< "$NEEDS"; }
+          detect=$(result changes)
+          if [ "$detect" != success ]; then
+            echo "::error::Change detection did not succeed ($detect)."
+            exit 1
+          fi
+          touched=$(jq -r --arg c "$COMPONENT" '.changes.outputs[$c] // "missing"' <<< "$NEEDS")
+          if [ "$touched" = false ]; then
+            echo "$COMPONENT is not touched by this change."
+            exit 0
+          fi
+          images=$(result "$COMPONENT-images")
+          charts=$(result "$COMPONENT-charts")
+          echo "$COMPONENT: images $images, charts $charts"
+          if [ "$touched" != true ] || [ "$images" != success ] || [ "$charts" != success ]; then
+            echo "::error::$COMPONENT: image build $images, helm lint/template $charts."
+            exit 1
+          fi

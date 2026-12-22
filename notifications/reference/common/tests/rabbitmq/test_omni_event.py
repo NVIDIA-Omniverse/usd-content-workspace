@@ -11,6 +11,10 @@ from notification_common.errors.errors import BadRequestError
 from notification_common.rabbitmq.omni_event import OmniEvent
 from notification_common.storage.event_types import STORAGE_CREATED
 
+SENTINEL_MESSAGE = "SENTINEL-MESSAGE"
+SENTINEL_PRINCIPAL = "SENTINEL-PRINCIPAL"
+SENTINEL_RESOURCE_ID = "/users/SENTINEL-NAME/x.usd"
+
 
 @pytest.fixture
 def event_data_no_principal(freezer):
@@ -81,9 +85,9 @@ class TestInit:
             assert event_instance.principal_identity is None
 
 
-class TestStr:
+class TestEncodedForPublish:
     @pytest.mark.parametrize("expect_principal_identity", [True, False])
-    def test_str_representation_contains_expected_fields(
+    def test_returns_utf_8_encoded_event_json(
         self,
         expect_principal_identity,
         omni_event,
@@ -98,8 +102,7 @@ class TestStr:
             event_instance = omni_event_no_principal
             source_data = event_data_no_principal
 
-        event_str = str(event_instance)
-        event_dict = json.loads(event_str)
+        event_dict = json.loads(event_instance.encoded_for_publish().decode("utf-8"))
 
         expected_published_at = (
             datetime.datetime.now(datetime.UTC).isoformat().replace("+00:00", "Z")
@@ -111,11 +114,40 @@ class TestStr:
 
         assert event_dict == expected_dict
 
+    def test_keeps_its_exact_bytes_for_a_non_ascii_message(self, event_data):
+        # Consumers size their limits on these bytes: the key order, the
+        # separators and the escaped non-ASCII character are all pinned.
+        event = OmniEvent(**{**event_data, "message": {"k": "caf\u00e9"}})
 
-class TestEncodedForPublish:
-    def test_returns_utf_8_encoded_event_json_string(self, omni_event):
-        expected_bytes = str(omni_event).encode("utf-8")
-        assert omni_event.encoded_for_publish() == expected_bytes
+        assert event.encoded_for_publish() == (
+            b'{"event_type": "test-event", "occurred_at": "2023-01-01T12:00:00Z", '
+            b'"resource_id": "test-resource-id", "message": {"k": "caf\\u00e9"}, '
+            b'"published_at": "2023-01-01T12:00:00Z", '
+            b'"principal_identity": "test-principal"}'
+        )
+
+
+class TestRepr:
+    @pytest.fixture
+    def sentinel_event(self, event_data):
+        return OmniEvent(
+            **{
+                **event_data,
+                "message": {"body": SENTINEL_MESSAGE},
+                "principal_identity": SENTINEL_PRINCIPAL,
+                "resource_id": SENTINEL_RESOURCE_ID,
+            }
+        )
+
+    @pytest.fixture(
+        params=[str, repr, lambda e: f"{e}", lambda e: "%s" % e],
+        ids=["str", "repr", "f-string", "percent"],
+    )
+    def rendered(self, request, sentinel_event):
+        return request.param(sentinel_event)
+
+    def test_is_a_summary_naming_the_event_type(self, rendered):
+        assert rendered == "OmniEvent(event_type='test-event')"
 
 
 class TestValidate:

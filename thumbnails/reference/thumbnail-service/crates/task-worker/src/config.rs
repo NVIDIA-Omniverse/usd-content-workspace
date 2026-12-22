@@ -24,8 +24,7 @@
 use std::time::Duration;
 
 use clap::{ArgAction, Args, Parser};
-use thumbnail_common::OutboundAuthArgs;
-use thumbnail_convert::DecodeLimits;
+use thumbnail_common::{OutboundAuthArgs, ProcessingLimitsArgs};
 
 #[derive(Parser, Debug)]
 #[command(name = "task-worker", about = "Thumbnail generation worker")]
@@ -94,23 +93,10 @@ pub struct WorkerArgs {
     )]
     pub thumbnail_service_grpc_endpoint: String,
 
-    // --- Concurrency and retry --------------------------------------------
-    /// Conversions in flight at once, per replica. The number of workers is the
-    /// Kubernetes replica count, not a setting here: one blast radius per pod for
-    /// image decode, and the HPA does the scaling.
-    ///
-    /// Two rather than four because the pod's memory limit is
-    /// `max_concurrent_conversions × max_transform_peak_bytes + idle`, and
-    /// buying the fourth concurrent conversion costs 2 GiB of ceiling for
-    /// throughput the HPA can supply by adding a replica instead.
-    #[arg(
-        long = "max-concurrent-conversions",
-        env = "MAX_CONCURRENT_CONVERSIONS",
-        default_value_t = 2,
-        value_parser = parse_positive_usize,
-    )]
-    pub max_concurrent_conversions: usize,
+    #[command(flatten)]
+    pub processing: ProcessingLimitsArgs,
 
+    // --- Retry and lifecycle -----------------------------------------------
     /// How long a retryably-failed delivery waits before its negative
     /// acknowledgement is sent, spacing successive attempts at the same work.
     ///
@@ -206,47 +192,6 @@ pub struct WorkerArgs {
     )]
     pub max_reconnect_backoff_seconds: u64,
 
-    // --- Decode bounds -----------------------------------------------------
-    /// Largest source the worker will download and decode.
-    #[arg(
-        long = "max-source-bytes",
-        env = "MAX_SOURCE_BYTES",
-        default_value_t = DecodeLimits::DEFAULT_MAX_SOURCE_BYTES,
-        value_parser = clap::value_parser!(u64).range(1..),
-    )]
-    pub max_source_bytes: u64,
-
-    /// Largest decoded image the worker will allocate for. Sized together with
-    /// `max_concurrent_conversions` and the pod's memory limit: the worst case is
-    /// the product of the two, times eight bytes per pixel. That eight needs
-    /// both a PNG source (16-bit gray+alpha decodes to 4 B/px and passes
-    /// `max_alloc` at the full pixel bound) and an output encoding that cannot
-    /// carry alpha (JPEG). Chart-default PNG output skips flatten and stays at
-    /// 4 B/px. Either half alone is not the 8 B/px path.
-    #[arg(
-        long = "max-decoded-pixels",
-        env = "MAX_DECODED_PIXELS",
-        default_value_t = DecodeLimits::DEFAULT_MAX_DECODED_PIXELS,
-        value_parser = clap::value_parser!(u64).range(1..),
-    )]
-    pub max_decoded_pixels: u64,
-
-    /// Largest peak allocation a single resample may reach.
-    ///
-    /// Separate from `max_decoded_pixels` because the resample allocates more
-    /// than the image it produces: its working buffer takes the *source's*
-    /// width and the *target's* height at 16 B/px, so a source well inside the
-    /// decode bound can still peak in gigabytes for a small thumbnail. This is
-    /// the figure the pod's memory limit is sized against, times
-    /// `max_concurrent_conversions`.
-    #[arg(
-        long = "max-transform-peak-bytes",
-        env = "MAX_TRANSFORM_PEAK_BYTES",
-        default_value_t = DecodeLimits::DEFAULT_MAX_TRANSFORM_PEAK_BYTES,
-        value_parser = clap::value_parser!(u64).range(1..),
-    )]
-    pub max_transform_peak_bytes: u64,
-
     // --- Probe surface -----------------------------------------------------
     #[arg(
         long = "health-port",
@@ -288,7 +233,10 @@ impl WorkerArgs {
             notifications_queue_resource_prefixes: Some(vec!["https://test/".to_string()]),
             storage_grpc_endpoint: "storage:50001".to_string(),
             thumbnail_service_grpc_endpoint: "thumbnail-service:50051".to_string(),
-            max_concurrent_conversions: 4,
+            processing: ProcessingLimitsArgs {
+                max_concurrent_conversions: 4,
+                ..Default::default()
+            },
             redelivery_recycle_interval: Duration::from_secs(60),
             nack_deferral_concurrency_limit: 10,
             nack_early_redelivery_limit: 5,
@@ -297,19 +245,8 @@ impl WorkerArgs {
             stream_establish_timeout: Duration::from_secs(90),
             reconnect_base_backoff_seconds: 5,
             max_reconnect_backoff_seconds: 60,
-            max_source_bytes: DecodeLimits::DEFAULT_MAX_SOURCE_BYTES,
-            max_decoded_pixels: DecodeLimits::DEFAULT_MAX_DECODED_PIXELS,
-            max_transform_peak_bytes: DecodeLimits::DEFAULT_MAX_TRANSFORM_PEAK_BYTES,
             health_port: DEFAULT_HEALTH_PORT,
             development_mode: false,
-        }
-    }
-
-    pub fn decode_limits(&self) -> DecodeLimits {
-        DecodeLimits {
-            max_source_bytes: self.max_source_bytes,
-            max_decoded_pixels: self.max_decoded_pixels,
-            max_transform_peak_bytes: self.max_transform_peak_bytes,
         }
     }
 
@@ -521,7 +458,7 @@ mod tests {
     fn the_minimum_configuration_parses() {
         let cli = args_from(&[]).expect("the documented minimum should parse");
 
-        assert_eq!(cli.worker.max_concurrent_conversions, 2);
+        assert_eq!(cli.worker.processing.max_concurrent_conversions, 2);
         assert_eq!(
             cli.worker.redelivery_recycle_interval,
             Duration::from_secs(60)
@@ -647,7 +584,7 @@ mod tests {
         let cli = args_from(&["--max-source-bytes=1024", "--max-decoded-pixels=2048"])
             .expect("explicit bounds should parse");
 
-        let limits = cli.worker.decode_limits();
+        let limits = cli.worker.processing;
         assert_eq!(limits.max_source_bytes, 1024);
         assert_eq!(limits.max_decoded_pixels, 2048);
     }

@@ -3,6 +3,7 @@
 
 use async_trait::async_trait;
 
+use crate::utils::{check_pinned_etag, instance_etag, mismatch_is_missing, stream_mismatch_is_missing};
 use bytesize::ByteSize;
 use snafu::prelude::*;
 use storage_core_util::api_types::{ReadPart, ResourceInfo};
@@ -47,12 +48,15 @@ impl FileObject for Storage {
         let mut resource_address = Address::parse(&request.resource_address)?;
         let client = self.client(&mut resource_address).await?;
 
+        let resource_info = self.stat_sdk(&client, resource_address, additional_headers).await?;
+        // An etag-versioned address names the instance only while the object still has that etag.
+        check_pinned_etag(
+            &request.resource_address,
+            &instance_etag(&resource_info),
+            super::pinned_instance_gone,
+        )?;
         let response = StatResponse {
-            resource_info: Some(
-                self.stat_sdk(&client, resource_address, additional_headers)
-                    .await?
-                    .into(),
-            ),
+            resource_info: Some(resource_info.into()),
         };
         debug_limited!(?response);
 
@@ -82,6 +86,17 @@ impl FileObject for Storage {
             },
         };
         debug_limited!(?resource_info);
+        // An etag-versioned address names the instance only while the object still has that etag. The
+        // GET is pinned to the etag of the stat checked here, so an overwrite after it cannot serve
+        // other bytes.
+        check_pinned_etag(
+            &request.resource_address,
+            &instance_etag(&resource_info),
+            super::pinned_instance_gone,
+        )?;
+        // The GET is pinned to that etag: an overwrite after the check fails it with
+        // FAILED_PRECONDITION, which for an etag-versioned address means the instance is gone.
+        let pinned = storage_core_util::api_types::pinned_etag(&request.resource_address).is_some();
 
         self.read_sdk(
             &client,
@@ -102,6 +117,8 @@ impl FileObject for Storage {
             },
         )
         .await
+        .map(|stream| stream_mismatch_is_missing(pinned, stream, super::pinned_instance_gone))
+        .map_err(|error| mismatch_is_missing(pinned, error, super::pinned_instance_gone))
     }
 
     #[instrument(name = "s3::read", skip_all)]
@@ -144,6 +161,9 @@ impl FileObject for Storage {
             },
         };
         let resource_info = ResourceInfo {
+            resource_address: String::new(),
+            versioned_resource_address: None,
+            etag: String::new(),
             native_metadata: Default::default(),
             encoded_identity: resource_identity.to_string(),
             data_object_size: stat_result.data_object_size,

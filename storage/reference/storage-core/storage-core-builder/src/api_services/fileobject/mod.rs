@@ -6,8 +6,13 @@ use url::Url;
 
 use crate::api_services::error::StorageApiServiceError;
 
+// v1alpha keeps serving the resource identity surface, deprecated in favour of v1beta2.
+#[allow(deprecated)]
 pub mod v1alpha;
+// v1beta keeps serving the resource identity surface, deprecated in favour of v1beta2.
+#[allow(deprecated)]
 pub mod v1beta;
+pub mod v1beta2;
 
 mod utils;
 

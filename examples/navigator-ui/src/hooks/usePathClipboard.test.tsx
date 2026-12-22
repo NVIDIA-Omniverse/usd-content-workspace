@@ -20,10 +20,11 @@ import { http, HttpResponse } from "msw";
 import { setupServer } from "msw/node";
 import { afterEach, beforeEach, vi } from "vitest";
 import { CopyResponse, ListStatResult, MoveResponse } from "@/services/storage";
-import { FileListItem, FolderListItem } from "@/state/path";
+import { createSearchResultListItem, FileListItem, FolderListItem } from "@/state/path";
 import { ClipboardOperation } from "@/state/slices/clipboardSlice";
 import { Connection } from "@/state/slices/connectionSlice";
 import { createMockFile, createMockFolder } from "@/test-utils/mockPath";
+import { populateSearchCacheForInvalidationTests } from "@/test-utils/searchQueries";
 import { createTestAuth, createTestQueryClient } from "@/test-utils/utils";
 import { usePathClipboard } from "./usePathClipboard";
 
@@ -191,6 +192,35 @@ describe("usePathClipboard", () => {
     expect(result.current.empty()).toBe(true);
   });
 
+  it.each(["copy", "cut"] as const)(
+    "rejects duplicate destination names before %s transfers anything",
+    async (operation) => {
+      const transfer = vi.fn(() => new HttpResponse(null, { status: 500 }));
+      server.use(http.post("https://test-endpoint/v1alpha/fileobject/*", transfer));
+      const files = ["/other.usd", "/a/model.usd", "/b/model.usd"].map((url) =>
+        createSearchResultListItem({ url, score: 1 })
+      );
+      const { result } = renderHook(() => usePathClipboard(endpoint), { wrapper });
+      act(() => result.current[operation](files));
+
+      await act(async () => {
+        await expect(result.current.paste.mutateAsync({ destination, overwrite: true })).rejects.toThrow(
+          'Multiple selected items would be pasted as "model.usd"'
+        );
+      });
+
+      expect(transfer).not.toHaveBeenCalled();
+      expect(mocks.fileActionNotification).not.toHaveBeenCalled();
+      expect(mocks.notificationShow).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: "error",
+          title: "Cannot paste items with the same name",
+        })
+      );
+      expect(result.current.items).toEqual(files);
+    }
+  );
+
   test("pastes files", async () => {
     const testNotification = createMockNotification();
     mocks.fileActionNotification.mockReturnValue(testNotification);
@@ -253,6 +283,111 @@ describe("usePathClipboard", () => {
 
     expect(copyRequestSpy).toHaveBeenCalledTimes(2);
     expect(moveRequestSpy).not.toHaveBeenCalled();
+  });
+
+  test("resolves search-result identities before copying a mixed selection", async () => {
+    const testNotification = createMockNotification();
+    mocks.fileActionNotification.mockReturnValue(testNotification);
+    const statRequestSpy = vi.fn();
+    const copyRequestSpy = vi.fn();
+    const searchResult = createSearchResultListItem({
+      url: "https://storage.example/bucket/asset%20name.usd",
+      score: 1,
+    });
+    const source = [searchResult, createMockFile("listed.txt")];
+    const storageIdentity = "storage-id-search-asset";
+
+    server.use(
+      http.head("https://test-endpoint/v1alpha/fileobject/by-address/:resource_address", ({ params }) => {
+        statRequestSpy(params.resource_address);
+        return new HttpResponse(null, {
+          status: 204,
+          headers: {
+            "X-Nvidia-Omniverse-Storage-Resource-Identity": storageIdentity,
+            "X-Nvidia-Omniverse-Storage-Metadata": JSON.stringify({ data_object_size: 1024 }),
+          },
+        });
+      }),
+      http.post<{ resource_identity: string }>(
+        "https://test-endpoint/v1alpha/fileobject/by-identity/:resource_identity/copy",
+        async ({ params, request }) => {
+          copyRequestSpy(params.resource_identity, await request.json());
+          return HttpResponse.json({ resource_identity: `${params.resource_identity}-copy` });
+        }
+      )
+    );
+
+    const { result } = renderHook(() => usePathClipboard(endpoint), { wrapper });
+    act(() => result.current.copy(source));
+    expect(statRequestSpy).not.toHaveBeenCalled();
+    await act(async () => {
+      await result.current.paste.mutateAsync({ destination, overwrite: false });
+    });
+
+    expect(statRequestSpy).toHaveBeenCalledExactlyOnceWith(searchResult.resourceAddress);
+    expect(copyRequestSpy).toHaveBeenCalledTimes(2);
+    expect(copyRequestSpy).toHaveBeenCalledWith(storageIdentity, {
+      destination_resource_address: `${destination}asset%20name.usd`,
+      fail_if_exists: true,
+    });
+    expect(copyRequestSpy).toHaveBeenCalledWith("listed.txt-identity", {
+      destination_resource_address: `${destination}listed.txt`,
+      fail_if_exists: true,
+    });
+    expect(testNotification.complete).toHaveBeenCalledWith(
+      expect.arrayContaining([
+        expect.objectContaining({
+          resourceAddress: `${destination}asset%20name.usd`,
+          resourceIdentity: `${storageIdentity}-copy`,
+        }),
+        expect.objectContaining({
+          resourceAddress: `${destination}listed.txt`,
+          resourceIdentity: "listed.txt-identity-copy",
+        }),
+      ]),
+      []
+    );
+    expect(testNotification.fail).not.toHaveBeenCalled();
+    expect(result.current.empty()).toBe(true);
+  });
+
+  test.each([
+    { reason: "the source file no longer exists", status: 404, identity: undefined },
+    { reason: "the identity header is missing", status: 204, identity: undefined },
+    { reason: "the identity header is empty", status: 204, identity: "" },
+  ])("does not copy a search result when $reason", async ({ status, identity }) => {
+    const testNotification = createMockNotification();
+    mocks.fileActionNotification.mockReturnValue(testNotification);
+    const statRequestSpy = vi.fn();
+    const copyRequestSpy = vi.fn();
+    server.use(
+      http.head("https://test-endpoint/v1alpha/fileobject/by-address/:resource_address", ({ params }) => {
+        statRequestSpy(params.resource_address);
+        return new HttpResponse(null, {
+          status,
+          headers: {
+            "X-Nvidia-Omniverse-Storage-Metadata": JSON.stringify({ data_object_size: 1024 }),
+            ...(identity === undefined ? {} : { "X-Nvidia-Omniverse-Storage-Resource-Identity": identity }),
+          },
+        });
+      }),
+      http.post("https://test-endpoint/v1alpha/fileobject/by-identity/:resource_identity/copy", () => {
+        copyRequestSpy();
+        return HttpResponse.json({ resource_identity: "unexpected-copy" });
+      })
+    );
+    const source = [createSearchResultListItem({ url: "https://storage.example/bucket/asset.usd", score: 1 })];
+    const { result } = renderHook(() => usePathClipboard(endpoint), { wrapper });
+    act(() => result.current.copy(source));
+    await act(async () => {
+      await result.current.paste.mutateAsync({ destination });
+    });
+
+    expect(statRequestSpy).toHaveBeenCalledExactlyOnceWith(source[0].resourceAddress);
+    expect(copyRequestSpy).not.toHaveBeenCalled();
+    expect(testNotification.fail).toHaveBeenCalledWith(source);
+    expect(testNotification.complete).not.toHaveBeenCalled();
+    expect(result.current.items).toEqual(source);
   });
 
   test("cuts files", async () => {
@@ -335,6 +470,46 @@ describe("usePathClipboard", () => {
       ]),
       []
     );
+  });
+
+  test.each([
+    { action: "copy", operation: ClipboardOperation.Copy, newName: undefined, partialFailure: false },
+    { action: "move", operation: ClipboardOperation.Cut, newName: undefined, partialFailure: false },
+    { action: "rename", operation: ClipboardOperation.Cut, newName: "renamed.txt", partialFailure: false },
+    { action: "partial copy", operation: ClipboardOperation.Copy, newName: undefined, partialFailure: true },
+  ])("invalidates search queries after $action", async ({ operation, newName, partialFailure }) => {
+    const queryClient = createTestQueryClient();
+    const { searchKeys, otherEndpointKey } = populateSearchCacheForInvalidationTests(queryClient, endpoint);
+    server.use(
+      http.post("https://test-endpoint/v1alpha/fileobject/by-identity/:identity/copy", ({ params }) => {
+        if (partialFailure && params.identity === "file2.txt-identity") {
+          return new HttpResponse(null, { status: 500 });
+        }
+        return HttpResponse.json({ resource_identity: "copied-file" });
+      })
+    );
+    const { result } = renderHook(() => usePathClipboard(endpoint), {
+      wrapper: ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+      ),
+    });
+    const source = [createMockFile("file1.txt"), ...(newName ? [] : [createMockFile("file2.txt")])];
+    act(() => {
+      if (operation === ClipboardOperation.Cut) {
+        result.current.cut(source);
+      } else {
+        result.current.copy(source);
+      }
+    });
+    await act(async () => {
+      await result.current.paste.mutateAsync({ destination, newName });
+    });
+
+    for (const key of searchKeys) {
+      expect(queryClient.getQueryState(key)?.isInvalidated).toBe(true);
+    }
+    expect(queryClient.getQueryState(otherEndpointKey)?.isInvalidated).toBe(false);
+    queryClient.clear();
   });
 
   test("invalidates the version cache for the destination when copying files", async () => {

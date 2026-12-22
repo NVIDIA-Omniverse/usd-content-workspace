@@ -19,7 +19,7 @@ whole refusal path.
 WHY IT MATTERS. Envoy decides whether a gRPC response is retryable from
 the response headers alone. Once response headers commit, the retry is
 off the table -- so the guard call at the top of ``ConsumeNonDurableEvents``
-(``event_consumer_servicer.py``, first statement, ahead of initial
+(``non_durable_events_rpc.py``, first statement, ahead of initial
 metadata and the first yield) is what makes the shed re-routable at all.
 That ordering is invisible to a status-code assertion: moving the guard
 below anything that commits a response would keep every
@@ -37,9 +37,9 @@ WHAT THIS DOES NOT PROVE. That the proxy then re-routes the shed stream.
 Envoy's retry is a fresh load-balancer selection that can land elsewhere
 -- Contour sets no retry-host predicate, so landing on a *different* pod
 is likely-but-not-guaranteed, and nothing here observes it. The rendered
-``retryPolicy`` that asks for the retry is pinned by Task 4's helm-template
-test (``tests/helm/test_http_proxy_streaming_template.py``), and the
-end-to-end behaviour against a real proxy is this Task's separate
+``retryPolicy`` that asks for the retry is pinned by Task 4's helm-template test
+(``tests/helm/http_proxy_streaming_template/test_streaming_retry_policy.py``),
+and the end-to-end behaviour against a real proxy is this Task's separate
 deployed-proxy evidence Subtask. Two further exclusions come straight
 from Task 4's contract and are equally out of scope here: a refusal
 raised after the servicer has started responding is NOT retryable (no

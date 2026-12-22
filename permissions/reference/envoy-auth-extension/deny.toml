@@ -40,21 +40,5 @@ multiple-versions = "allow"
 
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 
-[licenses]
-# https://embarkstudios.github.io/cargo-deny/checks/licenses/cfg.html
-
-version = 2
-confidence-threshold = 0.95
-unused-allowed-license = "warn"
-
-allow = [
-    # --- Pre-approved licenses
-    "MIT",
-    "BSD-3-Clause",
-    "BSD-2-Clause",
-    "Apache-2.0",
-     "ISC", # allowed but currently unused
-     "Zlib", # allowed but currently unused
-    # --- TODO: Unicode
-    "Unicode-3.0",
-]
+# Licenses are checked by the sapi-osrb copyleft gate against osrb-cargo.csv,
+# not by cargo-deny.

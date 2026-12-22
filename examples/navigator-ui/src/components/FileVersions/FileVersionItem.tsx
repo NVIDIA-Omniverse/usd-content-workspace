@@ -21,6 +21,7 @@ import { Burger, Card, Group, Loader, Text } from "@mantine/core";
 import { PathText } from "@/components/PathText";
 import { useAppConfig } from "@/hooks/useAppConfig";
 import { useNotification } from "@/hooks/useNotification";
+import { invalidateSearchQueries } from "@/hooks/useSearchQuery";
 import { useServiceApi } from "@/hooks/useServiceApi";
 import { getApiOptions } from "@/services/api";
 import { fileObjectService, ResourceInfo } from "@/services/storage";
@@ -30,11 +31,11 @@ import { formatBytes } from "@/util/file";
 
 export interface FileVersionItemProps {
   connection: Connection;
-  resourceAddress: string;
   resource: ResourceInfo;
+  resourceAddress: string;
 }
 
-export function FileVersionItem({ connection, resourceAddress, resource }: FileVersionItemProps) {
+export function FileVersionItem({ connection, resource, resourceAddress }: FileVersionItemProps) {
   const notification = useNotification();
   const { requestTimeout } = useAppConfig();
   const { createServiceApi } = useServiceApi();
@@ -48,7 +49,9 @@ export function FileVersionItem({ connection, resourceAddress, resource }: FileV
         throw new Error("Storage fileobject API is not available.");
       }
       const fileObject = fileObjectService(api);
-      return await fileObject.copy(resource.resourceIdentity, resourceAddress);
+      const restored = await fileObject.copy(resource.resourceIdentity, resourceAddress);
+      await invalidateSearchQueries(queryClient, connection.endpoint);
+      return restored;
     },
     onSuccess: () => {
       void queryClient.invalidateQueries({

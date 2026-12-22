@@ -18,8 +18,8 @@ from notification_common.config.auth_settings import auth_settings
 from app.lib.models.event_message import EventMessage
 from app.lib.permissions.storage_permissions import storage_permissions
 from app.lib.rabbitmq import NonDurableQueueConsumer, DurableQueueConsumer
+from app.lib.rabbitmq import durable_queue_consumer
 from app.lib.rabbitmq.ack_tracker import AckTracker
-from app.lib.rabbitmq.dead_letter import decode_dead_lettered_message
 from app.lib.rabbitmq.dead_letter_consumer import DeadLetterConsumer
 from app.lib.rabbitmq.rabbitmq_base import RabbitMQBase
 from nvidia.omniverse.notifications.consumer.v1beta.event_consumer_pb2 import (
@@ -27,6 +27,7 @@ from nvidia.omniverse.notifications.consumer.v1beta.event_consumer_pb2 import (
     ResourceFilter,
 )
 from tests.fixtures.expired_jwt_unverified_token import EXPIRED_TOKEN_PRINCIPAL
+from tests.fixtures.publish_confirmations import publish_confirmed
 from tests.fixtures.reconnect_token import NON_DURABLE_QUEUE_NAME
 
 
@@ -310,8 +311,9 @@ class MockDurableRedelivery:
         handed to the stream, in order -- redeliveries included. A redelivered
         message appears twice, under two different tags.
     :param messages: The raw aio-pika message mocks, in delivery order. Each
-        carries the ``ack`` / ``nack`` spies; ``nack(requeue=True)`` is the
-        hook that actually puts the body back for redelivery.
+        carries the ``ack`` / ``reject`` / ``nack`` spies; ``reject`` and
+        ``nack`` with requeue are the hooks that actually put the body back
+        for redelivery. A client nack reaches the message as a reject.
     """
 
     ack_tracker: AckTracker = None
@@ -322,8 +324,10 @@ class MockDurableRedelivery:
 @pytest_asyncio.fixture
 def mock_redelivering_durable_queue(mocker, mock_queue_iterator):
     """
-    A durable with-acks consume generator that honours ``nack(requeue=True)``
-    by redelivering the message on the SAME stream, under a new delivery tag.
+    A durable with-acks consume generator that honours a requeueing return
+    -- ``reject(requeue=True)``, which a client nack becomes, or
+    ``nack(requeue=True)`` -- by redelivering the message on the SAME
+    stream, under a new delivery tag.
 
     The autouse ``mock_queue_iterator`` yields a fixed three-message script
     and drops nacks on the floor, so it cannot express the nack contract at
@@ -350,10 +354,18 @@ def mock_redelivering_durable_queue(mocker, mock_queue_iterator):
             message.body = body
             message.delivery_tag = delivery_tag
 
+            # Each method's default is aio-pika's own: ``reject`` drops the
+            # message unless told requeue=True, so a client nack sent as a
+            # reject without it is not redelivered and the tests fail.
+            async def _requeue_on_reject(requeue=False):
+                if requeue:
+                    requeued.put_nowait(body)
+
             async def _requeue_on_nack(requeue=True):
                 if requeue:
                     requeued.put_nowait(body)
 
+            message.reject = AsyncMock(side_effect=_requeue_on_reject)
             message.nack = AsyncMock(side_effect=_requeue_on_nack)
             hooks.messages.append(message)
             return message
@@ -480,9 +492,14 @@ class MockDeadLetterBrowse:
     :param publish: The ``default_exchange.publish`` ``AsyncMock`` — the
         republish-boundary hook. Assert REPLAY republished to the origin queue
         (``publish.call_args`` carries ``routing_key=<origin_queue>``,
-        ``mandatory=True``) before the DLQ copy was acked. Set
-        ``publish.side_effect`` to ``aio_pika.exceptions.DeliveryError`` to
-        simulate an origin-queue-deleted REPLAY.
+        ``mandatory=True``) before the DLQ copy was acked. It returns a
+        ``Basic.Ack`` by default, a confirmed republish. Set
+        ``publish.return_value`` to ``publish_returned()`` (from
+        ``tests.fixtures.publish_confirmations``) to simulate an
+        origin-queue-deleted REPLAY: the browse channel does not raise on an
+        unroutable mandatory publish, it resolves with the returned message.
+        A broker ``Basic.Nack`` is a raised plain ``DeliveryError``
+        (``broker_nack()``), which REPLAY reports as REPLAY_FAILED.
     :param message_by_tag: Convenience map of session ``delivery_tag`` -> raw
         message, populated once the generator has yielded.
     """
@@ -506,18 +523,21 @@ def mock_dlq_browse(mocker):
     loudly. The patched ``browse`` returns the production
     ``(generator, AckTracker, channel)`` contract:
 
-    - ``generator`` yields the production ``DecodedDeadLetter`` records (decoded
-      by the real ``decode_dead_lettered_message`` from ``MockDeadLetterMessage``
-      raw messages), tracking each raw message in the REAL ``AckTracker`` so the
-      servicer's REAL ``replay`` / ``discard`` / ``leave`` / ``_origin_queue_for_tag``
-      code paths run unchanged and ack / nack the tracked DLQ copy by tag;
+    - ``generator`` yields the production ``DecodedDeadLetter`` records, built
+      from ``MockDeadLetterMessage`` raw messages by the browse loop's own
+      ``DeadLetterConsumer._decode_and_track``, which tracks each one in the
+      REAL ``AckTracker`` and then decodes it (a body it cannot decode becomes
+      a placeholder record), so the servicer's REAL ``replay`` / ``discard`` /
+      ``leave`` / ``_origin_queue_for_tag`` code paths run unchanged and ack /
+      nack the tracked DLQ copy by tag, and a placeholder's REPLAY is refused;
     - ``ack_tracker`` is the real tracker (in-flight registry) the servicer
       drives by delivery tag;
     - ``channel`` is a mock whose ``default_exchange.publish`` is an
       ``AsyncMock`` standing in for the publisher-confirm republish boundary:
-      a normal return models a publish-confirm (REPLAY then acks the DLQ copy);
-      a ``DeliveryError`` side effect models an origin-queue-deleted REPLAY
-      (the DLQ copy is left in place via nack ``requeue=True``).
+      returning a ``Basic.Ack`` models a publish-confirm (REPLAY then acks the
+      DLQ copy); returning the returned message models an
+      origin-queue-deleted REPLAY (the DLQ copy is left in place via nack
+      ``requeue=True``).
 
     Returns a :class:`MockDeadLetterBrowse` of observable hooks. A test may
     override the browse set before invoking the RPC by replacing
@@ -527,7 +547,7 @@ def mock_dlq_browse(mocker):
     hooks.messages = _default_dead_letter_messages()
 
     channel = MagicMock(spec=aio_pika.abc.AbstractChannel)
-    publish = AsyncMock(return_value=None)
+    publish = AsyncMock(return_value=publish_confirmed())
     channel.default_exchange = MagicMock()
     channel.default_exchange.publish = publish
     hooks.channel = channel
@@ -541,14 +561,14 @@ def mock_dlq_browse(mocker):
             for raw_message in hooks.messages:
                 tag += 1
                 raw_message.delivery_tag = tag
-                # Mirror DeadLetterConsumer._browse_with_client_acks: track the
-                # raw message (caching the decoded x-death-derived origin queue)
-                # and stamp the session delivery tag onto the decoded record so
-                # the servicer can REPLAY/DISCARD/LEAVE by tag.
-                record = decode_dead_lettered_message(raw_message)
-                record.delivery_tag = ack_tracker.track(
-                    raw_message, record.origin_queue
-                )
+                # The browse loop's own track-then-decode step, called rather
+                # than copied so this double cannot drift from it: it tracks
+                # the raw message, decodes it, records the decoded
+                # x-death-derived origin queue (and, for a body it cannot
+                # decode, that it is not replayable), and stamps the session
+                # delivery tag onto the decoded record so the servicer can
+                # REPLAY/DISCARD/LEAVE by tag.
+                record = DeadLetterConsumer._decode_and_track(raw_message, ack_tracker)
                 hooks.message_by_tag[record.delivery_tag] = raw_message
                 yield record
 
@@ -584,14 +604,16 @@ def mock_dlq_browse(mocker):
 #: non-durable half of the regression is about.
 _REAL_GET_INSTANCE = NonDurableQueueConsumer.get_instance
 
-#: The id the stubbed broker reports for a freshly created durable queue.
+#: The id a server-assigned durable create gets in these tests: the stubbed
+#: mint in ``durable_broker`` hands it out, and the stubbed broker names the
+#: queue after it.
 CREATED_QUEUE_ID = "expired-token-regression-queue"
 
 
 @pytest.fixture
 def jwt_unverified_source(mocker):
     """
-    Select the opt-in ``jwtUnverified`` ``principal_source``.
+    Select the shipped default ``principal_source``.
 
     The suite's module-level baseline is ``jwt``, whose decoder refuses an
     expired token up front -- so the case under test only exists under
@@ -655,7 +677,15 @@ def durable_broker(mocker, mock_chan):
     """
     Stub the broker work ``create_queue`` does AFTER it has resolved the
     principal, leaving the resolution itself real.
+
+    A server-assigned create mints its id before its permission check and
+    returns that id, so the mint is pinned to ``CREATED_QUEUE_ID`` here,
+    through the consumer module's own ``uuid`` binding so nothing else's
+    uuids change.
     """
+    mint = mocker.patch.object(durable_queue_consumer, "uuid")
+    mint.uuid4.return_value = CREATED_QUEUE_ID
+
     queue = mocker.MagicMock()
     queue.name = f"event-queue:{CREATED_QUEUE_ID}"
     mocker.patch.object(

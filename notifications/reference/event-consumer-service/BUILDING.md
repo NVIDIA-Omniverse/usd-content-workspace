@@ -8,10 +8,10 @@ This guide describes how to build and run the Event Consumer Service from source
 ## Prerequisites
 
 - Install `uv`: https://docs.astral.sh/uv/getting-started/installation/
-- To start the service, a reachable RabbitMQ broker. For local use, run one in Docker:
+- To start the service, a reachable RabbitMQ broker. For local use, run the `-management` image in Docker, publishing the AMQP port and the management API port; the service reads that API only if you turn on its management API switch (below):
 
   ```bash
-  docker run -d -p 5672:5672 rabbitmq:4.1.3
+  docker run -d -p 5672:5672 -p 15672:15672 rabbitmq:4.1.3-management
   ```
 
 ## Building from source
@@ -24,11 +24,23 @@ Install the dependencies into a virtual environment:
 uv sync
 ```
 
-Start the service. It connects to RabbitMQ at `OMNI_EVENTS_RABBITMQ_URI`, which defaults to `amqp://127.0.0.1:5672` (the broker above); set it to point anywhere else. It also needs an authentication mode: the built-in default, `jwtUnverified`, is refused at startup without an explicit opt-in, so for a local run without tokens select `disabled` (requests then need no bearer token, and permission checks stay off). `README.md` lists the other settings, including the modes that verify tokens.
+Start the service. It connects to RabbitMQ at `OMNI_EVENTS_RABBITMQ_URI`, which defaults to `amqp://127.0.0.1:5672` (the broker above); set it to point anywhere else:
 
 ```bash
-OMNI_EVENTS_PRINCIPAL_SOURCE=disabled uv run start
+uv run start
 ```
+
+By default the service does not use the broker's management API. To try the mode in which a durable-queue filter update replaces the queue's whole filter set, read from the broker, turn on `OMNI_EVENTS_RABBITMQ_MANAGEMENT_ENABLED`. The service then refuses to start without the management API base URL and a management credential. Against the local broker above, its default `guest` user serves:
+
+```bash
+export OMNI_EVENTS_RABBITMQ_MANAGEMENT_ENABLED=true
+export OMNI_EVENTS_RABBITMQ_MANAGEMENT_URL=http://127.0.0.1:15672
+export OMNI_EVENTS_RABBITMQ_MANAGEMENT_USERNAME=guest
+export OMNI_EVENTS_RABBITMQ_MANAGEMENT_PASSWORD=guest
+uv run start
+```
+
+A deployment uses a dedicated read-only user instead. The operator guide's Broker page ("Service access to the management API") describes the switch and the user, and its Configuration page lists the other settings.
 
 Optionally, run the test suite to verify the build. It does not need a broker:
 

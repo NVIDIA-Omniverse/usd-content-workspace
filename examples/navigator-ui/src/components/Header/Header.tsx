@@ -20,12 +20,15 @@ import logo from "@/assets/logo.png";
 import { AppMenu } from "@/components/AppMenu";
 import { ReferencesMenu } from "@/components/ReferencesMenu";
 import { constructPathNavLink } from "@/hooks/usePathNavigation";
+import { useSearchAvailable } from "@/hooks/useSearchAvailable";
 import { rootFolderPath, useActiveConnection } from "@/state/appStore";
 import { getParents, getPathName } from "@/util/url";
+import { SearchControls } from "./SearchControls";
 import styles from "./Header.module.css";
 
 export function Header() {
   const activeConnection = useActiveConnection();
+  const searchAvailable = useSearchAvailable(activeConnection);
 
   const breadcrumbs = useMemo(() => {
     if (!activeConnection) {
@@ -78,6 +81,7 @@ export function Header() {
           </Badge>
         ))}
       </Breadcrumbs>
+      {activeConnection && searchAvailable && <SearchControls connection={activeConnection} />}
       <ReferencesMenu />
       <AppMenu />
     </Group>

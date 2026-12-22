@@ -34,7 +34,7 @@ use url::Url;
 
 use crate::{
     common::url::URI_COMPONENT_SET,
-    pubsub::azure_service_bus::types::{BoxError, IdentityResolver},
+    pubsub::azure_service_bus::types::{BoxError, IdentityResolution, IdentityResolver},
 };
 
 pub mod error;
@@ -55,7 +55,23 @@ impl AzureIdentityResolver {
         }
     }
 
-    async fn try_resolve_identity(&self, address: &str, etag: &str) -> Result<Option<String>, error::Error> {
+    async fn try_resolve_identity(&self, address: &str, etag: &str) -> Result<IdentityResolution, error::Error> {
+        let resolution = self.try_resolve_sourced_identity(address, etag).await?;
+        let counter = match &resolution {
+            SourcedIdentityResolution::LatestState(_) => &self.metrics.resolved_from_latest_state,
+            SourcedIdentityResolution::VersionList(_) => &self.metrics.resolved_from_version_list,
+            SourcedIdentityResolution::Missing => &self.metrics.resolved_missing,
+        };
+        counter.add(1);
+
+        Ok(resolution.into())
+    }
+
+    async fn try_resolve_sourced_identity(
+        &self,
+        address: &str,
+        etag: &str,
+    ) -> Result<SourcedIdentityResolution, error::Error> {
         debug_assert!(!etag.starts_with('"'));
         debug_assert!(!etag.ends_with('"'));
 
@@ -94,11 +110,15 @@ impl AzureIdentityResolver {
             },
             MaybeResolvedVersionId::VersioningDisabled => {
                 debug!("version tag is missing from the get_properties response, falling back to unversioned");
-                return Ok(Some(create_unversioned_identity(address, etag)));
+                return Ok(SourcedIdentityResolution::LatestState(create_unversioned_identity(
+                    address, etag,
+                )));
             },
             MaybeResolvedVersionId::Resolved(version) => {
-                debug!(?version, "version tag resolved");
-                return Ok(Some(create_versioned_identity(address, etag, &version)));
+                debug!(?version, "version tag resolved from the latest state");
+                return Ok(SourcedIdentityResolution::LatestState(create_versioned_identity(
+                    address, etag, &version,
+                )));
             },
         }
 
@@ -113,17 +133,21 @@ impl AzureIdentityResolver {
             },
             MaybeResolvedVersionId::VersioningDisabled => {
                 debug!("version tag is missing from the list_blobs response, falling back to unversioned");
-                return Ok(Some(create_unversioned_identity(address, etag)));
+                return Ok(SourcedIdentityResolution::VersionList(create_unversioned_identity(
+                    address, etag,
+                )));
             },
             MaybeResolvedVersionId::Resolved(version) => {
-                debug!(?version, "version tag resolved");
-                return Ok(Some(create_versioned_identity(address, etag, &version)));
+                debug!(?version, "version tag resolved from the version list");
+                return Ok(SourcedIdentityResolution::VersionList(create_versioned_identity(
+                    address, etag, &version,
+                )));
             },
         }
 
         debug!("failed to resolve version tag");
 
-        Ok(None)
+        Ok(SourcedIdentityResolution::Missing)
     }
 
     async fn try_resolve_version_id_with_get_metadata(
@@ -182,7 +206,7 @@ impl AzureIdentityResolver {
             .include_deleted(true)
             .prefix(blob.to_string())
             .into_stream();
-        while let Some(page) = stream
+        'pages: while let Some(page) = stream
             .try_next()
             .with_latency_metric(&self.metrics.list_blobs_latency)
             .await
@@ -203,7 +227,7 @@ impl AzureIdentityResolver {
                 // Response entries are sorted alphabetically. We can stop listing entries once we've encountered
                 // a different blob name.
                 if item.name != blob {
-                    break;
+                    break 'pages;
                 }
 
                 let Some(version_id) = item.version_id else {
@@ -227,7 +251,7 @@ impl AzureIdentityResolver {
 
 #[async_trait::async_trait]
 impl IdentityResolver for AzureIdentityResolver {
-    async fn resolve_identity(&self, address: &str, etag: &str) -> Result<Option<String>, BoxError> {
+    async fn resolve_identity(&self, address: &str, etag: &str) -> Result<IdentityResolution, BoxError> {
         debug_assert!(!etag.starts_with('"'));
         debug_assert!(!etag.ends_with('"'));
 
@@ -245,6 +269,25 @@ enum MaybeResolvedVersionId {
     VersioningDisabled,
     NotResolved,
     Resolved(String),
+}
+
+/// Identity resolution outcome annotated with the source of the resolved identity.
+#[derive(Debug)]
+enum SourcedIdentityResolution {
+    LatestState(String),
+    VersionList(String),
+    Missing,
+}
+
+impl From<SourcedIdentityResolution> for IdentityResolution {
+    fn from(value: SourcedIdentityResolution) -> Self {
+        match value {
+            SourcedIdentityResolution::LatestState(identity) | SourcedIdentityResolution::VersionList(identity) => {
+                Self::Resolved(identity)
+            },
+            SourcedIdentityResolution::Missing => Self::Stale,
+        }
+    }
 }
 
 fn create_unversioned_identity(address: Address, etag: &str) -> String {
@@ -294,7 +337,10 @@ mod tests {
     use rstest::{fixture, rstest};
     use storage_core::azure::Storage;
 
-    use crate::{common::url::URI_COMPONENT_SET, pubsub::azure_service_bus::types::IdentityResolver};
+    use crate::{
+        common::url::URI_COMPONENT_SET,
+        pubsub::azure_service_bus::types::{IdentityResolution, IdentityResolver},
+    };
 
     use super::AzureIdentityResolver;
 
@@ -364,6 +410,8 @@ mod tests {
                 .expect("delete blob failed");
         }
 
+        // Reads by identity through v1alpha, whose resource identity surface is deprecated.
+        #[allow(deprecated)]
         async fn read_from_identity(&self, identity: impl Into<String>) -> Bytes {
             use bytes::BytesMut;
             use storage_core::traits::{fileobject::v1alpha::*, Request};
@@ -460,12 +508,13 @@ mod tests {
             .await
             .expect("failed to resolve blob identity");
 
+        let expected_blob_identity = helpers.get_blob_version_url(&blob_name, &blob_etag, &blob_version);
         assert_eq!(
             blob_identity,
-            Some(helpers.get_blob_version_url(&blob_name, &blob_etag, &blob_version))
+            IdentityResolution::Resolved(expected_blob_identity.clone())
         );
 
-        let read_blob_data = helpers.read_from_identity(&blob_identity.unwrap()).await;
+        let read_blob_data = helpers.read_from_identity(&expected_blob_identity).await;
 
         assert_eq!(read_blob_data, blob_data);
     }
@@ -484,12 +533,13 @@ mod tests {
             .await
             .expect("failed to resolve blob identity");
 
+        let expected_blob_identity = helpers.get_blob_version_url(&blob_name, &blob_etag, &blob_version);
         assert_eq!(
             blob_identity,
-            Some(helpers.get_blob_version_url(&blob_name, &blob_etag, &blob_version))
+            IdentityResolution::Resolved(expected_blob_identity.clone())
         );
 
-        let read_blob_data = helpers.read_from_identity(&blob_identity.unwrap()).await;
+        let read_blob_data = helpers.read_from_identity(&expected_blob_identity).await;
 
         assert_eq!(read_blob_data, blob_data);
     }
@@ -507,7 +557,7 @@ mod tests {
             .await
             .expect("failed to resolve blob identity");
 
-        assert_eq!(blob_identity, None);
+        assert_eq!(blob_identity, IdentityResolution::Stale);
     }
 
     #[rstest]
@@ -526,7 +576,7 @@ mod tests {
 
         assert_eq!(
             blob_identity,
-            Some(helpers.get_blob_version_url(&blob_name, &blob_etag, &blob_version))
+            IdentityResolution::Resolved(helpers.get_blob_version_url(&blob_name, &blob_etag, &blob_version))
         );
     }
 }

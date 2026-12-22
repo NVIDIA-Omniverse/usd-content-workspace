@@ -54,6 +54,16 @@ impl TestServices {
         }
     }
 
+    fn storage_service(&self, backend: Backend) -> &StorageService {
+        match backend {
+            #[cfg(feature = "dynamodb")]
+            Backend::DynamoDB => &self.dynamodb_storage_service,
+            #[cfg(feature = "cosmosdb")]
+            Backend::CosmosDB => &self.cosmosdb_storage_service,
+            Backend::Postgres => &self.postgres_storage_service,
+        }
+    }
+
     fn url_builder(&self, backend: Backend) -> UrlBuilder {
         match backend {
             #[cfg(feature = "dynamodb")]
@@ -483,17 +493,20 @@ async fn test_delete_metadata_conditionally_returns_failed_precondition_on_inval
 }
 
 #[rstest]
-#[case::grpc(Interface::Grpc)]
-#[case::rest(Interface::Rest)]
+#[case(Backend::Postgres, Interface::Grpc)]
+#[case(Backend::Postgres, Interface::Rest)]
+#[cfg_attr(feature = "dynamodb", case(Backend::DynamoDB, Interface::Grpc))]
+#[cfg_attr(feature = "cosmosdb", case(Backend::CosmosDB, Interface::Grpc))]
 #[test_log::test(tokio::test)]
-async fn test_set_then_get_round_trip(test_services: &TestServices, #[case] interface: Interface) {
+async fn test_set_then_get_round_trip(
+    test_services: &TestServices,
+    #[case] backend: Backend,
+    #[case] interface: Interface,
+) {
     use get_metadata_batch_response_entry::Outcome;
 
-    let client = test_services.metadata_v1beta_client(Backend::Postgres, interface).await;
-    let uri = test_services
-        .url_builder(Backend::Postgres)
-        .path(get_random_path())
-        .to_string();
+    let client = test_services.metadata_v1beta_client(backend, interface).await;
+    let uri = test_services.url_builder(backend).path(get_random_path()).to_string();
     let value = string_value("round-trip");
 
     let etag = client
@@ -515,17 +528,20 @@ async fn test_set_then_get_round_trip(test_services: &TestServices, #[case] inte
 }
 
 #[rstest]
-#[case::grpc(Interface::Grpc)]
-#[case::rest(Interface::Rest)]
+#[case(Backend::Postgres, Interface::Grpc)]
+#[case(Backend::Postgres, Interface::Rest)]
+#[cfg_attr(feature = "dynamodb", case(Backend::DynamoDB, Interface::Grpc))]
+#[cfg_attr(feature = "cosmosdb", case(Backend::CosmosDB, Interface::Grpc))]
 #[test_log::test(tokio::test)]
-async fn test_update_batch_all_success(test_services: &TestServices, #[case] interface: Interface) {
+async fn test_update_batch_all_success(
+    test_services: &TestServices,
+    #[case] backend: Backend,
+    #[case] interface: Interface,
+) {
     use update_metadata_batch_response_entry::Outcome;
 
-    let client = test_services.metadata_v1beta_client(Backend::Postgres, interface).await;
-    let uri = test_services
-        .url_builder(Backend::Postgres)
-        .path(get_random_path())
-        .to_string();
+    let client = test_services.metadata_v1beta_client(backend, interface).await;
+    let uri = test_services.url_builder(backend).path(get_random_path()).to_string();
 
     let response = client
         .update_metadata_batch_sorted(UpdateMetadataBatchRequest {
@@ -542,17 +558,20 @@ async fn test_update_batch_all_success(test_services: &TestServices, #[case] int
 }
 
 #[rstest]
-#[case::grpc(Interface::Grpc)]
-#[case::rest(Interface::Rest)]
+#[case(Backend::Postgres, Interface::Grpc)]
+#[case(Backend::Postgres, Interface::Rest)]
+#[cfg_attr(feature = "dynamodb", case(Backend::DynamoDB, Interface::Grpc))]
+#[cfg_attr(feature = "cosmosdb", case(Backend::CosmosDB, Interface::Grpc))]
 #[test_log::test(tokio::test)]
-async fn test_update_batch_all_error(test_services: &TestServices, #[case] interface: Interface) {
+async fn test_update_batch_all_error(
+    test_services: &TestServices,
+    #[case] backend: Backend,
+    #[case] interface: Interface,
+) {
     use update_metadata_batch_response_entry::Outcome;
 
-    let client = test_services.metadata_v1beta_client(Backend::Postgres, interface).await;
-    let uri = test_services
-        .url_builder(Backend::Postgres)
-        .path(get_random_path())
-        .to_string();
+    let client = test_services.metadata_v1beta_client(backend, interface).await;
+    let uri = test_services.url_builder(backend).path(get_random_path()).to_string();
 
     let response = client
         .update_metadata_batch_sorted(UpdateMetadataBatchRequest {
@@ -569,17 +588,16 @@ async fn test_update_batch_all_error(test_services: &TestServices, #[case] inter
 }
 
 #[rstest]
-#[case::grpc(Interface::Grpc)]
-#[case::rest(Interface::Rest)]
+#[case(Backend::Postgres, Interface::Grpc)]
+#[case(Backend::Postgres, Interface::Rest)]
+#[cfg_attr(feature = "dynamodb", case(Backend::DynamoDB, Interface::Grpc))]
+#[cfg_attr(feature = "cosmosdb", case(Backend::CosmosDB, Interface::Grpc))]
 #[test_log::test(tokio::test)]
-async fn test_update_batch_mixed(test_services: &TestServices, #[case] interface: Interface) {
+async fn test_update_batch_mixed(test_services: &TestServices, #[case] backend: Backend, #[case] interface: Interface) {
     use update_metadata_batch_response_entry::Outcome;
 
-    let client = test_services.metadata_v1beta_client(Backend::Postgres, interface).await;
-    let uri = test_services
-        .url_builder(Backend::Postgres)
-        .path(get_random_path())
-        .to_string();
+    let client = test_services.metadata_v1beta_client(backend, interface).await;
+    let uri = test_services.url_builder(backend).path(get_random_path()).to_string();
 
     let response = client
         .update_metadata_batch_sorted(UpdateMetadataBatchRequest {
@@ -593,6 +611,141 @@ async fn test_update_batch_mixed(test_services: &TestServices, #[case] interface
 
     assert_matches!(response.results[0].outcome, Some(Outcome::Success(_)));
     assert_matches!(&response.results[1].outcome, Some(Outcome::Error(_)));
+}
+
+/// A resource address that ends in a slash reads what was written through it with the slash encoded otherwise.
+#[rstest]
+#[case(Backend::Postgres, Interface::Grpc)]
+#[case(Backend::Postgres, Interface::Rest)]
+#[cfg_attr(feature = "dynamodb", case(Backend::DynamoDB, Interface::Grpc))]
+#[cfg_attr(feature = "cosmosdb", case(Backend::CosmosDB, Interface::Grpc))]
+#[test_log::test(tokio::test)]
+async fn test_set_then_get_resource_address_with_trailing_slash(
+    test_services: &TestServices,
+    #[case] backend: Backend,
+    #[case] interface: Interface,
+    #[values(("/", "%2F"), ("%2F", "/"), ("%2f", "%2F"))] slashes: (&str, &str),
+) {
+    use get_metadata_batch_response_entry::Outcome;
+
+    let (set_slash, get_slash) = slashes;
+    let client = test_services.metadata_v1beta_client(backend, interface).await;
+    let uri = test_services.url_builder(backend).path(get_random_path()).to_string();
+    let value = string_value("trailing-slash");
+
+    let etag = client
+        .set_metadata_value(location(format!("{uri}{set_slash}")), "key", value.clone())
+        .await
+        .expect("set failed");
+
+    let get = client
+        .get_metadata_batch_sorted(GetMetadataBatchRequest {
+            requests: vec![get_entry(&format!("{uri}{get_slash}"), "key")],
+        })
+        .await
+        .expect("get metadata batch failed");
+
+    assert_matches!(
+        &get.results[0].outcome,
+        Some(Outcome::Success(entry)) if entry.value == Some(value) && entry.etag == etag
+    );
+}
+
+/// A batch with an entry without a resource location is rejected as a whole, without writing its other entries.
+#[rstest]
+#[case(Backend::Postgres)]
+#[cfg_attr(feature = "dynamodb", case(Backend::DynamoDB))]
+#[cfg_attr(feature = "cosmosdb", case(Backend::CosmosDB))]
+#[test_log::test(tokio::test)]
+async fn test_update_batch_missing_resource_location_is_rejected(
+    test_services: &TestServices,
+    #[case] backend: Backend,
+) {
+    use get_metadata_batch_response_entry::Outcome;
+
+    let client = test_services.metadata_v1beta_client(backend, Interface::Grpc).await;
+    let uri = test_services.url_builder(backend).path(get_random_path()).to_string();
+
+    let status = client
+        .update_metadata_batch_sorted(UpdateMetadataBatchRequest {
+            requests: vec![
+                update_entry(&uri, "key", string_value("value"), None),
+                UpdateMetadataBatchRequestEntry {
+                    resource_location: None,
+                    ..update_entry(&uri, "key", string_value("value"), None)
+                },
+            ],
+        })
+        .await
+        .expect_err("update metadata batch succeeded");
+    let response = client
+        .get_metadata_batch_sorted(GetMetadataBatchRequest {
+            requests: vec![get_entry(&uri, "key")],
+        })
+        .await
+        .expect("get metadata batch failed");
+
+    assert_eq!(status.code(), tonic::Code::InvalidArgument);
+    assert_matches!(
+        &response.results[0].outcome,
+        Some(Outcome::Error(error)) if error.code == batch_error_entry::Code::NotFound as i32
+    );
+}
+
+/// A REST batch entry without a resource location, or with a resource location of an unknown kind, rejects the batch
+/// as a whole.
+#[rstest]
+#[case::missing(Backend::Postgres, None)]
+#[case::empty(Backend::Postgres, Some(serde_json::json!({})))]
+#[cfg_attr(feature = "dynamodb", case::missing_dynamodb(Backend::DynamoDB, None))]
+#[cfg_attr(feature = "dynamodb", case::empty_dynamodb(Backend::DynamoDB, Some(serde_json::json!({}))))]
+#[cfg_attr(feature = "cosmosdb", case::missing_cosmosdb(Backend::CosmosDB, None))]
+#[cfg_attr(feature = "cosmosdb", case::empty_cosmosdb(Backend::CosmosDB, Some(serde_json::json!({}))))]
+#[test_log::test(tokio::test)]
+async fn test_update_batch_missing_resource_location_is_rejected_over_rest(
+    test_services: &TestServices,
+    #[case] backend: Backend,
+    #[case] resource_location: Option<serde_json::Value>,
+) {
+    use crate::common::clients::utils::get_headers;
+    use get_metadata_batch_response_entry::Outcome;
+    use serde_json::json;
+
+    let client = test_services.metadata_v1beta_client(backend, Interface::Rest).await;
+    let uri = test_services.url_builder(backend).path(get_random_path()).to_string();
+    let mut entry = json!({ "user_metadata_key": "key", "user_metadata": "value" });
+    if let Some(resource_location) = resource_location {
+        entry["resource_location"] = resource_location;
+    }
+    let body = json!({
+        "requests": [
+            { "resource_location": { "resource_address": uri }, "user_metadata_key": "key", "user_metadata": "value" },
+            entry,
+        ],
+    });
+
+    let response = reqwest::Client::new()
+        .put(format!(
+            "{}/v1beta/metadata",
+            test_services.storage_service(backend).rest_endpoint()
+        ))
+        .headers(get_headers())
+        .json(&body)
+        .send()
+        .await
+        .expect("update metadata batch request failed");
+    let written = client
+        .get_metadata_batch_sorted(GetMetadataBatchRequest {
+            requests: vec![get_entry(&uri, "key")],
+        })
+        .await
+        .expect("get metadata batch failed");
+
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_matches!(
+        &written.results[0].outcome,
+        Some(Outcome::Error(error)) if error.code == batch_error_entry::Code::NotFound as i32
+    );
 }
 
 fn location(uri: impl Into<String>) -> ResourceLocation {

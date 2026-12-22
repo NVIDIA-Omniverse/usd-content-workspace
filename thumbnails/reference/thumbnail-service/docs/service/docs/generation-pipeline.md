@@ -3,7 +3,49 @@
 
 The **thumbnail task-worker** (`task-worker`) is the conversion half of the pipeline: a separate binary and a separate Deployment rendered by the same Helm chart, scaled independently of the API. It consumes `omni.thumbnail.generate` work from its own durable Notification queue — **WorkerEventQueue** — downloads the source from storage, converts it, uploads the thumbnail to the destination the service resolved, and asks Thumbnail Service to record the association over gRPC. It serves no API.
 
+The default deployment uses asynchronous generation. With `synchronousMode: true`,
+the API service downloads, converts, uploads, and associates the thumbnail before
+responding. The worker and its queue are absent; the format and processing-limit
+descriptions below still apply. Queue, acknowledgement, worker metrics, and worker
+shutdown sections describe asynchronous mode only.
+
 This page describes the worker's boundaries, its queue, the consume loop, the acknowledgement rules, the classification of failures, the conversion pipeline and its bounds, the supported transforms and encodings, the association call, its probe surface, and how to size it. The producing side — how the service decides what to generate — is in {ref}`Storage event consumption <thumbnail-service-event-consumption-storage-event-consumption>`.
+
+(thumbnail-service-generation-pipeline-synchronous-generation-limits)=
+## Synchronous generation limits
+
+With `synchronousMode: true`, each requested output waits for capacity, downloads the source with the
+caller's credentials, converts it, uploads it with the service identity, and records its association
+under that identity. Outputs in one request are processed sequentially. The service uses the same
+formats, transforms, defaults and destination template as the worker.
+
+`workerRuntime.maxConcurrentConversions`, `maxSourceBytes`, `maxDecodedPixels` and
+`maxTransformPeakBytes` apply to the service in this mode. One concurrency slot covers the output
+attempt through association. `workerRuntime.outboundRequestTimeout` (default `30s`) also bounds the
+whole attempt, starting before capacity waiting and including association pruning. It does not reset
+between stages. When it expires, the output fails and remaining specifications in that request are
+reported as not attempted. A running conversion can outlive the timeout and keeps its slot until it exits.
+The timeout log records the intended destination and whether Storage confirmed the upload.
+It strips URL userinfo, query parameters, and fragments. An unparseable, opaque, or oversized
+destination appears as a placeholder.
+
+A sync success means upload and association completed, while async success means work was accepted.
+Both use the same HTTP `202` / gRPC `OK` and failed-only response. The API documentation describes the
+complete status and failure contract. Query successful associations immediately after a sync response;
+an async caller must wait for the worker.
+
+Association metadata is written on the source and then on the thumbnail; these writes are not a
+transaction. If the deadline expires between them, the uploaded blob and source-side association can
+remain while the output is reported as failed. An already-issued Storage write can still commit after
+the response. The service does not continue association or roll it back in the background, and later
+specifications remain unattempted. A timeout can also occur while duplicate metadata is being pruned
+after both writes committed. A lost response does not imply rollback or guarantee later completion;
+an uploaded blob with no source-side association is not discoverable through association queries.
+
+Size the API service for conversion using
+{ref}`Synchronous deployment <thumbnail-service-deployment-synchronous-deployment>`; the async
+orchestrator's default memory limit is not a suitable inline-conversion allocation. Worker drain,
+acknowledgement and retry settings do not apply to inline work.
 
 (thumbnail-service-generation-pipeline-role-and-boundaries)=
 ## Role and boundaries
@@ -41,6 +83,12 @@ thumbnail-service-worker-<sha256 hex of the sorted, de-duplicated, comma-joined 
 The digest is the same one StorageEventQueue's id ends in for the same `NOTIFICATIONS_QUEUE_RESOURCE_PREFIXES`; the `-worker-` segment alone keeps the two ids distinct. The queue carries one filter group for `omni.thumbnail.generate` with one greedy-prefix filter per configured prefix, matched against the **source** address the envelope names. An empty filter list binds a queue that receives nothing while every call succeeds, which is why the prefixes are required: a worker whose prefix set has drifted from the orchestrator's sits at zero deliveries with no error anywhere, indistinguishable from no eligible files arriving. The digest comparison in a queue listing is the check for that.
 
 A queue deleted underneath a running worker surfaces as `NOT_FOUND` on the stream; the worker re-provisions and reconnects without a restart.
+
+When the orchestrator selects request headers for a generate event, the worker carries
+those headers on its Storage download, upload, and association calls. Its own credentials
+and trace context take precedence. See {ref}`Forwarded headers <thumbnail-service-notifications-forwarded-headers>`
+for the event field and bounds, and {ref}`Request header forwarding <thumbnail-service-observability-request-header-forwarding>`
+for the opt-in configuration.
 
 (thumbnail-service-generation-pipeline-consume-loop-and-concurrency)=
 ## Consume loop and concurrency
@@ -121,18 +169,20 @@ Three bounds are checked **before** allocation, so an oversized input is a deter
 |---|---|---|---|
 | Source bytes | `MAX_SOURCE_BYTES` (`workerRuntime.maxSourceBytes`) | `67108864` (64 MiB) | The encoded source, on the declared size and on the running download total. |
 | Decoded pixels | `MAX_DECODED_PIXELS` (`workerRuntime.maxDecodedPixels`) | `64000000` (64 MP, decimal — roughly 8000×8000) | The decoded image, from the header before allocation, plus a decoder-level allocation cap of 4 bytes per pixel as a second defense against a lying header. |
-| Transform peak bytes | `MAX_TRANSFORM_PEAK_BYTES` (`workerRuntime.maxTransformPeakBytes`) | `1073741824` (1 GiB) | The peak resident memory of one conversion. **This, not the pixel bound, is what the pod's memory limit is sized against.** |
+| Transform peak bytes | `MAX_TRANSFORM_PEAK_BYTES` (`workerRuntime.maxTransformPeakBytes`) | `1073741824` (1 GiB) | Largest estimated peak allocation the service accepts during a transform. The pod memory calculation uses the larger of this limit and the JPEG alpha-flattening peak for each conversion slot. |
 
-The peak is set by the **resample**, not the decode. A resize runs in two passes, and the first allocates a working buffer of `source_width × new_height` at 16 bytes per pixel while both the source and the result are resident:
+A resize uses a working buffer of `source_width × new_height` at 16 bytes per pixel. The resample peak includes the decoded source, this working buffer and the result.
 
 ```text
 peak = source_width × source_height × source_bytes_per_pixel
      + source_width × new_height × 16
      + new_width × new_height × source_bytes_per_pixel
-     + extra resident buffers (FIT canvas, SMART crop copy)
+     + extra buffers held during the resample (such as a smart crop's RGB copy)
 ```
 
-The working buffer's width comes from the **source**, so it does not shrink with the request: a 1,000,000×64 image is exactly 64 MP and passes the pixel bound, yet a 100×100 thumbnail of it would peak near 1.7 GiB and is refused. The largest conversion the API contract permits — a 64 MP source resampled to 8192×8192 — peaks near 2 GiB and is refused at the default budget by design; the realistic worst case for the chart's `256x256,512x512` sizes is a 64 MP 16-bit gray-plus-alpha PNG flattened for JPEG output, about 553 MiB, leaving roughly 1.85× headroom. Raise `MAX_TRANSFORM_PEAK_BYTES` and the memory limit together if a deployment must serve the ceiling. Derived dimensions are computed without saturation; an overflow counts as exceeding the budget. A rejection reports the computed peak and the configured budget.
+For example, resampling an 8000×8000 RGBA8 source to 512×512 needs about 308 MiB. With the same source and an 8192×8192 result, the estimate rises to about 1500 MiB and exceeds the default 1 GiB budget. An unusually wide source can also exceed the budget at a small output size. A 1,000,000×64 source resized to exactly 100×100 requires 1.6 GB for the working buffer alone.
+
+Flattening alpha for JPEG happens before resizing. For a 64 MP 16-bit gray-plus-alpha source, the decoded image and the RGBA8 copy briefly occupy about 488 MiB together. Only the RGBA8 copy carries into the resize. The service checks the `FIT` letterbox canvas separately when allocating it after the resize. It also rejects a resize if a derived dimension overflows. A rejected resample reports its estimated peak and the configured budget. If your workload requires a larger budget, check the conversion pod's memory limit against the {ref}`sizing formula <thumbnail-service-generation-pipeline-sizing>`.
 
 (thumbnail-service-generation-pipeline-transforms-and-crop-strategies)=
 ## Transforms and crop strategies
@@ -206,14 +256,15 @@ Liveness is deliberately weaker than readiness: a worker reconnecting after a st
 
 `thumbnailWorker.replicaCount` (and the worker HPA, on by default at 2–20 replicas targeting 70% CPU) is the "number of workers" knob: the worker is single-process and scales horizontally, one blast radius per pod. `workerRuntime.maxConcurrentConversions` controls how much each replica does at once, and the two are sized together.
 
-**Memory** is bounded by the transform peak budget, one budget per in-flight conversion. The chart refuses to render when the limit cannot cover it:
+**Memory.** Before the transform, JPEG alpha flattening can use up to eight bytes per allowed source pixel. The decoder can use four and the RGBA8 copy can use another four while the decoded image is still resident. The chart budgets for the larger of the flattening and transform peaks in each slot and adds 200 MiB for the process.
 
 ```text
-limits.memory  ≥  maxConcurrentConversions × maxTransformPeakBytes + 200 MiB idle
-                  2 × 1 GiB + 200 MiB ≈ 2.2 GiB  →  2304Mi
+bytes per slot = max(8 × maxDecodedPixels, maxTransformPeakBytes)
+minimum limit  = 200 MiB + maxConcurrentConversions × bytes per slot
+defaults       = 200 MiB + 2 × 1 GiB = 2248 MiB
 ```
 
-The default request of `750Mi` is the typical JPEG working set measured under load, not the worst case; the gap is intentional so the autoscaler packs on observed draw. Anything over the budget is a permanent conversion failure, not an OOM kill.
+The default request of `750Mi` reflects the typical JPEG working set measured under load. The default limit is `2304Mi`. The chart checks configuration at render time. Actual peak process memory depends on the workload and allocator overhead.
 
 **CPU** is sized against concurrency from measurement: each slot averages about 0.6 of a core across download, convert, upload, and associate, so two slots draw roughly 1.2–1.4 cores — the `1300m` request keeps utilization above the HPA target under backlog — and the `2500m` limit is the ceiling two single-threaded conversions can usefully draw plus headroom for acknowledgements and probes. The CPU **limit**, not the node, sizes the worker's internal concurrency (the cgroup quota is read and rounded down), which is safe only because conversion runs off the main processing loop. Throughput for reference: about 600 conversions per minute per worker on the load-test corpus.
 

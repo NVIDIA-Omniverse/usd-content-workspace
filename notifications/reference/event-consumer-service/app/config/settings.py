@@ -4,13 +4,13 @@
 from __future__ import annotations
 
 import os
-from functools import cache
+import urllib.parse
 from typing import List, Self
 
 from dotenv import load_dotenv
 from notification_common.config import common_settings
 from notification_common.errors.errors import ServerError
-from pydantic import Field, model_validator
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import SettingsConfigDict
 from pydantic_settings.sources import (
     PydanticBaseSettingsSource,
@@ -20,6 +20,10 @@ from pydantic_settings.sources import (
 from app.config.event_permission import EventPermission
 
 ENV_PREFIX = common_settings.CommonSettings.model_config["env_prefix"]
+
+# The request header the non-durable stream's reconnect token arrives in, lower
+# case. validate_access_log_headers keeps it out of access records.
+_RECONNECT_TOKEN_HEADER = "last-event-id"
 
 load_dotenv()
 
@@ -64,6 +68,16 @@ class Settings(common_settings.CommonSettings):
     )
     storage_permissions_endpoints: list[str] = []
     storage_permissions_enabled: bool = False
+    # Per-queue durable-queue authorization (opt-in). When true, each
+    # durable-queue permission check (create, consume, update, delete) names
+    # the queue as its resource, DurableQueue::"<queue_id>", so the permission
+    # service can grant or refuse each queue separately. Grants that leave
+    # the resource unconstrained still match every queue, so turning this on
+    # changes no decision until per-queue grants are added and the broad ones
+    # narrowed. When false, the checks name no resource, as they always did.
+    # It is a mode of the permission service's checks, so it needs
+    # permissions_enabled; validate_auth_settings refuses it without.
+    per_queue_permissions_enabled: bool = False
     event_permissions: List[EventPermission] = []
     non_durable_queue_ttl_seconds: int = 20
     # How often an idle consume/browse loop checks that its own AMQP
@@ -83,11 +97,59 @@ class Settings(common_settings.CommonSettings):
     # clear of the delivery-limit. Materially below the pool default of
     # 500; the tuning phase finalizes the production value. Must be >= 1:
     # a prefetch of 0 means "unlimited" to set_qos, defeating the bound.
-    durable_consumer_prefetch_count: int = Field(default=20, ge=1)
-    server_ack_delay_seconds: float = 2.0
-    previously_visible_paths_ttl_seconds: int = 600
-    unauthorized_recheck_seconds: int = 30
+    # Must be <= 65535: AMQP basic.qos carries prefetch-count in 16 bits, so a
+    # larger value would fail every durable consume at runtime rather than
+    # here, at startup, naming the field.
+    durable_consumer_prefetch_count: int = Field(default=20, ge=1, le=65535)
+    # How long a delivery on the delayed-ack consume paths stays unacked
+    # (see RabbitMQBase._consume_with_delayed_acks): the window that gives the
+    # client time to receive it, traded against the deliveries requeued on a
+    # disconnect. Each unacked delivery counts against the stream's prefetch
+    # meanwhile. Must be >= 0: 0 (ack at the next flush) is a meaningful
+    # choice, while a negative value would only act like 0.
+    server_ack_delay_seconds: float = Field(default=2.0, ge=0)
+    # How long a path that vanished from a storage-API listing stays
+    # authorized, so a late delete event for it still reaches the subscriber.
+    # Must be >= 1: 0 would expire every such path at once and silently turn
+    # off that carry-forward.
+    previously_visible_paths_ttl_seconds: int = Field(default=600, ge=1)
+    # The debounce on storage-API re-checks of a folder the principal was
+    # refused: at most one call per folder per this many seconds. Must be
+    # >= 0: 0 (no debounce) is a meaningful choice, while a negative value
+    # would only act like 0.
+    unauthorized_recheck_seconds: int = Field(default=30, ge=0)
     redis_enabled: bool = False
+    # Whether the service uses the RabbitMQ management HTTP API
+    # (app/lib/rabbitmq/management_api.py). Off by default. While it is on:
+    # - UpdateDurableQueue replaces a durable queue's filters, diffing the new
+    #   filters against the bindings the broker reports for the queue, and
+    #   ignores the request's current_filter_groups;
+    # - with permissions enabled, the warn-only connect-time check of a durable
+    #   consume stream reads the queue's bindings when the principal lacks a
+    #   storage-event permission (the grant-gap warning);
+    # - a dead-letter browse session reads the dead-letter queue's arguments
+    #   and effective policy when it opens, to warn when the queue has no
+    #   delivery limit of its own.
+    # While it is off, UpdateDurableQueue diffs the request's
+    # current_filter_groups (the client's record of the queue's filters)
+    # against new_filter_groups, as the non-durable filter update does, and the
+    # two warn-only checks are skipped; nothing calls the management API.
+    rabbitmq_management_enabled: bool = False
+    # The management API endpoint and read-only credential. They are read, and
+    # required, only while rabbitmq_management_enabled is on: the service then
+    # refuses to start without all three (see
+    # require_rabbitmq_management_settings, which app.main calls before
+    # anything starts) rather than failing updates at runtime. While the switch
+    # is off they are inert. The empty defaults let the settings be imported
+    # without them. The URL is an http or https URL: scheme, host, port and an
+    # optional path prefix, with no credentials, query or fragment in it.
+    # The credential is a user tagged `management` with a permission entry on
+    # the service's vhost whose three patterns are empty; it is never the
+    # policy hook's policymaker credential. The vhost is the one in
+    # rabbitmq_uri, so there is no setting for it here.
+    rabbitmq_management_url: str = ""
+    rabbitmq_management_username: str = ""
+    rabbitmq_management_password: SecretStr = SecretStr("")
     # max Ops queued in a single CacheWriter's buffer before
     # drop-oldest kicks in (units: ops). Must be >= 1: 0 makes
     # asyncio.Queue unbounded and silently disables backpressure.
@@ -108,8 +170,8 @@ class Settings(common_settings.CommonSettings):
     # immutable after declaration, so changing either on a deployment whose
     # DLQ already exists does NOT retune the live queue -- the declare drifts
     # and the service logs the mismatch and carries on against the existing
-    # queue. See the SDD's DLQ argument-drift section and the README's retune
-    # guidance for how to actually change a bound.
+    # queue. See the SDD's DLQ argument-drift section and the operator guide's
+    # Dead-letter queue page for how to actually change a bound.
     dead_letter_queue_message_ttl_ms: int = Field(default=1209600000, ge=1)
     dead_letter_queue_max_length: int = Field(default=1000000, ge=1)
     # Per-session prefetch for the DLQ browse consumer (SR-3.5). Caps how
@@ -117,8 +179,10 @@ class Settings(common_settings.CommonSettings):
     # single global DLQ; concurrent operators / replicas are competing
     # consumers, so this is the per-session page bound, distinct from
     # durable_consumer_prefetch_count. Must be >= 1: a prefetch of 0 means
-    # "unlimited" to set_qos, defeating the bound.
-    dead_letter_browse_prefetch_count: int = Field(default=10, ge=1)
+    # "unlimited" to set_qos, defeating the bound. Must be <= 65535: AMQP
+    # basic.qos carries prefetch-count in 16 bits, so a larger value would
+    # fail every browse at runtime rather than here, at startup.
+    dead_letter_browse_prefetch_count: int = Field(default=10, ge=1, le=65535)
     # Memory-safe non-durable stream cap (SDD SR-3.5 as amended). These
     # three fields feed app/lib/rabbitmq/stream_memory_cap.py, which turns
     # a fleet-wide broker memory budget into a per-pod admission cap. That
@@ -237,12 +301,26 @@ class Settings(common_settings.CommonSettings):
         only its own endpoint; enabling one gate does not require the
         other backend's endpoint, and a disabled gate's endpoint(s) are
         inert.
+
+        Per-queue durable-queue authorization is not a backend of its own
+        but a mode of the permission service's checks, so it is refused
+        without ``permissions_enabled``: otherwise every check would pass
+        while the deployment believed its queues were isolated.
         """
         if self.permissions_enabled and not self.permissions_endpoint:
             raise ServerError(
                 "permissions_enabled is true but permissions_endpoint is "
                 "not configured. Set permissions_endpoint, or disable the "
                 "permission service gate (permissions_enabled=false)."
+            )
+
+        if self.per_queue_permissions_enabled and not self.permissions_enabled:
+            raise ServerError(
+                "per_queue_permissions_enabled is true but permissions_enabled "
+                "is false. Per-queue durable-queue checks are made by the "
+                "permission service, so enable it (permissions_enabled=true), "
+                "or disable per-queue checks "
+                "(per_queue_permissions_enabled=false)."
             )
 
         if self.storage_permissions_enabled and not self.storage_permissions_endpoints:
@@ -256,6 +334,29 @@ class Settings(common_settings.CommonSettings):
         return self
 
     @model_validator(mode="after")
+    def validate_access_log_headers(self):
+        """
+        Refuse an access-log header map that copies ``Last-Event-ID``.
+
+        The non-durable stream's ``Last-Event-ID`` request header is the raw
+        reconnect token, which the service keeps out of all of its telemetry,
+        so no access record may copy it. The header name is compared
+        case-insensitively, as notification-common matches it. The chart
+        refuses the same map at render; this covers a deployment configured
+        without the chart. The message names the header only, never a value.
+        """
+        for field_name, header in self.access_log_headers.items():
+            if header.lower() == _RECONNECT_TOKEN_HEADER:
+                raise ServerError(
+                    f"{ENV_PREFIX}ACCESS_LOG_HEADERS maps the record field "
+                    f"{field_name!r} to the Last-Event-ID header, which carries "
+                    "the non-durable stream's reconnect token. Remove that "
+                    "entry: the reconnect token is never written to access "
+                    "records."
+                )
+        return self
+
+    @model_validator(mode="after")
     def validate_redis_settings(self):
         """
         Validate that redis_uri is provided when redis is enabled.
@@ -263,6 +364,93 @@ class Settings(common_settings.CommonSettings):
         if self.redis_enabled and not self.redis_uri:
             raise ServerError("redis_uri must be provided when redis_enabled is True")
         return self
+
+    def require_rabbitmq_management_settings(self) -> None:
+        """
+        Refuse to start without usable RabbitMQ management API settings while
+        ``rabbitmq_management_enabled`` is on.
+
+        With the switch on, UpdateDurableQueue cannot replace a queue's
+        filters without reading the queue's current bindings through the
+        management API, so a deployment missing any of these would fail every
+        update. ``app.main`` calls this before it starts anything, which moves
+        that failure to startup, where it names exactly what is wrong. With
+        the switch off nothing reads these settings, so this returns at once
+        whatever they hold. The switch is checked here rather than by the
+        caller, so the rule has one home that no caller can bypass.
+
+        It is a method rather than a model validator so that importing the
+        settings -- which the OpenAPI generator, the publish checks and the
+        image's import smoke test all do -- needs no broker configuration; only
+        starting the service does.
+
+        Messages name the variables, never their values: the password is a
+        secret, and an operator may have written credentials into the URL.
+
+        :raises ServerError: If the switch is on and a setting is missing, or
+            the URL is not an ``http``/``https`` URL with a host name and with
+            no credentials, query or fragment in it.
+        """
+        if not self.rabbitmq_management_enabled:
+            return
+
+        values = {
+            "RABBITMQ_MANAGEMENT_URL": self.rabbitmq_management_url,
+            "RABBITMQ_MANAGEMENT_USERNAME": self.rabbitmq_management_username,
+            "RABBITMQ_MANAGEMENT_PASSWORD": (
+                self.rabbitmq_management_password.get_secret_value()
+            ),
+        }
+        missing = [
+            f"{ENV_PREFIX}{name}" for name, value in values.items() if not value.strip()
+        ]
+        if missing:
+            verb = "is" if len(missing) == 1 else "are"
+            raise ServerError(
+                "The RabbitMQ management API settings are required, and "
+                f"{', '.join(missing)} {verb} not set. UpdateDurableQueue reads a "
+                "queue's current bindings through the management API with a "
+                "read-only credential: a user tagged `management` with a "
+                "permission entry on the service's vhost whose patterns are "
+                "empty. Set the management API base URL and that user's name "
+                "and password."
+            )
+
+        url_variable = f"{ENV_PREFIX}RABBITMQ_MANAGEMENT_URL"
+        try:
+            url = urllib.parse.urlsplit(self.rabbitmq_management_url.strip())
+            hostname = url.hostname
+            url.port  # Raises ValueError on a port that is not a number.
+        except ValueError:
+            # urlsplit's own message can quote the URL, so it is not passed on.
+            raise ServerError(
+                f"{url_variable} is not a valid URL. Set it to the management "
+                "API base URL: scheme, host and port, such as "
+                "http://rabbitmq.<namespace>.svc.cluster.local:15672."
+            ) from None
+        if url.scheme not in ("http", "https") or not hostname:
+            raise ServerError(
+                f"{url_variable} must be an http or https URL with a host name, "
+                "such as http://rabbitmq.<namespace>.svc.cluster.local:15672."
+            )
+        if url.username is not None or url.password is not None:
+            raise ServerError(
+                f"{url_variable} must not carry credentials. Remove them from the "
+                f"URL and set {ENV_PREFIX}RABBITMQ_MANAGEMENT_USERNAME and "
+                f"{ENV_PREFIX}RABBITMQ_MANAGEMENT_PASSWORD instead."
+            )
+        # The reader appends /api/bindings/... to the URL as written, so a
+        # query or fragment would swallow that path and every update would hit
+        # the wrong endpoint. The raw characters are checked, not urlsplit's
+        # parts, because a bare trailing "?" or "#" parses as empty yet still
+        # does the damage. A base path is fine: it supports a management API
+        # served under a path prefix.
+        if "?" in self.rabbitmq_management_url or "#" in self.rabbitmq_management_url:
+            raise ServerError(
+                f"{url_variable} must not carry a query or a fragment (no '?' or "
+                "'#'). Set it to the management API base URL: scheme, host, port "
+                "and, if the API is served under one, a path prefix."
+            )
 
     @classmethod
     def settings_customise_sources(
@@ -279,8 +467,18 @@ class Settings(common_settings.CommonSettings):
 settings = Settings()
 
 
-@cache
 def event_permissions_config(event_type: str) -> EventPermission | None:
+    """
+    Return the first configured event permission for the event type, or None.
+
+    It matches ``event_type`` exactly. Per-event authorization first reads an
+    event's type through ``permissions.authorization_event_type``, which maps
+    a spelling variant to the configured entry's own ``event_type``.
+
+    This reads the live `settings` on every call and deliberately does not
+    memoize, so a patched or reloaded instance is seen, and no memo grows
+    with the untrusted, unbounded event-type strings that publishers send.
+    """
     for permission in settings.event_permissions:
         if permission.event_type == event_type:
             return permission
@@ -288,7 +486,6 @@ def event_permissions_config(event_type: str) -> EventPermission | None:
     return None
 
 
-@cache
 def storage_endpoint():
     """
     For now, we only really allow a single storage provider for a deployment.
@@ -296,6 +493,9 @@ def storage_endpoint():
     In the future,
     routing rules defined by the storage APIS will be used to determine
     which endpoint to use for a specific event, based on its resource_id.
+
+    This reads the live `settings` on every call and deliberately does not
+    memoize, so a patched or reloaded instance is seen.
     """
     url = settings.storage_permissions_endpoints[0]
 

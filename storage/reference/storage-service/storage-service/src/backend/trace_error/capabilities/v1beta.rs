@@ -32,4 +32,11 @@ impl<S: Capabilities> Capabilities for TraceErrorService<S> {
             .await
             .inspect_err(|error| log_storage_error(error, "list_top_level_addresses"))
     }
+
+    async fn list_routes(&self, request: Request<ListRoutesRequest>) -> Result<ListRoutesResponse> {
+        self.inner
+            .list_routes(request)
+            .await
+            .inspect_err(|error| log_storage_error(error, "list_routes"))
+    }
 }

@@ -62,7 +62,14 @@ fn pack_api_docs(src: &Path, dst: &Path) -> std::io::Result<()> {
     let mut zip = zip::ZipWriter::new(dst_file);
 
     let openapi = src.join("openapi.yaml");
-    add_file(&openapi, "openapi/userinfo/v1alpha/openapi.yaml", &mut zip)?;
+    add_file(&openapi, "openapi/userinfo/v1beta/openapi.yaml", &mut zip)?;
+
+    let openapi_v1alpha = src.join("openapi-v1alpha.yaml");
+    add_file(
+        &openapi_v1alpha,
+        "openapi/userinfo/v1alpha/openapi.yaml",
+        &mut zip,
+    )?;
 
     let license = src.join("LICENSE.txt");
     add_file(&license, "LICENSE.txt", &mut zip)?;

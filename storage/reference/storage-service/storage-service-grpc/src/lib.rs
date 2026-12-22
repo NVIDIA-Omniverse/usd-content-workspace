@@ -15,3 +15,4 @@
 
 pub mod balancer;
 pub mod codec;
+pub mod trace_context;

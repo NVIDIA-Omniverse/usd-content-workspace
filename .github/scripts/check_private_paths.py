@@ -4,8 +4,10 @@
 """Keep private paths out of the public repository.
 
 `.ovplc/`, `docs/plc/`, and every `evals/` directory stay in the development
-repository. Without arguments, check that no other tracked Markdown, reST, or
-text file links into them, and that no tracked file names the private repository.
+repository, except evals next to a skill (`skills/<name>/evals/`), which are
+published with the skill. Without arguments, check that no other tracked
+Markdown, reST, or text file links into them, and that no tracked file names the
+private repository.
 With `--tree DIR`, check that a tree prepared for publishing contains none of them.
 """
 
@@ -26,6 +28,8 @@ PRIVATE_REPO = re.compile("usd-content-workspace" + "-internal")
 
 def is_private(path: PurePosixPath) -> bool:
     parts = path.parts
+    if parts[:1] == ("skills",) and parts[2:3] == ("evals",):
+        return False
     return parts[:1] == (".ovplc",) or parts[:2] == ("docs", "plc") or "evals" in parts
 
 
@@ -86,7 +90,15 @@ def check_names(root: Path) -> list[str]:
 
 
 def check_tree(tree: Path) -> list[str]:
-    return [
+    errors = []
+    tracker = re.compile(rb"\b(?:OMPE|OSEC)-[0-9]+\b", re.I)
+    for path in tree.rglob("*"):
+        if path.is_symlink() or not path.is_file():
+            continue
+        data = path.read_bytes()
+        if b"\0" not in data[:8192] and tracker.search(data):
+            errors.append(f"{path.relative_to(tree)}: internal issue key in publish tree")
+    return errors + [
         f"{p.relative_to(tree)}: private path in publish tree"
         for p in tree.rglob("*")
         if is_private(PurePosixPath(p.relative_to(tree).as_posix()))

@@ -6,12 +6,77 @@ import pytest
 import pytest_asyncio
 from unittest.mock import MagicMock
 
+from typing import Any, Optional
+
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from grpc import StatusCode
 from grpc.aio import AioRpcError
 
 from notification_common.interceptors.metrics import server_metrics_interceptor
+from notification_common.interceptors.metrics.server_metrics_interceptor import (
+    RPC_SERVER_CALLS,
+    RPC_SERVER_STREAM_DURATION,
+)
+
+RPC_SERVER_DURATION = "rpc.server.duration"
+
+
+def get_metric_by_name(
+    metric_reader: InMemoryMetricReader, metric_name: str
+) -> Optional[Any]:
+    metrics_data = metric_reader.get_metrics_data()
+    if not metrics_data or not metrics_data.resource_metrics:
+        return None
+    for resource_metrics in metrics_data.resource_metrics:
+        for scope_metrics in resource_metrics.scope_metrics:
+            for metric in scope_metrics.metrics:
+                if metric.name == metric_name:
+                    return metric
+    return None
+
+
+def recorded_calls(metric_reader, method_name):
+    """
+    Summarize what the calls to one method recorded.
+
+    The calls counter is keyed by its (status code, server error) labels, and
+    each duration histogram is reduced to its number of samples.
+    """
+    short_method_name = method_name.split("/")[-1]
+
+    def points(metric_name):
+        metric = get_metric_by_name(metric_reader, metric_name)
+        if metric is None:
+            return []
+        return [
+            dp
+            for dp in metric.data.data_points
+            if dict(dp.attributes).get("rpc.method") == short_method_name
+        ]
+
+    return {
+        RPC_SERVER_CALLS: {
+            (
+                dp.attributes["rpc.grpc.status_code"],
+                dp.attributes["rpc.grpc.server_error"],
+            ): dp.value
+            for dp in points(RPC_SERVER_CALLS)
+        },
+        RPC_SERVER_DURATION: sum(dp.count for dp in points(RPC_SERVER_DURATION)),
+        RPC_SERVER_STREAM_DURATION: sum(
+            dp.count for dp in points(RPC_SERVER_STREAM_DURATION)
+        ),
+    }
+
+
+def one_call(labels, duration_metric):
+    """The summary of one call recorded with ``labels`` in ``duration_metric``."""
+    return {
+        RPC_SERVER_CALLS: {labels: 1},
+        RPC_SERVER_DURATION: int(duration_metric == RPC_SERVER_DURATION),
+        RPC_SERVER_STREAM_DURATION: int(duration_metric == RPC_SERVER_STREAM_DURATION),
+    }
 
 
 @pytest.fixture

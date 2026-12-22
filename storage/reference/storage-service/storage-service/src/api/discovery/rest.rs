@@ -23,7 +23,7 @@ pub mod v2alpha {
     };
     use serde::Deserialize;
     use storage_core::ingress::{OpenAPI, ToRestService};
-    use storage_service_protos::nvidia::omniverse::discovery::capabilities::v2alpha::ListServicesResponse;
+    use storage_service_protos::nvidia::omniverse::discovery::capabilities::v2alpha::*;
     use utoipa::{IntoParams, OpenApi};
 
     use crate::api::{
@@ -70,9 +70,22 @@ pub mod v2alpha {
     async fn list_services(
         Query(params): Query<ListServicesParams>,
         State(state): State<Capabilities>,
+        request: axum::extract::Request,
     ) -> Result<Response, StatusCode> {
+        let message = ListServicesRequest {
+            page_size: params.page_size,
+            page_token: params.page_token,
+        };
+        let (parts, _) = request.into_parts();
         let response = state
-            .list_services_page(params.page_size, &params.page_token)
+            .list_services(
+                tonic::Request::from_parts(
+                    tonic::metadata::MetadataMap::from_headers(parts.headers),
+                    parts.extensions,
+                    message,
+                )
+                .into(),
+            )
             .map_err(|_| StatusCode::BAD_REQUEST)?;
 
         ResponseBuilder::new().status(StatusCode::OK).json(&response)

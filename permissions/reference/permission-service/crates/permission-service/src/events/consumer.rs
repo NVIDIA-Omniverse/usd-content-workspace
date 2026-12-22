@@ -20,8 +20,10 @@
 //! module subscribes to the Notification Service Consumer API and invalidates
 //! the local caches whenever another replica publishes a change event.
 
+use super::publisher::MetadataEntity;
 use super::{EVENT_TYPE_META_CHANGED, EVENT_TYPE_PERMISSIONS_CHANGED};
 use crate::cache::{EvaluationCache, InvalidationKey, MetadataCache};
+use crate::service::authorization::PERMISSIONS_SERVICE_NAME;
 use crate::state::{build_event_consumer_endpoint, AppState};
 use clap::Args;
 use opentelemetry::KeyValue;
@@ -317,7 +319,7 @@ async fn run_subscription(
                     if !response.reconnect_token.is_empty() {
                         latest_token = Some(response.reconnect_token.clone());
                     }
-                    handle_response(state, response);
+                    handle_response(state, response).await;
                 }
                 Ok(None) => break Disconnect::StreamEnd,
                 Err(status) => break classify_stream_error(status),
@@ -406,13 +408,13 @@ fn record_disconnect_metric(state: &AppState, disconnect: Disconnect) {
         .add(1, &[KeyValue::new("reason", reason)]);
 }
 
-fn handle_response(state: &AppState, response: ConsumeNonDurableEventsResponse) {
+async fn handle_response(state: &AppState, response: ConsumeNonDurableEventsResponse) {
     for event in response.events {
-        handle_event(state, event);
+        handle_event(state, event).await;
     }
 }
 
-fn handle_event(state: &AppState, event: Event) {
+async fn handle_event(state: &AppState, event: Event) {
     if let Some(published_at) = &event.published_at {
         state
             .metrics
@@ -422,18 +424,24 @@ fn handle_event(state: &AppState, event: Event) {
 
     let message = event.message.as_ref();
     match event.event_type.as_str() {
-        EVENT_TYPE_PERMISSIONS_CHANGED => invalidate_from_permission_event(
-            state,
-            &event.event_type,
-            message,
-            &event.principal_identity,
-        ),
-        EVENT_TYPE_META_CHANGED => invalidate_from_metadata_event(
-            state,
-            &event.event_type,
-            message,
-            &event.principal_identity,
-        ),
+        EVENT_TYPE_PERMISSIONS_CHANGED => {
+            invalidate_from_permission_event(
+                state,
+                &event.event_type,
+                message,
+                &event.principal_identity,
+            )
+            .await
+        }
+        EVENT_TYPE_META_CHANGED => {
+            invalidate_from_metadata_event(
+                state,
+                &event.event_type,
+                message,
+                &event.principal_identity,
+            )
+            .await
+        }
         other => tracing::debug!("Ignoring change event of unexpected type {}", other),
     }
 }
@@ -442,14 +450,14 @@ fn handle_event(state: &AppState, event: Event) {
 /// reconstructing the same `(principal, action, resource)` key the write path
 /// uses and falling back to a full flush on a global or unparseable scope.
 #[tracing::instrument(level = "debug", skip(state, message))]
-fn invalidate_from_permission_event(
+async fn invalidate_from_permission_event(
     state: &AppState,
     event_type: &str,
     message: Option<&Struct>,
     principal_identity: &str,
 ) {
     tracing::debug!(%event_type, %principal_identity, "Received permission change event");
-    let outcome = apply_permission_invalidation(&state.evaluation_cache, message);
+    let outcome = apply_permission_invalidation(&state.evaluation_cache, message).await;
     state.metrics.notification_consume_count.add(
         1,
         &[
@@ -459,7 +467,7 @@ fn invalidate_from_permission_event(
     );
 }
 
-fn apply_permission_invalidation(
+async fn apply_permission_invalidation(
     evaluation_cache: &EvaluationCache,
     message: Option<&Struct>,
 ) -> &'static str {
@@ -475,21 +483,23 @@ fn apply_permission_invalidation(
                 ?resource,
                 "Invalidating evaluation cache from received permission change event"
             );
-            evaluation_cache.invalidate(&(principal, action, resource));
+            evaluation_cache
+                .invalidate(&(principal, action, resource))
+                .await;
             "invalidated_targeted"
         }
         Ok(None) => {
             tracing::debug!(
                 "Permission change event has global scope; flushing the evaluation cache"
             );
-            evaluation_cache.invalidate_all();
+            evaluation_cache.invalidate_all().await;
             "invalidated_all"
         }
         Err(()) => {
             tracing::debug!(
                 "Permission change event scope could not be parsed; flushing the evaluation cache"
             );
-            evaluation_cache.invalidate_all();
+            evaluation_cache.invalidate_all().await;
             "invalidated_all_parse_error"
         }
     }
@@ -497,9 +507,11 @@ fn apply_permission_invalidation(
 
 /// Invalidates the metadata and evaluation caches from an
 /// `omni.permissions.meta.changed` event, mirroring the service-wide
-/// invalidation the metadata write path performs.
+/// invalidation the metadata write path performs. Every change except an
+/// action change also clears the meta-permission caches kept under the
+/// `permissions` service, because they cache resource-type hierarchy lookups.
 #[tracing::instrument(level = "debug", skip(state, message))]
-fn invalidate_from_metadata_event(
+async fn invalidate_from_metadata_event(
     state: &AppState,
     event_type: &str,
     message: Option<&Struct>,
@@ -514,7 +526,7 @@ fn invalidate_from_metadata_event(
         "Received metadata change event"
     );
     let outcome =
-        apply_metadata_invalidation(&state.evaluation_cache, &state.metadata_cache, message);
+        apply_metadata_invalidation(&state.evaluation_cache, &state.metadata_cache, message).await;
     state.metrics.notification_consume_count.add(
         1,
         &[
@@ -524,7 +536,7 @@ fn invalidate_from_metadata_event(
     );
 }
 
-fn apply_metadata_invalidation(
+async fn apply_metadata_invalidation(
     evaluation_cache: &EvaluationCache,
     metadata_cache: &MetadataCache,
     message: Option<&Struct>,
@@ -535,8 +547,8 @@ fn apply_metadata_invalidation(
         tracing::debug!(
             "Metadata change event has no service; flushing the metadata and evaluation caches"
         );
-        metadata_cache.invalidate_all();
-        evaluation_cache.invalidate_all();
+        metadata_cache.invalidate_all().await;
+        evaluation_cache.invalidate_all().await;
         "invalidated_all"
     } else {
         tracing::debug!(
@@ -544,8 +556,16 @@ fn apply_metadata_invalidation(
             "Invalidating metadata and evaluation caches for service from received metadata \
              change event"
         );
-        metadata_cache.invalidate_service(&service);
-        evaluation_cache.invalidate_service(&service);
+        metadata_cache.invalidate_service(&service).await;
+        evaluation_cache.invalidate_service(&service).await;
+        if string_field(message, "entity") != MetadataEntity::Action.as_str() {
+            metadata_cache
+                .invalidate_service(PERMISSIONS_SERVICE_NAME)
+                .await;
+            evaluation_cache
+                .invalidate_service(PERMISSIONS_SERVICE_NAME)
+                .await;
+        }
         "invalidated_service"
     }
 }
@@ -684,12 +704,14 @@ mod tests {
         }
     }
 
-    fn metadata_message(service: &str) -> Struct {
+    /// Builds a metadata payload with the fields `publisher::publish_metadata_event`
+    /// sends; `entity` is `service`, `action`, or `resource_type`.
+    fn metadata_message(service: &str, entity: &str) -> Struct {
         Struct {
             fields: BTreeMap::from([
                 ("service".to_string(), string_value(service)),
-                ("entity".to_string(), string_value("resource")),
-                ("operation".to_string(), string_value("upsert")),
+                ("entity".to_string(), string_value(entity)),
+                ("operation".to_string(), string_value("updated")),
                 ("name".to_string(), string_value("file")),
             ]),
         }
@@ -707,8 +729,8 @@ mod tests {
         let cache = eval_cache();
         let alice = eval_key("alice", "storage", "read", "file", "secret.txt");
         let bob = eval_key("bob", "storage", "read", "file", "secret.txt");
-        cache.set(alice.clone(), allow()).await;
-        cache.set(bob.clone(), allow()).await;
+        cache.set(alice.clone(), allow(), cache.generation()).await;
+        cache.set(bob.clone(), allow(), cache.generation()).await;
 
         let principal = Principal {
             id: "alice".to_string(),
@@ -725,7 +747,7 @@ mod tests {
         };
         let message = permission_message(Some(&principal), Some(&action), Some(&resource));
 
-        let outcome = apply_permission_invalidation(&cache, Some(&message));
+        let outcome = apply_permission_invalidation(&cache, Some(&message)).await;
 
         assert_eq!(outcome, "invalidated_targeted");
         assert_eq!(cache.get(&alice).await, None);
@@ -737,8 +759,8 @@ mod tests {
         let cache = eval_cache();
         let read = eval_key("alice", "storage", "read", "file", "secret.txt");
         let write = eval_key("alice", "storage", "write", "file", "secret.txt");
-        cache.set(read.clone(), allow()).await;
-        cache.set(write.clone(), allow()).await;
+        cache.set(read.clone(), allow(), cache.generation()).await;
+        cache.set(write.clone(), allow(), cache.generation()).await;
 
         let action = Action {
             service: "storage".to_string(),
@@ -746,7 +768,7 @@ mod tests {
         };
         let message = permission_message(None, Some(&action), None);
 
-        let outcome = apply_permission_invalidation(&cache, Some(&message));
+        let outcome = apply_permission_invalidation(&cache, Some(&message)).await;
 
         assert_eq!(outcome, "invalidated_targeted");
         assert_eq!(cache.get(&read).await, None);
@@ -757,10 +779,10 @@ mod tests {
     async fn permission_event_global_scope_flushes_everything() {
         let cache = eval_cache();
         let alice = eval_key("alice", "storage", "read", "file", "secret.txt");
-        cache.set(alice.clone(), allow()).await;
+        cache.set(alice.clone(), allow(), cache.generation()).await;
 
         let message = permission_message(None, None, None);
-        let outcome = apply_permission_invalidation(&cache, Some(&message));
+        let outcome = apply_permission_invalidation(&cache, Some(&message)).await;
 
         assert_eq!(outcome, "invalidated_all");
         assert_eq!(cache.get(&alice).await, None);
@@ -770,7 +792,7 @@ mod tests {
     async fn permission_event_unparseable_action_flushes_everything() {
         let cache = eval_cache();
         let alice = eval_key("alice", "storage", "read", "file", "secret.txt");
-        cache.set(alice.clone(), allow()).await;
+        cache.set(alice.clone(), allow(), cache.generation()).await;
 
         let message = Struct {
             fields: BTreeMap::from([
@@ -779,7 +801,7 @@ mod tests {
                 ("resource".to_string(), string_value("")),
             ]),
         };
-        let outcome = apply_permission_invalidation(&cache, Some(&message));
+        let outcome = apply_permission_invalidation(&cache, Some(&message)).await;
 
         assert_eq!(outcome, "invalidated_all_parse_error");
         assert_eq!(cache.get(&alice).await, None);
@@ -792,20 +814,30 @@ mod tests {
 
         let storage_eval = eval_key("alice", "storage", "read", "file", "secret.txt");
         let other_eval = eval_key("alice", "other", "read", "file", "secret.txt");
-        eval.set(storage_eval.clone(), allow()).await;
-        eval.set(other_eval.clone(), allow()).await;
+        eval.set(storage_eval.clone(), allow(), eval.generation())
+            .await;
+        eval.set(other_eval.clone(), allow(), eval.generation())
+            .await;
 
         let storage_meta = ("storage".to_string(), Some("file".to_string()));
         let other_meta = ("other".to_string(), Some("file".to_string()));
         meta_cache
-            .set(storage_meta.clone(), meta("storage", "file"))
+            .set(
+                storage_meta.clone(),
+                meta("storage", "file"),
+                meta_cache.generation(),
+            )
             .await;
         meta_cache
-            .set(other_meta.clone(), meta("other", "file"))
+            .set(
+                other_meta.clone(),
+                meta("other", "file"),
+                meta_cache.generation(),
+            )
             .await;
 
-        let message = metadata_message("storage");
-        let outcome = apply_metadata_invalidation(&eval, &meta_cache, Some(&message));
+        let message = metadata_message("storage", "resource_type");
+        let outcome = apply_metadata_invalidation(&eval, &meta_cache, Some(&message)).await;
 
         assert_eq!(outcome, "invalidated_service");
         assert_eq!(meta_cache.get(&storage_meta).await, None);
@@ -820,18 +852,118 @@ mod tests {
         let meta_cache = metadata_cache();
 
         let key = eval_key("alice", "storage", "read", "file", "secret.txt");
-        eval.set(key.clone(), allow()).await;
+        eval.set(key.clone(), allow(), eval.generation()).await;
         let meta_key = ("storage".to_string(), None);
         meta_cache
-            .set(meta_key.clone(), meta("storage", "file"))
+            .set(
+                meta_key.clone(),
+                meta("storage", "file"),
+                meta_cache.generation(),
+            )
             .await;
 
-        let message = metadata_message("");
-        let outcome = apply_metadata_invalidation(&eval, &meta_cache, Some(&message));
+        let message = metadata_message("", "resource_type");
+        let outcome = apply_metadata_invalidation(&eval, &meta_cache, Some(&message)).await;
 
         assert_eq!(outcome, "invalidated_all");
         assert_eq!(eval.get(&key).await, None);
         assert_eq!(meta_cache.get(&meta_key).await, None);
+    }
+
+    #[tokio::test]
+    async fn permission_event_rejects_decision_computed_before_it() {
+        let cache = eval_cache();
+        let alice = eval_key("alice", "storage", "read", "file", "secret.txt");
+        let generation = cache.generation();
+
+        let principal = Principal {
+            id: "alice".to_string(),
+            info: None,
+        };
+        let message = permission_message(Some(&principal), None, None);
+        apply_permission_invalidation(&cache, Some(&message)).await;
+
+        cache.set(alice.clone(), allow(), generation).await;
+        assert_eq!(cache.get(&alice).await, None);
+    }
+
+    #[tokio::test]
+    async fn metadata_event_rejects_decision_computed_before_it() {
+        let eval = eval_cache();
+        let meta_cache = metadata_cache();
+        let key = eval_key("alice", "storage", "read", "file", "secret.txt");
+        let generation = eval.generation();
+
+        let message = metadata_message("storage", "resource_type");
+        apply_metadata_invalidation(&eval, &meta_cache, Some(&message)).await;
+
+        eval.set(key.clone(), allow(), generation).await;
+        assert_eq!(eval.get(&key).await, None);
+    }
+
+    /// Resource-type and service changes, and changes of an unknown entity,
+    /// also clear the meta-permission hierarchy and decisions cached under the
+    /// `permissions` service, while other services' entries survive.
+    #[tokio::test]
+    async fn metadata_event_invalidates_meta_permission_caches_unless_action() {
+        for (entity, invalidated) in [
+            ("resource_type", true),
+            ("service", true),
+            ("unknown", true),
+            ("", true),
+            ("action", false),
+        ] {
+            let eval = eval_cache();
+            let meta_cache = metadata_cache();
+
+            let meta_eval = eval_key("alice", "permissions", "edit", "object", "https://main/a");
+            let other_eval = eval_key("alice", "other", "read", "file", "secret.txt");
+            eval.set(meta_eval.clone(), allow(), eval.generation())
+                .await;
+            eval.set(other_eval.clone(), allow(), eval.generation())
+                .await;
+
+            let meta_key = ("permissions".to_string(), Some("object".to_string()));
+            let other_meta = ("other".to_string(), Some("file".to_string()));
+            meta_cache
+                .set(
+                    meta_key.clone(),
+                    meta("permissions", "object"),
+                    meta_cache.generation(),
+                )
+                .await;
+            meta_cache
+                .set(
+                    other_meta.clone(),
+                    meta("other", "file"),
+                    meta_cache.generation(),
+                )
+                .await;
+
+            let message = metadata_message("storage", entity);
+            let outcome = apply_metadata_invalidation(&eval, &meta_cache, Some(&message)).await;
+
+            assert_eq!(outcome, "invalidated_service", "entity {entity:?}");
+            assert_eq!(
+                meta_cache.get(&meta_key).await.is_none(),
+                invalidated,
+                "entity {entity:?}"
+            );
+            assert_eq!(
+                eval.get(&meta_eval).await.is_none(),
+                invalidated,
+                "entity {entity:?}"
+            );
+            assert!(
+                meta_cache.get(&other_meta).await.is_some(),
+                "entity {entity:?}"
+            );
+            assert_eq!(
+                eval.get(&other_eval).await,
+                Some(allow()),
+                "entity {entity:?}"
+            );
+        }
     }
 
     #[test]

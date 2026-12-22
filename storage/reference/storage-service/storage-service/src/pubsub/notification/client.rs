@@ -18,6 +18,7 @@ use std::{num::NonZero, sync::Arc, time::Duration};
 use futures::FutureExt;
 use serde::{Deserialize, Serialize};
 use snafu::IntoError;
+use storage_service_grpc::trace_context::inject_trace_context;
 use storage_service_metrics::{future::FutureExt as _, utils::record_metric};
 use storage_service_protos::{
     google::protobuf::{value::Kind, Struct, Timestamp, Value},
@@ -296,12 +297,15 @@ impl NotificationServiceClient {
     /// Publish a notification batch.
     async fn publish(
         &self,
-        request: Request<BatchPublishEventsRequest>,
+        mut request: Request<BatchPublishEventsRequest>,
     ) -> Result<Vec<PublishingResult>, PublishError> {
         let event_count = request.get_ref().events.len() as u64;
         self.metrics.batch_publish_events_batch_size.record(event_count);
         self.metrics.batch_publish_events_event_count.add(event_count);
         debug!(request = ?request.get_ref(), "sending a notification batch publish request");
+
+        let span = info_span!("notification_client::batch_publish", otel.kind = "client");
+        inject_trace_context(&span, request.metadata_mut());
 
         let response = self
             .client
@@ -310,7 +314,7 @@ impl NotificationServiceClient {
             .with_active_call_count_metric(&self.metrics.batch_publish_events_active_requests)
             .with_latency_metric(&self.metrics.batch_publish_events_latency)
             .inspect(record_metric(&self.metrics.batch_publish_events_count))
-            .instrument(info_span!("notification_client::batch_publish"))
+            .instrument(span)
             .await
             .map_err(PublishError::unexpected_status)?
             .into_inner();

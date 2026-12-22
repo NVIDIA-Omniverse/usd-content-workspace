@@ -19,6 +19,60 @@ exclude = ["examples"]
 
 [advisories]
 ignore = [
+  # ID: RUSTSEC-2026-0441
+  # Advisory: https://rustsec.org/advisories/RUSTSEC-2026-0441
+  # - pin-utils 0.1.0 is unmaintained (repository archived); transitive dependency via aws-smithy-*, async-std
+  #   and wasmtimer, no maintained release to move to, unmaintained advisory only.
+  "RUSTSEC-2026-0441",
+  # ID: RUSTSEC-2026-0487, RUSTSEC-2026-0489, RUSTSEC-2026-0490
+  # Advisories: https://rustsec.org/advisories/RUSTSEC-2026-0487, https://rustsec.org/advisories/RUSTSEC-2026-0489,
+  #   https://rustsec.org/advisories/RUSTSEC-2026-0490
+  # - hickory-proto 0.25.2 panics while parsing records from their text (zone file) form. That parser lives in
+  #   hickory-proto's serialize::txt module, which is only compiled with its `text-parsing` feature; nothing in the
+  #   graph enables it (reqwest's hickory-dns resolver pulls in `std`, `tokio` and `futures-io` only).
+  "RUSTSEC-2026-0487",
+  "RUSTSEC-2026-0489",
+  "RUSTSEC-2026-0490",
+  # ID: RUSTSEC-2026-0491
+  # Advisory: https://rustsec.org/advisories/RUSTSEC-2026-0491
+  # - hickory-proto 0.25.2 sizes record vectors from DNS header counts, so a crafted reply makes the decoder
+  #   reserve about 18 MB before it fails. Only replies from the configured nameserver reach the resolver. The fix
+  #   is hickory-proto 0.26.2, and reqwest 0.12.28, the newest 0.12 release, still requires hickory-resolver 0.25.
+  "RUSTSEC-2026-0491",
+  # ID: RUSTSEC-2026-0504, RUSTSEC-2026-0505, RUSTSEC-2026-0511, RUSTSEC-2026-0512, RUSTSEC-2026-0514
+  # Advisory: https://rustsec.org/advisories/RUSTSEC-2026-0504 (and -0505, -0511, -0512, -0514)
+  # DNSSEC validation flaws in hickory-proto/hickory-resolver 0.25, fixed only in 0.26.2 (hickory-net).
+  # Unreachable: hickory is pulled in by reqwest 0.12.28 (Azure SDK) without the dnssec-ring or
+  # dnssec-aws-lc-rs features, so no DNSSEC validation code is compiled; reqwest 0.12 cannot use 0.26.
+  "RUSTSEC-2026-0504",
+  "RUSTSEC-2026-0505",
+  "RUSTSEC-2026-0511",
+  "RUSTSEC-2026-0512",
+  "RUSTSEC-2026-0514",
+  # ID: RUSTSEC-2026-0530, RUSTSEC-2026-0531, RUSTSEC-2026-0532
+  # Advisory: https://rustsec.org/advisories/RUSTSEC-2026-0530 (and -0531, -0532)
+  # More DNSSEC validation flaws in hickory-proto 0.25, fixed only in 0.26.2 (hickory-net).
+  # Unreachable for the same reason as the ignores above: no dnssec feature is enabled.
+  "RUSTSEC-2026-0530",
+  "RUSTSEC-2026-0531",
+  "RUSTSEC-2026-0532",
+  # ID: RUSTSEC-2026-0549, RUSTSEC-2026-0550, RUSTSEC-2026-0551
+  # Advisory: https://rustsec.org/advisories/RUSTSEC-2026-0549 (and -0550, -0551)
+  # More DNSSEC validation flaws in hickory-proto 0.25 (NSEC/NSEC3 nonexistence proofs, records of another class).
+  # Unreachable for the same reason as the ignores above: no dnssec feature is enabled.
+  "RUSTSEC-2026-0549",
+  "RUSTSEC-2026-0550",
+  "RUSTSEC-2026-0551",
+  # ID: RUSTSEC-2026-0542
+  # Advisory: https://rustsec.org/advisories/RUSTSEC-2026-0542
+  # - humantime 2.4.0 is unmaintained; used through humantime-serde and storage-core to parse duration strings,
+  #   unmaintained advisory only.
+  "RUSTSEC-2026-0542",
+  # ID: RUSTSEC-2026-0543
+  # Advisory: https://rustsec.org/advisories/RUSTSEC-2026-0543
+  # - chrono is unmaintained; transitive dependency via tracing-subscriber, oauth2 and opentelemetry-stdout,
+  #   unmaintained advisory only.
+  "RUSTSEC-2026-0543",
   # ID: RUSTSEC-2026-0221
   # Advisory: https://rustsec.org/advisories/RUSTSEC-2026-0221
   # - event-listener 5.4.1 unsoundly implements Send, allowing !Send tags to cross threads via StackSlot;
@@ -126,16 +180,58 @@ ignore = [
   # Advisory: https://rustsec.org/advisories/RUSTSEC-2024-0449
   # - unsafe-libyaml is unmaintained; transitive via storage-core, figment.
   "RUSTSEC-2024-0449",
-  # ID: RUSTSEC-2026-0367, RUSTSEC-2026-0368, RUSTSEC-2026-0369
-  # Advisory: https://rustsec.org/advisories/RUSTSEC-2026-0367
-  # - zip 3.0.0 extract(): keeps SUID/SGID bits, writes symlinks outside the destination, applies permissions
-  #   through symlinks. Fixed only in zip >= 9, and no utoipa-swagger-ui release uses it (10.0.1 requires ^8.6).
-  #   zip is only a build dependency of utoipa-swagger-ui (via storage-core-builder), whose build script unpacks
-  #   one fixed archive (Swagger UI v5.17.14 from GitHub) with its own by_index() loop and never calls extract().
-  #   Nothing in the service links zip: `cargo tree --workspace -i zip -e normal` prints nothing.
-  "RUSTSEC-2026-0367",
-  "RUSTSEC-2026-0368",
-  "RUSTSEC-2026-0369",
+  # ID: RUSTSEC-2026-0382
+  # Advisory: https://rustsec.org/advisories/RUSTSEC-2026-0382
+  # - rustls-webpki 0.101.7 can accept distrusted emSign intermediates. rustls 0.21.12 pins
+  #   rustls-webpki to ^0.101.7, excluding the fixed >=0.103.16 releases; pulled in by
+  #   storage-core and the AWS SDK legacy TLS stack via aws-smithy-http-client.
+  "RUSTSEC-2026-0382",
+  # ID: RUSTSEC-2026-0387
+  # Advisory: https://rustsec.org/advisories/RUSTSEC-2026-0387
+  # - crypto-bigint 0.5.5 has timing variability in constant-time operations; pulled in by
+  #   aws-sigv4 and elliptic-curve, whose 0.5 requirements exclude the fixed >=0.7.6 releases.
+  "RUSTSEC-2026-0387",
+  # ID: RUSTSEC-2026-0574
+  # Advisory: https://rustsec.org/advisories/RUSTSEC-2026-0574
+  # - heapless 0.7.17 unsoundness; transitive via postcard in storage-core-util, unsoundness advisory only.
+  "RUSTSEC-2026-0574",
+  # ID: RUSTSEC-2026-0575
+  # Advisory: https://rustsec.org/advisories/RUSTSEC-2026-0575
+  # - heapless 0.7.17 unsoundness; transitive via postcard in storage-core-util, unsoundness advisory only.
+  "RUSTSEC-2026-0575",
+  # ID: RUSTSEC-2026-0576
+  # Advisory: https://rustsec.org/advisories/RUSTSEC-2026-0576
+  # - heapless 0.7.17 unsoundness; transitive via postcard in storage-core-util, unsoundness advisory only.
+  "RUSTSEC-2026-0576",
+  # ID: RUSTSEC-2026-0577
+  # Advisory: https://rustsec.org/advisories/RUSTSEC-2026-0577
+  # - heapless 0.7.17 unsoundness; transitive via postcard in storage-core-util, unsoundness advisory only.
+  "RUSTSEC-2026-0577",
+  # ID: RUSTSEC-2026-0578
+  # Advisory: https://rustsec.org/advisories/RUSTSEC-2026-0578
+  # - heapless 0.7.17 unsoundness; transitive via postcard in storage-core-util, unsoundness advisory only.
+  "RUSTSEC-2026-0578",
+  # ID: RUSTSEC-2026-0579
+  # Advisory: https://rustsec.org/advisories/RUSTSEC-2026-0579
+  # - heapless 0.7.17 unsoundness; transitive via postcard in storage-core-util, unsoundness advisory only.
+  "RUSTSEC-2026-0579",
+  # ID: RUSTSEC-2026-0580
+  # Advisory: https://rustsec.org/advisories/RUSTSEC-2026-0580
+  # - heapless 0.7.17 unsoundness; transitive via postcard in storage-core-util, unsoundness advisory only.
+  "RUSTSEC-2026-0580",
+  # ID: RUSTSEC-2026-0581
+  # Advisory: https://rustsec.org/advisories/RUSTSEC-2026-0581
+  # - heapless 0.7.17 unsoundness; transitive via postcard in storage-core-util, unsoundness advisory only.
+  "RUSTSEC-2026-0581",
+  # ID: RUSTSEC-2026-0582
+  # Advisory: https://rustsec.org/advisories/RUSTSEC-2026-0582
+  # - heapless 0.7.17 unsoundness; transitive via postcard in storage-core-util, unsoundness advisory only.
+  "RUSTSEC-2026-0582",
+  # ID: RUSTSEC-2026-0592
+  # Advisory: https://rustsec.org/advisories/RUSTSEC-2026-0592
+  # - url 2.5.8 `Url::origin()` recursion on nested `blob:` URLs; fixed in url 2.5.9, ignored until the
+  #   lockfile is updated.
+  "RUSTSEC-2026-0592",
 ]
 
 [bans]

@@ -22,6 +22,7 @@ use storage_core::traits::Result;
 
 pub mod v1alpha;
 pub mod v1beta;
+pub mod v1beta2;
 
 impl<T: Metadata> UrlRemapper<T> {
     /// Rewrite a resource address and a resource identity associated with it.

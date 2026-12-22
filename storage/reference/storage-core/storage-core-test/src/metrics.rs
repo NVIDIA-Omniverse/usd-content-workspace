@@ -38,8 +38,10 @@ impl InMemoryMetrics {
     pub fn new() -> Self {
         // Override the default exporter to use the InMemoryMetricExporter
         let exporter = InMemoryMetricExporter::default();
+        // Same cardinality limit as production, so a test sees every series a service reports.
         let meter_provider = SdkMeterProvider::builder()
             .with_periodic_exporter(exporter.clone())
+            .with_view(storage_core_util::observability::metric_cardinality_view)
             .build();
         info!("Meter provider is set: {meter_provider:?}");
         opentelemetry::global::set_meter_provider(meter_provider.clone());
@@ -452,5 +454,54 @@ impl InMemoryMetrics {
 impl Default for InMemoryMetrics {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod cardinality_tests {
+    use opentelemetry::metrics::MeterProvider;
+    use opentelemetry::KeyValue;
+    use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
+    use opentelemetry_sdk::metrics::{InMemoryMetricExporter, SdkMeterProvider};
+
+    /// Data points the provider exported for `counter`, and whether any of them is the overflow series.
+    fn export(series: u64, with_view: bool) -> (usize, bool) {
+        let exporter = InMemoryMetricExporter::default();
+        let mut builder = SdkMeterProvider::builder().with_periodic_exporter(exporter.clone());
+        if with_view {
+            builder = builder.with_view(storage_core_util::observability::metric_cardinality_view);
+        }
+        let provider = builder.build();
+        let counter = provider.meter("cardinality").u64_counter("counter").build();
+        for index in 0..series {
+            counter.add(1, &[KeyValue::new("series", index as i64)]);
+        }
+        provider.force_flush().unwrap();
+        let mut points = 0;
+        let mut overflow = false;
+        for resource in exporter.get_finished_metrics().unwrap() {
+            for scope in resource.scope_metrics() {
+                for metric in scope.metrics() {
+                    if let AggregatedMetrics::U64(MetricData::Sum(sum)) = metric.data() {
+                        for point in sum.data_points() {
+                            points += 1;
+                            overflow |= point.attributes().any(|kv| kv.key.as_str() == "otel.metric.overflow");
+                        }
+                    }
+                }
+            }
+        }
+        (points, overflow)
+    }
+
+    #[test]
+    fn cardinality_view_keeps_series_past_the_otel_default() {
+        // Above the OpenTelemetry default limit of 2000, below METRIC_CARDINALITY_LIMIT.
+        let series = 3000;
+        let (_, default_overflowed) = export(series, false);
+        assert!(default_overflowed, "the default limit should fold series into overflow");
+        let (points, overflowed) = export(series, true);
+        assert!(!overflowed, "no series may overflow under the raised limit");
+        assert_eq!(points, series as usize);
     }
 }

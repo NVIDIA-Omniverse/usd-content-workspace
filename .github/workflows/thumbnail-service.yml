@@ -11,6 +11,8 @@ on:
       - '.github/workflows/rust-check.yml'
       - '.github/workflows/rust-test.yml'
       - '.github/workflows/docker-image.yml'
+      - '.github/health/lib.sh'
+      - '.github/health/thumbnail-service.sh'
   push:
     # release/v*: the mirrored release branch in the public repository, whose
     # pull request is opened with GITHUB_TOKEN and so gets no pull_request run.
@@ -21,6 +23,8 @@ on:
       - '.github/workflows/rust-check.yml'
       - '.github/workflows/rust-test.yml'
       - '.github/workflows/docker-image.yml'
+      - '.github/health/lib.sh'
+      - '.github/health/thumbnail-service.sh'
   workflow_dispatch:
 
 concurrency:
@@ -56,6 +60,14 @@ jobs:
     # The probe's subscriber is thread-local, so concurrent tests on a small
     # runner are the obvious suspect. Serial execution is cheap here - the whole
     # binary is seconds - and is preferred to excluding more coverage.
+    #
+    # runner: cargo-test, not the default nextest. 22 thumbnail-common tests
+    # (storage::stat::tests, work_events::tests) read the process-wide runtime
+    # config without installing it; they pass under `cargo test` only because
+    # another test in the same process installed it first. nextest runs every
+    # test in a process of its own, so they fail there. Until they call
+    # test_fixtures::init_test_runtime_config themselves (a fix for the
+    # thumbnail-service sources), this suite publishes no JUnit results.
     uses: ./.github/workflows/rust-test.yml
     with:
       component: thumbnails/reference/thumbnail-service
@@ -65,6 +77,7 @@ jobs:
         --skip a_published_message_is_converted_inside_the_publishers_trace
         --skip a_message_without_trace_context_starts_a_new_trace
         --skip a_malformed_traceparent_costs_neither_the_conversion_nor_a_bogus_trace
+      runner: cargo-test
 
   # The Dockerfile ends in two independent final stages and neither is a parent
   # of the other, so a single build would only ever prove one of them. Both are
@@ -86,7 +99,12 @@ jobs:
       build-context: thumbnails/reference/thumbnail-service
       dockerfile: thumbnails/reference/thumbnail-service/docker/Dockerfile
       target: server
+      health-check: .github/health/thumbnail-service.sh
 
+  # Build only, with no health check. The task worker answers /healthz briefly,
+  # then exits unless a real event-consumer-service (and RabbitMQ behind it)
+  # lets it create its durable queue, and standing that stack up here would
+  # test the notification services more than the worker.
   image-task-worker:
     uses: ./.github/workflows/docker-image.yml
     with:

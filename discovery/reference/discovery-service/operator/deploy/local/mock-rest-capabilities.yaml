@@ -1,0 +1,158 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# REST-only Capabilities target: nginx serves a static GET /v1beta/services.
+# The discovery service must query it over REST (capability_source "openapi").
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: rest-only-mock
+data:
+  services: |
+    {
+      "services": [
+        {
+          "service_name": "restobject",
+          "rest": [{"endpoints": [{
+            "name": "restobject",
+            "versions": [
+              {"version": "v1", "detail": {"path": "/api/v1/restobject"}},
+              {"version": "v1alpha"}
+            ]
+          }]}]
+        }
+      ]
+    }
+  # The contract defines only an application/json response; nginx would
+  # otherwise serve the extensionless file as application/octet-stream.
+  # The HTTPProxy forwards the advertised /restbase prefix unchanged, so the
+  # list operation is served both with and without it.
+  default.conf: |
+    server {
+      listen 8080;
+      location = /v1beta/services {
+        default_type application/json;
+        alias /usr/share/nginx/capabilities/services;
+      }
+      location = /restbase/v1beta/services {
+        default_type application/json;
+        alias /usr/share/nginx/capabilities/services;
+      }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rest-only-mock
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: rest-only-mock
+  template:
+    metadata:
+      labels:
+        app: rest-only-mock
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: nginx
+          image: nginxinc/nginx-unprivileged:1.27-alpine
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: web
+              containerPort: 8080
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: capabilities
+              mountPath: /usr/share/nginx/capabilities
+            - name: nginx-conf
+              mountPath: /etc/nginx/conf.d
+          readinessProbe:
+            httpGet:
+              path: /v1beta/services
+              port: web
+      volumes:
+        - name: capabilities
+          configMap:
+            name: rest-only-mock
+            items:
+              - key: services
+                path: services
+        - name: nginx-conf
+          configMap:
+            name: rest-only-mock
+            items:
+              - key: default.conf
+                path: default.conf
+---
+# The port is named "web" so only the rest-port annotation identifies it. The
+# Service port equals the container port, so port-forward targetPort
+# resolution is covered by unit tests, not by this mock.
+apiVersion: v1
+kind: Service
+metadata:
+  name: rest-only-mock
+  annotations:
+    discovery.omniverse.nvidia.com/enabled: "true"
+    discovery.omniverse.nvidia.com/rest-port: "8080"
+spec:
+  selector:
+    app: rest-only-mock
+  ports:
+    - name: web
+      port: 8080
+      targetPort: web
+---
+apiVersion: projectcontour.io/v1
+kind: HTTPProxy
+metadata:
+  name: rest-only-mock
+  annotations:
+    discovery.omniverse.nvidia.com/base-path: /restbase
+spec:
+  virtualhost:
+    fqdn: rest-only.local
+  routes:
+    - services:
+        - name: rest-only-mock
+          port: 8080
+---
+# Annotated but with neither a gRPC nor a REST port: must be skipped. The
+# external endpoint means it would appear in the external catalog if it were
+# not skipped.
+apiVersion: v1
+kind: Service
+metadata:
+  name: no-port-mock
+  annotations:
+    discovery.omniverse.nvidia.com/enabled: "true"
+    discovery.omniverse.nvidia.com/external-rest-endpoint: "http://no-port.example/rest"
+spec:
+  selector:
+    app: rest-only-mock
+  ports:
+    - name: metrics
+      port: 9090
+      targetPort: web

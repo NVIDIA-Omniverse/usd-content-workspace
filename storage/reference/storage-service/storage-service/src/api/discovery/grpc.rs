@@ -41,9 +41,8 @@ pub mod v2alpha {
             &self,
             request: Request<ListServicesRequest>,
         ) -> Result<Response<ListServicesResponse>, Status> {
-            let request = request.into_inner();
             let response = self
-                .list_services_page(request.page_size, &request.page_token)
+                .list_services(request.into())
                 .map_err(|_| Status::invalid_argument("page token is invalid"))?;
 
             Ok(Response::new(response))

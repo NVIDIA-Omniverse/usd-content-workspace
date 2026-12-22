@@ -2,12 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """
-An expired bearer token under the ``jwtUnverified`` source.
+An expired bearer token under the shipped ``jwtUnverified`` source.
 
-``jwtUnverified`` is the opt-in ``principal_source`` for a deployment in which
-every path to the pods validates the token first: the upstream component
-validates it and the service only decodes the payload to read the principal
-claim, deliberately without judging ``exp``. A request
+``jwtUnverified`` is this chart's default ``principal_source``: an upstream
+component validates the token and the service only decodes the payload to
+read the principal claim, deliberately without judging ``exp``. A request
 carrying an expired-but-upstream-validated token is therefore one the
 service is supposed to serve.
 
@@ -190,8 +189,8 @@ class TestDurableCreateUnderAnExpiredJwtUnverifiedToken:
         # servicer method's own create_queue call. This assertion therefore
         # pins only "no side effect before any refusal", not the
         # consumer-side ordering. That ordering is pinned by
-        # tests/app/lib/rabbitmq/test_durable_queue_consumer.py's
-        # TestCreateQueueResolvesThePrincipalFirst and TestResolvePrincipal.
+        # TestCreateQueueResolvesThePrincipalFirst and TestResolvePrincipal in
+        # tests/app/lib/rabbitmq/durable_queue_consumer/.
         with pytest.raises(AioRpcError):
             await event_consumer_stub.CreateDurableQueue(
                 create_durable_queue_request, metadata=metadata
@@ -355,7 +354,7 @@ class TestNonDurableAttachUnderAnExpiredJwtUnverifiedToken:
         # servicer method's own get_instance call -- so this pins only "no
         # side effect before any refusal" (no channel taken, no queue left
         # behind), not the consumer-side ordering. For that ordering see
-        # tests/app/lib/rabbitmq/test_non_durable_queue_consumer.py's
+        # tests/app/lib/rabbitmq/non_durable_queue_consumer/test_get_instance.py's
         # TestGetInstanceResolvesThePrincipalFirst.
         with pytest.raises(AioRpcError):
             async for _ in event_consumer_stub.ConsumeNonDurableEvents(

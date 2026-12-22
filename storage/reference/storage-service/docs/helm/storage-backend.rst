@@ -165,7 +165,14 @@ Endpoints support the following configuration parameters:
   :Type: boolean
   :Default: ``true``
 
-  List this backend in ``ListRoutes`` (and, being a superset, in ``ListTopLevelAddresses``).
+  List this backend in ``ListRoutes`` (and, being a superset, in ``ListTopLevelAddresses``). The advertised routes depend on ``routesGranularity``.
+
+``config.storage.azureBlob.endpoints.<name>.routesGranularity``
+  :Required: no
+  :Type: string
+  :Default: ``container``
+
+  Granularity of the routes advertised in ``ListRoutes`` for this storage account: ``account`` advertises a single route for the whole account, such as ``https://mystorageacc.blob.core.windows.net/**``, and ``container`` lists the containers and advertises a route for each of them, such as ``https://mystorageacc.blob.core.windows.net/mycontainer/**``.
 
 ``config.storage.azureBlob.endpoints.<name>.permissionsEnabled``
   :Required: no

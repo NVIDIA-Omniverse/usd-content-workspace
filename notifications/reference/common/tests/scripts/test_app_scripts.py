@@ -6,7 +6,8 @@
 
 import os
 import sys
-from unittest.mock import MagicMock
+from subprocess import CalledProcessError
+from unittest.mock import MagicMock, call
 
 import pytest
 
@@ -164,21 +165,6 @@ class TestGenerateOpenapiSpecInternal:
         )
         assert os.environ["OMNI_EVENTS_JWT_AUDIENCES"] == "openapi-generation"
 
-    def test_selects_the_verifying_principal_source_when_unset(
-        self, mock_fastapi_app, tmp_path, monkeypatch
-    ):
-        """Test that an unset principal source becomes the verifying jwt one."""
-        monkeypatch.delenv("OMNI_EVENTS_PRINCIPAL_SOURCE", False)
-
-        generate_openapi_spec_internal(
-            "app.rest.rest_server",
-            "rest_server",
-            str(tmp_path / "openapi.yaml"),
-            False,
-        )
-
-        assert os.environ["OMNI_EVENTS_PRINCIPAL_SOURCE"] == "jwt"
-
     def test_preserves_existing_environment_vars(
         self, mock_fastapi_app, tmp_path, monkeypatch
     ):
@@ -207,8 +193,8 @@ class TestGenerateOpenapiSpecInternal:
 
         Locks the byte-exact first line so a future edit that re-wraps the
         copyright (splitting ``CORPORATION & AFFILIATES.`` onto a second
-        physical line) fails here. event_consumer_service's header-lint
-        depends on this exact single-line form (Bee b.7z8).
+        physical line) fails here. A consuming service's header lint depends
+        on this exact single-line form.
         """
         # Built from concatenated pieces (the emitted line is 98 chars, which
         # would itself trip flake8 as a single literal) to mirror the source.
@@ -326,3 +312,66 @@ class TestUpdateProto:
     def test_stamps_each_generated_stub(self, stub_dir, name):
         app_scripts.update_proto()
         assert header_lint._has_expected_header(stub_dir / name)
+
+
+class TestLint:
+    """Tests for ``lint``: black, then flake8, then the file-length check."""
+
+    @pytest.fixture
+    def steps(self, mocker):
+        """Patch lint's steps onto one parent mock, which records their order."""
+        steps = MagicMock()
+        steps.attach_mock(mocker.patch.object(app_scripts, "check_call"), "check_call")
+        steps.attach_mock(
+            mocker.patch.object(app_scripts, "check_file_lengths"),
+            "check_file_lengths",
+        )
+        return steps
+
+    def test_runs_black_then_flake8_then_the_length_check(self, steps):
+        app_scripts.lint()
+        assert steps.mock_calls == [
+            call.check_call(["black", "."]),
+            call.check_call(["flake8", "."]),
+            call.check_file_lengths(),
+        ]
+
+    @pytest.mark.parametrize("failing_tool", ["black", "flake8"])
+    def test_tool_failure_skips_the_length_check(self, steps, failing_tool):
+        def _run(args):
+            if args[0] == failing_tool:
+                raise CalledProcessError(1, args)
+
+        steps.check_call.side_effect = _run
+        with pytest.raises(CalledProcessError):
+            app_scripts.lint()
+        steps.check_file_lengths.assert_not_called()
+
+    def test_length_check_failure_fails_lint(self, steps):
+        steps.check_file_lengths.side_effect = SystemExit(1)
+        with pytest.raises(SystemExit):
+            app_scripts.lint()
+
+
+class TestNcLint:
+    """Tests for ``nc_lint``: the shared lint, then the Apache-header check."""
+
+    @pytest.fixture
+    def steps(self, mocker):
+        """Patch nc_lint's steps onto one parent mock, which records their order."""
+        steps = MagicMock()
+        steps.attach_mock(mocker.patch.object(app_scripts, "lint"), "lint")
+        steps.attach_mock(
+            mocker.patch.object(app_scripts, "check_headers"), "check_headers"
+        )
+        return steps
+
+    def test_runs_lint_then_the_header_check(self, steps):
+        app_scripts.nc_lint()
+        assert steps.mock_calls == [call.lint(), call.check_headers()]
+
+    def test_lint_failure_skips_the_header_check(self, steps):
+        steps.lint.side_effect = SystemExit(1)
+        with pytest.raises(SystemExit):
+            app_scripts.nc_lint()
+        steps.check_headers.assert_not_called()

@@ -118,7 +118,8 @@ class FileObjectServiceServicer:
         raise NotImplementedError('Method not implemented!')
 
     def Read(self, request, context):
-        """Read the binary data of a specific data object instance, providing the ResourceIdentity
+        """Deprecated: use v1beta2, which addresses resources by resource_address + etag.
+        Read the binary data of a specific data object instance, providing the ResourceIdentity
         (-- api-linter: core::0131::synonyms=disabled
         aip.dev/not-precedent: In storage, we use Read and Write instead of Get and Create. --)
         (-- api-linter: core::0136::verb-noun=disabled

@@ -20,7 +20,7 @@ import { BrowserRouter } from "react-router-dom";
 import { afterEach, beforeEach, expect, vi } from "vitest";
 import { PathMetadata } from "@/services/storage/metadataService";
 import { useAppStore } from "@/state/appStore";
-import { FileListItem, FolderListItem, PathType } from "@/state/path";
+import { createSearchResultListItem, FileListItem, FolderListItem, PathType, SearchResultItem } from "@/state/path";
 import { render, screen, within } from "@/test-utils";
 import { mockGetBoundingClientRect } from "@/test-utils/element";
 import { testConnection } from "@/test-utils/msw";
@@ -127,6 +127,24 @@ describe("PathContentTable", () => {
     vi.restoreAllMocks();
   });
 
+  const searchResultFile: SearchResultItem = {
+    name: "search-result.usd",
+    type: PathType.File,
+    displayedType: "USD",
+    isFolderLike: false,
+    bytes: 4096,
+    size: "4.00 KB",
+    modified: "02/27/2024 12:00:00",
+    resourceIdentity: "other-folder/search-result.usd",
+    resourceAddress: "other-folder/search-result.usd",
+    location: "other-folder",
+    score: 0.92,
+    metadata: {
+      dataObjectSize: 4096,
+      lastModifiedTimestamp: "2024-03-20T10:00:00Z",
+    },
+  };
+
   it("displays folders and files", () => {
     render(component());
 
@@ -142,6 +160,99 @@ describe("PathContentTable", () => {
     expect(file2).toBeVisible();
     expect(within(file2).getByText("2.00 KB")).toBeVisible();
     expect(within(file2).getByText("TXT")).toBeVisible();
+  });
+
+  it("does not show a Location column when no rows carry a location", () => {
+    render(component());
+    expect(screen.queryByRole("columnheader", { name: "Location" })).not.toBeInTheDocument();
+  });
+
+  it("does not show a Location column for search results", () => {
+    render(
+      <BrowserRouter>
+        <QueryClientProvider client={createTestQueryClient()}>
+          <PathContentTable connection={testConnection} data={[file1, searchResultFile]} />
+        </QueryClientProvider>
+      </BrowserRouter>
+    );
+
+    expect(screen.queryByRole("columnheader", { name: "Location" })).not.toBeInTheDocument();
+    expect(screen.getByRole("row", { name: "search-result.usd" })).toBeVisible();
+    expect(screen.queryByText("other-folder")).not.toBeInTheDocument();
+  });
+
+  describe("Name tooltip", () => {
+    it("shows the root path when hovering a root-level search result's name", async () => {
+      const file = createSearchResultListItem({ url: "https://storage.example.com/asset.usd", score: 1 });
+      render(
+        <BrowserRouter>
+          <QueryClientProvider client={createTestQueryClient()}>
+            <PathContentTable connection={testConnection} data={[file]} />
+          </QueryClientProvider>
+        </BrowserRouter>
+      );
+
+      await userEvent.hover(within(screen.getByRole("row", { name: "asset.usd" })).getByText("asset.usd"));
+
+      expect(await screen.findByRole("tooltip")).toHaveTextContent(/^\/$/);
+    });
+
+    const longLocationFile = createSearchResultListItem({
+      url: "https://storage.example.com/upload/sbx-1/migration/some/folderName/deep-result.usd",
+      score: 0.92,
+    });
+
+    function renderWithLongLocation() {
+      render(
+        <BrowserRouter>
+          <QueryClientProvider client={createTestQueryClient()}>
+            <PathContentTable connection={testConnection} data={[file1, longLocationFile]} />
+          </QueryClientProvider>
+        </BrowserRouter>
+      );
+      return screen.getByRole("row", { name: "deep-result.usd" });
+    }
+
+    it("shows the full parent path without a trailing slash when hovering the name", async () => {
+      const row = renderWithLongLocation();
+      expect(within(row).getByText("deep-result.usd")).toBeVisible();
+      expect(within(row).queryByText("/upload/sbx-1/migration/some/folderName/")).not.toBeInTheDocument();
+
+      await userEvent.hover(within(row).getByText("deep-result.usd"));
+
+      await waitFor(() => {
+        const tooltip = screen.getByRole("tooltip");
+        expect(tooltip).toHaveTextContent("/upload/sbx-1/migration/some/folderName");
+        expect(tooltip.textContent).not.toMatch(/\/$/);
+      });
+    });
+
+    it("allows long paths in the name tooltip to wrap at each segment", async () => {
+      const row = renderWithLongLocation();
+
+      await userEvent.hover(within(row).getByText("deep-result.usd"));
+
+      await waitFor(() => {
+        const tooltip = screen.getByRole("tooltip");
+        expect(tooltip).toHaveTextContent("/upload/sbx-1/migration/some/folderName");
+        expect(tooltip.querySelectorAll("wbr")).toHaveLength(5);
+      });
+    });
+
+    it("selects the search result when clicking its name", async () => {
+      window.history.replaceState(null, "", "/");
+      act(() => {
+        useAppStore.getState().addConnection(testConnection.endpoint, testConnection.info);
+      });
+      const row = renderWithLongLocation();
+
+      await userEvent.click(within(row).getByText("deep-result.usd"));
+
+      expect(useAppStore.getState().connections[testConnection.endpoint]?.selectedPaths).toEqual(
+        new Set([longLocationFile])
+      );
+      expect(window.location.pathname).toBe("/");
+    });
   });
 
   it("navigates to a folder after a double-click", async () => {

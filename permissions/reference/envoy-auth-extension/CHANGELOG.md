@@ -1,10 +1,33 @@
 # Changelog
 
-Change history for the **envoy-auth-ext** project
+Change history for the **envoy-auth-extension** project
 
 This file is maintained by hand. Add entries for the planned release under the heading that matches
 `workspace.package.version` in `Cargo.toml`, in the matching section. Do not regenerate it from the
 commit history: commit messages carry internal references, and the curated entries would be lost.
+
+## [2.4.3]
+
+### ⚙️ Miscellaneous Tasks
+
+- Update the runtime base image to `nvcr.io/nvidia/distroless/cc:v4.2.6`
+- Update Rust dependencies, including tokio 1.54.2, tonic 0.14.10, rustls 0.23.49, and serde 1.0.230
+
+## [2.4.2]
+
+### 🚀 Features
+
+- Add the `grpc.tonicInitialConnectionWindowSize` (default `65535`), `grpc.tonicInitialStreamWindowSize` (default `65535`), and `grpc.tonicMaxDecodingMessageSize` (default `4194304`) Helm values to tune the HTTP/2 flow control windows and the maximum `Check` request size
+- Add the `grpc.tonicTcpNodelay` Helm value (`server.tonic.tcp_nodelay` in the config file, default `true`) to turn Nagle's algorithm back on for connections from Envoy
+
+### 🐛 Bug Fixes
+
+- Disable Nagle's algorithm (set `TCP_NODELAY`) on gRPC connections accepted from Envoy, removing delays of about 40 ms or more on authorization checks
+
+### ⚙️ Miscellaneous Tasks
+
+- Update permission-auth and permission-core from the 0.0.54-rc.4 release candidate to the 0.0.54 release, with no code changes
+- Update Rust dependencies, including cedar-policy 4.15.0, prost 0.14.6, and rustls-webpki 0.103.17
 
 ## [2.4.1]
 
@@ -12,19 +35,22 @@ commit history: commit messages carry internal references, and the curated entri
 
 - Add the `openId.requiredJwtClaims` Helm value to reject tokens whose claims do not satisfy the configured rules (`equals`, `notEquals`, `in`, `notIn`, `contains`, `containsAny`, `containsAll`, `exists`)
 - Add the `config.jwtLeeway` Helm value to set the clock skew, in seconds, tolerated when validating JWT `exp` and `nbf` claims (0-300)
+- Add cookie-based authentication for clients that cannot send the `Authorization` header, through the `openId.cookies.enabled` (default `false`) and `openId.cookies.names` (default `["access-token"]`) Helm values. When the request has no `Authorization` header, the token is read from the first listed cookie that has a value and is verified like a bearer token. An invalid `Authorization` header is still rejected without falling back to cookies
 
 ### 📚 Documentation
 
 - Document required JWT claims and the JWT leeway setting in the README
+- Document cookie-based authentication in the README
 - Document Contour local rate limiting as the way to bound authorization checks
 - Update the README for building and running from the published source
 
 ### ⚙️ Miscellaneous Tasks
 
 - Update permission-auth and permission-core to 0.0.54
-- Update the runtime base image to `nvcr.io/nvidia/distroless/cc:v4.1.6`
+- Update the runtime base image to `nvcr.io/nvidia/distroless/cc:v4.2.1`
 - Vendor the `tonic-observability` and `otel-tools` crates so the project builds without a private Cargo registry
 - Relicense the project under the Apache License 2.0
+- Ship the third-party license notices in the container image as `/app/ATTRIBUTIONS.md`, next to the project license at `/app/LICENSE`
 
 ### 🛡️ Security
 
@@ -36,6 +62,9 @@ commit history: commit messages carry internal references, and the curated entri
 ### 💼 Other
 
 - Replace the `openId.clientRegistrations` and `openId.additionalJwtAudience` Helm values with `openId.allowedJwtAudience`, now the only source of accepted token audiences; deployments using the old values must migrate
+- Publish the container image as `envoy-auth-extension` instead of `envoy-auth-ext`, and default the Helm chart's `image.repository` to `nvcr.io/nvidia/omniverse/envoy-auth-extension`; deployments that set the old image name must update it
+- Rename the binary to `envoy-auth-extension` (now `/usr/local/bin/envoy-auth-extension` in the image) and the Kubernetes container to `envoy-auth-extension`. Log filter directives that name the module must use `envoy_auth_extension` (for example `envoy_auth_extension=debug`)
+- Rename the telemetry defaults: the `observability.serviceName` Helm value is now `envoy-auth-extension-service` and `observability.serviceScope` is `envoy_auth_extension`, and the image's default `OTEL_SERVICE_NAME` is `envoy-auth-extension`. Metrics and traces appear under the new names; dashboards and alerts that filter on the old names must be updated, or the old values set explicitly
 - Rename the `openId.jwtIssuers` Helm value to `openId.allowedJwtIssuers`
 - Remove the unused `openId.enabled` and `openId.principalGroupsClaim` Helm values
 - Switch the liveness and readiness probes from TCP to gRPC health checks on the `service.ports.envoyAuthExt` port, limit the `livenessProbe` and `readinessProbe` Helm values to probe timings, and require Kubernetes 1.27 or later
@@ -243,12 +272,12 @@ Omniverse container registry location.
 
 ### 💼 Other
 
-- [OMPE-62744] Add the internal staging registry to discovery-service
-- [OMPE-62744] chore(ci): Remove latest tag and force push from staging publish
-- [OMPE-62744] Add manual deployment gate for tag-based releases
-- [OMPE-62744] Modernize CI pipeline with CDS v0.16.8 and CI Components
-- [OMPE-63671] Add storage-api-dev publishing for NGC dev environment
-- [OMPE-64083] Add NSPECT security scanning support
+- Add the internal staging registry to discovery-service
+- chore(ci): Remove latest tag and force push from staging publish
+- Add manual deployment gate for tag-based releases
+- Modernize CI pipeline with CDS v0.16.8 and CI Components
+- Add storage-api-dev publishing for NGC dev environment
+- Add NSPECT security scanning support
 
 ## [1.0.1] - 2025-06-18
 

@@ -48,7 +48,11 @@ vi.mock("@/hooks/useAppConfig", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/hooks/useAppConfig")>();
   return {
     ...actual,
-    useAppConfig: () => ({ defaultDiscovery: mocks.defaultDiscovery, references: [] }),
+    useAppConfig: () => ({
+      defaultDiscovery: mocks.defaultDiscovery,
+      references: [],
+      features: { archiveService: true, usdSearch: true },
+    }),
   };
 });
 

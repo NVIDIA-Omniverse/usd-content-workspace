@@ -11,6 +11,8 @@ from nvidia.omniverse.notifications.consumer.v1beta.event_consumer_pb2 import (
     ConsumeDurableEventsWithAcksRequest,
 )
 
+from tests.fixtures.broker_returns import returns_of
+
 
 def _request_stream(queue_id="test-queue-id"):
     """Generate a request stream for ConsumeDurableEventsWithAcks."""
@@ -127,7 +129,8 @@ async def test_with_acks_client_can_send_acks(
 ):
     # Asserted at the broker boundary, not on the response count: an ack
     # that fell through the unknown-tag skip would leave the same three
-    # responses behind. Every delivered message is acked and none nacked.
+    # responses behind. Every delivered message is acked and none handed
+    # back, by either method.
     await _settle_after_deliveries(
         event_consumer_stub,
         metadata,
@@ -140,7 +143,7 @@ async def test_with_acks_client_can_send_acks(
     assert len(mock_queue_iterator.messages) == 3
     for message in mock_queue_iterator.messages:
         message.ack.assert_awaited_once()
-        message.nack.assert_not_awaited()
+        assert returns_of(message) == 0
 
 
 @pytest.mark.asyncio
@@ -151,7 +154,9 @@ async def test_with_acks_client_can_send_a_batch_of_nacks(
     # first. Asserted at the broker boundary the servicer actually calls:
     # the previous version of this test only counted the canned events, so
     # it passed identically whether the nacks applied or fell through the
-    # unknown-tag skip.
+    # unknown-tag skip. A client nack reaches the broker as a reject with
+    # requeue, which spends the delivery limit on every supported RabbitMQ
+    # version.
     await _settle_after_deliveries(
         event_consumer_stub,
         metadata,
@@ -162,7 +167,7 @@ async def test_with_acks_client_can_send_a_batch_of_nacks(
     )
 
     for message in mock_redelivering_durable_queue.messages[:3]:
-        message.nack.assert_awaited_once_with(requeue=True)
+        message.reject.assert_awaited_once_with(requeue=True)
 
 
 @pytest.mark.asyncio
@@ -171,8 +176,8 @@ async def test_with_acks_client_can_send_acks_and_nacks_in_one_request(
 ):
     # Both repeated fields populated on the same request must be accepted on
     # the wire AND applied to the right messages: the acked tag is acked and
-    # the nacked ones are nacked, rather than one field being silently
-    # dropped or the two being crossed.
+    # the nacked ones go back as rejects, rather than one field being
+    # silently dropped or the two being crossed.
     await _settle_after_deliveries(
         event_consumer_stub,
         metadata,
@@ -185,9 +190,9 @@ async def test_with_acks_client_can_send_acks_and_nacks_in_one_request(
 
     acked, *nacked = mock_redelivering_durable_queue.messages[:3]
     acked.ack.assert_awaited_once()
-    acked.nack.assert_not_awaited()
+    assert returns_of(acked) == 0
     for message in nacked:
-        message.nack.assert_awaited_once_with(requeue=True)
+        message.reject.assert_awaited_once_with(requeue=True)
         message.ack.assert_not_awaited()
 
 
@@ -210,7 +215,7 @@ async def test_with_acks_unknown_nack_tag_does_not_stop_the_tags_after_it(
         ),
     )
 
-    mock_redelivering_durable_queue.messages[0].nack.assert_awaited_once_with(
+    mock_redelivering_durable_queue.messages[0].reject.assert_awaited_once_with(
         requeue=True
     )
     assert len(responses) == 4
@@ -245,6 +250,7 @@ async def test_with_acks_nack_requeues_the_underlying_message(
 ):
     # requeue=True is what makes the redelivery above a requeue rather than
     # a discard, asserted at the broker boundary the servicer actually calls.
+    # aio-pika's reject defaults to requeue=False, so it must be explicit.
     await _settle_after_deliveries(
         event_consumer_stub,
         metadata,
@@ -255,7 +261,7 @@ async def test_with_acks_nack_requeues_the_underlying_message(
     )
 
     first_message = mock_redelivering_durable_queue.messages[0]
-    first_message.nack.assert_awaited_once_with(requeue=True)
+    first_message.reject.assert_awaited_once_with(requeue=True)
 
 
 @pytest.mark.asyncio

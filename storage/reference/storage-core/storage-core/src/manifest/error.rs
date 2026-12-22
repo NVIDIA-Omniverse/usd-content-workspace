@@ -27,6 +27,13 @@ pub enum Error {
         loc: snafu::Location,
     },
 
+    #[snafu(display("Failed precondition: {message}"))]
+    FailedPrecondition {
+        message: String,
+        #[snafu(implicit)]
+        loc: snafu::Location,
+    },
+
     #[snafu(display("invalid manifest entry: {message}"))]
     InvalidManifestEntry {
         message: String,
@@ -95,6 +102,11 @@ impl Error {
     }
 
     #[track_caller]
+    pub fn failed_precondition(message: impl Into<String>) -> Self {
+        FailedPrecondition { message }.build()
+    }
+
+    #[track_caller]
     pub fn invalid_manifest_entry(message: impl Into<String>) -> Self {
         InvalidManifestEntry { message }.build()
     }
@@ -131,6 +143,7 @@ impl StorageErrorExt for Error {
             Error::CachedError { source, .. } => return source.tonic_status(),
             Error::Internal { .. } => (tonic::Code::Internal, "Internal"),
             Error::InvalidArgument { .. } => (tonic::Code::InvalidArgument, "InvalidArgument"),
+            Error::FailedPrecondition { .. } => (tonic::Code::FailedPrecondition, "FailedPrecondition"),
             Error::InvalidManifestEntry { .. } => (tonic::Code::InvalidArgument, "InvalidManifestEntry"),
             Error::InvalidResourceIdentity { .. } => (tonic::Code::InvalidArgument, "InvalidResourceIdentity"),
             Error::MethodNotAllowed { .. } => (tonic::Code::PermissionDenied, "MethodNotAllowed"),
@@ -147,6 +160,7 @@ impl StorageErrorExt for Error {
             Error::CachedError { source, .. } => source.http_status(),
             Error::Internal { .. } => http::StatusCode::INTERNAL_SERVER_ERROR,
             Error::InvalidArgument { .. } => http::StatusCode::BAD_REQUEST,
+            Error::FailedPrecondition { .. } => http::StatusCode::PRECONDITION_FAILED,
             Error::InvalidManifestEntry { .. } => http::StatusCode::BAD_REQUEST,
             Error::InvalidResourceIdentity { .. } => http::StatusCode::BAD_REQUEST,
             Error::MethodNotAllowed { .. } => http::StatusCode::FORBIDDEN,
@@ -162,6 +176,7 @@ impl StorageErrorExt for Error {
             Error::CachedError { source, .. } => source.get_size(),
             Error::Internal { message, .. } => message.len(),
             Error::InvalidArgument { message, .. } => message.len(),
+            Error::FailedPrecondition { message, .. } => message.len(),
             Error::InvalidManifestEntry { message, .. } => message.len(),
             Error::InvalidResourceIdentity { message, .. } => message.len(),
             Error::MethodNotAllowed { message, .. } => message.len(),
@@ -177,6 +192,7 @@ impl StorageErrorExt for Error {
             Error::CachedError { source, .. } => source.source_location(),
             Error::Internal { loc, .. } => Some(loc.into()),
             Error::InvalidArgument { loc, .. } => Some(loc.into()),
+            Error::FailedPrecondition { loc, .. } => Some(loc.into()),
             Error::InvalidManifestEntry { loc, .. } => Some(loc.into()),
             Error::InvalidResourceIdentity { loc, .. } => Some(loc.into()),
             Error::MethodNotAllowed { loc, .. } => Some(loc.into()),

@@ -346,21 +346,47 @@ class EventConsumerServiceServicer(object):
 
         A client-supplied "queue_id" must be unique across the whole deployment.
         Queue ids share a single namespace, so a call that supplies an id already
-        in use attaches to that existing queue regardless of who created it or
-        which "filter_groups" are supplied, and the queue is returned with its
-        existing filters and "created" set to false. Two callers that pick the
-        same id therefore share one queue: each receives the other's events, and
-        either can delete it. Use a UUID, or a namespaced convention such as
-        "<service-name>-<purpose>"; never a bare generic word such as "events".
+        in use, by a caller permitted to create it (see below), attaches to that
+        existing queue regardless of who created it or which "filter_groups" are
+        supplied, and the queue is returned with its existing filters and
+        "created" set to false. Two callers that pick the same id and are both
+        permitted it therefore share one queue: each receives the other's events,
+        and either can delete it if permitted to. Use a UUID, or a namespaced
+        convention such as "<service-name>-<purpose>"; never a bare generic word
+        such as "events".
 
-        Per-queue isolation is not enforced. The three durable-queue permissions
-        are deployment-wide rather than per-queue: a principal granted
-        "consume-durable-queues" can consume from any durable queue whose id it
-        knows, one granted "delete-durable-queues" can delete any of them, and
-        "create-durable-queues" authorizes both creating a queue and updating the
-        filters of any existing one. Operators should therefore grant these
-        permissions deliberately, to service accounts rather than to broad user
-        groups.
+        Because an existing queue keeps its existing filters, a client that needs
+        the queue to have exactly the filter groups it stores calls
+        CreateDurableQueue with its "queue_id" and those filter groups, then
+        UpdateDurableQueue with the same filter groups as "new_filter_groups". On
+        a deployment that uses the RabbitMQ management API, the update replaces
+        whatever filters the queue has with them. On a deployment that does not
+        (the default), the update can remove only filters the request names in
+        "current_filter_groups", so a queue whose real filters the client does not
+        know is reset by deleting and re-creating it, which loses the messages it
+        holds. See UpdateDurableQueue.
+
+        Three permissions govern durable queues: "create-durable-queues" (creating
+        a queue, attaching to an existing one, and updating a queue's filters),
+        "consume-durable-queues" and "delete-durable-queues". Each operation is
+        checked before the queue is looked up, so a refused call returns
+        PERMISSION_DENIED whether or not the queue exists.
+
+        By default these permissions are deployment-wide: any authenticated
+        principal that knows a durable queue's id can create (attach to), consume
+        from, update or delete that queue if it holds the deployment-wide
+        permission, and receives only the events its own event permissions allow.
+        Operators should therefore grant these permissions deliberately, to
+        service accounts rather than to broad user groups.
+
+        A deployment can instead enforce per-queue authorization, in which each
+        check names the queue as DurableQueue::"<queue_id>". A principal can then
+        do each of these only if a permission-service policy grants it that
+        permission on that queue, or on every queue; knowing the id grants
+        nothing by itself. A call that omits "queue_id" is then checked against
+        the id the server assigns, so it needs a create permission that covers
+        every queue; a client whose permissions name its queues supplies its own
+        "queue_id".
 
         An INVALID_ARGUMENT status code is returned if a supplied "queue_id" fails
         validation against the documented "^[A-Za-z0-9._-]{1,200}$" pattern.
@@ -384,12 +410,53 @@ class EventConsumerServiceServicer(object):
         raise NotImplementedError('Method not implemented!')
 
     def UpdateDurableQueue(self, request, context):
-        """UpdateDurableQueue is used to update the filtering on an existing durable queue that was
-        created using CreateDurableQueue.
+        """UpdateDurableQueue changes the filters on an existing durable queue that
+        was created using CreateDurableQueue.
 
-        The filters will be updated without losing messages.
-        This may be preferable to deleting and re-creating the
-        durable queue, which may result in lost messages.
+        "new_filter_groups" is the complete set of filters the queue should have
+        afterwards. Messages already in the queue stay there, so no messages are
+        lost. This may be preferable to deleting and re-creating the durable
+        queue, which loses the messages it holds.
+
+        What the update starts from depends on whether the deployment uses the
+        RabbitMQ management API, which its operator turns on or leaves off (the
+        default). A client cannot tell which, so it should always send
+        "current_filter_groups" equal to its stored record of the queue's filters:
+        one client then works against every deployment.
+
+        Without the management API (the default):
+        - "current_filter_groups" is required in practice and must exactly match
+        the queue's real filters. The service binds the filters
+        "new_filter_groups" adds to it and unbinds the filters it has that
+        "new_filter_groups" lacks.
+        - A filter the queue has that "current_filter_groups" leaves out stays in
+        place, and the queue keeps receiving its events. Naming a filter the
+        queue does not have removes nothing.
+        - The service stores no filters and cannot read them back in this mode,
+        so keep a durable record of the filters you set on each queue, and send
+        exactly that record. To reset a queue whose real filters you do not
+        know, delete and re-create it (the messages it holds are lost), or ask
+        the operator to turn on the management API.
+        - An empty "current_filter_groups" removes nothing. An empty
+        "new_filter_groups" is accepted and removes every filter
+        "current_filter_groups" names.
+        - A malformed filter group in either list is rejected with
+        INVALID_ARGUMENT, and an unknown "queue_id" with NOT_FOUND.
+        - Repeating the same request changes nothing.
+
+        With the management API:
+        - "current_filter_groups" is ignored. The service reads the queue's
+        current filters from the message broker and replaces them: afterwards
+        the queue receives exactly the events "new_filter_groups" selects, and
+        nothing that only an earlier filter selected. Repeating an update with
+        the same "new_filter_groups" changes nothing.
+        - "new_filter_groups" must contain at least one filter group. An empty
+        "new_filter_groups" is rejected with INVALID_ARGUMENT.
+        - Concurrent updates of the same queue are not serialized. Two at once
+        can leave a mix of both filter sets; the next update leaves exactly its
+        own filters.
+        - An INTERNAL status code with a message saying the queue's current
+        filters could not be read means nothing was changed. Retry the update.
 
         A RESOURCE_EXHAUSTED status code may be returned if a given k8s pod has an exhausted channel
         pool, and the client should automatically try to reconnect until they
@@ -406,12 +473,25 @@ class EventConsumerServiceServicer(object):
         The dead-letter queue is global rather than scoped to a single durable
         queue: messages land there once they exceed the redelivery limit, outlive
         the queue's configured message TTL, or are evicted when the queue reaches
-        its configured maximum length. The server streams each dead-lettered
+        its configured maximum length. A message can also land there by being
+        published straight to the dead-letter exchange; it then carries no x-death
+        record, so its dead_lettered_event has reason REASON_UNSPECIFIED, an empty
+        origin_queue, and no dead_lettered_at. The server streams each dead-lettered
         message to the client (a dead_lettered_event arm of the response), and the
         client replies with per-message actions keyed by a session-scoped delivery
-        tag. For each action the server streams back an action_outcome arm that
-        reports the result, so the operator can observe the outcome of every
-        ACTION_REPLAY, ACTION_DISCARD, or ACTION_LEAVE rather than relying on server-side logs alone.
+        tag. For each ACTION_REPLAY, ACTION_DISCARD, or ACTION_LEAVE on a delivery
+        tag the session still holds, the server streams back one action_outcome arm
+        that reports the result, so the operator can observe it rather than relying
+        on server-side logs alone. An action on a delivery tag the session does not
+        hold, because the tag is unknown or was already actioned, gets no
+        action_outcome, and neither does an ACTION_UNSPECIFIED action or an action
+        value the server does not recognize.
+
+        A dead-lettered message whose body the server could not decode into an
+        event is streamed like any other, as a dead_lettered_event with
+        undecodable_body set and no event; undecodable_body.problem says why. It
+        can be discarded or left; a replay of it is refused with
+        OUTCOME_REPLAY_REFUSED.
 
         This RPC requires the event-consumer-service:inspect-and-replay-all-dlq
         permission. A caller that lacks this permission is denied with a

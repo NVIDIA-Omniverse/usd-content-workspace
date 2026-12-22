@@ -1,0 +1,88 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+syntax = "proto3";
+
+// v1beta2 addresses every data object by its resource address and validates instances by ETag. It has no
+// ResourceIdentity: clients of v1alpha/v1beta that record identities use versioned_resource_address and etag here.
+package nvidia.omniverse.storage.fileobject.v1beta2;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "pb.api.nvidia.com/omniverse/storage/fileobject/v1beta2;storage";
+option java_multiple_files = true;
+option java_outer_classname = "FileobjectProto";
+option java_package = "com.nvidia.omniverse.storage.fileobject.v1beta2";
+
+// The Chunk message is used to transport a part of the data object stored.
+// Type is bytes, with an application specific encoding that is not interpreted by the storage service
+message Chunk {
+  // The (partial) data object itself
+  bytes chunk = 1;
+}
+
+// The Metadata message contains all metadata of a data object.
+// The fields have presence bits to help the client protect against invalid messages using wrong defaults.
+// Zero trust policy requires the client checking the presence of fields.
+//
+// Some fields are optional to be sent by a properly implemented Storage Service.
+message Metadata {
+  // Total size of data object in bytes
+  optional uint64 data_object_size = 1;
+  // Timestamp (UTC) of the last modification of the object. Exact semantics and precision are storage-type specific. This field may be omitted.
+  optional google.protobuf.Timestamp last_modified_timestamp = 2;
+}
+
+// HTTP header
+message Header {
+  // name of header case-insensitive
+  string name = 1;
+  // value of header
+  string value = 2;
+}
+
+// On receiving a redirect message, the storage service client has to retrieve the data object from the URL given
+message Redirect {
+  // URL that can be used to retrieve the data object
+  string redirect_target_url = 1;
+  // Pack of headers that client should use to access cloud storage
+  repeated Header additional_headers = 2;
+}
+
+// The ResourceInfo message contains the information about a single data object as retrieved by Stat(), Enumerate(),
+// ListStat() or EnumerateVersions(), and as returned by every operation that creates a data object.
+message ResourceInfo {
+  // The plain, unversioned address of the object this message describes -- the one to pass to a subsequent
+  // Write, Delete or Move, none of which accept a versioned address. Always populated, and always the
+  // plain form even when the request that produced this message named a versioned address: the versioned form
+  // of the instance described is reported separately in versioned_resource_address.
+  string resource_address = 1;
+  // The Metadata of the data object
+  Metadata metadata = 2;
+  // ETag of the exact instance described by this message. Always populated, and always a strong entity-tag as
+  // defined by RFC 9110 section 8.8.3: the opaque-tag including its surrounding double quotes, for example
+  // "0x8DC1A2B3C4D5E6F" with the quotes being part of the value, containing only etagc characters (%x21 /
+  // %x23-7E / obs-text), and never weak -- a W/ prefix is not allowed. It is a service-issued validator:
+  // clients compare it only for byte-wise equality -- as if_match_etag on conditional operations, or for change
+  // detection -- and must not parse it or derive anything from its format. It validates an instance's content; it does not name a version. The version itself,
+  // including backend-native forms such as an S3 versionId or a Cloud Storage object generation, is carried by
+  // versioned_resource_address.
+  string etag = 3;
+  // The versioned address of the exact instance described by this message, where the backend has one. Read it
+  // back through Read, or copy from it through Copy, to get exactly these bytes, whatever
+  // has since been written to resource_address, for as long as the version is retained. Unset on a backend
+  // without versions, where resource_address already names the only instance.
+  optional string versioned_resource_address = 4;
+}

@@ -78,6 +78,10 @@ pub struct ClientCredentials {
     /// backend-wide value (or writable) applies.
     #[serde(rename = "READ_ONLY")]
     pub read_only: Option<bool>,
+    /// The granularity of the routes advertised for this endpoint's account by `ListRoutes`.
+    /// Defaults to [`RoutesGranularity::Account`].
+    #[serde(rename = "ROUTES_GRANULARITY", default)]
+    pub routes_granularity: RoutesGranularity,
     /// Azure AD tenant ID for service principal authentication.
     #[serde(rename = "AZURE_TENANT_ID")]
     pub tenant_id: Option<String>,
@@ -121,9 +125,21 @@ impl Debug for ClientCredentials {
             .field("client_id", &self.client_id.is_some())
             .field("client_secret", &self.client_secret.is_some())
             .field("authority_host", &self.authority_host)
+            .field("routes_granularity", &self.routes_granularity)
             .field("credential_override", &self.credential_override)
             .finish()
     }
+}
+
+/// The granularity of the routes advertised for a storage account by `ListRoutes`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RoutesGranularity {
+    /// A single route covering the whole account: `https://<account>.blob.core.windows.net/**`.
+    #[default]
+    Account,
+    /// A route per container of the account: `https://<account>.blob.core.windows.net/<container>/**`.
+    Container,
 }
 
 /// Client credentials override for the Azure service.
@@ -197,6 +213,54 @@ mod tests {
             assert_eq!(
                 credentials.front_door_url,
                 Some("basic-parsing-abc123.z01.azurefd.net".to_string())
+            );
+
+            Ok(())
+        });
+    }
+
+    #[test_log::test()]
+    fn test_secrets_routes_granularity_parsing() {
+        Jail::expect_with(|jail| {
+            let data = r#"
+                {
+                    "storage-service-azure": {
+                        "unset.blob.core.windows.net": {},
+                        "account.blob.core.windows.net": {
+                            "ROUTES_GRANULARITY": "account"
+                        },
+                        "container.blob.core.windows.net": {
+                            "ROUTES_GRANULARITY": "container"
+                        }
+                    }
+                }
+            "#;
+
+            jail.create_file("secrets.json", data).unwrap();
+            jail.create_file(
+                "config.toml",
+                r#"
+                [secrets]
+                secrets_file = "secrets.json"
+                "#,
+            )
+            .unwrap();
+
+            let figment = Figment::new().merge(Toml::file("config.toml"));
+            let secrets_figment = storage_core_util::secrets::from_figment(&figment).unwrap().unwrap();
+            let secrets: Secrets = secrets_figment.focus("storage-service-azure").extract().unwrap();
+
+            assert_eq!(
+                secrets["unset.blob.core.windows.net"].routes_granularity,
+                RoutesGranularity::Account
+            );
+            assert_eq!(
+                secrets["account.blob.core.windows.net"].routes_granularity,
+                RoutesGranularity::Account
+            );
+            assert_eq!(
+                secrets["container.blob.core.windows.net"].routes_granularity,
+                RoutesGranularity::Container
             );
 
             Ok(())
@@ -417,6 +481,7 @@ mod tests {
             authority_host: Some("https://login.microsoftonline.com".to_string()),
             versioning_enabled: None,
             read_only: None,
+            routes_granularity: RoutesGranularity::Account,
             credential_override: None,
         };
 

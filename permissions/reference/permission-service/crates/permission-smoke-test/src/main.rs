@@ -868,6 +868,7 @@ async fn cleanup_stale_policies(smoke_test: &SmokeTest) {
     loop {
         let mut page_query = query.clone();
         page_query.push(("page", page.to_string()));
+        page_query.push(("limit", STALE_POLICY_PAGE_LIMIT.to_string()));
 
         let result = match smoke_test.get_policies_list(&page_query).await {
             Ok(v) => v,
@@ -902,8 +903,7 @@ async fn cleanup_stale_policies(smoke_test: &SmokeTest) {
 
         stale_ids.extend(items.iter().filter_map(|item| item["id"].as_i64()));
 
-        let page_count = result["page_count"].as_i64().unwrap_or(1);
-        if page >= page_count {
+        if items.len() < STALE_POLICY_PAGE_LIMIT {
             break;
         }
         page += 1;
@@ -921,6 +921,8 @@ async fn cleanup_stale_policies(smoke_test: &SmokeTest) {
     cleanup_policies(smoke_test, &stale_ids).await;
     println!();
 }
+
+const STALE_POLICY_PAGE_LIMIT: usize = 50;
 
 async fn cleanup_policies(smoke_test: &SmokeTest, policy_ids: &[i64]) {
     if policy_ids.is_empty() {

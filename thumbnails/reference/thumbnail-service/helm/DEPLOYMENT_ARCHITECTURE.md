@@ -43,7 +43,8 @@ In dev, the service is configured with:
 
 `GENERATED_THUMBNAIL_PRINCIPAL_IDENTITY` is no longer chart-configurable. The Rust
 binaries still accept it via env / `thumbnailService.extraVars`; chart support
-returns once storage propagates writer principal (see ADR 0001).
+returns once storage propagates writer principal (see the
+[destination path guide](../docs/service/docs/destination-path-template.md)).
 
 When `httpProxy.enabled=true`, the chart creates Contour
 `HTTPProxy` resources for both REST and gRPC traffic. The gRPC proxy uses `h2c`
@@ -88,8 +89,8 @@ only active guard — a stateless, pure function of the configured
 root `thumbnailPathTemplate` and the event's address, independent of which replica
 handles a given event. `thumbnailService.replicaCount` is not constrained by recursion-prevention
 correctness. `GENERATED_THUMBNAIL_PRINCIPAL_IDENTITY` is no longer a Helm value (still injectable
-via env / `extraVars`); chart support returns once storage propagates writer principal. See ADR
-0001 (`docs/adr/0001-thumbnail-storage.md`) for the full loop-prevention design.
+via env / `extraVars`); chart support returns once storage propagates writer principal. See the
+[destination path guide](../docs/service/docs/destination-path-template.md) for the full loop-prevention behavior.
 
 ### Service-identity / outbound auth
 

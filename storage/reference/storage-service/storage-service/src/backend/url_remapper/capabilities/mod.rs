@@ -45,20 +45,21 @@ impl<T: Metadata, S> UrlRemapperService<T, S> {
         Ok(rules)
     }
 
-    /// Return the rewrite rules advertised through `ListRoutes` whose target
-    /// addresses the caller may see.
-    async fn visible_route_rules(&self, metadata: &MetadataMap) -> Result<Vec<&RewriteRule>> {
-        let mut rules: Vec<_> = self.mapper.rewrite_rules().collect();
-        if let Some(filter) = &self.address_filter {
-            if !rules.is_empty() {
-                let mut retain = filter
-                    .retain_routes(metadata, &mut rules.iter().map(|rule| rule.get_target_folder_address()))
-                    .await?
-                    .into_iter();
-                rules.retain_each(&mut retain);
-            }
-        }
+    /// Return the rewrite rule route patterns advertised through `ListRoutes` that the caller may
+    /// see: a route is visible when any target folder it covers is.
+    async fn visible_route_patterns(&self, metadata: &MetadataMap) -> Result<impl Iterator<Item = &str> + Send> {
+        let index = self.mapper.route_index();
+        let retain = match &self.address_filter {
+            Some(filter) if !index.is_empty() => Some(filter.retain_routes(metadata, &mut index.targets()).await?),
+            _ => None,
+        };
 
-        Ok(rules)
+        Ok(index.patterns(move |target| {
+            retain.as_ref().is_none_or(|retain| {
+                debug_assert!(target < retain.len());
+
+                retain.get(target) == Some(true)
+            })
+        }))
     }
 }

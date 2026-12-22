@@ -1,0 +1,47 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+service:
+  annotations:
+    discovery.omniverse.nvidia.com/enabled: 'true'
+providers:
+  entra:
+    tenantId: 11111111-1111-4111-8111-111111111111
+    clientId: 77777777-7777-4777-8777-777777777777
+    authMode: client-secret
+    clientSecret:
+      secretRef:
+        name: userinfo-graph
+        key: client-secret
+  cache:
+    enabled: true
+    memberships:
+      enabled: true
+    postgres:
+      enabled: true
+      host: userinfo-db.example.com
+      port: 5432
+      dbname: graph-userinfo
+      user: microsoft_graph_userinfo_service
+      sslMode: require
+      password:
+        secretRef:
+          name: userinfo-db
+          key: password
+permission:
+  enabled: true
+  url: http://permission-service:3000/
+  serviceName: userinfo
+httpProxy:
+  enabled: false
+  fqdn:
+    host: userinfo
+    domain: example.com
+  tls:
+    enabled: true
+    secretName: userinfo-tls
+  authExtension:
+    enabled: true
+    extensionRef:
+      name: auth-extension
+      namespace: storage-apis

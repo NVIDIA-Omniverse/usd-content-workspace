@@ -98,16 +98,32 @@ spec:
               value: "0.0.0.0:{{ .Values.service.grpcPort }}"
             - name: SERVICE_NAME
               value: "thumbnail-service"
+            - name: SYNCHRONOUS_MODE
+              value: {{ .Values.synchronousMode | quote }}
+            {{- if .Values.synchronousMode }}
+            - name: MAX_CONCURRENT_CONVERSIONS
+              value: {{ .Values.workerRuntime.maxConcurrentConversions | quote }}
+            - name: MAX_SOURCE_BYTES
+              value: {{ .Values.workerRuntime.maxSourceBytes | int64 | quote }}
+            - name: MAX_DECODED_PIXELS
+              value: {{ .Values.workerRuntime.maxDecodedPixels | int64 | quote }}
+            - name: MAX_TRANSFORM_PEAK_BYTES
+              value: {{ .Values.workerRuntime.maxTransformPeakBytes | int64 | quote }}
+            - name: OUTBOUND_REQUEST_TIMEOUT
+              value: {{ .Values.workerRuntime.outboundRequestTimeout | quote }}
+            {{- end }}
             {{- include "service.sharedRuntimeEnv" . | nindent 12 }}
             {{- include "service.eventConsumerEnvForServer" . | nindent 12 }}
             # Event Aggregation (publishing omni.thumbnail.associated / disassociated)
-            {{- if and .Values.notifications.eventAggregation.enabled .Values.notifications.eventAggregation.endpoint }}
+            {{- if and (not .Values.synchronousMode) .Values.notifications.eventAggregation.enabled .Values.notifications.eventAggregation.endpoint }}
             - name: NOTIFICATIONS_EVENT_AGGREGATION_ENDPOINT
               value: {{ .Values.notifications.eventAggregation.endpoint | quote }}
             {{- end }}
             {{- range $key, $value := .Values.thumbnailService.extraVars }}
+            {{- if and (ne $key "SYNCHRONOUS_MODE") (not (and $.Values.synchronousMode (or (hasPrefix "NOTIFICATIONS_" $key) (eq $key "EVENT_CONSUMER_SERVER") (eq $key "DISABLE_EVENT_CONSUMPTION")))) }}
             - name: {{ $key }}
               value: {{ $value | quote }}
+            {{- end }}
             {{- end }}
           {{- with .Values.thumbnailService.resources }}
           resources:

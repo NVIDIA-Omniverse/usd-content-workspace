@@ -21,6 +21,7 @@ members = [
     "crates/service",
     "crates/task-worker",
     "crates/thumbnail-convert",
+    "crates/thumbnail-image-generation",
     "crates/thumbnail-smoke-test",
     "crates/thumbnail-conformance-test",
     "crates/proto/thumbnail",
@@ -34,7 +35,7 @@ exclude = ["vendor"]
 [workspace.package]
 # In-development version; CI uses this base and replaces it with the
 # release/tag-qualified value in version:cargo for build/publish jobs.
-version = "0.1.0"
+version = "0.2.0"
 authors = ["NVIDIA"]
 edition = "2021"
 rust-version = "1.94.0"
@@ -64,7 +65,7 @@ reqwest = { version = "0.12", features = ["json"] }
 
 # Web framework
 axum = "~0.8"
-utoipa = { version = "5.4", features = ["axum_extras", "chrono"] }
+utoipa = { version = "6", features = ["axum_extras", "chrono"] }
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }

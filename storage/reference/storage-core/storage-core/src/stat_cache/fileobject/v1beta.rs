@@ -23,6 +23,7 @@ use storage_core_util::cache::CacheControl;
 use crate::stat_cache::cache::{CachedStatResponse, StatCache};
 use crate::stat_cache::error::Error;
 use crate::stat_cache::{all_version_keys, canonical_cache_value, versioned_cache_key, ApiVersion};
+use storage_core_util::api_types::pinned_etag;
 
 #[async_trait]
 impl<S> FileObject for StatCache<S>
@@ -35,10 +36,14 @@ where
 
     #[instrument(name = "stat_cache::stat", skip_all)]
     async fn stat(&self, request: Request<StatRequest>) -> Result<StatResponse> {
+        // An etag-versioned address (`<address>?etag=<etag>`) names an instance only while the
+        // object still has that etag, which a cached entry under that address could not notice:
+        // the backend decides.
         if request
             .extensions()
             .get::<CacheControl>()
             .is_some_and(CacheControl::bypasses_cache)
+            || pinned_etag(&request.get_ref().resource_address).is_some()
         {
             return self.inner.stat(request).await;
         }
@@ -59,11 +64,13 @@ where
         mut request: Request<ReadFromAddressRequest>,
     ) -> Result<BoxStream<ReadFromAddressResponse>> {
         // NoCache: skip the stat-and-inject (which would both cache the stat and hand a possibly-stale
-        // address→identity mapping to the layer below) and delegate straight through.
+        // address→identity mapping to the layer below) and delegate straight through. An
+        // etag-versioned address too: the backend checks that the object still has that etag.
         if request
             .extensions()
             .get::<CacheControl>()
             .is_some_and(CacheControl::bypasses_cache)
+            || pinned_etag(&request.get_ref().resource_address).is_some()
         {
             return self.inner.read_from_address(request).await;
         }
@@ -190,6 +197,9 @@ impl From<CachedStatResponse> for StatResponse {
 impl From<StatResponse> for CachedStatResponse {
     fn from(value: StatResponse) -> Self {
         Self {
+            resource_address: String::new(),
+            versioned_resource_address: None,
+            etag: String::new(),
             encoded_identity: value
                 .resource_info
                 .as_ref()

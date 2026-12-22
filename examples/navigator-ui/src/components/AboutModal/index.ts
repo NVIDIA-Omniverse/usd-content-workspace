@@ -14,3 +14,4 @@
 // limitations under the License.
 
 export { AboutModal } from "./AboutModal";
+export { openAboutModal } from "./openAboutModal";

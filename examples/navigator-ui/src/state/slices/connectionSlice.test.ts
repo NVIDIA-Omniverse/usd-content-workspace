@@ -119,6 +119,64 @@ describe("connection store", () => {
     expect(active.current?.endpoint).toBe(endpoint);
   });
 
+  describe("setSelectionContext", () => {
+    const file = createMockFile(`${endpoint}/file.usd`);
+
+    it("clears selection only when the context changes", () => {
+      const store = useAppStore.getState();
+      store.addConnection(endpoint, info);
+      store.setSelectedPaths(endpoint, [file]);
+      store.setSelectionContext({ endpoint, key: "folder-a" });
+      expect(useAppStore.getState().connections[endpoint].selectedPaths.size).toBe(0);
+
+      store.setSelectedPaths(endpoint, [file]);
+      const selectedState = useAppStore.getState();
+      store.setSelectionContext({ endpoint, key: "folder-a" });
+      expect(useAppStore.getState()).toBe(selectedState);
+
+      store.setSelectionContext({ endpoint, key: "search-a" });
+      expect(useAppStore.getState().connections[endpoint].selectedPaths.size).toBe(0);
+    });
+
+    it("clears the destination selection when switching connections, including on return", () => {
+      const otherEndpoint = "http://other";
+      const otherFile = createMockFile(`${otherEndpoint}/file.usd`);
+      const store = useAppStore.getState();
+      store.addConnection(endpoint, info);
+      store.addConnection(otherEndpoint, info);
+      store.setSelectionContext({ endpoint, key: "root" });
+      store.setSelectedPaths(endpoint, [file]);
+      store.setSelectedPaths(otherEndpoint, [otherFile]);
+
+      store.setSelectionContext({ endpoint: otherEndpoint, key: "root" });
+      expect(useAppStore.getState().connections[otherEndpoint].selectedPaths.size).toBe(0);
+      expect([...useAppStore.getState().connections[endpoint].selectedPaths]).toEqual([file]);
+
+      store.setSelectionContext({ endpoint, key: "root" });
+      expect(useAppStore.getState().connections[endpoint].selectedPaths.size).toBe(0);
+    });
+
+    it("forgets the context when there is no active connection and ignores unknown endpoints", () => {
+      const store = useAppStore.getState();
+      store.addConnection(endpoint, info);
+      store.setSelectionContext({ endpoint, key: "root" });
+      store.setSelectionContext(null);
+      expect(useAppStore.getState().selectionContext).toBeNull();
+
+      store.setSelectionContext({ endpoint: "http://unknown", key: "root" });
+      expect(useAppStore.getState().selectionContext).toBeNull();
+    });
+
+    it("forgets the context when its connection is removed", () => {
+      const store = useAppStore.getState();
+      store.addConnection(endpoint, info);
+      store.setSelectionContext({ endpoint, key: "root" });
+      store.removeConnection(endpoint);
+
+      expect(useAppStore.getState().selectionContext).toBeNull();
+    });
+  });
+
   describe("syncDefaultConnections", () => {
     const discovery = "https://stack.example/";
     const auth: Authentication = {
@@ -195,6 +253,7 @@ describe("connection store", () => {
       const { result } = renderHook(() => useAppStore());
       act(() => {
         result.current.syncDefaultConnections(discovery, endpoints, auth);
+        result.current.setSelectionContext({ endpoint: endpoints[0], key: "root" });
       });
       act(() => {
         result.current.syncDefaultConnections(discovery, [], auth);
@@ -202,6 +261,7 @@ describe("connection store", () => {
 
       expect(result.current.activeConnection).toBe("");
       expect(result.current.connections).toEqual({});
+      expect(result.current.selectionContext).toBeNull();
     });
   });
 });

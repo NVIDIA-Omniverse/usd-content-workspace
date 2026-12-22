@@ -23,7 +23,7 @@ use crate::{
             error::{error, Error},
             AzureBlobNameRejecterService,
         },
-        metadata::{batch::*, batch_error_entry::Code, resource_location::Resource, *},
+        metadata::{batch::*, batch_error_entry::Code, *},
     },
     common::{error::PrettyPrintErrorExt, future::create_error_future, request::RequestExt},
 };
@@ -94,22 +94,23 @@ impl<S> AzureBlobNameRejecterService<S> {
         })
     }
 
-    fn validate_resource_location(&self, location: Option<&ResourceLocation>) -> Result<(), Error> {
+    fn validate_resource_location(&self, location: &ResourceLocation) -> Result<(), Error> {
         use error::*;
 
-        let resource = location
-            .and_then(|location| location.resource.as_ref())
-            .ok_or_else(|| ResourceLocationMissing.build())?;
-        match resource {
-            Resource::ResourceAddress(address) => {
+        match location {
+            ResourceLocation::ResourceAddress(address, _) => {
                 self.validate_blob_path(address, |source| ResourceAddressInvalid.into_error(source))
             },
-            Resource::ResourceIdentity(identity) => self.validate_blob_path(&identity.encoded_identity, |source| {
-                ResourceIdentityInvalid.into_error(source)
-            }),
-            Resource::FolderAddress(folder) => {
-                self.validate_blob_path(&folder.uri, |source| FolderAddressInvalid.into_error(source))
+            ResourceLocation::ResourceIdentity(identity) => {
+                self.validate_blob_path(identity, |source| ResourceIdentityInvalid.into_error(source))
             },
+            ResourceLocation::FolderAddress(address, _) => {
+                self.validate_blob_path(address, |source| FolderAddressInvalid.into_error(source))
+            },
+            ResourceLocation::ContentAtResourceAddress(content, _) => self
+                .validate_blob_path(&content.resource_address, |source| {
+                    ResourceAddressInvalid.into_error(source)
+                }),
         }
     }
 }
@@ -138,7 +139,7 @@ impl<S: Metadata> Metadata for AzureBlobNameRejecterService<S> {
         request: Request<QueryMetadataRequest>,
         options: StreamingOptions,
     ) -> BoxFuture<'b, Result<BoxStream<QueryMetadataResponsePage>>> {
-        match self.validate_resource_location(request.get_ref().resource_location.as_ref()) {
+        match self.validate_resource_location(&request.get_ref().resource_location) {
             Ok(()) => self.inner.query_metadata(request, options),
             Err(error) => create_error_future(error),
         }

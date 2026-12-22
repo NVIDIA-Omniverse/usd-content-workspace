@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+// These tests drive v1alpha and v1beta, which keep the deprecated identity surface.
+#![allow(deprecated)]
 #![allow(clippy::too_many_arguments)]
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -2173,4 +2175,72 @@ async fn v1alpha_copy_move_manifest_behaviors_full(
 
     delete_file(&manifest_b, None, None, &mut manifest_client).await;
     delete_file(&real_source, None, None, &mut manifest_client).await;
+}
+
+/// v1beta2 ListStat of a manifest overlay through a ListCache above the manifest layer keeps each
+/// entry's own (overlay) address in its ResourceInfo, on the call that fills the cache and on the
+/// one answered from it. That is the address a v1beta2 Stat of the entry reports, not the backing
+/// address the entry's identity encodes.
+#[rstest]
+#[test_log::test(tokio::test)]
+async fn v1beta2_list_stat_through_list_cache_keeps_overlay_addresses(
+    storage_fixture: &StorageFixture,
+    #[values(Backend::Azure, Backend::S3)] backend: Backend,
+    #[values(Interface::Grpc, Interface::Rest)] interface: Interface,
+    #[values(Access::Public, Access::PrivateKey)] access: Access,
+) {
+    use storage_core::traits::filefolder::v1beta2::{
+        FolderAddress as FolderAddressV1Beta2, ListStatRequest as ListStatRequestV1Beta2,
+    };
+    use storage_core::traits::fileobject::v1beta2::StatRequest as StatRequestV1Beta2;
+
+    let Some(workspace_base) = workspace_url(storage_fixture, backend, access, OVERLAY) else {
+        return;
+    };
+    let Some(folder_url) = overlay_url(storage_fixture, backend, access, "folder_a") else {
+        return;
+    };
+    let mut folders = storage_fixture
+        .manifest_list_cache_file_folder_v1beta2_client(backend, interface)
+        .await;
+    let mut files = storage_fixture
+        .manifest_list_cache_file_object_v1beta2_client(backend, interface)
+        .await;
+
+    for pass in ["filling", "cached"] {
+        let entries = folders
+            .list_stat(ListStatRequestV1Beta2 {
+                folder: Some(FolderAddressV1Beta2 {
+                    uri: format!("{}/", folder_url.trim_end_matches('/')),
+                }),
+            })
+            .await
+            .expect("list_stat should succeed");
+        let listed: BTreeSet<String> = entries
+            .iter()
+            .filter_map(|entry| relative_to_base(&entry.resource_address, &workspace_base))
+            .collect();
+        assert!(
+            listed.contains(HELLO.entry_rel) && listed.contains(GOODBYE.entry_rel),
+            "{pass}: the overlay entries are missing from {listed:?}"
+        );
+
+        for entry in entries {
+            let info = entry.resource_info.expect("a ListStat entry must carry resource_info");
+            assert_eq!(
+                info.resource_address, entry.resource_address,
+                "{pass}: ResourceInfo must keep the entry's own address"
+            );
+            let stat = files
+                .stat(StatRequestV1Beta2 {
+                    resource_address: entry.resource_address.clone(),
+                })
+                .await
+                .expect("stat should succeed")
+                .resource_info
+                .expect("stat must return resource info");
+            assert_eq!(stat.resource_address, info.resource_address, "{pass}");
+            assert_eq!(stat.etag, info.etag, "{pass}: ListStat and Stat etags differ");
+        }
+    }
 }

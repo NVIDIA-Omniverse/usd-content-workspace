@@ -11,14 +11,20 @@ assertion below reads a field off it:
   ``ConsumeDurableEventsWithAcksRequest``
     -> the servicer's REAL ``_listen_for_durable_acks`` settles it through the
        REAL ``AckTracker``
-    -> the REAL ``aio_pika`` message is nacked ``requeue=True`` on a REAL
-       quorum queue
+    -> the REAL ``aio_pika`` message is returned with
+       ``basic.reject(requeue=True)`` on a REAL quorum queue
     -> the broker redelivers it ON THE SAME live consume stream, with a fresh
        delivery tag
     -> repeated nacks push the message's cumulative delivery count past the
        queue's delivery limit
     -> the broker dead-letters it into the service's DLQ with reason
        ``delivery_limit``.
+
+The service sends a client nack to the broker as a reject because RabbitMQ
+4.3 and later count a reject with requeue toward a quorum queue's delivery
+limit but not a ``basic.nack(requeue=True)``; on earlier versions the two
+count alike. Every assertion here therefore holds on every broker version
+the integration job runs, ``TestRepeatedNacksDeadLetter`` included.
 
 Only the gRPC transport is out of frame: the request objects are the real
 protobuf messages and the settle path is the production code that reads them.
@@ -132,9 +138,10 @@ async def _nack_through_the_grpc_field(ack_tracker, delivery_tag):
     ``ConsumeDurableEventsWithAcksRequest`` carrying it in
     ``nack_delivery_tags``, fed to the production ``_listen_for_durable_acks``.
 
-    Going through the servicer rather than calling ``ack_tracker.nack``
-    directly is the point -- it is what puts the proto field, the ack-then-nack
-    loop ordering, and the unknown-tag handling in the path under test.
+    Going through the servicer rather than calling
+    ``ack_tracker.requeue_failed`` directly is the point -- it is what puts the
+    proto field, the ack-then-nack loop ordering, and the unknown-tag handling
+    in the path under test.
     """
 
     async def _requests():
@@ -342,9 +349,9 @@ class TestClientNackRedelivery:
 
 class TestRepeatedNacksDeadLetter:
     """
-    Nacks feed the same cumulative delivery count every other requeue feeds,
-    so a client that keeps nacking eventually dead-letters the message rather
-    than looping on it forever.
+    Nacks feed the same cumulative delivery count every other failed return
+    feeds, on every supported broker version, so a client that keeps nacking
+    eventually dead-letters the message rather than looping on it forever.
     """
 
     @pytest.mark.asyncio

@@ -15,8 +15,9 @@ class BatchPublishEventsRequest(BaseModel):
     """
     Request model for publishing multiple events in a batch.
 
-    When multiple events are sent, they are published into the message
-    broker in parallel for faster performance.
+    Each event of a request that passes its checks gets its own result, in
+    request order; the events are published to the message broker one after
+    another.
     """
 
     events: List[Event] = Field(

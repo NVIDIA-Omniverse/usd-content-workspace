@@ -67,10 +67,12 @@ Policies are written in [Cedar](https://www.cedarpolicy.com/) policy language. E
 [official Cedar documentation](https://docs.cedarpolicy.com/) for the full language reference.
 
 ```{note}
-In config-file mode, the service reloads a policy file whenever its modification time changes. When you change
-`database.init.policies` and run `helm upgrade`, the chart's `checksum/config-files` pod annotation changes with the
-rendered ConfigMap, so the Deployment performs a rolling update and the new pods start with the updated policies; no
-manual restart is required.
+In config-file mode, the service reads the policy and metadata files once, at startup; a later change to a file
+applies only after the service restarts. When you change `database.init.policies` or `database.init.services` and run
+`helm upgrade`, the chart's `checksum/config-files` pod annotation changes with the rendered ConfigMap, so the
+Deployment performs a rolling update and the new pods start with the updated files; no manual restart is required. If
+you edit the ConfigMap outside Helm, for example with `kubectl edit`, restart the pods yourself:
+`kubectl rollout restart deployment/permission-service -n storage-apis`.
 ```
 
 (permission-service-deployment-granting-administrative-permissions)=
@@ -142,7 +144,7 @@ is populated from the caller's bearer token claims at request time.
 
 ```{warning}
 The fully-open starter policy `permit(principal, action, resource);` shown above grants **all** actions, including
-the four meta-permissions, to every authenticated caller. It is convenient for initial testing but should be
+all five meta-permissions, to every authenticated caller. It is convenient for initial testing but should be
 replaced with scoped policies before exposing the service to real users.
 ```
 
@@ -155,7 +157,7 @@ per-service `idClaim` and per-resource-type `evaluationPriority` settings the se
 The chart renders the list into a ConfigMap and mounts it at `/etc/permission-config/` so the service can load it
 on startup.
 
-The example below registers a single `storage-service` with two actions and two resource types:
+The example below registers a single `storage-service` with two actions and three resource types:
 
 ```yaml
 database:
@@ -172,6 +174,8 @@ database:
             evaluationPriority: "permit"
           - type: "folder"
             evaluationPriority: "permit"
+          - type: "MetadataNamespace"
+            evaluationPriority: "permit"
 ```
 
 Schema notes:
@@ -185,6 +189,11 @@ Schema notes:
   controls how competing `permit`/`forbid` policies are combined for resources of that type.
 - A service that registers actions only (no resource types) simply omits `resourceTypes`; Cedar policies for those
   actions leave the `resource` slot unconstrained.
+- The service name, `idClaim`, action names, and resource type names (including `parentType`) must follow the same
+  rules as the {ref}`metadata API <permission-service-metadata-records>`, in both postgres and config-file mode: at
+  most 255 characters each, service and action names from a restricted character set, and resource types that are
+  Cedar entity type names, such as `object` or `Ns::Type`. A value that breaks them stops the startup with an error
+  naming the service and the entry.
 
 In Postgres mode, seeded entries are written into the database on startup and can be changed afterwards through
 the metadata REST API under `/v1beta/services/`.
@@ -193,8 +202,10 @@ the metadata REST API under `/v1beta/services/`.
 ### Limitations
 
 Config-file mode is **read-only**. Every request that would create, update, or delete a policy or service metadata
-record is rejected with `501 Not Implemented` and a "not supported" message. This mode is suitable for testing and
-static deployments where policies do not change at runtime.
+record is rejected with `501 Not Implemented` and a "not supported" message. The service reads the policy and
+metadata files only at startup, so a change applies only after the pods restart (see
+{ref}`Setting Up Default Policies <permission-service-deployment-setting-up-default-policies>`). This mode is suitable
+for testing and static deployments where policies do not change at runtime.
 
 To manage policies dynamically through the API, use Postgres mode.
 
@@ -431,7 +442,7 @@ URL remapping is **off by default** (`config.urlRemapper.enabled: false`). When 
 
 When enabled, the service rewrites resource URLs using a map of source URL prefix to target URL prefix before policies are stored, retrieved, or evaluated. The **longest matching source prefix** wins. Rules are matched against the canonical form of the id: `.` and `..` path segments, including their percent-encoded forms such as `%2e%2e`, are resolved and the path is URL-encoded the same way as for policy storage, so `omniverse://host/NVIDIA/../Projects/scene.usd` is remapped by the rule for `omniverse://host/Projects/`. Source prefixes are compared in the same canonical form. Use the same rules as Storage Service when both services must agree on canonical resource ids — the Helm block mirrors Storage Service's `config.urlRemapper` shape so one values fragment can be shared.
 
-Remapping applies to resource ids in incoming REST and gRPC authorization payloads, to resource scopes inferred when policies are written, and to meta-permission checks that compare resource heads. Policies and requests should use the same URL form your clients send; the service normalizes to the canonical (post-remap) id for storage and matching.
+Remapping applies to resource ids in incoming REST and gRPC authorization payloads, to resource scopes inferred when policies are written, to policies seeded from `database.init.policies`, and to meta-permission checks that compare resource heads. Only resource entities are remapped: in policy text, every entity reference is remapped except `Principal`, `Group`, and `Action` entities, which are kept as written, and a request resource whose type is `Principal`, `Group`, or `Action` is not remapped either, so policies and requests always agree. In config-file mode, every policy in the policy file is remapped when the service loads the file at startup, so a `permit` or `forbid` written with a source URL applies to requests for that URL. Policies and requests should use the same URL form your clients send; the service normalizes to the canonical (post-remap) id for storage and matching.
 
 | Setting | Helm value (`config.urlRemapper.*`) | Default | Description |
 |---|---|---|---|
@@ -474,6 +485,27 @@ To supply rules from an existing ConfigMap, set `rewriteRulesRef.name` and optio
 
 After changing remapper settings, install or upgrade the release as in {ref}`Install the Permission Service (Config File Mode) <permission-service-deployment-install-the-permission-service-config-file-mode>` or {ref}`Deploy in Postgres Mode <permission-service-deployment-deploy-in-postgres-mode>`.
 
+(permission-service-deployment-upgrading-the-url-remapper-from-versions-before-0-0-55)=
+### Upgrading from Versions Before 0.0.55
+
+Versions 0.0.51 to 0.0.54 remapped policy text for every entity type in Postgres mode. A policy created through the API with a principal, group, or action id that starts with a source prefix was stored with the target prefix, and it does not match the caller. Policies from `database.init.policies` are replaced at every startup and need no action, and config-file mode did not remap policies before 0.0.55.
+
+After every replica runs 0.0.55 or later, run this query once for each target prefix used in `rewriteRules` since 0.0.51, including prefixes removed since then. It reads the whole `policies` table. The query can return extra rows: `_` and `%` in a prefix act as `LIKE` wildcards, and the patterns also match resource types whose names end in `Principal`, `Group`, or `Action`, such as `UserGroup::"…"` or `ns::Group::"…"`, whose ids were remapped correctly:
+
+```sql
+SELECT id, "order", comment, policy FROM policies
+WHERE system = FALSE
+  AND (policy LIKE '%Principal::"<target prefix>%'
+    OR policy LIKE '%Group::"<target prefix>%'
+    OR policy LIKE '%Action::"<target prefix>%');
+```
+
+For each row:
+
+1. Replace the target prefix with the source prefix the policy author used, but only in ids of entities whose type is exactly `Principal`, `Group`, or `Action`, with no namespace and no longer name. Leave every other entity unchanged. Ask the author when several source prefixes map to the same target, or when the id really starts with the target prefix. A row with nothing to change needs no further steps.
+2. Submit the corrected policy with the same `order` and `comment`. The new record is created with your identity as `created_by`.
+3. Delete the old record by its `id`, but only when the submission created a new record (`201 Created`, `"created": true`, and a different `id`). A `200 OK` response with `"created": false` and the same `id` means the stored record was already correct; do not delete it, because it is the only copy of the policy.
+
 (permission-service-deployment-ingress-access)=
 ## Ingress Access
 
@@ -506,6 +538,205 @@ For full details on setting up Contour as a load balancer, configuring DNS recor
 [Ingress Configuration](https://docs.omniverse.nvidia.com/ovstorage/ovstorage-guide/latest/dev-journey/full-deployment/ingress.html)
 guide.
 
+For how gRPC calls are spread across the pods through the ingress and inside the cluster, see
+{ref}`gRPC Traffic Routing <permission-service-grpc-load-balancing-grpc-traffic-routing>`.
+
+(permission-service-deployment-scaling-and-availability)=
+## Scaling and Availability
+
+By default, the chart runs `replicaCount` replicas (`1`) and renders no HorizontalPodAutoscaler, no
+PodDisruptionBudget, and no topology spread constraints. Each of them is off until you configure it.
+
+(permission-service-deployment-running-more-than-one-replica)=
+### Running more than one replica
+
+Every replica keeps its own in-memory evaluation and metadata caches. In Postgres mode, a replica learns about a
+policy or metadata write handled by another replica only through the change events that replica publishes, so the
+chart fails to render when more than one replica can run — `replicaCount` above `1`, or `autoscaling.maxReplicas`
+above `1` when autoscaling is enabled — unless both `notifications.publisher.enabled` and
+`notifications.consumer.enabled` are `true`. Without them, a replica would keep serving cached decisions, including
+revoked `permit`s, until the cache entries expire. See
+{ref}`Consuming change events <permission-service-notifications-cross-replica-cache-invalidation>` for how
+replicas invalidate their caches and how to configure the Notification Service connection.
+
+Config-file mode has no such requirement: the policy and metadata files are read-only and loaded at startup, so
+replicas cannot diverge through writes.
+
+The connection pool of every replica holds up to `database.postgres.connections` connections (default `16`) to
+PostgreSQL. Size the largest possible replica count so that, together with the other clients of the database
+server, it stays within the server's `max_connections`, which is typically `100` by default. Leave headroom when
+`database.postgres.tokenFile.enabled` is set: a token rotation builds a new pool while connections of the previous
+pool can still be open.
+
+(permission-service-deployment-horizontal-autoscaling)=
+### Horizontal autoscaling
+
+With `autoscaling.enabled: true`, the chart renders an `autoscaling/v2` HorizontalPodAutoscaler for the
+Deployment and stops setting the Deployment's `replicas`, so `replicaCount` is ignored. The autoscaler scales on
+the average CPU and memory usage of the pods, as a percentage of `resources.requests`, which it reads from the
+Kubernetes resource metrics API; the cluster must run metrics-server or another provider of that API. You must
+set `minReplicas`, `maxReplicas`, and at least one of the two utilization targets; rendering fails otherwise.
+
+The autoscaler checks the metrics every 15 seconds by default. It scales up without a stabilization window, and
+scales down only after the recommendation has stayed lower for a 5-minute stabilization window; use
+`autoscaling.behavior` to change these rates. It follows sustained load: it does not protect a pod from a burst
+of requests that exceeds the pod's memory limit before new pods become ready.
+
+The caches keep their entries until they expire (`config.evaluationCacheTtl`, `config.policySetCacheTtl`,
+`config.metadataCacheTtl`, `config.tokenTtl`) or the caches are full, so a pod's memory usage does not drop as soon
+as the load does. A memory target alone can therefore keep the replica count up long after a burst; CPU usage
+follows the request rate more closely.
+
+When you enable autoscaling on an existing release, the upgrade removes `replicas` from the Deployment.
+Kubernetes may then apply its default of one replica until the autoscaler scales the Deployment back to at least
+`minReplicas`, so enable it in a low-traffic window.
+
+(permission-service-deployment-disruption-budget-and-pod-spreading)=
+### Disruption budget and pod spreading
+
+With `podDisruptionBudget.enabled: true`, the chart renders a `policy/v1` PodDisruptionBudget for the service
+pods. It limits how many pods voluntary disruptions, such as node drains, may evict at once. Set exactly one of
+`minAvailable` and `maxUnavailable`, as a number of pods or a percentage such as `"25%"`; rendering fails
+otherwise. A budget that allows no evictions, such as `maxUnavailable: 0`, blocks node drains.
+
+`topologySpreadConstraints` spreads the service pods across nodes or zones. The chart adds a `labelSelector` that
+matches the pods of the release to every constraint that has none, so a constraint can name only the topology and
+the skew.
+
+(permission-service-deployment-health-probes)=
+### Health probes
+
+The liveness and readiness probes call `GET /health` on the REST port. The chart sets the probe timing values
+explicitly to the Kubernetes defaults, so you can tune them in `livenessProbe` and `readinessProbe`. A probe
+fails when it takes longer than `timeoutSeconds`; after `failureThreshold` consecutive failures, the liveness probe
+restarts the container and the readiness probe stops the Services from sending traffic to the pod.
+
+(permission-service-deployment-configuration)=
+### Configuration
+
+| Setting | Helm value | Default | Description |
+|---|---|---|---|
+| Fixed replica count | `replicaCount` | `1` | Replicas when autoscaling is disabled. |
+| Enable autoscaling | `autoscaling.enabled` | `false` | Renders the HorizontalPodAutoscaler. |
+| Lowest replica count | `autoscaling.minReplicas` | `""` | At least `1`. Required when autoscaling is enabled. |
+| Highest replica count | `autoscaling.maxReplicas` | `""` | At least `minReplicas`. Required when autoscaling is enabled. |
+| CPU target | `autoscaling.targetCPUUtilizationPercentage` | `""` | Average CPU usage, as a percentage of `resources.requests.cpu`. |
+| Memory target | `autoscaling.targetMemoryUtilizationPercentage` | `""` | Average memory usage, as a percentage of `resources.requests.memory`. |
+| Scaling behavior | `autoscaling.behavior` | `{}` | Rendered as the autoscaler's `spec.behavior`; empty uses the Kubernetes defaults. |
+| Enable disruption budget | `podDisruptionBudget.enabled` | `false` | Renders the PodDisruptionBudget. |
+| Minimum available pods | `podDisruptionBudget.minAvailable` | `""` | Number or percentage; set this or `maxUnavailable`. |
+| Maximum unavailable pods | `podDisruptionBudget.maxUnavailable` | `""` | Number or percentage; set this or `minAvailable`. |
+| Pod spreading | `topologySpreadConstraints` | `[]` | Topology spread constraints of the service pods. |
+| Liveness probe | `livenessProbe` | `GET /health`, `timeoutSeconds: 1`, `periodSeconds: 10`, `failureThreshold: 3` | Restarts the container when it fails. |
+| Readiness probe | `readinessProbe` | `GET /health`, `initialDelaySeconds: 10`, `timeoutSeconds: 1`, `periodSeconds: 10`, `failureThreshold: 3` | Removes the pod from the Services when it fails. |
+
+(permission-service-deployment-configuring-scaling-in-the-helm-chart)=
+### Configuring scaling in the Helm Chart
+
+The example below runs two to six replicas in Postgres mode, keeps at most a quarter of them unavailable during
+node drains, and spreads them across zones. The values are placeholders: choose them from the load and the
+capacity of your cluster and database.
+
+```yaml
+notifications:
+  publisher:
+    enabled: true
+  consumer:
+    enabled: true
+
+autoscaling:
+  enabled: true
+  minReplicas: 2
+  maxReplicas: 6
+  targetCPUUtilizationPercentage: 70
+
+podDisruptionBudget:
+  enabled: true
+  maxUnavailable: "25%"
+
+topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: topology.kubernetes.io/zone
+    whenUnsatisfiable: ScheduleAnyway
+    matchLabelKeys:
+      - pod-template-hash
+```
+
+permission-values.yaml
+
+Publishing and consuming change events also need an outbound service identity; see
+{ref}`Configuring notifications in the Helm Chart <permission-service-notifications-configuring-notifications-in-the-helm-chart>`.
+Then install or upgrade the release as in
+{ref}`Deploy in Postgres Mode <permission-service-deployment-deploy-in-postgres-mode>`.
+
+(permission-service-deployment-graceful-shutdown)=
+## Graceful Shutdown
+
+Graceful shutdown is always on. When Kubernetes stops a pod, for example during a rolling update, a scale-down, or a
+node drain, it sends the container `SIGTERM` and kills it once `terminationGracePeriodSeconds` has passed. The
+service uses that time to finish the requests it has already accepted instead of dropping them:
+
+1. **Terminating.** The service reports `NOT_SERVING` on the gRPC health service (`grpc.health.v1.Health`) for the
+   overall server status, `PermissionService`, and the capabilities service, and keeps accepting and serving REST and
+   gRPC requests for `config.shutdown.delay`. Kubernetes removes a terminating pod from the Service endpoints at the
+   same time as it sends `SIGTERM`, so the ingress proxy, kube-proxy, and gRPC clients that resolve the headless
+   Service keep routing requests to the pod until they observe that change; requests that arrive during the delay
+   are served normally.
+   `GET /health` keeps returning `200 OK`, so the liveness probe does not restart the container.
+2. **Draining.** The service stops accepting new connections and closes its REST and gRPC ports, so a client that
+   still connects to the pod is refused and can retry on another pod. Every open gRPC connection receives an HTTP/2
+   `GOAWAY` frame, which tells the client to send new calls over a connection to another pod, while calls already in
+   progress run to completion. Each REST connection is closed after the response to its current request.
+3. **Exit.** Once every connection is closed, or once `config.shutdown.timeout` has passed since draining started,
+   the service stops waiting for them. It then waits up to 2 seconds for the change events of the last writes to be
+   published (see
+   {ref}`When events are published <permission-service-notifications-when-events-are-published>`),
+   exports pending metrics and traces, closes the remaining connections, and exits with code `0`.
+
+A gRPC stream that stays open, such as a `grpc.health.v1.Health/Watch` call, does not end when draining starts. The
+client receives `NOT_SERVING` on the stream, and the stream keeps the pod running until `config.shutdown.timeout`
+has passed. The service then logs the warning `Open connections did not finish within <timeout>; closing them` and
+exits with code `0`. When clients keep such streams open, this warning on every rollout is expected and does not
+indicate a fault.
+
+`SIGINT` (Ctrl+C) starts the same sequence when the service runs outside Kubernetes. A second `SIGTERM` or `SIGINT`
+skips the rest of the delay and the drain timeout: the service waits up to 2 seconds for pending change events,
+exports pending metrics and traces, then closes the open connections and exits. If the REST or the gRPC server fails, for example because its port is already in use, the
+service drains the other server immediately and exits with a non-zero code, even when connections are still open
+at the end of the drain timeout; Kubernetes then restarts the container. A pod that is stopped before the service
+has started listening, for example while it waits for a database credential file, is killed when the grace period
+ends.
+
+| Setting | Helm value | Default | Description |
+|---|---|---|---|
+| Delay before draining | `config.shutdown.delay` | `"5s"` | How long the service keeps accepting connections after `SIGTERM`. Increase it if requests still arrive at a terminating pod. |
+| Drain timeout | `config.shutdown.timeout` | `"15s"` | Maximum time to wait for in-flight requests and open connections to finish once draining starts. |
+| Grace period | `terminationGracePeriodSeconds` | `45` | Time Kubernetes gives the pod after `SIGTERM` before it kills the container. |
+
+Durations use values such as `"500ms"`, `"5s"`, or `"1m"`. Keep `config.shutdown.delay` plus `config.shutdown.timeout`
+at least 15 seconds below `terminationGracePeriodSeconds`. After the drain timeout, publishing pending change events
+can take up to 2 seconds, exporting pending metrics and traces up to 5 seconds each when the collector is slow, and
+the final shutdown of the process up to 2 seconds more. Kubernetes kills the container when the grace period ends. The chart does not
+validate this relation.
+
+(permission-service-deployment-configuring-graceful-shutdown-in-the-helm-chart)=
+### Configuring Graceful Shutdown in the Helm Chart
+
+For example, to give load balancers more time to stop routing to a terminating pod and to let long calls finish:
+
+```yaml
+terminationGracePeriodSeconds: 60
+
+config:
+  shutdown:
+    delay: "10s"
+    timeout: "30s"
+```
+
+The settings take effect when the pods are replaced: install or upgrade the release as in
+{ref}`Install the Permission Service (Config File Mode) <permission-service-deployment-install-the-permission-service-config-file-mode>`
+or {ref}`Deploy in Postgres Mode <permission-service-deployment-deploy-in-postgres-mode>`.
+
 (permission-service-deployment-clean-up)=
 ## Clean Up
 
@@ -535,15 +766,23 @@ kubectl get namespace storage-apis
 - [Cedar documentation](https://docs.cedarpolicy.com/) — language reference and guides
 - [CloudNativePG Documentation](https://cloudnative-pg.io/documentation/) — operator for running PostgreSQL in Kubernetes
 - [Contour HTTPProxy](https://projectcontour.io/docs/) — ingress resource used by the Helm chart
+- [Termination of Pods](https://kubernetes.io/docs/concepts/workloads/pods/pod-termination/) — how Kubernetes sends `SIGTERM`, removes terminating pods from Service endpoints, and enforces the grace period
+- [gRPC Health Checking Protocol](https://grpc.io/docs/guides/health-checking/) — the `grpc.health.v1.Health` service and its serving statuses
+- [RFC 9113, section 6.8 (GOAWAY)](https://www.rfc-editor.org/rfc/rfc9113.html#section-6.8) — how an HTTP/2 server announces that it stops accepting new streams on a connection
 - [Ingress Configuration](https://docs.omniverse.nvidia.com/ovstorage/ovstorage-guide/latest/dev-journey/full-deployment/ingress.html) — full guide for Contour, DNS, and TLS setup
 - [Amazon RDS for PostgreSQL](https://aws.amazon.com/rds/postgresql/) — managed PostgreSQL on AWS
 - [Azure Database for PostgreSQL](https://azure.microsoft.com/en-us/products/postgresql/) — managed PostgreSQL on Azure
 - [Cloud SQL for PostgreSQL](https://cloud.google.com/sql/docs/postgres) — managed PostgreSQL on GCP
+- [Horizontal Pod Autoscaling](https://kubernetes.io/docs/concepts/workloads/autoscaling/horizontal-pod-autoscale/) — autoscaler control loop, default scaling behavior, and removing `spec.replicas`
+- [Specifying a Disruption Budget for your Application](https://kubernetes.io/docs/tasks/run-application/configure-pdb/) — `minAvailable` and `maxUnavailable`
+- [Pod Topology Spread Constraints](https://kubernetes.io/docs/concepts/scheduling-eviction/topology-spread-constraints/) — `labelSelector` and `matchLabelKeys`
+- [Probe](https://kubernetes.io/docs/reference/kubernetes-api/workload-resources/pod-v1/#Probe) — probe timing fields and their defaults
+- [PostgreSQL 17: Connections and Authentication](https://www.postgresql.org/docs/17/runtime-config-connection.html) — `max_connections`
 
 (permission-service-deployment-see-next)=
 ## See next
 
-Continue with {ref}`Database Configuration <permission-service-database-configuration-database-configuration>` for storage backends, init file formats, and scope inference.
+Continue with {ref}`gRPC Traffic Routing <permission-service-grpc-load-balancing-grpc-traffic-routing>` to choose how in-cluster and external gRPC clients connect to the service.
 
 For Omniverse platform deployments, you may also configure the
 [Discovery Service](https://docs.omniverse.nvidia.com/ovstorage/ovstorage-guide/latest/dev-journey/full-deployment/discovery-service.html)

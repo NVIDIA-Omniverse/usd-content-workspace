@@ -214,6 +214,10 @@ pub(crate) enum ListItem {
     ListItem {
         resource_address: String,
         resource_identity: String,
+        #[serde(default)]
+        versioned_resource_address: Option<String>,
+        #[serde(default)]
+        etag: String,
         data_object_size: Option<u64>,
         #[serde(with = "storage_core_util::serde_helpers::option_timestamp")]
         last_modified_timestamp: Option<Timestamp>,
@@ -228,12 +232,77 @@ pub(crate) enum ListItem {
 /// Newtype wrapper over the indexed list map. Local-to-this-crate so we can
 /// impl [`CachedSize`] / [`CachedValue`]; orphan rules disallow the impl on
 /// the bare `IndexMap<...>` alias.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub(crate) struct ListMap(pub(crate) IndexMap<String, ListItem, RandomState>);
+///
+/// The entries are always sorted by key, however the map was obtained: built by
+/// [`from_unsorted`](Self::from_unsorted) from a fill, or deserialized from L2.
+/// A continuation handle names the last key a page returned, and the next page
+/// resumes after that key, so a listing refilled between pages (entries added
+/// or removed) neither skips nor repeats an entry. A handle that held an index
+/// would shift with every entry added or removed before it.
+#[derive(Debug, Clone, Default, Serialize)]
+pub(crate) struct ListMap(IndexMap<String, ListItem, RandomState>);
 
 impl ListMap {
-    pub fn with_hasher(hasher: RandomState) -> Self {
-        Self(IndexMap::with_hasher(hasher))
+    /// Sorts the entries by key. A fill inserts them in the order the backend lists them,
+    /// subfolders apart from objects page by page, which is not the key order.
+    pub(crate) fn from_unsorted(mut map: IndexMap<String, ListItem, RandomState>) -> Self {
+        if !map.keys().is_sorted() {
+            map.sort_unstable_keys();
+        }
+        Self(map)
+    }
+
+    /// Wraps entries already sorted by key, without checking. Only for a listing read back from
+    /// L2: it was built by [`from_unsorted`](Self::from_unsorted), serde keeps an `IndexMap` in
+    /// order through a round trip, and the schema version keeps listings written before they
+    /// were sorted out of L2.
+    fn from_sorted(map: IndexMap<String, ListItem, RandomState>) -> Self {
+        debug_assert!(
+            map.keys().is_sorted(),
+            "a listing read back from L2 is not sorted by key"
+        );
+        Self(map)
+    }
+
+    /// The index of the first entry of the page that `continuation_handle` continues to: the
+    /// first entry whose key follows the key the handle names, whether or not that key is still
+    /// listed. Without a handle, the listing starts at its first entry.
+    pub(crate) fn resume_index(&self, continuation_handle: Option<&str>) -> usize {
+        let Some(last_key) = continuation_handle else {
+            return 0;
+        };
+        // A handle issued before handles named a key holds the index to resume at. A key handle
+        // is never all digits: it is an address, which starts with the letters of its scheme.
+        if let Ok(index) = last_key.parse::<usize>() {
+            return index;
+        }
+        self.0.partition_point(|key, _| key.as_str() <= last_key)
+    }
+
+    /// The continuation handle of a page whose last entry is at `index`: the entry's key. `None`
+    /// when no entry follows it.
+    pub(crate) fn continuation_handle(&self, index: usize) -> Option<String> {
+        if index + 1 >= self.0.len() {
+            return None;
+        }
+        let (key, _) = self.0.get_index(index)?;
+        Some(key.clone())
+    }
+}
+
+/// Reads the derived wire format. The entries come back in the order they were written, which
+/// is key order (see [`ListMap::from_sorted`]).
+impl<'de> Deserialize<'de> for ListMap {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename = "ListMap")]
+        struct Wire(IndexMap<String, ListItem, RandomState>);
+
+        let Wire(map) = Wire::deserialize(deserializer)?;
+        Ok(Self::from_sorted(map))
     }
 }
 
@@ -241,12 +310,6 @@ impl std::ops::Deref for ListMap {
     type Target = IndexMap<String, ListItem, RandomState>;
     fn deref(&self) -> &Self::Target {
         &self.0
-    }
-}
-
-impl std::ops::DerefMut for ListMap {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
     }
 }
 
@@ -270,12 +333,16 @@ impl CachedSize for ListMap {
 }
 
 impl CachedValue for ListMap {
-    // Bumped to 2: cache::ListItem now carries native_metadata (postcard-safe, prost-encoded values),
-    // a wire-incompatible shape change for any Redis (L2) entries written under schema = 1.
-    const SCHEMA: u32 = 2;
+    // v3: cached list items now carry first-class etag and versioned address fields.
+    // v4: entries are sorted by key, which deserialization trusts; v3 holds them in fill order.
+    const SCHEMA: u32 = 4;
 }
 
 pub(crate) type CacheMap = LayerCache<Arc<ListMap>>;
+
+/// Appended to a folder key for its v1beta2 listing. Folder keys end in `/`, so it cannot collide
+/// with another folder's key.
+const V1BETA2_KEY_SUFFIX: &str = "#v1beta2";
 
 pub struct ListCache<S> {
     pub inner: S,
@@ -312,6 +379,7 @@ impl<S> ListCache<S> {
         let mut url = Self::parent_url(object_url)?;
         loop {
             keys.push(Self::key(&url)?.into_owned());
+            keys.push(Self::key_v1beta2(&url)?);
             if url.path() == "/" {
                 break;
             }
@@ -324,6 +392,17 @@ impl<S> ListCache<S> {
         for key in keys {
             self.cache.invalidate(key.as_str()).await;
         }
+    }
+
+    /// Whether `resource_url` names one instance of an object rather than the object: a
+    /// `version-id`, or an etag-versioned address (`<address>?etag=<etag>`) a caller passes on
+    /// storage without versions. A listing describes only current instances, so a stat of such an
+    /// address cannot be answered from the parent folder's listing: only the layer below can tell
+    /// whether that version still exists (an etag-versioned address is NOT_FOUND once overwritten).
+    pub(crate) fn names_one_instance(resource_url: &Url) -> bool {
+        resource_url
+            .query_pairs()
+            .any(|(name, _)| name == "version-id" || name.eq_ignore_ascii_case("etag"))
     }
 
     pub(crate) fn parent_url<T>(resource_url: T) -> Result<Url>
@@ -345,6 +424,15 @@ impl<S> ListCache<S> {
             .push("");
 
         Ok(url)
+    }
+
+    /// The key of a folder's v1beta2 listing. v1alpha and v1beta share one listing, whose entries
+    /// carry the backend resource identity they serve. v1beta2 reports no identity and cannot
+    /// rebuild it for every entry (an unversioned manifest overlay lists its overlay address), so
+    /// its listings are cached apart. The suffix extends the folder key, so prefix invalidation
+    /// of a folder clears both.
+    pub(crate) fn key_v1beta2(resource_url: &Url) -> Result<String> {
+        Ok(format!("{}{V1BETA2_KEY_SUFFIX}", Self::key(resource_url)?))
     }
 
     pub(crate) fn key<'a>(resource_url: &'a Url) -> Result<Cow<'a, str>> {
@@ -384,6 +472,16 @@ mod tests {
         let url = Url::parse("https://example.com/folder/subfolder/resource.txt").unwrap();
         let parent_url = ListCache::<()>::parent_url(url).unwrap();
         assert_eq!(parent_url.to_string(), "https://example.com/folder/subfolder/");
+    }
+
+    #[test]
+    fn version_and_etag_versioned_addresses_name_one_instance() {
+        let names = |address: &str| ListCache::<()>::names_one_instance(&Url::parse(address).unwrap());
+        assert!(!names("https://example.com/folder/object"));
+        assert!(!names("https://example.com/folder/object?tenant=west"));
+        assert!(names("https://example.com/folder/object?version-id=123"));
+        assert!(names("https://example.com/folder/object?etag=%22e1%22"));
+        assert!(names("https://example.com/folder/object?ETag=%22e1%22"));
     }
 
     #[test]
@@ -446,10 +544,18 @@ mod tests {
         assert_eq!(url_with_slash.to_string(), "https://example.com/folder/subfolder/");
     }
 
+    /// The ancestor folder keys of the v1alpha and v1beta listings, without the v1beta2 ones.
+    fn folder_keys(object_url: &str) -> Vec<String> {
+        ListCache::<()>::ancestor_keys(object_url)
+            .unwrap()
+            .into_iter()
+            .filter(|key| !key.ends_with(V1BETA2_KEY_SUFFIX))
+            .collect()
+    }
+
     #[test]
     fn test_ancestor_keys_deep_path() {
-        let keys = ListCache::<()>::ancestor_keys("https://example-bucket.s3.us-west-2.amazonaws.com/a/b/c/image.png")
-            .unwrap();
+        let keys = folder_keys("https://example-bucket.s3.us-west-2.amazonaws.com/a/b/c/image.png");
         assert_eq!(
             keys,
             vec![
@@ -463,14 +569,13 @@ mod tests {
 
     #[test]
     fn test_ancestor_keys_single_level() {
-        let keys =
-            ListCache::<()>::ancestor_keys("https://example-bucket.s3.us-west-2.amazonaws.com/image.png").unwrap();
+        let keys = folder_keys("https://example-bucket.s3.us-west-2.amazonaws.com/image.png");
         assert_eq!(keys, vec!["https://example-bucket.s3.us-west-2.amazonaws.com/"]);
     }
 
     #[test]
     fn test_ancestor_keys_folder_url() {
-        let keys = ListCache::<()>::ancestor_keys("https://example-bucket.s3.us-west-2.amazonaws.com/a/b/").unwrap();
+        let keys = folder_keys("https://example-bucket.s3.us-west-2.amazonaws.com/a/b/");
         assert_eq!(
             keys,
             vec![
@@ -482,10 +587,7 @@ mod tests {
 
     #[test]
     fn test_ancestor_keys_encoded_url() {
-        let keys = ListCache::<()>::ancestor_keys(
-            "https://example-bucket.s3.us-west-2.amazonaws.com/path%20with%20spaces/file.txt",
-        )
-        .unwrap();
+        let keys = folder_keys("https://example-bucket.s3.us-west-2.amazonaws.com/path%20with%20spaces/file.txt");
         assert_eq!(keys.len(), 2);
         assert_eq!(
             keys[0],
@@ -496,10 +598,8 @@ mod tests {
 
     #[test]
     fn test_ancestor_keys_azure_url() {
-        let keys = ListCache::<()>::ancestor_keys(
-            "https://exampleaccountprivate.blob.core.windows.net/unittests/folder/subfolder/resource.txt",
-        )
-        .unwrap();
+        let keys =
+            folder_keys("https://exampleaccountprivate.blob.core.windows.net/unittests/folder/subfolder/resource.txt");
         assert_eq!(
             keys,
             vec![
@@ -509,6 +609,19 @@ mod tests {
                 "https://exampleaccountprivate.blob.core.windows.net/",
             ]
         );
+    }
+
+    #[test]
+    fn ancestor_keys_cover_the_v1beta2_listings() {
+        let keys = ListCache::<()>::ancestor_keys("https://example.com/a/b/file").unwrap();
+        for folder in [
+            "https://example.com/a/b/",
+            "https://example.com/a/",
+            "https://example.com/",
+        ] {
+            assert!(keys.contains(&folder.to_string()), "{folder}");
+            assert!(keys.contains(&format!("{folder}#v1beta2")), "{folder}");
+        }
     }
 
     #[test]

@@ -218,8 +218,12 @@ impl Address {
         }))
     }
 
+    /// Whether the address names one instance rather than the object: a `version-id`, or the
+    /// etag-versioned address a caller passes on storage without versions (`<address>?etag=<etag>`).
+    /// Mutations reject both, so a retained instance address can never write or delete the
+    /// object's current instance.
     pub fn is_versioned(&self) -> bool {
-        self.version_id().is_some()
+        self.version_id().is_some() || self.url.query_pairs().any(|(name, _)| name.eq_ignore_ascii_case(ETAG))
     }
 
     pub fn version_id(&self) -> Option<Cow<'_, str>> {
@@ -241,6 +245,11 @@ impl Address {
             url.query_pairs_mut().append_pair(VERSION_ID, version_id);
         }
         url.to_string()
+    }
+
+    /// Return the address clients can use for mutations, without identity query parameters.
+    pub fn plain_resource_address(&self) -> String {
+        self.create_versioned_resource_address("")
     }
 }
 
@@ -287,6 +296,29 @@ pub struct Identity {
     pub resource_address: Address,
     pub etag: Option<String>,
     pub version_id: Option<String>,
+}
+
+impl Identity {
+    /// First-class versioned resource address (address + version-id, no etag) usable with ReadFromAddress.
+    pub fn versioned_resource_address(&self) -> String {
+        match &self.version_id {
+            Some(v) => self.resource_address.create_versioned_resource_address(v),
+            None => self.resource_address.url.to_string(),
+        }
+    }
+
+    /// An immutable instance address, absent for missing, empty or S3 null versions.
+    pub fn versioned_resource_address_opt(&self) -> Option<String> {
+        self.version_id
+            .as_deref()
+            .filter(|version| !version.is_empty() && *version != "null")
+            .map(|_| self.versioned_resource_address())
+    }
+
+    /// First-class validator (etag) of the instance, or empty if the backend did not provide one.
+    pub fn etag_string(&self) -> String {
+        self.etag.clone().unwrap_or_default()
+    }
 }
 
 impl fmt::Display for Identity {
@@ -336,6 +368,23 @@ impl Identity {
     where
         T: AsRef<str> + fmt::Display + fmt::Debug,
     {
+        Self::parse_inner(input, true)
+    }
+
+    /// Parse a by-address reference (head or a specific `version-id`) without requiring an etag.
+    /// Any etag in the address is dropped; read/copy/move callers explicitly attach their
+    /// caller-supplied `if_match_*` validator. The resulting identity retains its version ID.
+    pub fn parse_at_address<T>(input: T) -> Result<Self>
+    where
+        T: AsRef<str> + fmt::Display + fmt::Debug,
+    {
+        Self::parse_inner(input, false)
+    }
+
+    fn parse_inner<T>(input: T, require_etag: bool) -> Result<Self>
+    where
+        T: AsRef<str> + fmt::Display + fmt::Debug,
+    {
         let url = Url::parse(input.as_ref())?;
         trace_limited!(?url);
 
@@ -366,12 +415,18 @@ impl Identity {
             }
         }
 
-        if etag.is_none() {
-            return InvalidArgument {
-                message: format!("etag is missing for '{url}'"),
+        let etag = if require_etag {
+            if etag.is_none() {
+                return InvalidArgument {
+                    message: format!("etag is missing for '{url}'"),
+                }
+                .fail();
             }
-            .fail();
-        }
+            etag
+        } else {
+            // By-address reference: not etag-conditional on the source.
+            None
+        };
 
         let identity = Self {
             resource_address: Address::try_from(url)?,
@@ -490,6 +545,7 @@ impl TryFrom<Option<&crate::traits::fileobject::v1alpha::ResourceIdentity>> for 
     }
 }
 
+#[allow(deprecated)] // v1alpha and v1beta still report the resource identity.
 impl TryFrom<crate::traits::fileobject::v1alpha::ResourceInfo> for Identity {
     type Error = Error;
     fn try_from(value: crate::traits::fileobject::v1alpha::ResourceInfo) -> Result<Self, Self::Error> {
@@ -530,6 +586,7 @@ impl TryFrom<Option<crate::traits::fileobject::v1alpha::ResourceInfo>> for Ident
     }
 }
 
+#[allow(deprecated)] // v1alpha and v1beta still report the resource identity.
 impl TryFrom<Option<crate::traits::fileobject::v1beta::ResourceInfo>> for Identity {
     type Error = Error;
     fn try_from(value: Option<crate::traits::fileobject::v1beta::ResourceInfo>) -> Result<Self, Self::Error> {
@@ -564,9 +621,13 @@ where
     T: Borrow<Identity>,
 {
     fn from(value: T) -> Self {
+        let identity = value.borrow();
         Self(ResourceInfo {
+            resource_address: identity.resource_address.plain_resource_address(),
+            versioned_resource_address: identity.versioned_resource_address_opt(),
+            etag: identity.etag_string(),
             native_metadata: Default::default(),
-            encoded_identity: value.borrow().to_string(),
+            encoded_identity: identity.to_string(),
             data_object_size: None,
             last_modified_timestamp: None,
         })
@@ -581,6 +642,10 @@ where
 impl From<(&Identity, Option<u64>, Option<google::protobuf::Timestamp>)> for WrappedResourceInfo {
     fn from(value: (&Identity, Option<u64>, Option<google::protobuf::Timestamp>)) -> Self {
         Self(ResourceInfo {
+            resource_address: value.0.resource_address.plain_resource_address(),
+            // Set only where the backend actually versions; its presence tells the client it can pin.
+            versioned_resource_address: value.0.versioned_resource_address_opt(),
+            etag: value.0.etag_string(),
             native_metadata: Default::default(),
             encoded_identity: value.0.to_string(),
             data_object_size: value.1,
@@ -593,6 +658,9 @@ impl From<(&Address, &Object)> for WrappedAddressInfo {
     fn from(value: (&Address, &Object)) -> Self {
         Self(AddressInfo {
             resource_address: value.0.url.to_string(),
+            // A list response carries no version id, so there is no instance to pin to.
+            versioned_resource_address: None,
+            etag: value.1.e_tag.clone().unwrap_or_default(),
             data_object_size: value.1.size.map(|len| len as u64),
             last_modified_timestamp: value.1.last_modified.map(|ts| google::protobuf::Timestamp {
                 seconds: ts.secs(),
@@ -637,6 +705,93 @@ pub fn encode_path(value: &str) -> Cow<'_, str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn etag_versioned_addresses_are_versioned_for_the_mutation_guards() {
+        let plain = Address::parse("https://bucket.s3.amazonaws.com/key").unwrap();
+        assert!(!plain.is_versioned());
+        for versioned in [
+            "https://bucket.s3.amazonaws.com/key?version-id=v1",
+            "https://bucket.s3.amazonaws.com/key?etag=%22e1%22",
+            "https://bucket.s3.amazonaws.com/key?ETag=%22e1%22",
+        ] {
+            assert!(Address::parse(versioned).unwrap().is_versioned(), "{versioned}");
+        }
+    }
+
+    #[test]
+    fn parse_at_address_does_not_require_etag() {
+        // A CopyFromAddress source is a bare address (no etag). Identity::parse rejects it, but
+        // parse_at_address must succeed with etag: None — otherwise a head copy fails with
+        // "etag is missing" (the CI bug this guards).
+        let bare = "https://bucket.s3.amazonaws.com/key";
+        assert!(
+            Identity::parse(bare).is_err(),
+            "etag-required parse must reject a bare address"
+        );
+        let id = Identity::parse_at_address(bare).expect("bare address should parse without an etag");
+        assert!(id.etag.is_none());
+        assert!(id.version_id.is_none());
+    }
+
+    #[test]
+    fn parse_at_address_preserves_version_id_and_drops_etag() {
+        let id = Identity::parse_at_address("https://bucket.s3.amazonaws.com/key?etag=%22abc%22&version-id=v3")
+            .expect("versioned address should parse");
+        assert!(id.etag.is_none(), "any etag on a by-address reference is ignored");
+        assert_eq!(id.version_id.as_deref(), Some("v3"));
+    }
+
+    #[test]
+    fn conditional_versioned_read_preserves_version_and_reports_plain_address() {
+        let mut id = Identity::parse_at_address("https://bucket.s3.amazonaws.com/key?version-id=v1&tenant=west")
+            .expect("versioned address should parse");
+        id.etag = Some("\"e1\"".to_string());
+        assert_eq!(id.version_id.as_deref(), Some("v1"));
+        assert!(id.to_string().contains("version-id=v1"));
+        let info = WrappedResourceInfo::from(&id).0;
+        assert_eq!(info.resource_address, "https://bucket.s3.amazonaws.com/key?tenant=west");
+        assert_eq!(
+            info.versioned_resource_address.as_deref(),
+            Some("https://bucket.s3.amazonaws.com/key?tenant=west&version-id=v1")
+        );
+        assert_eq!(info.etag, "\"e1\"");
+    }
+
+    #[test]
+    fn resource_info_only_pins_real_s3_versions() {
+        for (version_id, expected) in [
+            (None, None),
+            (Some(""), None),
+            (Some("null"), None),
+            (
+                Some("v1"),
+                Some("https://bucket.s3.amazonaws.com/key?tenant=west&version-id=v1"),
+            ),
+        ] {
+            let identity = Identity {
+                resource_address: Address::parse("https://bucket.s3.amazonaws.com/key?tenant=west").unwrap(),
+                etag: Some("validator".to_string()),
+                version_id: version_id.map(str::to_string),
+            };
+            assert_eq!(identity.versioned_resource_address_opt().as_deref(), expected);
+            for info in [
+                WrappedResourceInfo::from(&identity).0,
+                WrappedResourceInfo::from((&identity, Some(42), None)).0,
+            ] {
+                assert_eq!(info.versioned_resource_address.as_deref(), expected);
+                assert_eq!(info.resource_address, "https://bucket.s3.amazonaws.com/key?tenant=west");
+                assert_eq!(info.etag, "validator");
+                if let Some(versioned) = info.versioned_resource_address {
+                    assert_ne!(versioned, info.resource_address);
+                    assert_eq!(
+                        Identity::parse_at_address(versioned).unwrap().version_id,
+                        identity.version_id
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn test_key_at_max_byte_length() {

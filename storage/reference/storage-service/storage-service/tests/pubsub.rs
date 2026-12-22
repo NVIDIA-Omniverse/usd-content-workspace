@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::time::Duration;
+use std::{collections::HashSet, time::Duration};
 
 use aws_config::BehaviorVersion;
 use aws_sdk_sqs::config::Credentials;
@@ -32,6 +32,7 @@ use crate::common::{
     env::get_env,
     random::{get_random_alphanumeric_string, get_random_path},
     service::{ClientCredentials, EmptyCredentials, Service},
+    trace_context::{TraceParent, TRACEPARENT},
     types::Interface,
 };
 use serial_test::serial;
@@ -327,11 +328,16 @@ pub struct AwsTestServices<M = EventAggregationService> {
 
 impl<M: EventAggregationMock> AwsTestServices<M> {
     async fn new(use_anonymous_notification_auth: bool) -> Self {
-        Self::new_with_options(use_anonymous_notification_auth, None).await
+        Self::new_with_options(use_anonymous_notification_auth, None, None, false).await
     }
 
-    /// Like `new`, but optionally enables `synthetic_dir_events` with the given flush interval.
-    async fn new_with_options(use_anonymous_notification_auth: bool, synthetic_dir_flush: Option<&str>) -> Self {
+    /// Like `new`, but optionally enables `synthetic_dir_events` with the given flush interval, and trace export.
+    async fn new_with_options(
+        use_anonymous_notification_auth: bool,
+        synthetic_dir_flush: Option<&str>,
+        url_remapper_config: Option<serde_json::Value>,
+        trace_export_enabled: bool,
+    ) -> Self {
         let event_aggregation = M::start();
         let credentials_provider = CredentialsProviderService::new();
         credentials_provider
@@ -355,6 +361,12 @@ impl<M: EventAggregationMock> AwsTestServices<M> {
             )
             .enable_sqs_subscriber();
 
+        let builder = if let Some(config) = url_remapper_config {
+            builder.with_url_remapper_config(config)
+        } else {
+            builder
+        };
+
         let builder = if use_anonymous_notification_auth {
             builder.enable_notification_client(event_aggregation.endpoint(), EmptyCredentials)
         } else {
@@ -371,6 +383,12 @@ impl<M: EventAggregationMock> AwsTestServices<M> {
 
         let builder = if let Some(interval) = synthetic_dir_flush {
             builder.enable_synthetic_dir_events(interval)
+        } else {
+            builder
+        };
+
+        let builder = if trace_export_enabled {
+            builder.enable_trace_export()
         } else {
             builder
         };
@@ -610,7 +628,7 @@ async fn service_bus_synthetic_dir_test_services() -> AzTestServices<RecordingSe
 
 #[fixture]
 async fn sqs_synthetic_dir_test_services() -> AwsTestServices<RecordingService> {
-    AwsTestServices::new_with_options(false, Some(SYNTHETIC_DIR_FLUSH_INTERVAL)).await
+    AwsTestServices::new_with_options(false, Some(SYNTHETIC_DIR_FLUSH_INTERVAL), None, false).await
 }
 
 /// Install a default "succeed on every publish" handler on the event-aggregation mock so the
@@ -637,7 +655,7 @@ fn install_success_publish_handler(mock: &RecordingService) {
 
 /// Poll `received_publishes()` until every expected `(event_type, resource_id)` has been seen,
 /// or the timeout elapses. Panics on timeout with what was actually observed.
-async fn wait_for_dir_events(mock: &RecordingService, expected: &[(&'static str, String)], timeout_total: Duration) {
+async fn wait_for_events(mock: &RecordingService, expected: &[(&'static str, String)], timeout_total: Duration) {
     let deadline = tokio::time::Instant::now() + timeout_total;
     loop {
         let received = mock.received_publishes();
@@ -667,7 +685,7 @@ async fn wait_for_dir_events(mock: &RecordingService, expected: &[(&'static str,
                 })
                 .collect();
             panic!(
-                "did not see all expected dir events in time. missing: {:?}, saw: {:?}",
+                "did not see all expected events in time. missing: {:?}, saw: {:?}",
                 missing, seen,
             );
         }
@@ -1151,6 +1169,50 @@ async fn test_notification_client_supports_empty_credentials() {
         .expect("receive half has unexpectedly closed");
 }
 
+#[serial(sqs)]
+#[test_log::test(tokio::test)]
+async fn test_notification_publish_carries_trace_context() {
+    use storage_service_protos::nvidia::omniverse::notifications::publisher::v1beta::{
+        PublishEventResponse, PublishingResult,
+    };
+    use tonic::Response;
+
+    let services: AwsTestServices = AwsTestServices::new_with_options(false, None, None, true).await;
+
+    // Capture the trace context of the publish request for the object created event.
+    let (s3_event, event) = services.create_object_created_event_pair();
+    let (traceparents_tx, mut traceparents_rx) = unbounded_channel();
+    services
+        .event_aggregation
+        .mock_publish_request()
+        .when_event(event)
+        .then(move |request| {
+            let traceparents: Vec<Vec<u8>> = request
+                .metadata()
+                .get_all(TRACEPARENT.as_str())
+                .iter()
+                .map(|value| value.as_bytes().to_vec())
+                .collect();
+            let _ = traceparents_tx.send(traceparents);
+            Ok(Response::new(PublishEventResponse {
+                result: Some(PublishingResult {
+                    event: request.into_inner().event,
+                    success: true,
+                    ..Default::default()
+                }),
+            }))
+        });
+
+    services.send_message(&s3_event).await;
+
+    let traceparents = timeout(NOTIFICATION_TIMEOUT, traceparents_rx.recv())
+        .await
+        .expect("failed to receive an event in time")
+        .expect("receive half has unexpectedly closed");
+    assert_eq!(traceparents.len(), 1);
+    assert!(TraceParent::parse(&traceparents[0]).sampled);
+}
+
 #[rstest]
 #[serial(service_bus)]
 #[test_log::test(tokio::test)]
@@ -1250,7 +1312,7 @@ async fn test_azure_folder_sentinels_are_not_published(
     let (sentinel_event, _) = services.create_object_deleted_event_pair_for_object(sentinel_name);
     services.send_message(&sentinel_event).await;
 
-    wait_for_dir_events(
+    wait_for_events(
         &services.event_aggregation,
         &[(
             "omni.storage.dir_deleted",
@@ -1274,7 +1336,7 @@ async fn test_azure_folder_sentinels_are_not_published(
         .expect("empty object name event resource is missing")
         .resource_id;
     services.send_message(&empty_name_event).await;
-    wait_for_dir_events(
+    wait_for_events(
         &services.event_aggregation,
         &[("omni.storage.deleted", empty_name_address)],
         NOTIFICATION_TIMEOUT,
@@ -1308,7 +1370,7 @@ async fn test_s3_folder_sentinels_are_not_published(
     )]);
     services.send_message(sentinel_event).await;
 
-    wait_for_dir_events(
+    wait_for_events(
         &services.event_aggregation,
         &[(
             "omni.storage.dir_deleted",
@@ -1336,7 +1398,7 @@ async fn test_s3_folder_sentinels_are_not_published(
         datetime!(2029-01-02 03:04:06 UTC),
     )]);
     services.send_message(dot_folder_event).await;
-    wait_for_dir_events(
+    wait_for_events(
         &services.event_aggregation,
         &[("omni.storage.deleted", dot_folder_address)],
         NOTIFICATION_TIMEOUT,
@@ -1402,7 +1464,7 @@ async fn test_azure_service_bus_emits_synthetic_dir_created_events(
     ];
 
     services.send_message(&az_event).await;
-    wait_for_dir_events(&services.event_aggregation, &expected, NOTIFICATION_TIMEOUT).await;
+    wait_for_events(&services.event_aggregation, &expected, NOTIFICATION_TIMEOUT).await;
 }
 
 #[rstest]
@@ -1440,7 +1502,7 @@ async fn test_azure_service_bus_emits_synthetic_dir_deleted_events(
     ];
 
     services.send_message(&az_event).await;
-    wait_for_dir_events(&services.event_aggregation, &expected, NOTIFICATION_TIMEOUT).await;
+    wait_for_events(&services.event_aggregation, &expected, NOTIFICATION_TIMEOUT).await;
 }
 
 #[rstest]
@@ -1490,7 +1552,7 @@ async fn test_sqs_emits_synthetic_dir_created_events(
     ];
 
     services.send_message(&s3_event).await;
-    wait_for_dir_events(&services.event_aggregation, &expected, NOTIFICATION_TIMEOUT).await;
+    wait_for_events(&services.event_aggregation, &expected, NOTIFICATION_TIMEOUT).await;
 }
 
 #[rstest]
@@ -1525,7 +1587,66 @@ async fn test_sqs_url_remapper_emits_dir_events_for_both_rewritten_and_original_
     ];
 
     services.send_message(&s3_event).await;
-    wait_for_dir_events(&services.event_aggregation, &expected, NOTIFICATION_TIMEOUT).await;
+    wait_for_events(&services.event_aggregation, &expected, NOTIFICATION_TIMEOUT).await;
+}
+
+#[rstest]
+#[serial(sqs)]
+#[test_log::test(tokio::test)]
+async fn test_sqs_url_remapper_publishes_events_under_every_resolving_alias() {
+    let backend_url = format!(
+        "https://{}.s3.{}.amazonaws.com/{}",
+        REMAPPER_ORIGINAL_BUCKET, REMAPPER_ORIGINAL_REGION, REMAPPER_ORIGINAL_PATH
+    );
+    let url_remapper_config = serde_json::json!({
+        "enabled": true,
+        "rewrite_rules": {
+            "omniverse://content.example.com/a/": { "target": &backend_url },
+            "omniverse://content.example.com/b/": { "target": format!("{backend_url}nested/") },
+            "omniverse://content.example.com/c/": { "target": &backend_url },
+            "omniverse://content.example.com/a/nested/": { "target": "https://other.example.com/bucket/" },
+        },
+    });
+    let services: AwsTestServices<RecordingService> =
+        AwsTestServices::new_with_options(false, None, Some(url_remapper_config), false).await;
+    install_success_publish_handler(&services.event_aggregation);
+    let run = get_random_alphanumeric_string(16);
+    let run_segment = format!("/{run}/");
+    let s3_event = create_s3_event([create_s3_event_record(
+        "ObjectRemoved:Delete",
+        REMAPPER_ORIGINAL_BUCKET,
+        REMAPPER_ORIGINAL_REGION,
+        format!("{REMAPPER_ORIGINAL_PATH}nested/{run}/file.usd"),
+        get_random_alphanumeric_string(16),
+        get_random_alphanumeric_string(16),
+        get_random_alphanumeric_string(32),
+        datetime!(2029-01-02 03:04:05 UTC),
+    )]);
+    // `omniverse://content.example.com/a/nested/` addresses another bucket, so the alias formed by the
+    // `omniverse://content.example.com/a/` rule does not reach the deleted object.
+    let expected = HashSet::from([
+        format!("{backend_url}nested/{run}/file.usd"),
+        format!("omniverse://content.example.com/b/{run}/file.usd"),
+        format!("omniverse://content.example.com/c/nested/{run}/file.usd"),
+    ]);
+    let expected_events = expected
+        .iter()
+        .map(|resource_id| ("omni.storage.deleted", resource_id.clone()))
+        .collect::<Vec<_>>();
+
+    services.send_message(s3_event).await;
+    wait_for_events(&services.event_aggregation, &expected_events, NOTIFICATION_TIMEOUT).await;
+
+    let published = services
+        .event_aggregation
+        .received_publishes()
+        .into_iter()
+        .filter_map(|publish| publish.event?.resource)
+        .map(|resource| resource.resource_id)
+        .filter(|resource_id| resource_id.contains(&run_segment))
+        .collect::<Vec<_>>();
+    assert_eq!(published.len(), expected.len());
+    assert_eq!(published.into_iter().collect::<HashSet<_>>(), expected);
 }
 
 #[test]

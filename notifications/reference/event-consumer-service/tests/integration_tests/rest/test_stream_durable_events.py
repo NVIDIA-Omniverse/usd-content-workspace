@@ -9,8 +9,12 @@ from notification_common.errors.errors import (
     QueueNotFoundError,
     AuthenticationError,
 )
+from notification_common.permissions import permissions_client
+from notification_common.permissions.models import PermissionInvocationError
 
+from app.config import settings as settings_module
 from app.lib.models.event_message import EventMessage
+from app.lib.permissions import permissions
 from app.lib.rabbitmq import DurableQueueConsumer
 from app.rest.rest_server import rest_server
 from tests.integration_tests.rest.conftest import (
@@ -171,3 +175,108 @@ class TestGetStreamDurableEvents:
         await stream_endpoint_test(
             client, mock_event, setup_mock_rabbitmq, stream_endpoint_url_v1beta
         )
+
+
+#: The real permission check, captured at import time: the suite's autouse
+#: ``before_each`` fixture replaces it for every test.
+_REAL_CAN_OR_RAISE = permissions._can_or_raise
+
+_REFUSED_QUEUE_ID = "team-b.orders"
+
+#: Per-queue checks on and off, with the refusal each gives. The pre-flight
+#: that turns a refusal into a 403 before the stream applies in both modes.
+_MODES = {
+    "per-queue-on": (
+        True,
+        f"Not allowed to consume from durable queue '{_REFUSED_QUEUE_ID}'",
+    ),
+    "per-queue-off": (False, "Not allowed to consume from durable queue"),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("queue_exists", [True, False], ids=["exists", "missing"])
+class TestStreamDurableEventsRefusedCaller:
+    """
+    A caller the consume check refuses gets an HTTP 403 before the stream
+    opens, whether or not the queue exists -- not a 200 stream that sends
+    ``connected`` and then an ``error`` event, and not the 404 that would
+    tell it the queue is missing. Nothing is taken for it.
+
+    The real gate and ``_can_or_raise`` run; the permissions client refuses.
+    """
+
+    @pytest.fixture(params=list(_MODES))
+    def mode(self, request):
+        return _MODES[request.param]
+
+    @pytest.fixture
+    def refusal(self, mode):
+        return mode[1]
+
+    @pytest.fixture(autouse=True)
+    def refused(self, mocker, mode, queue_exists):
+        mocker.patch.object(
+            settings_module.settings, "per_queue_permissions_enabled", mode[0]
+        )
+        mocker.patch.object(permissions, "_can_or_raise", _REAL_CAN_OR_RAISE)
+        mocker.patch.object(permissions_client, "can", return_value=False)
+        mocker.patch.object(
+            DurableQueueConsumer,
+            "get_queue",
+            side_effect=None if queue_exists else QueueNotFoundError("missing"),
+        )
+
+    @pytest.fixture
+    def get_channel(self, mocker):
+        return mocker.patch.object(
+            DurableQueueConsumer.connector, "get_channel", autospec=True
+        )
+
+    @pytest.fixture
+    def response(self, client, metadata, get_channel):
+        return client.get(
+            f"/api/v1beta/events/stream-durable?queue_id={_REFUSED_QUEUE_ID}",
+            headers=metadata,
+        )
+
+    async def test_is_403(self, response):
+        assert response.status_code == 403
+
+    async def test_is_a_json_error_not_a_stream(self, response):
+        assert response.headers["content-type"].startswith("application/json")
+
+    async def test_carries_the_refusal(self, response, refusal):
+        assert response.json() == {"detail": refusal}
+
+    async def test_takes_no_channel(self, response, get_channel):
+        get_channel.assert_not_called()
+
+
+@pytest.mark.asyncio
+class TestStreamDurableEventsPermissionServiceFailure:
+    """
+    A permission service that cannot be reached during the pre-flight fails
+    the request with an HTTP error before the stream opens, rather than
+    opening a stream that then carries the failure as an ``error`` event.
+    """
+
+    @pytest.fixture
+    def response(self, mocker, client, metadata):
+        mocker.patch.object(permissions, "_can_or_raise", _REAL_CAN_OR_RAISE)
+        mocker.patch.object(
+            permissions_client,
+            "can",
+            side_effect=PermissionInvocationError("permission service unreachable"),
+        )
+        mocker.patch.object(DurableQueueConsumer, "get_queue")
+        return client.get(
+            f"/api/v1beta/events/stream-durable?queue_id={_REFUSED_QUEUE_ID}",
+            headers=metadata,
+        )
+
+    async def test_is_500(self, response):
+        assert response.status_code == 500
+
+    async def test_is_a_json_error_not_a_stream(self, response):
+        assert response.headers["content-type"].startswith("application/json")

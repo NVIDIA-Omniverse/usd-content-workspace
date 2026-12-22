@@ -1,7 +1,7 @@
 {
   "name": "permission-ui",
   "private": true,
-  "version": "0.0.23",
+  "version": "0.0.24",
   "license": "Apache-2.0",
   "type": "module",
   "scripts": {
@@ -26,8 +26,8 @@
     "dedent": "^1.6.0",
     "highlight.js": "^11.11.1",
     "oidc-client-ts": "^3.2.1",
-    "react": "^19.2.0",
-    "react-dom": "^19.2.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
     "react-oidc-context": "^3.3.0",
     "react-router-dom": "^7.18.4",
     "zod": "^3.25.51"

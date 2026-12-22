@@ -1,0 +1,69 @@
+/* SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0 */
+
+/* Keep the repository links in place while the documentation tree scrolls. */
+.bd-sidebar-primary .sidebar-primary-items__start,
+.bd-sidebar-primary .sidebar-primary-item:has(.workspace-tree),
+.bd-sidebar-primary .bd-docs-nav {
+  display: flex;
+  flex-direction: column;
+  flex: 1 0 auto;
+  min-height: auto;
+}
+.bd-sidebar-primary .workspace-tree {
+  height: 0;
+  flex: 1 1 auto;
+  min-height: 8rem;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.bd-sidebar-primary .workspace-repositories {
+  flex: none;
+  border-top: 1px solid var(--pst-color-border);
+  padding-top: .5rem;
+}
+.bd-sidebar-primary .workspace-repositories .caption { margin: 0 0 .25rem; }
+.bd-sidebar-primary .workspace-repositories a { padding-block: .125rem; }
+
+@media (max-width: 520px) {
+ .bd-header .logo__title {max-width: calc(100vw - 150px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 1rem;}
+ .bd-header .navbar-header-items__start {min-width:0;}
+}
+
+/* Agent prompts are prose. Keep the copy control inside the tinted field. */
+article p:has(+ .highlight-text) { margin-bottom: .35rem; }
+article .highlight-text { position: relative; }
+article .highlight-text pre {
+  background: color-mix(in srgb, #76b900 7%, var(--pst-color-surface));
+  border-left: .2rem solid #76b900;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding-right: 3.25rem;
+}
+article .prompt-copy {
+  position: absolute;
+  top: .45rem;
+  right: .45rem;
+  display: grid;
+  place-items: center;
+  width: 2.25rem;
+  height: 2.25rem;
+  color: var(--pst-color-text-base);
+  background: var(--pst-color-surface);
+  border: 1px solid var(--pst-color-border);
+  border-radius: .35rem;
+}
+article .prompt-copy:hover, article .prompt-copy:focus-visible {
+  border-color: #76b900;
+  box-shadow: 0 0 0 1px #76b900;
+}
+article .prompt-status {
+  position: absolute;
+  top: .45rem;
+  right: 3rem;
+  padding: .25rem .5rem;
+  background: var(--pst-color-surface);
+  border-radius: .25rem;
+  font-size: .875rem;
+}
+article .prompt-status:empty { padding: 0; }

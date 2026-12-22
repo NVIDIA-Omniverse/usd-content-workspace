@@ -3,29 +3,28 @@
 
 # usd-content-workspace — modular content services for your existing storage
 
-**usd-content-workspace** is the service foundation of **Omniverse Content Services**, bringing APIs, reference services, tests, and client examples into one product monorepo. Use it to build content workflows on your existing storage and infrastructure.
+**usd-content-workspace** lets your team access, organize, secure and manage shared USD content on the storage and infrastructure you already operate. Its modular APIs and reference services connect your storage to the people, applications and automated pipelines that use your content.
 
-> **[Start with the Storage API](storage/api/README.md)** · Put access, permissions, identity, metadata, events, endpoint discovery, and previews around the S3 or Azure Blob Storage you already run, through gRPC and REST services you deploy with Helm.
->
-> *Pre-release source snapshots. Each component keeps its own version, build workspace, and deployment requirements; there is no combined build or installer, so follow the guide for the component and version you select.*
+## Start Here
 
----
+Use the [Quickstart](docs/getting_started/quickstart.rst) to choose a development path. The [local developer deployment](docs/getting_started/dev-cluster.md) includes an [optional kind lab](docs/getting_started/full/lab.md) for testing a USD file and metadata without a cloud account. For your own Kubernetes cluster, follow [Full Deployment](docs/getting_started/deploy.md).
 
-## 1. What is usd-content-workspace?
+- [Build and deploy the full stack](docs/getting_started/deploy.md) with an agent.
+- [Find an API contract and its tests](#documentation) or [implement a compatible service](docs/getting_started/customize.rst).
+- [Choose an agent skill](skills/README.md), [troubleshoot a failure](docs/getting_started/full/troubleshooting.md) or [get help](#support).
 
-**usd-content-workspace** brings together the services applications use to access and manage USD content on existing storage. It organizes storage, permissions, user identity, metadata, notifications, endpoint discovery, and thumbnails by API area, so each contract sits next to its reference implementation and its tests. Storage remains the source of the content; these services add access, policy, metadata, events, and previews around it.
+## Overview
+
+**usd-content-workspace** brings together the services applications use to access and manage USD content on existing storage. The [repo layout](docs/overview/components.md) groups code by capability and links each API specification to the available reference implementations and tests. Storage remains the source of the content; these services add access, policy, metadata, events, and previews around it.
 
 Each component is released here as a snapshot from its own source project. The related Omniverse Content Services repositories are [ovstorage](https://github.com/NVIDIA-Omniverse/ovstorage), [ovpackage](https://github.com/NVIDIA-Omniverse/ovpackage), [ovlive](https://github.com/NVIDIA-Omniverse/ovlive), [usd-caches](https://github.com/NVIDIA-Omniverse/usd-caches), and [usd-search](https://github.com/NVIDIA-Omniverse/usd-search); see [where it fits](docs/overview/content_services.md).
 
----
-
-## 2. What functionalities are available, and who are the target users?
+### Capabilities and users
 
 **What you can do with it:**
 
-- **Access content on existing storage** — list, read, write, and manage files and folders through the Storage API, with S3 and Azure Blob Storage reference backends and file versions where the backend supports versioning.
-- **Compose content workspaces** — use the Storage Service's [manifest overlay](storage/reference/storage-service/docs/helm/manifest.rst) to expose referenced files in a workspace folder alongside its own objects.
-- **Apply access policies and resolve identities** — evaluate permissions, authorize bearer tokens through the Envoy auth extension, and look up users and groups through the Microsoft Graph-backed User Info Service.
+- **Access content on existing storage** — list, read, write, and manage files and folders through the Storage API, with reference adapters for S3 and Azure Blob Storage. The [filesystem adapter](storage/api/filesystem_example/) keeps its own version history on disk.
+- **Apply access policies and resolve identities** — evaluate permissions, authorize bearer tokens through the Envoy auth extension, and look up users and groups in Microsoft Entra ID through the Microsoft Graph-backed User Info Service.
 - **Attach metadata and react to changes** — read and write key/value metadata through the Metadata API, and publish and consume events through the notification services over RabbitMQ.
 - **Discover endpoints and generate previews** — query available APIs and versions through Discovery; create and associate thumbnails through the Thumbnail Service and its conversion worker.
 - **Build and validate compatible services** — start from the Protobuf and OpenAPI contracts, the conformance suites, the Storage Core Rust framework, and the Navigator UI example.
@@ -35,55 +34,58 @@ Each component is released here as a snapshot from its own source project. The r
 - **Application and simulation developers** — connect content browsers, scene assembly tools, and USD workflows to shared content services.
 - **Platform and storage teams** — deploy the services over existing object storage and integrate identity, permissions, and event delivery.
 - **ISVs and service implementers** — implement or adapt a service contract and check its behavior with the matching conformance suite.
-- **Developers using coding agents** — open the repository in an agent that reads [AGENTS.md](AGENTS.md), which loads the [usd-content-workspace expert skill](skills/usd-content-workspace-expert/SKILL.md) and the component skills it routes to.
+- **Developers using coding agents** — [ask an agent](docs/agents.md) to choose services, troubleshoot a deployment or check a new adapter.
 
----
+## Requirements
 
-## 3. Documentation and reference links
+Use a Linux AMD64 build host with Git, Bash, Docker Buildx and rustup for the service images. Each source workspace selects its own toolchain. The [deployment requirements](docs/getting_started/full/requirements.md) list the additional dependencies for Kubernetes, cloud storage, identity and messaging.
 
-- **Documentation:** [docs/](docs/README.md) — [choosing components](docs/getting_started/choosing_components.md), [connecting to a deployment](docs/getting_started/connect.md), [deploying a service](docs/getting_started/deploy.md), and [implementing a compatible service](docs/getting_started/implement.md).
-- **Connect to a deployment:** the [Storage Navigator UI](examples/navigator-ui/README.md) browses and manages content in a browser; embedded applications use [ovstorage](https://github.com/NVIDIA-Omniverse/ovstorage).
-- **Prebuilt containers and Helm charts:** the [usd-content-workspace collection on NGC](https://catalog.ngc.nvidia.com/orgs/nvidia/teams/omniverse/collections/storage_apis). The collection still uses an earlier catalog name, which will change.
-- **AI coding agents:** [AGENTS.md](AGENTS.md) and the [skills index](skills/README.md).
+## Getting Started
 
-**Browse the repository** — each API area has an index page with `api/` (contract), `reference/` (implementation, build, and Helm material), and `conformance/` (tests) where they apply.
+- [Build an executable](docs/getting_started/local.md) with a coding agent. This is an implementation exercise.
+- [Test a filesystem adapter](docs/getting_started/dev-cluster.md) on a private workstation.
+- [Deploy the full stack](docs/getting_started/deploy.md) from source, including the optional [Live Edit companion](docs/getting_started/full/live-edit.md).
+- [Implement a compatible service](docs/getting_started/customize.rst) and check it against the applicable contracts.
+
+## Documentation
+
+The [documentation index](docs/README.md) links to the guides, [API capabilities](docs/getting_started/choosing_components.md) and [troubleshooting](docs/getting_started/full/troubleshooting.md). The table below maps each contract to its tests and reference implementations.
 
 | Area | Contract and tests | Implementation |
 | --- | --- | --- |
-| [**Storage**](storage/README.md) | [API](storage/api/README.md) · [Conformance](storage/conformance/README.md) | [Storage Service](storage/reference/storage-service/README.md) · [Storage Core](storage/reference/storage-core/README.md) · [Azure SDK fork](storage/reference/externals/azure-sdk/) |
-| [**Permissions**](permissions/README.md) | [API](permissions/api/README.md) · [Conformance](permissions/conformance/README.md) | [Permission Service](permissions/reference/permission-service/README.md) · [Envoy auth extension](permissions/reference/envoy-auth-extension/README.md) · [Permission UI](permissions/reference/permission-ui/README.md) · [Storage permission UI](permissions/reference/storage-permission-ui/README.md) |
-| [**User identity**](user-identity/README.md) | [API](user-identity/api/README.md) · [Conformance](user-identity/conformance/README.md) | [Microsoft Graph User Info Service](user-identity/reference/microsoft-graph-userinfo-service/README.md) |
-| [**Metadata**](metadata/README.md) | [API](metadata/api/README.md) | Implemented by the Storage Service (`v1beta`); the API workspace publishes definitions only. |
-| [**Notifications**](notifications/README.md) | [API](notifications/api/README.md) · [Usage guide](notifications/reference/event-consumer-service/docs/index.md) | [Event Aggregation Service](notifications/reference/event-aggregation-service/README.md) · [Event Consumer Service](notifications/reference/event-consumer-service/README.md) · [Shared library](notifications/reference/common/README.md) |
-| [**Discovery**](discovery/README.md) | [API](discovery/api/README.md) · [Conformance runner](discovery/reference/discovery-service/operator/conformance/README.md) | [Discovery operator](discovery/reference/discovery-service/operator/README.md) · [Legacy discovery chart](discovery/reference/discovery-service/chart/README.md) |
-| [**Thumbnails**](thumbnails/README.md) | [API](thumbnails/api/README.md) · [Conformance](thumbnails/conformance/README.md) | [Thumbnail Service and conversion worker](thumbnails/reference/thumbnail-service/README.md) |
-| **Shared libraries** (`common/`) | — | [Observability](common/observability/README.md) · [URL normalizer](common/url-normalizer/README.md) |
-| [**Client examples**](examples/README.md) | — | [Navigator UI](examples/navigator-ui/README.md) |
+| [**Storage**](storage/README.md) | [API](storage/api/README.md)<br>[Conformance](storage/conformance/README.md) | [Storage Service](storage/reference/storage-service/README.md)<br>[Storage Core](storage/reference/storage-core/README.md)<br>[Filesystem example](storage/api/filesystem_example/README.md)<br>[Azure SDK fork](storage/reference/externals/azure-sdk/) |
+| [**Permissions**](permissions/README.md) | [API](permissions/api/README.md)<br>[Conformance](permissions/conformance/README.md) | [Permission Service](permissions/reference/permission-service/README.md)<br>[Envoy auth extension](permissions/reference/envoy-auth-extension/README.md)<br>[Permission UI](permissions/reference/permission-ui/README.md)<br>[Storage permission UI](permissions/reference/storage-permission-ui/README.md) |
+| [**User identity**](user-identity/README.md) | [API](user-identity/api/README.md)<br>[Conformance](user-identity/conformance/README.md) | [Microsoft Graph User Info Service](user-identity/reference/microsoft-graph-userinfo-service/README.md) |
+| [**Metadata**](metadata/README.md) | [API](metadata/api/README.md) | [Storage Service](storage/reference/storage-service/docs/helm/storage-metadata.rst) |
+| [**Notifications**](notifications/README.md) | [API](notifications/api/README.md)<br>Conformance ([publish](notifications/reference/event-aggregation-service/conformance_tests/), [consumer](notifications/reference/event-consumer-service/conformance_tests/))<br>[Usage guide](notifications/reference/event-consumer-service/docs/index.md) | [Event Aggregation Service](notifications/reference/event-aggregation-service/README.md)<br>[Event Consumer Service](notifications/reference/event-consumer-service/README.md)<br>[Shared library](notifications/reference/common/README.md) |
+| [**Discovery**](discovery/README.md) | [API](discovery/api/README.md)<br>[Conformance runner](discovery/reference/discovery-service/operator/conformance/README.md) | [Discovery operator](discovery/reference/discovery-service/operator/README.md)<br>[Legacy discovery chart](discovery/reference/discovery-service/chart/README.md) |
+| [**Thumbnails**](thumbnails/README.md) | [API](thumbnails/api/README.md)<br>[Conformance](thumbnails/conformance/README.md) | [Thumbnail Service and conversion worker](thumbnails/reference/thumbnail-service/README.md) |
+| **Shared libraries** (`common/`) | — | [Observability](common/observability/README.md)<br>[URL normalizer](common/url-normalizer/README.md) |
+| [**Client examples**](examples/README.md) | — | [Navigator UI](examples/navigator-ui/README.md)<br>[Navigator CLI](examples/navigator-cli/README.md) |
 
-Outside the areas: [docs/](docs/README.md) (documentation and license inventory), [skills/](skills/README.md), and the import records [SOURCE_VERSIONS.md](SOURCE_VERSIONS.md), [SOURCE_MANIFEST.json](SOURCE_MANIFEST.json), and [IMPORT_STATUS.md](IMPORT_STATUS.md). For component versions and where changes belong, see [source and releases](docs/overview/source_and_releases.md).
+## Examples
 
----
+Use [Storage Navigator in a browser](docs/getting_started/full/navigator.md) or [build the Navigator CLI](docs/getting_started/full/navigator.md#build-the-command-line-client). The [Discovery example](docs/getting_started/discovery.md) implements a capabilities endpoint and tests its inventory.
 
-## 4. System requirements
+## Agent Skills
 
-Requirements are component-specific; there is no single monorepo installation or build command.
+Start with [AGENTS.md](AGENTS.md) and the [workspace skills](skills/README.md). The [agent guide](docs/agents.md) includes prompts and verification steps.
 
-- **Deployment:** the service Helm charts target Kubernetes. Provide the storage, identity provider, databases, and message brokers the selected services require; the notification services use RabbitMQ.
-- **Rust services:** the service workspaces pin their toolchains, for example Rust `1.96.1` for the [Storage Service](storage/reference/storage-service/rust-toolchain.toml) and `1.97.0` for the [Discovery operator](discovery/reference/discovery-service/operator/rust-toolchain.toml).
-- **Python notification services:** the [aggregation](notifications/reference/event-aggregation-service/pyproject.toml) and [consumer](notifications/reference/event-consumer-service/pyproject.toml) services require Python `>=3.14`.
-- **Navigator UI:** [Node.js 22+](examples/navigator-ui/README.md#prerequisites). Other workspaces document their own prerequisites, and some build from the repository root as their Docker context.
+## Releases
 
----
+See the [changelog](CHANGELOG.md), [component revisions](SOURCE_VERSIONS.md), [source manifest](SOURCE_MANIFEST.json) and [import status](IMPORT_STATUS.md). Each component is a separate pre-release snapshot. APIs and configuration can change between revisions. Compare [source and release versions](docs/overview/source_and_releases.md) before using [prebuilt artifacts](https://catalog.ngc.nvidia.com/orgs/nvidia/teams/omniverse/collections/storage_apis).
 
-## 5. Licensing
+## Support
+
+Report bugs through GitHub Issues. Maintainers review issues on a best-effort basis. Response times vary. Report vulnerabilities privately through [SECURITY.md](SECURITY.md).
+
+## Contributing
+
+This project does not currently accept contributions or feature requests. See [CONTRIBUTING.md](CONTRIBUTING.md) and the [Code of Conduct](CODE_OF_CONDUCT.md).
+
+## License
 
 - **Source:** all NVIDIA-authored code, in every component, is under the [Apache License 2.0](LICENSE). Components carry their own LICENSE files.
-- **Third-party components:** keep their original licenses and notices, for example the MIT-licensed [Azure SDK fork](storage/reference/externals/azure-sdk/LICENSE) and the `repo_man` launcher files. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and the [dependency license inventory](docs/licenses/third-party-dependencies.md).
-- **Contributions and security:** this project is not currently accepting contributions; see [CONTRIBUTING.md](CONTRIBUTING.md). Participation is covered by the [Code of Conduct](CODE_OF_CONDUCT.md). Report vulnerabilities through [SECURITY.md](SECURITY.md).
-- **Status and support:** the repository is actively developed, and every component is experimental pre-release software: APIs, configuration, and behavior can change between releases without a deprecation period. Report bugs through GitHub Issues; maintainers review them on a best-effort basis, and response times vary. Feature requests are not accepted for now. Repository releases are recorded in [CHANGELOG.md](CHANGELOG.md).
-
-> **Note:** source snapshots can include prerelease or unreleased changes. Do not treat a monorepo revision as a single deployable release.
-
----
+- **Third-party components:** keep their original licenses and notices, for example the MIT-licensed [Azure SDK fork](storage/reference/externals/azure-sdk/LICENSE) and the vendored Envoy and xDS protobuf definitions. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and the [dependency license inventory](docs/licenses/third-party-dependencies.md).
 
 *usd-content-workspace · Omniverse Content Services · Copyright (c) 2026 NVIDIA Corporation.*

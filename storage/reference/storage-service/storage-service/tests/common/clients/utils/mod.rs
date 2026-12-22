@@ -22,6 +22,9 @@ use tonic::metadata::MetadataMap;
 pub mod grpc;
 pub mod rest;
 
+/// The request header that carries the caller's user id when resource attribution is enabled.
+pub const USER_ID_HEADER: &str = "user-id";
+
 pub fn get_headers() -> HeaderMap<HeaderValue> {
     let mut headers = HeaderMap::new();
     for (name, value) in crate::common::headers::get_headers() {
@@ -43,6 +46,35 @@ impl<T> Request<T> {
         Self {
             message,
             headers: headers.into_iter().collect(),
+        }
+    }
+
+    pub fn from_parts(message: T, headers: HeaderMap) -> Self {
+        Self { message, headers }
+    }
+
+    /// Set `name` to `value`, replacing any value the request already carries.
+    pub fn header(mut self, name: impl AsRef<str>, value: impl AsRef<str>) -> Self {
+        self.headers.insert(
+            HeaderName::from_str(name.as_ref()).expect("invalid header name"),
+            HeaderValue::from_str(value.as_ref()).expect("invalid header value"),
+        );
+        self
+    }
+
+    /// Send the request on behalf of `user_id`.
+    pub fn user_id(self, user_id: impl AsRef<str>) -> Self {
+        self.header(USER_ID_HEADER, user_id)
+    }
+
+    /// Add the default test headers that the request does not set itself.
+    pub fn with_default_headers(self) -> Self {
+        let mut headers = get_headers();
+        headers.extend(self.headers);
+
+        Self {
+            message: self.message,
+            headers,
         }
     }
 

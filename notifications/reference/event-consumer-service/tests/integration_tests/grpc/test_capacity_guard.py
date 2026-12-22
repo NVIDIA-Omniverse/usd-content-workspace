@@ -31,7 +31,7 @@ surfaces as ``RESOURCE_EXHAUSTED``. The client-visible detail is pinned
 below in ``CHANNEL_POOL_EXHAUSTED_DETAIL`` -- gRPC signals retryability
 through the code plus that detail; the "retry with exponential backoff"
 wording is REST/OpenAPI-only (``CHANNEL_POOL_EXHAUSTED_RESPONSE`` in
-``app/rest/routes.py``) and is deliberately not asserted here, because the
+``app/rest/route_common.py``) and is deliberately not asserted here, because the
 gRPC surface does not emit it.
 """
 

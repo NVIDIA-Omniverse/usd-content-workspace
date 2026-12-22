@@ -13,17 +13,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
+use axum::serve::{Listener, ListenerExt};
 use clap::Parser;
 use tonic::transport::Server as GrpcServer;
 use tower::Layer;
 use tower_http::cors::CorsLayer;
 use tower_http::normalize_path::NormalizePathLayer;
-use tracing::info;
+use tracing::{info, warn};
 
 use microsoft_graph_userinfo_service::access::AccessLog;
 use microsoft_graph_userinfo_service::api::{self, AppState};
@@ -37,7 +39,6 @@ use microsoft_graph_userinfo_capabilities_proto::nvidia::omniverse::discovery::c
 use microsoft_graph_userinfo_service::grpc::capabilities::CapabilitiesServiceImpl;
 use microsoft_graph_userinfo_service::grpc::access_layer::AccessLogGrpcLayer;
 use microsoft_graph_userinfo_service::grpc::proto;
-use microsoft_graph_userinfo_service::grpc::proto::user_info_service_server::UserInfoServiceServer;
 use microsoft_graph_userinfo_service::grpc::service::UserInfoServiceImpl;
 use microsoft_graph_userinfo_service::models::MAX_PAGE_SIZE;
 use microsoft_graph_userinfo_service::permission::{PermissionChecker, PermissionConfig};
@@ -170,9 +171,7 @@ async fn run_writer(config: Config, client: Arc<EntraClient>) {
 
     let app = api::health_router(ready);
 
-    let http_listener = tokio::net::TcpListener::bind(("0.0.0.0", config.port))
-        .await
-        .expect("failed to bind HTTP listener");
+    let http_listener = bind_http_listener(config.port).await;
 
     info!("writer health server listening on port {}", config.port);
 
@@ -283,6 +282,10 @@ async fn run_reader(config: Config, client: Arc<EntraClient>) {
     let access = Arc::new(AccessLog::new(
         config.access_log.enabled,
         config.access_log.headers.0.clone(),
+        config
+            .access_log
+            .operation_filter()
+            .expect("access-log operation filter is validated at startup"),
     ));
     let forward_headers = Arc::new(config.forward_headers.clone());
 
@@ -297,9 +300,7 @@ async fn run_reader(config: Config, client: Arc<EntraClient>) {
     let app = NormalizePathLayer::trim_trailing_slash()
         .layer(api::router(state.clone()).layer(CorsLayer::permissive()));
 
-    let http_listener = tokio::net::TcpListener::bind(("0.0.0.0", config.port))
-        .await
-        .expect("failed to bind HTTP listener");
+    let http_listener = bind_http_listener(config.port).await;
 
     info!("HTTP server listening on port {}", config.port);
 
@@ -315,17 +316,19 @@ async fn run_reader(config: Config, client: Arc<EntraClient>) {
 
     let ready_flag = state.ready.clone();
     tokio::spawn(async move {
-        let svc_name = "nvidia.omniverse.userinfo.v1alpha.UserInfoService";
         loop {
-            if ready_flag.load(Ordering::Acquire) {
-                health_reporter
-                    .set_service_status(svc_name, tonic_health::ServingStatus::Serving)
-                    .await;
+            let ready = ready_flag.load(Ordering::Acquire);
+            let status = if ready {
+                tonic_health::ServingStatus::Serving
+            } else {
+                tonic_health::ServingStatus::NotServing
+            };
+            for svc_name in proto::USER_INFO_SERVICE_NAMES {
+                health_reporter.set_service_status(svc_name, status).await;
+            }
+            if ready {
                 break;
             }
-            health_reporter
-                .set_service_status(svc_name, tonic_health::ServingStatus::NotServing)
-                .await;
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     });
@@ -349,19 +352,28 @@ async fn run_reader(config: Config, client: Arc<EntraClient>) {
         .build_v1alpha()
         .expect("failed to build v1alpha reflection service");
 
-    let user_info_service = UserInfoServiceImpl::new(
+    let user_info_service = Arc::new(UserInfoServiceImpl::new(
         provider,
         permission_checker,
         access.clone(),
         forward_headers,
-    );
+    ));
 
     let grpc_server = GrpcServer::builder()
         .layer(AccessLogGrpcLayer::new(access.clone()))
         .add_service(health_service)
         .add_service(reflection_service_v1)
         .add_service(reflection_service_v1alpha)
-        .add_service(UserInfoServiceServer::new(user_info_service))
+        .add_service(
+            proto::v1beta::user_info_service_server::UserInfoServiceServer::from_arc(
+                user_info_service.clone(),
+            ),
+        )
+        .add_service(
+            proto::v1alpha::user_info_service_server::UserInfoServiceServer::from_arc(
+                user_info_service,
+            ),
+        )
         .add_service(CapabilitiesServiceServer::new(CapabilitiesServiceImpl))
         .serve(grpc_addr);
 
@@ -416,4 +428,15 @@ async fn create_snapshot_store(
         .expect("failed to initialize snapshot store");
 
     Some(Arc::new(store))
+}
+
+async fn bind_http_listener(port: u16) -> impl Listener<Addr = SocketAddr> {
+    tokio::net::TcpListener::bind(("0.0.0.0", port))
+        .await
+        .expect("failed to bind HTTP listener")
+        .tap_io(|tcp_stream| {
+            if let Err(err) = tcp_stream.set_nodelay(true) {
+                warn!("failed to set TCP_NODELAY on incoming connection: {err}");
+            }
+        })
 }

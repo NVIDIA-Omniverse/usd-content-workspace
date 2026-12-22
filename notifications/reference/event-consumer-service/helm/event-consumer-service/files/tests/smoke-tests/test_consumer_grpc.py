@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import logging
+import threading
 
 import pytest
 from nvidia.omniverse.notifications.consumer.v1beta import event_consumer_pb2
@@ -9,7 +10,10 @@ from consumer_grpc_helpers import (
     add_filters,
     create_durable_queue_grpc,
     delete_durable_queue_grpc,
-    retry_on_resource_exhausted_grpc,
+    first_response,
+    hold_request_stream_open,
+    open_stream_grpc,
+    stays_open,
     update_durable_queue_grpc,
 )
 from utils import timeout_grpc_call
@@ -32,21 +36,27 @@ def test_create_consume_and_delete_durable_queue_grpc(
         assert queue_id, "Queue ID should not be empty"
         logger.info("CreateDurableQueue succeeded - Queue ID: %s", queue_id)
 
-        # Verify the bidi ConsumeDurableEventsWithAcks stream connects
-        def request_generator():
-            yield event_consumer_pb2.ConsumeDurableEventsWithAcksRequest(
-                queue_id=queue_id
-            )
+        # Verify the bidi ConsumeDurableEventsWithAcks stream is not refused.
+        # The queue holds no events, so the server sends nothing; staying
+        # open for the settle window is the evidence (see stays_open for
+        # what it cannot show).
+        first_request = event_consumer_pb2.ConsumeDurableEventsWithAcksRequest(
+            queue_id=queue_id
+        )
+        release = threading.Event()
 
         def _consume():
             return timeout_grpc_call(
                 consumer_grpc_stub.ConsumeDurableEventsWithAcks,
-                request_generator(),
+                hold_request_stream_open(first_request, release),
                 metadata=grpc_metadata,
             )
 
-        stream = retry_on_resource_exhausted_grpc(_consume)
-        stream.cancel()
+        try:
+            stream, _ = open_stream_grpc(_consume, stays_open)
+            stream.cancel()
+        finally:
+            release.set()
         logger.info("ConsumeDurableEventsWithAcks bidi stream connected")
 
         delete_durable_queue_grpc(grpc_metadata, consumer_grpc_stub, queue_id)
@@ -109,11 +119,9 @@ def test_non_durable_stream_reconnect_token_grpc(
             metadata=grpc_metadata,
         )
 
-    stream = retry_on_resource_exhausted_grpc(_consume)
-    reconnect_token = None
-    for response in stream:
-        reconnect_token = response.reconnect_token
-        break
+    stream, response = open_stream_grpc(_consume, first_response)
     stream.cancel()
 
-    assert reconnect_token, "Failed to get reconnect token from gRPC stream"
+    assert (
+        response and response.reconnect_token
+    ), "Failed to get reconnect token from gRPC stream"

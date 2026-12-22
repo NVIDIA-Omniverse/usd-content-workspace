@@ -58,6 +58,7 @@ fn visit(val: &dyn tracing::Value) -> serde_json::Value {
     let mut visitor = FieldVisitor {
         serializer: &mut map_serializer,
         reserved: &[],
+        json_fields: &[],
     };
     event.record(&mut visitor);
     map_serializer.end().unwrap();

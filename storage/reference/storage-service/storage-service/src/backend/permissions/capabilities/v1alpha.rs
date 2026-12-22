@@ -112,38 +112,11 @@ where
     }
 }
 
-/// The route patterns that legitimately carry an inner wildcard: the AWS S3 and Azure Blob
-/// "everything" templates a router advertises for a whole endpoint family (see
-/// `RegexSelector::try_from_s3_endpoints` / `try_from_azure_endpoints` in
-/// `backend::router::selector`). They match a family of hosts rather than naming a single resource,
-/// so [`get_concrete_route_prefix`] keeps them unevaluated. Every other route the router advertises
-/// is a concrete `<endpoint-prefix>/**`.
-///
-/// This is the closed set a `debug_assert!` checks against, so a new wildcard route shape that the
-/// trailing-`**` suffix rule would silently misclassify is caught early in debug builds and tests
-/// rather than leaking an unintended visibility decision in production.
-const WELL_KNOWN_WILDCARD_ROUTES: [&str; 3] = [
-    "https://*.s3.*.amazonaws.com/**",
-    "https://*.s3-*.amazonaws.com/**",
-    "https://*.blob.core.windows.net/**",
-];
-
 /// Return the folder address a route pattern covers, unless the pattern has inner wildcards.
 fn get_concrete_route_prefix(route: &Route) -> Option<&str> {
     let route::RouteType::WildcardPattern(pattern) = route.route_type.as_ref()?;
 
-    // Every advertised route is `<endpoint-prefix>/**`. Strip the trailing `**`; a pattern that
-    // then still carries a `*` matches a whole endpoint family and names no single resource.
-    let Some(prefix) = pattern.strip_suffix("**").filter(|prefix| !prefix.contains('*')) else {
-        // The only patterns that reach here are the well-known AWS/Azure everything-templates.
-        // Assert that, so a new route shape this rule would keep unevaluated -- and thus hide from,
-        // or wrongly surface to, a caller -- is caught early rather than silently.
-        debug_assert!(WELL_KNOWN_WILDCARD_ROUTES.contains(&pattern.as_str()));
-
-        return None;
-    };
-
-    Some(prefix)
+    super::get_concrete_pattern_prefix(pattern)
 }
 
 #[cfg(test)]

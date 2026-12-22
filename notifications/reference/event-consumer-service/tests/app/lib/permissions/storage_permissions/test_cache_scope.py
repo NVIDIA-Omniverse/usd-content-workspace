@@ -44,9 +44,9 @@ def scope():
 
 class TestKey:
     """
-    The value that addresses this scope's storage: every Redis key, the
-    CacheWriter registry entry, the ContextVar the mutators read, and the
-    metrics depth baseline.
+    The value that addresses this scope's storage: every Redis key and the
+    CacheWriter registry entry. The ContextVar the mutators read holds the
+    scope itself, and the registry lookup reads this key from it.
     """
 
     def test_joins_the_queue_name_and_the_principal_reference(self, scope):

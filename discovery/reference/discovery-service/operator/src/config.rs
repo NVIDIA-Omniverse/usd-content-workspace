@@ -30,6 +30,9 @@ pub struct Config {
     #[command(flatten)]
     pub annotations: AnnotationConfig,
 
+    #[command(flatten)]
+    pub labels: LabelConfig,
+
     /// Namespaces to discover Services and HTTPProxies in, comma-separated
     /// (e.g. `storage-api-dev,usdsearch`). Empty or unset watches every
     /// namespace. Use `watched_namespaces()` rather than reading this directly:
@@ -62,13 +65,22 @@ pub struct Config {
     #[arg(long, default_value = "302", env = "ROOT_REDIRECT_STATUS")]
     pub root_redirect_status: u16,
 
-    /// Skip Kubernetes discovery and query these gRPC endpoints directly.
-    /// Format: NAME=GRPC_URL or NAME=GRPC_URL#REST_URL,
+    /// Also redirect every GET path outside `/api`, appending the request path
+    /// and query to `ROOT_REDIRECT_URL`, so deep links reach the target.
+    /// `ROOT_REDIRECT_URL` must then have no query or fragment; the service
+    /// refuses to start otherwise.
+    #[arg(long, default_value = "false", env = "ROOT_REDIRECT_PRESERVE_PATH")]
+    pub root_redirect_preserve_path: bool,
+
+    /// Skip Kubernetes discovery and query these endpoints directly.
+    /// Format: NAME=GRPC_URL, NAME=GRPC_URL#REST_URL, or NAME=#REST_URL,
     /// e.g. --static-endpoint mock=http://localhost:4770#http://localhost:8080
+    /// Endpoints with a gRPC URL use the gRPC Capabilities API; REST-only
+    /// endpoints use the REST Capabilities API.
     /// Can be repeated for multiple services.
     #[arg(
         long,
-        value_name = "NAME=GRPC_URL[#REST_URL]",
+        value_name = "NAME=[GRPC_URL][#REST_URL]",
         env = "STATIC_ENDPOINTS",
         value_delimiter = ','
     )]
@@ -79,6 +91,22 @@ impl Config {
     /// The namespaces to watch, in the order given. Empty means all namespaces.
     pub fn watched_namespaces(&self) -> Vec<String> {
         normalize_namespaces(&self.kube_namespace)
+    }
+
+    /// Rejects a `ROOT_REDIRECT_URL` with a query or fragment when
+    /// `ROOT_REDIRECT_PRESERVE_PATH` is true: the request path is appended to
+    /// the URL, so it would land after the `?` or `#` in the `Location` header.
+    pub fn validate_root_redirect(&self) -> Result<(), &'static str> {
+        let has_query_or_fragment = self
+            .root_redirect_url
+            .as_deref()
+            .is_some_and(|url| url.contains(['?', '#']));
+        if self.root_redirect_preserve_path && has_query_or_fragment {
+            return Err(
+                "ROOT_REDIRECT_URL must not contain ? or # when ROOT_REDIRECT_PRESERVE_PATH is true",
+            );
+        }
+        Ok(())
     }
 }
 
@@ -96,6 +124,19 @@ pub fn normalize_namespaces(raw: &[String]) -> Vec<String> {
 }
 
 #[derive(Args, Clone)]
+pub struct LabelConfig {
+    /// Label on a discovered Service holding its version, reported as
+    /// `version` in the v2 catalog. Helm charts set `app.kubernetes.io/version`
+    /// from the chart's `appVersion`.
+    #[arg(
+        long,
+        default_value = "app.kubernetes.io/version",
+        env = "LABEL_SERVICE_VERSION"
+    )]
+    pub service_version: String,
+}
+
+#[derive(Args, Clone)]
 pub struct AnnotationConfig {
     #[arg(
         long,
@@ -110,6 +151,13 @@ pub struct AnnotationConfig {
         env = "ANNOTATION_GRPC_PORT"
     )]
     pub grpc_port: String,
+
+    #[arg(
+        long,
+        default_value = "discovery.omniverse.nvidia.com/rest-port",
+        env = "ANNOTATION_REST_PORT"
+    )]
+    pub rest_port: String,
 
     #[arg(
         long,
@@ -196,5 +244,49 @@ mod tests {
             normalize_namespaces(&strings(&[" a ", "", "a", "b"])),
             strings(&["a", "b"])
         );
+    }
+
+    fn root_redirect(url: &str, preserve_path: bool) -> Result<(), &'static str> {
+        let url_flag = format!("--root-redirect-url={url}");
+        let mut args = vec!["auto-discovery-service", &url_flag];
+        if preserve_path {
+            args.push("--root-redirect-preserve-path");
+        }
+        Config::parse_from(args).validate_root_redirect()
+    }
+
+    #[test]
+    fn root_redirect_with_query_or_fragment_is_rejected_when_preserving_path() {
+        for url in [
+            "https://example.com/portal?tab=1",
+            "https://example.com/portal#top",
+            "https://example.com/?",
+        ] {
+            assert_eq!(
+                root_redirect(url, true),
+                Err("ROOT_REDIRECT_URL must not contain ? or # when ROOT_REDIRECT_PRESERVE_PATH is true"),
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn root_redirect_with_query_or_fragment_is_accepted_without_preserving_path() {
+        assert_eq!(
+            root_redirect("https://example.com/portal?tab=1#top", false),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn root_redirect_without_query_or_fragment_is_accepted_when_preserving_path() {
+        assert_eq!(root_redirect("https://example.com/portal/", true), Ok(()));
+    }
+
+    #[test]
+    fn preserving_path_without_root_redirect_url_is_accepted() {
+        let config =
+            Config::parse_from(["auto-discovery-service", "--root-redirect-preserve-path"]);
+        assert_eq!(config.validate_root_redirect(), Ok(()));
     }
 }

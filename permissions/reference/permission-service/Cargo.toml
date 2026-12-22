@@ -21,7 +21,7 @@ exclude = ["vendor"]
 
 [workspace.package]
 # In-development version; CI uses it as the dev-version base and replaces it with the Git tag on tagged builds.
-version = "0.0.54"
+version = "0.0.56"
 authors = ["NVIDIA"]
 edition = "2021"
 rust-version = "1.88.0"
@@ -31,7 +31,7 @@ license = "Apache-2.0"
 # internal
 # No registry key, so the workspace builds without the internal Cargo registry. NVIDIA's internal crate publish
 # adds it, because it needs it to package permission-auth against the published permission-core.
-permission-core = { path = "crates/permission-core", version = "0.0.54" }
+permission-core = { path = "crates/permission-core", version = "0.0.56" }
 
 # dev
 prost-types = "0.14.1"
@@ -55,6 +55,7 @@ time = "0.3.47"
 tokio = "1.45.1"
 tokio-postgres = "0.7.18"
 tokio-stream = "0.1.17"
+tokio-util = "0.7.12"
 tonic = "0.14.2"
 tonic-health = "0.14.2"
 tonic-prost = "0.14.2"
@@ -79,6 +80,7 @@ tracing-subscriber = { version = "0.3.22", default-features = false, features = 
     "json",
     "registry",
 ] }
+tracing-appender = "0.2.5"
 opentelemetry_sdk = { version = "0.31.0", default-features = false }
 opentelemetry-otlp = { version = "0.31.0" }
 opentelemetry-semantic-conventions = { version = "0.31.0", default-features = false, features = [

@@ -13,6 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import { act } from "@testing-library/react";
+import { useAppStore } from "@/state/appStore";
 import { screen, userEvent, waitFor } from "@/test-utils";
 import { render } from "@/test-utils/render";
 import { AppMenu } from "./AppMenu";
@@ -55,5 +57,21 @@ describe("AppMenu", () => {
     await userEvent.click(await screen.findByText("About"));
 
     expect(modals.openContextModal).toHaveBeenCalledWith(expect.objectContaining({ modal: "about" }));
+  });
+
+  it("opens the About modal for the active connection", async () => {
+    const { modals } = await import("@mantine/modals");
+    act(() => {
+      useAppStore.setState({ activeConnection: "http://test-endpoint" });
+    });
+
+    render(<AppMenu />);
+
+    await userEvent.click(screen.getByRole("button", { name: "Application menu" }));
+    await userEvent.click(await screen.findByText("About"));
+
+    expect(modals.openContextModal).toHaveBeenCalledWith(
+      expect.objectContaining({ modal: "about", innerProps: { endpoint: "http://test-endpoint" } })
+    );
   });
 });

@@ -41,3 +41,4 @@ jobs:
     with:
       component: storage/reference/storage-core
       test-args: '--workspace --exclude storage-core-integration-tests -- --skip azure::service::tests::presigned_urls'
+      doctest-args: '--workspace --exclude storage-core-integration-tests'

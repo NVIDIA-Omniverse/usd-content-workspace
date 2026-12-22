@@ -32,14 +32,19 @@ use std::time::Duration;
 use tower_http::cors::CorsLayer;
 use tower_http::timeout::TimeoutLayer;
 
+use crate::access_log::AccessLog;
+use thumbnail_common::access_log_config::redact_address_for_log;
 use thumbnail_common::{
-    create_thumbnails, disassociate_thumbnail as run_disassociate,
-    get_thumbnails_for_resource_with_details, store_association, AssociationError,
-    AssociationFailure, AssociationRequest, AssociationResource, AssociationSpec,
-    AssociationTargetKind, CreateThumbnailsError, DisassociateAbort, DisassociateOutcome,
-    DisassociateRequest, OutboundClients, RuntimeConfigArgs,
+    disassociate_thumbnail as run_disassociate, get_thumbnails_for_resource_with_details,
+    store_association, AssociationError, AssociationFailure, AssociationRequest,
+    AssociationResource, AssociationSpec, AssociationTargetKind, CreateThumbnailsError,
+    DisassociateAbort, DisassociateOutcome, DisassociateRequest, OutboundClients,
+    RuntimeConfigArgs,
 };
 use tracing::{error, info, warn};
+
+/// Maximum Unicode characters in the REST error-message schema.
+pub(crate) const MAX_ERROR_MESSAGE_CHARS: usize = 4096;
 
 /// Most entries a `GetThumbnails` response carries, on either transport.
 ///
@@ -80,6 +85,7 @@ pub(crate) use rest_api_version;
 #[derive(Clone)]
 pub struct AppState {
     pub outbound: Arc<OutboundClients>,
+    pub generation: Option<Arc<crate::generation::InlineGeneration>>,
     pub runtime: &'static RuntimeConfigArgs,
     /// Shared readiness signal set by the gRPC server task: `true` once it has
     /// successfully bound and is serving, `false` before that and after it
@@ -234,39 +240,37 @@ pub async fn associate_thumbnail(
 
     let Json(req) = match payload {
         Ok(request) => request,
-        Err(rejection @ JsonRejection::JsonDataError(_))
-        | Err(rejection @ JsonRejection::JsonSyntaxError(_)) => {
-            return bad_request(format!(
-                "invalid JSON body: {}",
-                json_rejection_message(&rejection)
-            ));
-        }
-        Err(rejection) => return rejection.into_response(),
+        Err(rejection) => return json_rejection_response(rejection),
     };
 
+    AccessLog::association_params(&req);
     if let Err(e) = req.validate() {
         return bad_request(e.to_string());
     }
 
     info!(
         "associate_thumbnail: association_target={} thumbnail={} target_kind={:?}",
-        req.association_target.resource_address, req.thumbnail.resource_address, req.target_kind
+        redact_address_for_log(&req.association_target.resource_address),
+        redact_address_for_log(&req.thumbnail.resource_address),
+        req.target_kind
     );
 
     match store_association(&req, &auth_token, state.outbound.clone()).await {
-        Ok(()) => {
+        Ok(_prune_report) => {
             info!("Successfully associated thumbnail");
             // The old body echoed the request back. Nothing read it, and a caller that
             // wants the association can read it back from GET /v1alpha/thumbnails.
             StatusCode::NO_CONTENT.into_response()
         }
         Err(e) => {
-            error!("Failed to associate thumbnail: {}", e);
+            error!(failure = ?e.failure(), retryable = e.is_retryable(), "Failed to associate thumbnail");
+            let error_message = format!("Failed to associate thumbnail: {e}");
+            AccessLog::fail(&error_message);
             (
                 associate_error_status(&e),
                 Json(ErrorResponse {
                     source: "thumbnail-service".to_string(),
-                    error_message: format!("Failed to associate thumbnail: {}", e),
+                    error_message,
                     details: None,
                 }),
             )
@@ -303,9 +307,38 @@ fn json_rejection_message(rejection: &JsonRejection) -> String {
     message
 }
 
+fn json_rejection_response(rejection: JsonRejection) -> Response {
+    let log_message = crate::access_log::json_rejection_message(&rejection);
+    match rejection {
+        JsonRejection::JsonDataError(_) | JsonRejection::JsonSyntaxError(_) => {
+            bad_request_logged_as(
+                format!("invalid JSON body: {}", json_rejection_message(&rejection)),
+                Some(log_message),
+            )
+        }
+        _ => {
+            AccessLog::fail(log_message);
+            rejection.into_response()
+        }
+    }
+}
+
+fn query_rejection_response(rejection: QueryRejection) -> Response {
+    bad_request_logged_as(
+        format!("invalid query: {}", rejection.body_text()),
+        Some(crate::access_log::query_rejection_message(&rejection)),
+    )
+}
+
 /// Helper for 400 responses with a thumbnail-service source tag.
 fn bad_request(message: String) -> Response {
-    const MAX_ERROR_MESSAGE_CHARS: usize = 4096;
+    bad_request_logged_as(message, None)
+}
+
+fn bad_request_logged_as(message: String, log_message: Option<String>) -> Response {
+    // Redaction needs the complete input. Truncating the wire copy first can
+    // split a signed URL or identity in the middle of a registered pattern.
+    AccessLog::fail(log_message.as_deref().unwrap_or(&message));
     let message = if message.chars().count() > MAX_ERROR_MESSAGE_CHARS {
         let mut truncated = message
             .chars()
@@ -335,6 +368,7 @@ fn unauthorized_from_headers(headers: &HeaderMap) -> Response {
         "Missing Authorization header. Include 'Authorization: Bearer <your-token>' in request headers"
     };
 
+    AccessLog::fail(error_msg);
     (
         StatusCode::UNAUTHORIZED,
         Json(ErrorResponse {
@@ -376,14 +410,16 @@ pub async fn disassociate_thumbnail(
     // holds for the requests that happen to deserialize.
     let Query(req) = match params {
         Ok(query) => query,
-        Err(rejection) => return bad_request(format!("invalid query: {}", rejection.body_text())),
+        Err(rejection) => return query_rejection_response(rejection),
     };
 
+    AccessLog::disassociate_params(&req);
     if let Err(e) = req.validate() {
         return bad_request(e.to_string());
     }
 
     let outcome = run_disassociate(&req, &auth_token, state.outbound.clone()).await;
+    AccessLog::disassociate_outcome(&outcome);
     let status = disassociate_http_status(&outcome);
 
     if matches!(status, StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED) {
@@ -511,7 +547,7 @@ impl utoipa::Modify for ParamSchemaAddon {
         let constraints: &[(&str, usize)] = &[("thumbnail_resource_identity", 2048)];
 
         for path_item in openapi.paths.paths.values_mut() {
-            // utoipa 5.x: operations are individual Option<Operation> fields per HTTP method
+            // Operations are individual Option<Operation> fields per HTTP method
             let ops = [
                 path_item.get.as_mut(),
                 path_item.put.as_mut(),
@@ -525,6 +561,9 @@ impl utoipa::Modify for ParamSchemaAddon {
             for op in ops.into_iter().flatten() {
                 if let Some(params) = op.parameters.as_mut() {
                     for param in params.iter_mut() {
+                        let RefOr::T(param) = param else {
+                            continue;
+                        };
                         for &(name, max_len) in constraints {
                             if param.name == name {
                                 param.schema = string_schema(max_len);
@@ -595,8 +634,9 @@ pub async fn get_thumbnails(
 
     let Query(params) = match params {
         Ok(query) => query,
-        Err(rejection) => return bad_request(format!("invalid query: {}", rejection.body_text())),
+        Err(rejection) => return query_rejection_response(rejection),
     };
+    AccessLog::read_params(&params);
     if let Err(error) = params.validate() {
         return bad_request(format!("invalid query: {error}"));
     }
@@ -605,7 +645,7 @@ pub async fn get_thumbnails(
 
     let filters = thumbnail_common::ThumbnailFilters::from(&params);
 
-    // Associations are written keyed on the target's resource_address (ADR 0002 §4),
+    // Associations are written keyed on the target's resource_address,
     // so reads must use the same key. Both FILE and FOLDER targets read metadata
     // directly on the supplied address — no identity resolution — to keep read and
     // write keys consistent.
@@ -619,9 +659,11 @@ pub async fn get_thumbnails(
                 &params.association_target_resource_address,
                 matches,
             );
+            AccessLog::detail(serde_json::json!({"item_count": thumbnails.len()}));
             Json(GetThumbnailsResponse { thumbnails }).into_response()
         }
         Err(thumbnail_common::ThumbnailQueryError::NotFound) => {
+            AccessLog::detail(serde_json::json!({"item_count": 0}));
             Json(GetThumbnailsResponse { thumbnails: vec![] }).into_response()
         }
         Err(e) => {
@@ -647,6 +689,7 @@ pub async fn get_thumbnails(
                 }
             };
             error!(status = status.as_u16(), "Failed to get thumbnails");
+            AccessLog::fail(error_message);
             (
                 status,
                 Json(ErrorResponse {
@@ -814,12 +857,12 @@ fn create_thumbnails_error_status(e: &CreateThumbnailsError) -> axum::http::Stat
         content_type = "application/json"
     ),
     responses(
-        (status = 202, description = "Thumbnail generation accepted. `failed` is empty on full acceptance and lists specifications whose dispatch failed after request validation, including publisher failures. At least one specification was accepted; a call where none was returns 502. Do not compare `failed.length` to the request's `specifications.length`: absent or empty specifications fan out over the configured THUMBNAIL_SIZES. Acceptance does not prove generation completes.", body = CreateThumbnailsResponse),
+        (status = 202, description = "At least one specification succeeded. In asynchronous mode, success means dispatch was accepted for later processing; in synchronous mode, upload and association completed before the response. `failed` is empty on full success and lists failed specifications on partial success. There is no succeeded list; read successful resources with GetThumbnails. Do not compare `failed.length` to the request's `specifications.length`: absent or empty specifications use configured defaults. Asynchronous acceptance does not prove generation completes.", body = CreateThumbnailsResponse),
         (status = 400, description = "Invalid request — a blank resource_address, more than 1000 specifications, a specification carrying no image_to_image, a width/height outside [1, 8192], or JPEG/WebP quality outside [1, 100]. Refused before any storage call.", body = ErrorResponse),
-        (status = 401, description = "No Bearer token was provided, or the downstream storage service rejected the one that was", body = ErrorResponse),
-        (status = 403, description = "The token was accepted and the caller is not authorized to read resource_address. Distinct from 401: a new token will not help.", body = ErrorResponse),
-        (status = 404, description = "resource_address was not found in storage", body = ErrorResponse),
-        (status = 502, description = "An upstream source Stat fault occurred, or every thumbnail dispatch failed. Missing source and access/authentication failures retain their separate 404/403/401 responses. A failed Stat submits nothing. A failed publish is not a guarantee that nothing was enqueued: the broker may have accepted it before its deadline.", body = ErrorResponse),
+        (status = 401, description = "No Bearer token was provided, or the initial source lookup rejected it. Later synchronous execution failures use per-specification reporting and the total-failure rule.", body = ErrorResponse),
+        (status = 403, description = "The initial source lookup accepted the token but denied read access to resource_address. Refreshing the token with the same permissions leaves the denial in place. Obtain read access or use a token authorized to read the source.", body = ErrorResponse),
+        (status = 404, description = "The initial source lookup found no resource_address in storage", body = ErrorResponse),
+        (status = 502, description = "An upstream source Stat fault occurred, or every specification failed dispatch (asynchronous mode) or generation/association (synchronous mode). Missing source and initial access/authentication failures retain their separate 404/403/401 responses. A failed initial Stat starts no generation. A timeout does not prove that no work was accepted or Storage write occurred; GetThumbnails cannot recover an uploaded blob whose association failed.", body = ErrorResponse),
     ),
     security(
         ("bearer_auth" = [])
@@ -839,15 +882,26 @@ pub async fn create_thumbnails_handler(
 
     let Json(req) = match payload {
         Ok(r) => r,
-        Err(rejection @ JsonRejection::JsonDataError(_))
-        | Err(rejection @ JsonRejection::JsonSyntaxError(_)) => {
-            return bad_request(format!(
-                "invalid JSON body: {}",
-                json_rejection_message(&rejection)
-            ));
-        }
-        Err(rejection) => return rejection.into_response(),
+        Err(rejection) => return json_rejection_response(rejection),
     };
+
+    AccessLog::create_params(
+        &req.resource_address,
+        req.specifications
+            .as_ref()
+            .filter(|specs| specs.len() <= 1000)
+            .map(|specs| {
+                specs
+                    .iter()
+                    .map(|spec| serde_json::to_value(spec).expect("specification serializes"))
+                    .collect()
+            })
+            .unwrap_or_default(),
+    );
+    let empty_specifications = req.specifications.as_ref().is_none_or(Vec::is_empty);
+    if req.resource_address.trim().is_empty() {
+        return bad_request("resource_address must not be empty".into());
+    }
 
     // Range-check dimensions and JPEG/WebP quality before the Stat, so an out-of-range integer is a
     // caller error rather than an upstream-fault status paid for with a storage
@@ -882,21 +936,26 @@ pub async fn create_thumbnails_handler(
     };
 
     info!(
-        resource_address = %req.resource_address,
+        resource_address = %redact_address_for_log(&req.resource_address),
         spec_count = specs.len(),
         "create_thumbnails: initiating thumbnail generation"
     );
 
-    match create_thumbnails(
+    match thumbnail_common::generation::create_thumbnails_with_executor(
         &req.resource_address,
         &specs,
         &auth_token,
         state.outbound.clone(),
         state.runtime,
+        state
+            .generation
+            .as_deref()
+            .map(|g| g as &dyn thumbnail_common::work_events::GenerationExecutor),
     )
     .await
     {
         Ok(outcome) if outcome.failed.is_empty() => {
+            AccessLog::create_outcome(&outcome, empty_specifications);
             // Full success uses the same documented response shape as partial acceptance.
             (
                 StatusCode::ACCEPTED,
@@ -905,6 +964,7 @@ pub async fn create_thumbnails_handler(
                 .into_response()
         }
         Ok(outcome) => {
+            AccessLog::create_outcome(&outcome, empty_specifications);
             // Partial failure: 202 with a body listing the failures.
             info!(
                 failed_count = outcome.failed.len(),
@@ -928,11 +988,13 @@ pub async fn create_thumbnails_handler(
         }
         Err(e) => {
             error!("create_thumbnails failed: {e}");
+            let error_message = e.to_string();
+            AccessLog::fail(&error_message);
             (
                 create_thumbnails_error_status(&e),
                 Json(ErrorResponse {
                     source: "thumbnail-service".to_string(),
-                    error_message: e.to_string(),
+                    error_message,
                     details: None,
                 }),
             )
@@ -969,6 +1031,8 @@ fn processing_spec_to_http_spec(
 }
 
 pub fn app(state: AppState) -> Router {
+    let access_log = state.runtime.access_log.clone();
+    let forward_headers = state.runtime.forwarding.clone();
     let enable_cors = state.runtime.service.enable_cors;
     let state_cors_origins: Vec<String> = state
         .runtime
@@ -996,7 +1060,6 @@ pub fn app(state: AppState) -> Router {
         .with_state(state)
         // HTTP trace layer: creates a span per request and extracts W3C traceparent
         // from incoming headers so distributed traces propagate through the REST API.
-        .layer(TowerTraceLayer::builder().build())
         // HTTP metric layer: records request count, duration histogram, and error count
         // per matched route, exported via the global OTel meter provider.
         .layer(TowerMetricLayer::builder(meter).build())
@@ -1006,7 +1069,16 @@ pub fn app(state: AppState) -> Router {
         // would still be able to hold a server task open indefinitely. Sized
         // above the per-call bound so an outbound deadline reports its own cause
         // first, and this only fires when nothing else did.
-        .layer(TimeoutLayer::new(REQUEST_TIMEOUT_BACKSTOP));
+        .layer(TimeoutLayer::new(REQUEST_TIMEOUT_BACKSTOP))
+        .layer(axum::middleware::from_fn_with_state(
+            access_log,
+            crate::access_log::rest_middleware,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            forward_headers,
+            crate::forward::rest,
+        ))
+        .layer(TowerTraceLayer::builder().build());
 
     if enable_cors {
         router.layer(cors_layer(&state_cors_origins))

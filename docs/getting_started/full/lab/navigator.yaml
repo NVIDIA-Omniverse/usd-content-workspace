@@ -1,0 +1,33 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+image:
+  pullPolicy: Never
+config:
+  defaultDiscovery: http://127.0.0.1:29361
+  features:
+    archiveService: false
+    usdSearch: false
+volumes:
+  - name: lab-proxy
+    configMap:
+      name: lab-navigator-proxy
+volumeMounts:
+  - name: lab-proxy
+    mountPath: /usr/local/nginx/conf/nginx.conf
+    subPath: nginx.conf
+    readOnly: true
+  - name: storage-navigator-config
+    mountPath: /var/www/html/config.json
+    subPath: config.json
+    readOnly: true
+# Check the files Navigator needs using the same Host header as the browser.
+readinessProbe:
+  httpGet:
+    path: /config.json
+    httpHeaders:
+      - {name: Host, value: "127.0.0.1"}
+livenessProbe:
+  httpGet:
+    path: /index.html
+    httpHeaders:
+      - {name: Host, value: "127.0.0.1"}

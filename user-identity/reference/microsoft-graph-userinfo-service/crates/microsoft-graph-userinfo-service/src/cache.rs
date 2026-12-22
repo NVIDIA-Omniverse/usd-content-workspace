@@ -1343,12 +1343,19 @@ impl IdentityProvider for CachedProvider {
         if !self.config.memberships_enabled || !self.config.groups_enabled {
             return self.inner.list_user_groups(user_id, params).await;
         }
+        if !self.config.users_enabled && !self.has_cached_memberships(user_id).await? {
+            self.inner.get_user(user_id).await?;
+        }
         let guard = self.snapshot.read().await;
         let snapshot = guard
             .as_ref()
             .ok_or_else(|| ProviderError::Internal("directory not yet synced".into()))?;
 
         let group_ids = snapshot.groups_by_user.get(user_id);
+        if group_ids.is_none() && self.config.users_enabled && !snapshot.users.contains_key(user_id)
+        {
+            return Err(ProviderError::NotFound(format!("user {user_id} not found")));
+        }
         let mut groups: Vec<Group> = group_ids
             .map(|ids| {
                 ids.iter()
@@ -1429,6 +1436,16 @@ impl IdentityProvider for CachedProvider {
             .get(user_id)
             .cloned()
             .ok_or_else(|| ProviderError::NotFound(format!("user {user_id} not found")))
+    }
+}
+
+impl CachedProvider {
+    async fn has_cached_memberships(&self, user_id: &str) -> Result<bool, ProviderError> {
+        let guard = self.snapshot.read().await;
+        let snapshot = guard
+            .as_ref()
+            .ok_or_else(|| ProviderError::Internal("directory not yet synced".into()))?;
+        Ok(snapshot.groups_by_user.contains_key(user_id))
     }
 }
 
@@ -1542,11 +1559,18 @@ mod tests {
         }
     }
 
-    struct MockProvider;
+    #[derive(Default)]
+    struct MockProvider {
+        users: Vec<User>,
+    }
 
     impl MockProvider {
         fn new() -> Self {
-            Self
+            Self::default()
+        }
+
+        fn with_users(users: Vec<User>) -> Self {
+            Self { users }
         }
     }
 
@@ -1555,8 +1579,12 @@ mod tests {
         async fn list_users(&self, _params: &UserQuery) -> Result<Page<User>, ProviderError> {
             unimplemented!()
         }
-        async fn get_user(&self, _user_id: &str) -> Result<User, ProviderError> {
-            unimplemented!()
+        async fn get_user(&self, user_id: &str) -> Result<User, ProviderError> {
+            self.users
+                .iter()
+                .find(|u| u.id == user_id)
+                .cloned()
+                .ok_or_else(|| ProviderError::NotFound(format!("user {user_id} not found")))
         }
         async fn get_me(&self, _bearer_token: &str) -> Result<User, ProviderError> {
             unimplemented!()
@@ -2110,6 +2138,82 @@ mod tests {
         };
         let page = provider.list_user_groups("u5", &params).await.unwrap();
         assert!(page.items.is_empty());
+    }
+
+    #[tokio::test]
+    async fn list_user_groups_not_found_for_unknown_user() {
+        let provider = make_cached_provider(MockProvider::new());
+        provider
+            .set_snapshot_for_test(sample_users(), sample_groups(), sample_membership())
+            .await;
+
+        let params = GroupQuery {
+            display_name: None,
+            limit: 20,
+            cursor: None,
+        };
+        let err = provider
+            .list_user_groups("nonexistent", &params)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ProviderError::NotFound(_)));
+    }
+
+    #[tokio::test]
+    async fn list_user_groups_returns_memberships_of_member_absent_from_users() {
+        let provider = make_cached_provider(MockProvider::new());
+        let mut membership = sample_membership();
+        membership.get_mut("g1").unwrap().insert("sp1".into());
+        provider
+            .set_snapshot_for_test(sample_users(), sample_groups(), membership)
+            .await;
+
+        let params = GroupQuery {
+            display_name: None,
+            limit: 20,
+            cursor: None,
+        };
+        let page = provider.list_user_groups("sp1", &params).await.unwrap();
+        let ids: Vec<&str> = page.items.iter().map(|g| g.id.as_str()).collect();
+        assert_eq!(ids, vec!["g1"]);
+    }
+
+    #[tokio::test]
+    async fn list_user_groups_checks_upstream_user_when_users_cache_disabled() {
+        let provider =
+            make_cached_provider_without_users_cache(MockProvider::with_users(sample_users()));
+        provider
+            .set_snapshot_for_test(Vec::new(), sample_groups(), sample_membership())
+            .await;
+
+        let params = GroupQuery {
+            display_name: None,
+            limit: 20,
+            cursor: None,
+        };
+        let page = provider.list_user_groups("u5", &params).await.unwrap();
+        assert!(page.items.is_empty());
+        let page = provider.list_user_groups("u2", &params).await.unwrap();
+        assert_eq!(page.items.len(), 2);
+        let err = provider
+            .list_user_groups("nonexistent", &params)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ProviderError::NotFound(_)));
+    }
+
+    fn make_cached_provider_without_users_cache(inner: MockProvider) -> CachedProvider {
+        let config = CacheConfig {
+            users_enabled: false,
+            ..test_config()
+        };
+        CachedProvider::new(
+            Arc::new(MockDeltaSource),
+            Arc::new(inner),
+            None,
+            config,
+            None,
+        )
     }
 
     #[tokio::test]

@@ -9,8 +9,11 @@ from unittest.mock import AsyncMock, MagicMock
 import aiohttp
 import pytest
 from aiohttp import ClientTimeout
+from multidict import CIMultiDict, CIMultiDictProxy
 from tenacity import wait_none
+from yarl import URL
 
+from notification_common import header_forwarding
 from notification_common.auth.auth_tokens import user_info_service_decoder
 
 # noinspection PyProtectedMember
@@ -24,6 +27,12 @@ from notification_common.auth.auth_tokens.user_info_service_decoder import (
 from notification_common.config.auth_settings import auth_settings
 from notification_common.errors.errors import AuthenticationError, ServerError
 from notification_common.http_client.http_client import http_client
+from tests.conftest import (
+    FORWARDED_HEADER,
+    FORWARDED_VALUE,
+    serve_with_captured_authorization,
+    traceparent_of,
+)
 
 USER_INFO_URI = "https://user-info.example.com"
 EXPECTED_URL = f"{USER_INFO_URI}{_USERS_ME_PATH}"
@@ -74,10 +83,16 @@ def _make_response(
     response.content_length = len(body) if content_length is None else content_length
 
     if raise_status_error is not None:
-        # noinspection PyTypeChecker
+        # A real request URL, as aiohttp sets it: the error's text quotes it.
+        url = URL(EXPECTED_URL)
         response.raise_for_status = MagicMock(
             side_effect=aiohttp.ClientResponseError(
-                request_info=MagicMock(),
+                request_info=aiohttp.RequestInfo(
+                    url=url,
+                    method="GET",
+                    headers=CIMultiDictProxy(CIMultiDict()),
+                    real_url=url,
+                ),
                 history=(),
                 status=raise_status_error,
                 message=f"{raise_status_error} Error",
@@ -188,6 +203,59 @@ class TestBearerForwarding:
             mock_session,
             expected_url=EXPECTED_URL,
             expected_headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+
+@pytest.mark.asyncio
+class TestFetchUserinfoWithRetry:
+    """The headers of a user-info request: an Omniverse-bound call."""
+
+    async def test_adds_the_forwarded_headers_and_trace_context(
+        self, mock_session: AsyncMock, test_token: str, omniverse_call_context
+    ):
+        mock_session.get.return_value = _request_ctx(_make_response())
+
+        with omniverse_call_context() as span:
+            await get_user_id(test_token)
+
+        _assert_get_call(
+            mock_session,
+            expected_url=EXPECTED_URL,
+            expected_headers={
+                FORWARDED_HEADER: FORWARDED_VALUE,
+                "traceparent": traceparent_of(span),
+                "Authorization": f"Bearer {test_token}",
+            },
+        )
+
+    async def test_a_captured_authorization_never_reaches_the_call(
+        self, mock_session: AsyncMock, test_token: str
+    ):
+        # A hand merge of the helper's result would send both spellings.
+        mock_session.get.return_value = _request_ctx(_make_response())
+
+        await serve_with_captured_authorization(lambda: get_user_id(test_token))
+
+        _assert_get_call(
+            mock_session,
+            expected_url=EXPECTED_URL,
+            expected_headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+    async def test_builds_the_headers_again_on_every_attempt(
+        self, mocker, mock_session: AsyncMock, test_token: str
+    ):
+        mock_session.get.side_effect = [
+            _client_error_ctx(aiohttp.ClientConnectionError("connect refused")),
+            _request_ctx(_make_response()),
+        ]
+        spy = mocker.spy(header_forwarding, "omniverse_call_headers")
+
+        await get_user_id(test_token)
+
+        assert (
+            spy.call_args_list
+            == [mocker.call({"Authorization": f"Bearer {test_token}"})] * 2
         )
 
 
@@ -452,6 +520,88 @@ class TestNoTokenLeakageInLogs:
         # The unreachable path emits "user-info service unreachable: %s".
         assert any("unreachable" in r.getMessage() for r in caplog.records)
         self._assert_no_secrets(caplog, test_token)
+
+    async def test_server_status_path_logs_no_secrets(
+        self,
+        caplog,
+        real_logger,
+        mock_session: AsyncMock,
+        test_token: str,
+    ):
+        caplog.set_level(logging.WARNING, logger=real_logger.name)
+        mock_session.get.side_effect = [
+            _request_ctx(_make_response(raise_status_error=503)) for _ in range(4)
+        ]
+
+        with pytest.raises(ServerError):
+            await get_user_id(test_token)
+
+        # Retried to exhaustion: three retry warnings, then the status warning.
+        assert [r.getMessage() for r in caplog.records] == [
+            "Retrying _fetch_userinfo_with_retry in 0 seconds after "
+            "ClientResponseError (HTTP 503)"
+        ] * 3 + ["[Auth] user-info service returned HTTP 503"]
+        self._assert_no_secrets(caplog, test_token)
+
+
+@pytest.mark.asyncio
+class TestRaisedExceptionsChainNoCause:
+    """
+    The aiohttp error behind a decoder exception is never chained to it: its
+    text holds the full request URL.
+    """
+
+    @pytest.fixture(
+        params=[
+            pytest.param(
+                (AuthenticationError, lambda: [_make_response(raise_status_error=401)]),
+                id="401",
+            ),
+            pytest.param(
+                (AuthenticationError, lambda: [_make_response(raise_status_error=403)]),
+                id="403",
+            ),
+            pytest.param(
+                (
+                    ServerError,
+                    lambda: [_make_response(raise_status_error=503)] * 4,
+                ),
+                id="503",
+            ),
+            pytest.param(
+                (ServerError, lambda: [aiohttp.ClientConnectionError("refused")] * 4),
+                id="unreachable",
+            ),
+        ]
+    )
+    def raised(self, request, mock_session: AsyncMock, test_token: str):
+        """Return the exception ``get_user_id`` raises for each failure."""
+        expected_type, outcomes = request.param
+        mock_session.get.side_effect = [
+            (
+                _client_error_ctx(outcome)
+                if isinstance(outcome, BaseException)
+                else _request_ctx(outcome)
+            )
+            for outcome in outcomes()
+        ]
+
+        async def _call():
+            with pytest.raises(expected_type) as exc_info:
+                await get_user_id(test_token)
+            return exc_info.value
+
+        return _call
+
+    async def test_has_no_cause(self, raised):
+        error = await raised()
+
+        assert error.__cause__ is None
+
+    async def test_suppresses_its_context(self, raised):
+        error = await raised()
+
+        assert error.__suppress_context__ is True
 
 
 @pytest.mark.asyncio

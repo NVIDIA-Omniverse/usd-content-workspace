@@ -137,8 +137,8 @@ The accepted JWT audiences as one comma-separated string:
 openId.additionalJwtAudience plus the "default" client registration's
 clientId, each trimmed, with empty entries dropped (as the library's
 parsed_jwt_audiences reads them). OMNI_EVENTS_JWT_AUDIENCES renders this
-helper, and principalSource reads it to decide whether OpenID is configured,
-so the chart can never select jwt on audiences the service does not receive.
+helper, and validateAuthSettings reads it for jwt's audience requirement, so
+the check sees exactly the audiences the service receives.
 openId.additionalJwtAudience must be a list; null or an empty string mean no
 extra audience, and any other value fails with a message naming the value
 path rather than a raw template error from append.
@@ -158,55 +158,13 @@ path rather than a raw template error from append.
 {{- end -}}
 
 {{/*
-The effective principalSource:
-1. A non-empty .Values.principalSource, used as given (validateAuthSettings
-   refuses an unknown value).
-2. Otherwise jwt, in which the service verifies every token itself, when
-   OpenID is configured: openId.openIdConfigurationUri is set and
-   jwtAudiences is non-empty.
-3. Otherwise the render fails, naming which of the two is missing, because no
-   safe mode is left to choose.
-The chart never selects jwtUnverified by itself. The Envoy auth extension
-verifies only the requests that come through the HTTPProxy, and the Service
-stays reachable from inside the cluster without it, so jwtUnverified is
-always a human decision (see allowUnverifiedJwt).
+The effective principalSource: .Values.principalSource as given, or
+jwtUnverified when it is empty. jwtUnverified reads the principal from a token
+that an upstream component, such as the Envoy auth extension, has already
+verified. validateAuthSettings refuses an unknown value.
 */}}
 {{- define "event-aggregation-service.principalSource" -}}
-{{- if .Values.principalSource -}}
-{{- .Values.principalSource -}}
-{{- else if and .Values.openId.openIdConfigurationUri (include "event-aggregation-service.jwtAudiences" .) -}}
-jwt
-{{- else -}}
-{{- $uri := ternary "set" "missing" (not (empty .Values.openId.openIdConfigurationUri)) -}}
-{{- $audience := ternary "set" "missing" (not (empty (include "event-aggregation-service.jwtAudiences" .))) -}}
-{{- fail (printf "principalSource is unset and OpenID is not fully configured (openId.openIdConfigurationUri: %s; JWT audience: %s), so the chart cannot choose how the service authenticates callers. Set openId.openIdConfigurationUri plus at least one JWT audience (a \"default\" entry in openId.clientRegistrations, whose clientId is the audience, or openId.additionalJwtAudience) so the service verifies tokens itself (principalSource jwt), or set principalSource explicitly (disabled for a local or test run without tokens)." $uri $audience) -}}
-{{- end -}}
-{{- end -}}
-
-{{/*
-OMNI_EVENTS_ALLOW_UNVERIFIED_JWT, "true" or "false". It is the library's
-opt-in for jwtUnverified, which reads the principal from a token without
-verifying it, and only a person makes that choice: the result is "true" only
-when the values set both principalSource: jwtUnverified and
-allowUnverifiedJwt: true. allowUnverifiedJwt: true without principalSource:
-jwtUnverified fails the render, and so does jwtUnverified without
-allowUnverifiedJwt: true; allowUnverifiedJwt: false renders "false" in every
-other mode. The checks read the explicit .Values.principalSource because the
-effective one is jwtUnverified only when it is set explicitly.
-*/}}
-{{- define "event-aggregation-service.allowUnverifiedJwt" -}}
-{{- $allow := .Values.allowUnverifiedJwt -}}
-{{- if not (or (kindIs "bool" $allow) (kindIs "invalid" $allow)) -}}
-{{- fail (printf "allowUnverifiedJwt must be true, false, or null; got a value of kind %s (%v). Write it unquoted: a quoted \"true\" or \"false\" is a string." (kindOf $allow) $allow) -}}
-{{- end -}}
-{{- $explicitlyUnverified := eq (toString .Values.principalSource) "jwtUnverified" -}}
-{{- if and $allow (not $explicitlyUnverified) -}}
-{{- fail "allowUnverifiedJwt applies only to principalSource: jwtUnverified; set both, or remove it." -}}
-{{- end -}}
-{{- if and $explicitlyUnverified (not $allow) -}}
-{{- fail "principalSource jwtUnverified trusts any token that reaches the pod. Set allowUnverifiedJwt: true only when every path to the pods verifies tokens first: the Envoy auth extension covers only HTTPProxy traffic, so the Service must also be unreachable directly (for example through a NetworkPolicy). Otherwise use principalSource: jwt (openId.openIdConfigurationUri plus a default client registration)." -}}
-{{- end -}}
-{{- if $allow -}}true{{- else -}}false{{- end -}}
+{{- .Values.principalSource | default "jwtUnverified" -}}
 {{- end -}}
 
 {{/*
@@ -216,17 +174,15 @@ permissions.enabled-needs-permissions.endpoint check), so auth values the
 service would refuse fail `helm template` and `helm upgrade` instead of
 crash-looping the pods. The service's own Settings validators beyond the auth
 checks mirrored here, and the library's CORS origin format check, are not
-repeated. Prints nothing. The allowUnverifiedJwt checks run first because they
-do not depend on the effective principalSource, so a quoted value is reported
-as such even when the selection would also fail. jwtAudiences runs next, in
-every mode, so a mistyped openId.additionalJwtAudience fails even where the
-audiences are not rendered. permissions.enabled is read the way pydantic reads
-the rendered string: Go template truthiness would treat a quoted "false" as
-true.
+repeated. Prints nothing. jwtAudiences runs first, in every mode, so a
+mistyped openId.additionalJwtAudience fails even where the audiences are not
+rendered. permissions.enabled is read the way pydantic reads the rendered
+string (pydanticBool): Go template truthiness would treat a quoted "false" as
+true. A spelling pydantic cannot read counts as not enabled here, and the
+service refuses it at startup.
 */}}
 {{- define "event-aggregation-service.validateAuthSettings" -}}
-{{- $_ := include "event-aggregation-service.allowUnverifiedJwt" . -}}
-{{- $_ = include "event-aggregation-service.jwtAudiences" . -}}
+{{- $_ := include "event-aggregation-service.jwtAudiences" . -}}
 {{- $ps := include "event-aggregation-service.principalSource" . -}}
 {{- $known := list "disabled" "jwtUnverified" "jwt" "opaque" "userInfoService" -}}
 {{- if not (has $ps $known) -}}
@@ -245,13 +201,31 @@ true.
 {{- if and (eq $ps "userInfoService") (not .Values.userInfoService.uri) -}}
 {{- fail "principalSource userInfoService needs userInfoService.uri." -}}
 {{- end -}}
-{{- /* The spellings pydantic reads as a true bool from the rendered string. */ -}}
-{{- $permissionsEnabled := has (toString .Values.permissions.enabled | lower) (list "true" "1" "yes" "on" "t" "y") -}}
+{{- $permissionsEnabled := eq (include "event-aggregation-service.pydanticBool" .Values.permissions.enabled) "true" -}}
 {{- if and (eq $ps "disabled") $permissionsEnabled -}}
 {{- fail "permissions.enabled requires an authenticated caller, but principalSource is disabled. Choose a principalSource that authenticates callers, or set permissions.enabled: false." -}}
 {{- end -}}
 {{- if and $permissionsEnabled (not .Values.permissions.endpoint) -}}
 {{- fail "permissions.enabled needs permissions.endpoint, the permissions service the checks are made against. Set it, or set permissions.enabled: false." -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+How the service reads a value as a bool once it is rendered into an env var,
+as pydantic parses a bool from a string: "true" for true, "false" for false,
+and "" for a value it cannot read, which the service refuses when its settings
+load. Call it with the value itself as the context. pydantic reads true, 1,
+yes, on, t and y as true and false, 0, no, off, f and n as false, in any case,
+with no trimming. A YAML boolean renders as true or false and a number as its
+digits, so those are read the same way. Go template truthiness differs: it
+treats a quoted "false" or "0" as true.
+*/}}
+{{- define "event-aggregation-service.pydanticBool" -}}
+{{- $text := toString . | lower -}}
+{{- if has $text (list "true" "1" "yes" "on" "t" "y") -}}
+true
+{{- else if has $text (list "false" "0" "no" "off" "f" "n") -}}
+false
 {{- end -}}
 {{- end -}}
 
@@ -280,4 +254,189 @@ failing here keeps that out of a crash-loop. The origin format itself
 {{- end -}}
 {{- end -}}
 {{- $origins | default list | toJson -}}
+{{- end -}}
+
+{{/*
+The service's log level: observability.logging.level when set, else the
+deprecated top-level logging.level (kept so values written for earlier chart
+versions still apply), else INFO.
+
+The value is trimmed and upper-cased, so any case works: the service hands it
+to Python logging, which accepts only upper-case names. The Python aliases
+WARN, FATAL and NOTSET become WARNING, CRITICAL and DEBUG, because uvicorn,
+which serves the REST API, does not accept them. Any other value fails the
+render instead of crash-looping the pods: the result must be one of the five
+names that Python logging and uvicorn both accept. The message names the key
+that supplied the value.
+*/}}
+{{- define "event-aggregation-service.logLevel" -}}
+{{- $logging := (.Values.observability | default dict).logging | default dict -}}
+{{- $legacy := .Values.logging | default dict -}}
+{{- $key := "observability.logging.level" -}}
+{{- if empty $logging.level -}}
+{{- $key = "logging.level" -}}
+{{- end -}}
+{{- $given := $logging.level | default $legacy.level | default "INFO" | toString -}}
+{{- $level := $given | trim | upper -}}
+{{- $aliases := dict "WARN" "WARNING" "FATAL" "CRITICAL" "NOTSET" "DEBUG" -}}
+{{- $level = get $aliases $level | default $level -}}
+{{- $allowed := list "DEBUG" "INFO" "WARNING" "ERROR" "CRITICAL" -}}
+{{- if not (has $level $allowed) -}}
+{{- fail (printf "%s %q is not a log level. Use one of %s; any case is accepted. The service takes a single level name, not per-module directives." $key $given (join ", " $allowed)) -}}
+{{- end -}}
+{{- $level -}}
+{{- end -}}
+
+{{/*
+The trace sampling ratio: observability.tracing.samplingRatio, trimmed, or
+"1.0" when the key is absent or null.
+
+A value that is not a number from 0 to 1 fails the render instead of
+crash-looping the pods, because the service refuses such a ratio when its
+settings load. The render also refuses an empty value, which the service would
+treat as unset.
+
+The text test is the shutdown bounds' pattern in deployment.yaml: plain or
+exponent notation, no sign other than "+", no nan or inf. That grammar is
+deliberately narrower than the service's, so the render also refuses some text
+the service would accept: a negative zero ("-0", "-0.0", "-.0"), which the
+service reads as 0, and digit-grouping underscores ("0.2_5"), which it reads
+as 0.25.
+
+sprig's float64 yields 0 for text it cannot represent as a float64, such as
+"1e400", which overflows and would otherwise pass the range check here and
+reach the service as inf. So a value that is numeric, does not spell zero and
+yet converts to 0 is refused. That also refuses text that underflows to 0,
+such as "1e-400", which the service would read as 0: write such a ratio as 0.
+*/}}
+{{- define "event-aggregation-service.traceSamplingRatio" -}}
+{{- $obs := .Values.observability | default dict -}}
+{{- $ratio := dig "tracing" "samplingRatio" "1.0" $obs | toString | trim -}}
+{{- $numeric := regexMatch "^\\+?([0-9]+(\\.[0-9]*)?|\\.[0-9]+)([eE][-+]?[0-9]+)?$" $ratio -}}
+{{- $zero := regexMatch "^\\+?(0+(\\.0*)?|\\.0+)([eE][-+]?[0-9]+)?$" $ratio -}}
+{{- $unrepresentable := and (not $zero) (eq ($ratio | float64) 0.0) -}}
+{{- if or (not $numeric) $unrepresentable (gt ($ratio | float64) 1.0) -}}
+{{- fail (printf "observability.tracing.samplingRatio must be a number from 0 to 1, such as \"0.25\" (got %q); a nonzero value that a float64 cannot represent, such as \"1e-400\", is refused too: write 0 instead" $ratio) -}}
+{{- end -}}
+{{- $ratio -}}
+{{- end -}}
+
+{{/*
+The access-log header map, as the JSON object OMNI_EVENTS_ACCESS_LOG_HEADERS
+takes: observability.logging.access.headers, or {} when the key, or any block
+above it, is absent or null.
+
+The render fails on a value that is not a map of string to string, which the
+service would refuse when its settings load. Messages name the field, never a
+header value.
+*/}}
+{{- define "event-aggregation-service.accessLogHeaders" -}}
+{{- $obs := .Values.observability | default dict -}}
+{{- $headers := dig "logging" "access" "headers" dict $obs -}}
+{{- if not (kindIs "map" $headers) -}}
+{{- fail (printf "observability.logging.access.headers must be a map of record field name to request header name, such as {\"ua\": \"user-agent\"} (got a %s)" (kindOf $headers)) -}}
+{{- end -}}
+{{- range $field, $header := $headers -}}
+{{- if not (kindIs "string" $header) -}}
+{{- fail (printf "observability.logging.access.headers.%s must be a request header name (a string), not a %s" $field (kindOf $header)) -}}
+{{- end -}}
+{{- end -}}
+{{- $headers | toJson -}}
+{{- end -}}
+
+{{/*
+The access-record operation filter, as a JSON object of two comma-joined
+lists, {"include": "...", "exclude": "..."}, for
+OMNI_EVENTS_ACCESS_LOG_INCLUDE_OPERATIONS and
+OMNI_EVENTS_ACCESS_LOG_EXCLUDE_OPERATIONS:
+observability.logging.access.operations, with "" for a list that is empty,
+null or absent, as it is when the key, or any block above it, is absent or
+null. Entries are joined as given; the service strips the whitespace around
+each one.
+
+These checks fail the render whether access records are on or off, so a
+mistake shows at install, before records are turned on. A message about an
+entry quotes it: operation names are a closed, public set. The render fails
+when operations is not a map, a list is not a list (a common --set slip
+without {}), an entry is not a string, an entry contains a comma, which the
+service would split into two names, or both lists are set; those five checks
+and their messages are the sapi-helm-observability skill's, verbatim. It also
+fails on an entry that is empty or only whitespace, which the service would
+silently drop, so the list would select other operations than it reads as
+selecting; this check and its message are this chart's own.
+
+While access records are on, the render also fails on an entry that, trimmed,
+is not one of the operations the service publishes, as the service refuses to
+start on one then; this check and its message are this chart's own too. While
+they are off, the service ignores the lists, and so does this check. The
+published names below are the chart's copy of the service's published set
+(ACCESS_LOG_HOOKS.published_operations in
+app/lib/observability/access_log_hooks.py); the chart tests tie the two
+together. The access-records switch is read the way the service reads it
+(pydanticBool), with an empty value counting as off.
+*/}}
+{{- define "event-aggregation-service.accessLogOperations" -}}
+{{- $obs := .Values.observability | default dict -}}
+{{- $published := list "batch_publish_events" "publish_event" -}}
+{{- $enabled := eq (include "event-aggregation-service.pydanticBool" (dig "logging" "access" "enabled" false $obs)) "true" -}}
+{{- $operations := dig "logging" "access" "operations" dict $obs | default dict -}}
+{{- if not (kindIs "map" $operations) -}}
+{{- fail "observability.logging.access.operations must be a map with include and exclude lists" -}}
+{{- end -}}
+{{- $includeOperations := get $operations "include" | default (list) -}}
+{{- $excludeOperations := get $operations "exclude" | default (list) -}}
+{{- range $setting, $names := dict "include" $includeOperations "exclude" $excludeOperations -}}
+{{- if not (kindIs "slice" $names) -}}
+{{- fail (printf "observability.logging.access.operations.%s must be a list of operation names; with --set, use {name1,name2}" $setting) -}}
+{{- end -}}
+{{- range $names -}}
+{{- if not (kindIs "string" .) -}}
+{{- fail (printf "observability.logging.access.operations.%s entry %v must be a string" $setting .) -}}
+{{- end -}}
+{{- if contains "," . -}}
+{{- fail (printf "observability.logging.access.operations.%s entry %q must not contain a comma" $setting .) -}}
+{{- end -}}
+{{- if not (trim .) -}}
+{{- fail (printf "observability.logging.access.operations.%s entry %q must not be empty or only whitespace" $setting .) -}}
+{{- end -}}
+{{- if and $enabled (not (has (trim .) $published)) -}}
+{{- fail (printf "observability.logging.access.operations.%s entry %q is not an operation this service publishes; use one of: %s" $setting . (join ", " $published)) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if and $includeOperations $excludeOperations -}}
+{{- fail "observability.logging.access.operations.include and observability.logging.access.operations.exclude must not both be set" -}}
+{{- end -}}
+{{- dict "include" (join "," $includeOperations) "exclude" (join "," $excludeOperations) | toJson -}}
+{{- end -}}
+
+{{/*
+The forwarded request headers, as the comma-separated list
+OMNI_EVENTS_FORWARD_HEADERS takes: observability.headers.forward, or "" when
+the key, or any block above it, is absent or null. An empty list renders "",
+which forwards nothing.
+
+The render fails on a value that is not a list of strings, which the service
+could not read as header names, and on an entry that is blank or contains a
+comma: the service splits the rendered value on commas and silently drops a
+blank name, so such an entry would forward a different set of headers than
+the list names. Messages name the entry's index, never its value. Whether
+each name is a valid header name is left to the service, which refuses an
+invalid one at startup.
+*/}}
+{{- define "event-aggregation-service.forwardHeaders" -}}
+{{- $obs := .Values.observability | default dict -}}
+{{- $forward := dig "headers" "forward" (list) $obs -}}
+{{- if not (kindIs "slice" $forward) -}}
+{{- fail (printf "observability.headers.forward must be a list of request header names, such as [\"x-request-id\"] (got a %s)" (kindOf $forward)) -}}
+{{- end -}}
+{{- range $index, $name := $forward -}}
+{{- if not (kindIs "string" $name) -}}
+{{- fail (printf "observability.headers.forward[%d] must be a request header name (a string), not a %s" $index (kindOf $name)) -}}
+{{- end -}}
+{{- if or (not (trim $name)) (contains "," $name) -}}
+{{- fail (printf "observability.headers.forward[%d] must be one header name: it is empty or contains a comma" $index) -}}
+{{- end -}}
+{{- end -}}
+{{- join "," $forward -}}
 {{- end -}}

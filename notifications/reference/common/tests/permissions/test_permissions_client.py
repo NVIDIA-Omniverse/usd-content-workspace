@@ -5,6 +5,7 @@
 import pytest
 
 from notification_common.auth.auth_context import auth_token_var
+from notification_common.config import metadata
 from notification_common.config.common_settings import common_settings
 from notification_common.errors.errors import AuthenticationError
 from notification_common.permissions import permissions_client
@@ -81,6 +82,18 @@ class TestCan:
                 token=test_token,
             )
         )
+
+    async def test_action_service_ignores_the_telemetry_service_name(
+        self, mocker, mock_authorize
+    ):
+        """Permission policies are keyed on the project name, so the
+        telemetry-only service-name override must never reach the action."""
+        mocker.patch.object(metadata.common_settings, "service_name", "svc-override")
+
+        await permissions_client.can("test-action")
+
+        (request,) = mock_authorize.call_args.args
+        assert request.action.service == "notification-common"
 
     async def test_returns_true_when_result_is_allow(self, mock_authorize):
         mock_authorize.return_value = AuthorizationResponse(

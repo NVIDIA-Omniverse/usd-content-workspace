@@ -118,12 +118,73 @@ while [ "$attempt" -lt 60 ]; do
       exit 1
     fi
     echo "PASS /api/v2/services -> same response as /api/v2beta/services"
-    exit 0
+    break
   fi
   attempt=$((attempt + 1))
   sleep 2
 done
+if [ "$attempt" -ge 60 ]; then
+  printf '%s\n' "$body" >&2
+  echo "error: v2 response did not discover the mock capability" >&2
+  exit 1
+fi
 
-printf '%s\n' "$body" >&2
-echo "error: v2 response did not discover the mock capability" >&2
-exit 1
+# rest-only-mock has no gRPC port, so it must be queried through the REST
+# Capabilities API; no-port-mock has neither port and must be skipped.
+attempt=0
+while [ "$attempt" -lt 60 ]; do
+  body=$(curl --silent --show-error --fail -H "Host: $HOST" "http://127.0.0.1:$LOCAL_PORT/api/v2beta/services")
+  if printf '%s' "$body" | jq -e '
+    any(.services[]?; .name == "rest-only-mock"
+      and .capability_source == "openapi"
+      and .rest.url == "http://rest-only.local/restbase"
+      and (has("grpc") | not)
+      and any(.rest.endpoints[]?; .name == "restobject"
+        and .versions.v1.path == "/api/v1/restobject"
+        and (.versions | has("v1alpha"))))
+    and all(.services[]?; .name != "no-port-mock")' >/dev/null; then
+    echo "PASS /api/v2beta/services -> REST-only service discovered through the REST Capabilities API"
+    echo "PASS /api/v2beta/services -> annotated service without a gRPC or REST port is skipped"
+    break
+  fi
+  attempt=$((attempt + 1))
+  sleep 2
+done
+if [ "$attempt" -ge 60 ]; then
+  printf '%s\n' "$body" >&2
+  echo "error: v2 response did not discover the REST-only mock capability" >&2
+  exit 1
+fi
+
+# The advertised REST URL must serve the Capabilities API through Envoy.
+rest_body=$(curl --silent --show-error --fail -H "Host: rest-only.local" \
+  "http://127.0.0.1:$LOCAL_PORT/restbase/v1beta/services")
+if ! printf '%s' "$rest_body" | jq -e 'any(.services[]?; .service_name == "restobject")' >/dev/null; then
+  printf '%s\n' "$rest_body" >&2
+  echo "error: advertised REST URL did not serve /v1beta/services" >&2
+  exit 1
+fi
+echo "PASS http://rest-only.local/restbase/v1beta/services -> REST Capabilities API reachable through Envoy"
+
+# Read only pods that are not terminating: a pod replaced by the rollout
+# restart in install.sh logged the same warning and may still be shutting down.
+live_pods=$(kubectl --context "$CONTEXT" -n "$NAMESPACE" get pods \
+  -l app.kubernetes.io/instance=discovery-routing,app.kubernetes.io/name=auto-discovery-service \
+  -o json | jq -r '.items[] | select(.metadata.deletionTimestamp == null) | .metadata.name')
+if [ -z "$live_pods" ]; then
+  echo "error: no running operator pod found" >&2
+  exit 1
+fi
+logged=false
+for pod in $live_pods; do
+  if kubectl --context "$CONTEXT" -n "$NAMESPACE" logs "$pod" --tail=-1 \
+    | grep -q 'no-port-mock but no gRPC or REST port'; then
+    logged=true
+  fi
+done
+if [ "$logged" != true ]; then
+  echo "error: operator did not log that no-port-mock has no gRPC or REST port" >&2
+  exit 1
+fi
+echo "PASS operator logs -> no-port-mock skipped for having no gRPC or REST port"
+exit 0

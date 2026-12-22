@@ -13,6 +13,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// v1alpha and v1beta keep the resource identity surface, deprecated in favour of v1beta2.
+#![allow(deprecated)]
+
 pub mod v1alpha {
     use async_stream::{stream, try_stream};
     use bytes::{Bytes, BytesMut};
@@ -20,7 +23,13 @@ pub mod v1alpha {
     use storage_core_protos::nvidia::omniverse::storage::fileobject::v1alpha::file_object_service_client::FileObjectServiceClient;
     use tonic::{transport::Channel, Request, Response, Status};
 
-    use crate::common::clients::{fileobject::types::v1alpha::*, utils::grpc::request_with_headers};
+    use crate::common::clients::{
+        fileobject::types::v1alpha::*,
+        utils::{
+            grpc::{into_grpc_request, request_with_headers},
+            Request as ClientRequest,
+        },
+    };
 
     #[derive(Debug, Clone)]
     pub struct Client {
@@ -45,6 +54,28 @@ pub mod v1alpha {
             self.client
                 .clone()
                 .is_read_only(request.into())
+                .await
+                .map(Response::into_inner)
+        }
+
+        pub async fn get_optimistic_locking_support(
+            &self,
+            request: impl Into<Request<GetOptimisticLockingSupportRequest>>,
+        ) -> Result<GetOptimisticLockingSupportResponse, Status> {
+            self.client
+                .clone()
+                .get_optimistic_locking_support(request.into())
+                .await
+                .map(Response::into_inner)
+        }
+
+        pub async fn get_native_metadata_support(
+            &self,
+            request: impl Into<Request<GetNativeMetadataSupportRequest>>,
+        ) -> Result<GetNativeMetadataSupportResponse, Status> {
+            self.client
+                .clone()
+                .get_native_metadata_support(request.into())
                 .await
                 .map(Response::into_inner)
         }
@@ -136,11 +167,16 @@ pub mod v1alpha {
             Ok(ReadFromAddressResponse::Direct(resource_info, content.into()))
         }
 
-        pub async fn write(&self, params: WriteParameters, content: Bytes) -> Result<WriteResponse, Status> {
+        pub async fn write(
+            &self,
+            params: impl Into<ClientRequest<WriteParameters>>,
+            content: Bytes,
+        ) -> Result<WriteResponse, Status> {
             use storage_core_protos::nvidia::omniverse::storage::fileobject::v1alpha::{
                 write_request::WriteRequestType, write_response::WriteResponseType, Chunk, WriteRequest,
             };
 
+            let (params, headers) = params.into().with_default_headers().into_parts();
             let request_stream = Box::pin(stream! {
                 yield WriteRequest{
                     write_request_type: Some(WriteRequestType::Params(params)),
@@ -160,7 +196,7 @@ pub mod v1alpha {
             let mut response_stream = self
                 .client
                 .clone()
-                .write(request_with_headers(request_stream))
+                .write(Request::from(ClientRequest::from_parts(request_stream, headers)))
                 .await?
                 .into_inner();
             let accept_or_redirect = response_stream
@@ -192,32 +228,35 @@ pub mod v1alpha {
             Ok(WriteResponse::Direct(resource_info))
         }
 
-        pub async fn upload_part(&self, request: UploadPartRequest) -> Result<UploadPartResponse, Status> {
+        pub async fn upload_part(
+            &self,
+            request: impl Into<ClientRequest<UploadPartRequest>>,
+        ) -> Result<UploadPartResponse, Status> {
             self.client
                 .clone()
-                .upload_part(request_with_headers(request))
+                .upload_part(into_grpc_request(request))
                 .await
                 .map(Response::into_inner)
         }
 
         pub async fn complete_redirect_upload(
             &self,
-            request: CompleteRedirectUploadRequest,
+            request: impl Into<ClientRequest<CompleteRedirectUploadRequest>>,
         ) -> Result<CompleteRedirectUploadResponse, Status> {
             self.client
                 .clone()
-                .complete_redirect_upload(request_with_headers(request))
+                .complete_redirect_upload(into_grpc_request(request))
                 .await
                 .map(Response::into_inner)
         }
 
         pub async fn complete_multipart_upload(
             &self,
-            request: CompleteMultipartUploadRequest,
+            request: impl Into<ClientRequest<CompleteMultipartUploadRequest>>,
         ) -> Result<CompleteMultipartUploadResponse, Status> {
             self.client
                 .clone()
-                .complete_multipart_upload(request_with_headers(request))
+                .complete_multipart_upload(into_grpc_request(request))
                 .await
                 .map(Response::into_inner)
         }
@@ -233,10 +272,10 @@ pub mod v1alpha {
                 .map(Response::into_inner)
         }
 
-        pub async fn delete(&self, request: DeleteRequest) -> Result<DeleteResponse, Status> {
+        pub async fn delete(&self, request: impl Into<ClientRequest<DeleteRequest>>) -> Result<DeleteResponse, Status> {
             self.client
                 .clone()
-                .delete(request_with_headers(request))
+                .delete(into_grpc_request(request))
                 .await
                 .map(Response::into_inner)
         }
@@ -252,18 +291,21 @@ pub mod v1alpha {
                 .map(Response::into_inner)
         }
 
-        pub async fn copy(&self, request: CopyRequest) -> Result<CopyResponse, Status> {
+        pub async fn copy(&self, request: impl Into<ClientRequest<CopyRequest>>) -> Result<CopyResponse, Status> {
             self.client
                 .clone()
-                .copy(request_with_headers(request))
+                .copy(into_grpc_request(request))
                 .await
                 .map(Response::into_inner)
         }
 
-        pub async fn move_object(&self, request: MoveRequest) -> Result<MoveResponse, Status> {
+        pub async fn move_object(
+            &self,
+            request: impl Into<ClientRequest<MoveRequest>>,
+        ) -> Result<MoveResponse, Status> {
             self.client
                 .clone()
-                .r#move(request_with_headers(request))
+                .r#move(into_grpc_request(request))
                 .await
                 .map(Response::into_inner)
         }
@@ -287,7 +329,13 @@ pub mod v1beta {
     use storage_core_protos::nvidia::omniverse::storage::fileobject::v1beta::file_object_service_client::FileObjectServiceClient;
     use tonic::{transport::Channel, Request, Response, Status};
 
-    use crate::common::clients::{fileobject::types::v1beta::*, utils::grpc::request_with_headers};
+    use crate::common::clients::{
+        fileobject::types::v1beta::*,
+        utils::{
+            grpc::{into_grpc_request, request_with_headers},
+            Request as ClientRequest,
+        },
+    };
 
     #[derive(Debug, Clone)]
     pub struct Client {
@@ -392,11 +440,16 @@ pub mod v1beta {
             Ok(ReadFromAddressResponse::Direct(resource_info, content.into()))
         }
 
-        pub async fn write(&self, params: WriteParameters, content: Bytes) -> Result<WriteResponse, Status> {
+        pub async fn write(
+            &self,
+            params: impl Into<ClientRequest<WriteParameters>>,
+            content: Bytes,
+        ) -> Result<WriteResponse, Status> {
             use storage_core_protos::nvidia::omniverse::storage::fileobject::v1beta::{
                 write_request::WriteRequestType, write_response::WriteResponseType, Chunk, WriteRequest,
             };
 
+            let (params, headers) = params.into().with_default_headers().into_parts();
             let request_stream = Box::pin(stream! {
                 yield WriteRequest{
                     write_request_type: Some(WriteRequestType::Params(params)),
@@ -416,7 +469,7 @@ pub mod v1beta {
             let mut response_stream = self
                 .client
                 .clone()
-                .write(request_with_headers(request_stream))
+                .write(Request::from(ClientRequest::from_parts(request_stream, headers)))
                 .await?
                 .into_inner();
             let accept_or_redirect = response_stream
@@ -448,32 +501,35 @@ pub mod v1beta {
             Ok(WriteResponse::Direct(resource_info))
         }
 
-        pub async fn upload_part(&self, request: UploadPartRequest) -> Result<UploadPartResponse, Status> {
+        pub async fn upload_part(
+            &self,
+            request: impl Into<ClientRequest<UploadPartRequest>>,
+        ) -> Result<UploadPartResponse, Status> {
             self.client
                 .clone()
-                .upload_part(request_with_headers(request))
+                .upload_part(into_grpc_request(request))
                 .await
                 .map(Response::into_inner)
         }
 
         pub async fn complete_redirect_upload(
             &self,
-            request: CompleteRedirectUploadRequest,
+            request: impl Into<ClientRequest<CompleteRedirectUploadRequest>>,
         ) -> Result<CompleteRedirectUploadResponse, Status> {
             self.client
                 .clone()
-                .complete_redirect_upload(request_with_headers(request))
+                .complete_redirect_upload(into_grpc_request(request))
                 .await
                 .map(Response::into_inner)
         }
 
         pub async fn complete_multipart_upload(
             &self,
-            request: CompleteMultipartUploadRequest,
+            request: impl Into<ClientRequest<CompleteMultipartUploadRequest>>,
         ) -> Result<CompleteMultipartUploadResponse, Status> {
             self.client
                 .clone()
-                .complete_multipart_upload(request_with_headers(request))
+                .complete_multipart_upload(into_grpc_request(request))
                 .await
                 .map(Response::into_inner)
         }
@@ -489,10 +545,10 @@ pub mod v1beta {
                 .map(Response::into_inner)
         }
 
-        pub async fn delete(&self, request: DeleteRequest) -> Result<DeleteResponse, Status> {
+        pub async fn delete(&self, request: impl Into<ClientRequest<DeleteRequest>>) -> Result<DeleteResponse, Status> {
             self.client
                 .clone()
-                .delete(request_with_headers(request))
+                .delete(into_grpc_request(request))
                 .await
                 .map(Response::into_inner)
         }

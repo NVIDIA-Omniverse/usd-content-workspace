@@ -71,6 +71,24 @@ class TestOpenIDDiscovery:
 
         assert result == expected_json
 
+    async def test_sends_no_headers_while_serving(
+        self,
+        mock_http_client_session,
+        mock_generic_http_response,
+        mock_discovery_endpoint_url,
+        omniverse_call_context,
+    ):
+        # Discovery is an IdP call: no forwarded header and no trace context,
+        # even inside a request with a span.
+        mock_generic_http_response.json.return_value = {"jwks_uri": "x"}
+
+        with omniverse_call_context():
+            await openid_discovery._openid_discovery()
+
+        mock_http_client_session.get.assert_called_once_with(
+            mock_discovery_endpoint_url
+        )
+
     async def test_get_called_with_expected_endpoint(
         self,
         mock_http_client_session,

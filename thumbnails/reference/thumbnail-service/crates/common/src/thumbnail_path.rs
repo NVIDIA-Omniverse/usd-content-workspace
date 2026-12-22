@@ -106,8 +106,8 @@ impl ThumbnailPathTemplate {
         // "{width}x{height}/thumb.{output_encoding}" renders the same path for
         // every source of a given size. Requiring {resource_address_md5} (or the
         // {resource_path}+{resource_filename} pair) guarantees the rendered path
-        // is unique per source. See ADR 0001 (docs/adr/0001-thumbnail-storage.md)
-        // for the full collision/race-condition rationale.
+        // is unique per source. See docs/service/docs/destination-path-template.md
+        // for the validation rules.
         let identifies_source = has_variable(VarKind::ResourceAddressMd5)
             || (has_variable(VarKind::ResourcePath) && has_variable(VarKind::ResourceFilename));
         if !identifies_source {

@@ -18,6 +18,7 @@ Inbound authentication is **enabled by default**; outbound service identity is *
 | `openId.enabled`                                 | `true`   | Master switch for verifying tokens on incoming REST and gRPC requests. When `false`, every request is accepted as an anonymous principal.      |
 | `openId.openIdConfigurationUri`                  | `""`     | Discovery document URL of the identity provider. Required when `openId.enabled` is `true`; startup fails without a reachable document.        |
 | `openId.tokenVerificationType`                   | `jwt`    | How presented tokens are verified: `jwt`, `opaque`, or `jwtuserinfo`. See {ref}`Token verification types <permission-service-authentication-token-verification-types>`. |
+| `openId.cookies.enabled`                         | `false`  | Reads the access token from the cookies in `openId.cookies.names` when a request has no `Authorization` header. See {ref}`Access tokens in cookies <permission-service-authentication-access-tokens-in-cookies>`. |
 | `serviceIdentity.clientCredentials.enabled`      | `false`  | Obtains outbound tokens through the OAuth 2.0 client-credentials grant. See {ref}`Client credentials flow <permission-service-authentication-client-credentials-flow>`. |
 | `serviceIdentity.accessTokenFile.enabled`        | `false`  | Reads outbound tokens from a file written by a sidecar. See {ref}`Access-token file <permission-service-authentication-access-token-file>`.     |
 
@@ -53,7 +54,7 @@ The client secret is supplied out of band as an existing Kubernetes secret; the 
 
 The Helm chart exposes a top-level `openId` section whose values drive everything in this chapter; in particular, the Helm value **`openId.enabled`** is the master switch that turns inbound token verification on or off for the deployed service. The full list of values is documented under {ref}`Helm values <permission-service-authentication-helm-values>` below.
 
-When `openId.enabled` is `true`, every REST API request and every `PermissionService` gRPC call must carry an `Authorization: Bearer <token>` header. Requests without a bearer token, or with a token the configured identity provider rejects, are answered with `401 Unauthorized` (gRPC `UNAUTHENTICATED`) before any Cedar policy is evaluated.
+When `openId.enabled` is `true`, every REST API request and every `PermissionService` gRPC call must carry an `Authorization: Bearer <token>` header — or, for clients that cannot set that header, the token in one of the cookies listed in `openId.cookies.names` when `openId.cookies.enabled` is `true` (see {ref}`Access tokens in cookies <permission-service-authentication-access-tokens-in-cookies>`). Requests without a token, or with a token the configured identity provider rejects, are answered with `401 Unauthorized` (gRPC `UNAUTHENTICATED`) before any Cedar policy is evaluated. When the identity provider cannot verify the token because it is unreachable or failing, the request is answered with `503 Service Unavailable` (gRPC `UNAVAILABLE`) instead; see {ref}`When the identity provider is unavailable <permission-service-authentication-when-the-identity-provider-is-unavailable>`.
 
 The following surfaces do not require a token:
 
@@ -79,6 +80,10 @@ openId:
   requiredJwtClaims: []
   principalIdClaim: "sub"
   principalGroupsClaim: "groups"
+  cookies:
+    enabled: false
+    names:
+      - "access-token"
 ```
 
 | Value                              | Purpose |
@@ -91,6 +96,8 @@ openId:
 | `openId.requiredJwtClaims`         | Rules that the claims of every verified token must satisfy in addition to the `aud` and `iss` checks — for example, that the calling client id is one of an allowed set. Default `[]` (no extra checks). Maps to the `JWT_REQUIRED_CLAIMS` environment variable. See {ref}`Required claims <permission-service-authentication-required-claims>`. |
 | `openId.principalIdClaim`          | The JWT claim used as the **principal id** for incoming callers. Defaults to `sub`. Per-service overrides are still possible through service metadata; see {ref}`idClaim for principals <permission-service-metadata-idclaim-for-principals>`. |
 | `openId.principalGroupsClaim`      | The JWT claim holding the caller's **group memberships**, used to evaluate `principal in Group::"<id>"` policy scopes. Must be a JSON array of group id strings. Defaults to `groups`. Maps to the `PRINCIPAL_GROUPS_CLAIM` environment variable. See {ref}`Groups and membership <permission-service-policy-language-groups-and-membership>`. |
+| `openId.cookies.enabled`           | Reads the access token from the cookies in `openId.cookies.names` for clients that cannot send the `Authorization` header. Default `false`. Maps to the `ENABLE_ACCESS_TOKEN_COOKIES` environment variable. See {ref}`Access tokens in cookies <permission-service-authentication-access-tokens-in-cookies>`. |
+| `openId.cookies.names`             | Ordered list of cookie names that may carry the access token. Default `["access-token"]`. Must not be empty when `openId.cookies.enabled` is `true`; ignored otherwise. Maps to the `ACCESS_TOKEN_COOKIES` environment variable. |
 
 The chart sorts and deduplicates `openId.allowedJwtAudience` and passes it to the service as the `JWT_AUDIENCE` environment variable. Tokens are rejected when their `aud` claim is missing, is neither a string nor a list of strings, or matches no entry on that list. When the list is empty, the chart omits `JWT_AUDIENCE`; with `openId.enabled: true` and `tokenVerificationType` set to `jwt` or `jwtuserinfo`, the service then logs `Failed to initialize authentication: JWT audience is not specified` and exits at startup, so the pod stays in `CrashLoopBackOff` until an audience is configured. With `opaque`, tokens carry no `aud` claim to check, so the list may be left empty and is ignored when set.
 
@@ -165,6 +172,34 @@ The rules are validated when the service starts: an unknown operator, a missing 
 
 The rules are evaluated against the claim set of the verified token: the JWT claims for `jwt`, the JWT claims before the `userinfo` response is merged in for `jwtuserinfo`, and the `userinfo` response for `opaque` (see {ref}`Token verification types <permission-service-authentication-token-verification-types>`).
 
+(permission-service-authentication-access-tokens-in-cookies)=
+### Access tokens in cookies
+
+Some applications use cookie-based sessions and cannot attach an `Authorization` header to their requests. For them, set `openId.cookies.enabled` to `true` and, unless the application uses the chart's default `access-token` cookie, list the names of cookies that may carry the access token in `openId.cookies.names`. Cookie authentication is disabled by default, so a default deployment ignores cookies and accepts tokens only from the `Authorization` header; while it is disabled, `openId.cookies.names` is ignored.
+
+```yaml
+openId:
+  cookies:
+    enabled: true
+    names:
+      - "session_access_token"
+      - "access_token"
+```
+
+When cookie authentication is enabled, the REST API and the `PermissionService` gRPC calls resolve the token the same way:
+
+1. If the request has an `Authorization` header, only that header is used. It must be in the `Bearer <token>` format; a header in another format is rejected with `401 Unauthorized` (gRPC `UNAUTHENTICATED`) even when a configured cookie is also present, and a rejected bearer token is never retried with a cookie.
+2. Without an `Authorization` header, the service reads the request's `Cookie` header — including every `Cookie` field when HTTP/2 or gRPC splits cookies across several fields — and takes the value of the first cookie in `openId.cookies.names` order that has a non-empty value. Cookie names match exactly, including case; a value enclosed in double quotes is used without the quotes. When the same cookie name is sent more than once, its first non-empty occurrence is used.
+3. Without either, the request is answered with `401 Unauthorized` (gRPC `UNAUTHENTICATED`).
+
+A token taken from a cookie is verified exactly like a bearer token: the same `openId.tokenVerificationType`, `allowedJwtAudience`, `allowedJwtIssuers`, `requiredJwtClaims`, and `maxTokenLength` checks, and the same auth and negative caches apply. In `opaque` and `jwtuserinfo` modes, the token is forwarded to the identity provider's `userinfo` endpoint as an `Authorization: Bearer` header, regardless of how the caller presented it. Cookie values are never written to logs or access logs.
+
+Each name must be a valid cookie name — letters, digits, and ``!#$%&'*+-.^_`|~`` — without spaces or separators such as `=`, `;`, or `,`. The chart refuses to render a name that contains a comma, and the service refuses to start with any other invalid name. Enabling cookie authentication with an empty `openId.cookies.names` list also fails: the chart refuses to render, and the service started without the chart, where `ACCESS_TOKEN_COOKIES` has no default, exits at startup.
+
+The service only reads cookies; it never sets them. The application that issues the cookie decides its `Domain`, `Path`, `Secure`, `HttpOnly`, and `SameSite` attributes, and therefore which requests the browser attaches it to.
+
+Browser applications served from another origin also need the ingress to allow credentialed cross-origin requests: set `httpProxy.corsPolicy.allowCredentials` to `true` and list explicit origins, headers, and methods instead of `*` in `httpProxy.corsPolicy`. Browsers do not expose responses to credentialed cross-origin requests when the server answers with wildcards, and they send state-changing `PUT` and `DELETE` requests, as well as `POST` requests with a JSON body, only after a successful CORS preflight. With the chart defaults (`allowCredentials: false`), only same-origin browser applications can authenticate with cookies.
+
 (permission-service-authentication-what-happens-when-the-service-starts)=
 ### What happens when the service starts
 
@@ -181,9 +216,9 @@ If the discovery document cannot be fetched or parsed, the service logs `Failed 
 
 Every authenticated REST or gRPC call goes through the same pipeline — see {ref}`Identity Verification <permission-service-policy-evaluation-1-identity-verification>` for how the verified principal is then used by the rest of the service. The authentication step itself is:
 
-1. Extract the bearer token from the `Authorization` header. If it is missing or malformed, return `401 Unauthorized`.
+1. Extract the bearer token from the `Authorization` header or, when the header is absent, when `openId.cookies.enabled` is `true`, from the first cookie in `openId.cookies.names` that has a value (see {ref}`Access tokens in cookies <permission-service-authentication-access-tokens-in-cookies>`). If no token is found or the header is malformed, return `401 Unauthorized`.
 2. Look the token up in the negative cache, then in the auth cache. A negative-cache hit returns `401 Unauthorized` immediately; an auth-cache hit reuses the cached principal. Neither contacts the IdP.
-3. On a miss, validate the token according to `openId.tokenVerificationType` (see below), then check its claims against `openId.requiredJwtClaims` (see {ref}`Required claims <permission-service-authentication-required-claims>`); a token that fails any rule is answered with `401 Unauthorized`. Validated tokens are cached in the auth cache until the earlier of their `exp` claim and `config.tokenTtl`. Rejected tokens are recorded in the negative cache for `config.invalidTokenCacheTtl`, so repeated retries with the same bad token do not reach the IdP.
+3. On a miss, validate the token according to `openId.tokenVerificationType` (see below), then check its claims against `openId.requiredJwtClaims` (see {ref}`Required claims <permission-service-authentication-required-claims>`); a token that fails any rule is answered with `401 Unauthorized`. Validated tokens are cached in the auth cache until the earlier of their `exp` claim and `config.tokenTtl`. Tokens found invalid — for example, an invalid signature, a failed claim check, or a `401` from `userinfo` — are recorded in the negative cache for `config.invalidTokenCacheTtl`, so repeated retries with the same bad token do not reach the IdP. Identity-provider failures are never recorded (see {ref}`When the identity provider is unavailable <permission-service-authentication-when-the-identity-provider-is-unavailable>`).
 4. Build the requester principal from the validated claims: its id is the value of `openId.principalIdClaim` (default `sub`), and every claim is exposed as an attribute for Cedar conditions later in the pipeline.
 
 The negative cache is separate from the auth cache, so a flood of invalid tokens cannot evict verified principals:
@@ -192,6 +227,44 @@ The negative cache is separate from the auth cache, so a flood of invalid tokens
 |--------------------------------|---------|---------|
 | `config.invalidTokenCacheSize` | `256`   | Maximum number of rejected tokens kept in the negative cache. |
 | `config.invalidTokenCacheTtl`  | `60s`   | How long a rejected token stays in the negative cache. Capped at `config.tokenTtl` at startup. |
+
+(permission-service-authentication-when-the-identity-provider-is-unavailable)=
+### When the identity provider is unavailable
+
+The service distinguishes an identity provider that rejects a token from one that cannot answer. Only a `401` from `userinfo` is treated as a verdict that the token is invalid; an outage never makes a valid token look invalid:
+
+| Identity provider response | Response to the caller | Negative cache |
+|----------------------------|------------------------|----------------|
+| `userinfo` answers `401` | `401 Unauthorized` (gRPC `UNAUTHENTICATED`) | Recorded for `config.invalidTokenCacheTtl` |
+| `userinfo` answers `403` | `403 Forbidden` (gRPC `PERMISSION_DENIED`) | Not recorded |
+| `userinfo` answers another `4xx` status other than `429`, or a `3xx` status that is not followed (see below) | `401 Unauthorized` (gRPC `UNAUTHENTICATED`) | Not recorded |
+| `userinfo` is unreachable, times out, answers `429` or a `5xx` status, or returns a success response that is not a JSON object | `503 Service Unavailable` (gRPC `UNAVAILABLE`) | Not recorded |
+| `jwks_uri` is unreachable, times out, answers any non-success status, or returns a body that is not a JSON Web Key Set | `503 Service Unavailable` (gRPC `UNAVAILABLE`) | Not recorded |
+
+The `503` body is `Service Unavailable` (the gRPC status message is the same); the cause is written only to the service log. Clients can retry such a request with backoff and keep the token: it was not found invalid.
+
+Calls to the identity provider follow up to 10 redirects with status `301`, `302`, `303`, `307`, or `308` that carry a `Location` header, and the final response is classified as above. The bearer token is not sent to a redirect target on a different host or port, so a `userinfo` request redirected to another host reaches it without the token. A chain of more than 10 redirects is answered with `503`. Any other `3xx` status, or a redirect without a usable `Location` header, is treated as a rejection.
+
+Because outages are not cached, every request whose token is not already in the auth cache reaches the identity provider while it is failing:
+
+- In `opaque` and `jwtuserinfo` modes, each such request calls `userinfo` again. Each call waits at most `config.clientTimeouts.idp.connect` (default `5s`) for the connection and `config.clientTimeouts.idp.request` (default `10s`) in total before it is answered with `503`. There is no back-off between `userinfo` calls.
+- In `jwt` and `jwtuserinfo` modes, the key set is fetched only when the cached one is older than `config.jwksTtl` (default `3h`), and an expired key set is not reused when the refresh fails. After a failed fetch, the service does not fetch `jwks_uri` again for `config.jwksFailureBackoff` (default `10s`); during that window, tokens that are not in the auth cache are answered with `503` immediately.
+- Tokens already in the auth cache keep working without contacting the identity provider until their cache entry expires.
+
+| Value                                | Default | Purpose |
+|--------------------------------------|---------|---------|
+| `config.clientTimeouts.idp.connect`  | `5s`    | Maximum time to establish a connection to the identity provider. |
+| `config.clientTimeouts.idp.request`  | `10s`   | Maximum total time of one request to the identity provider, including the connection. |
+| `config.jwksFailureBackoff`          | `10s`   | How long the service waits after a failed JWKS fetch before it fetches `jwks_uri` again. |
+
+```yaml
+config:
+  jwksFailureBackoff: 10s
+  clientTimeouts:
+    idp:
+      connect: "5s"
+      request: "10s"
+```
 
 (permission-service-authentication-token-verification-types)=
 ### Token verification types
@@ -203,10 +276,10 @@ The negative cache is separate from the auth cache, so a flood of invalid tokens
 
 The token is treated as a signed JWT. Verification is fully local after the JWKS fetch:
 
-- The service reads the `kid` from the JWT header and looks up the matching key in the JWKS cache. On a cache miss or expiry (`config.jwksTtl`), it fetches `jwks_uri` from the discovery document and refreshes the cache. RSA and elliptic-curve keys are supported.
+- The service reads the `kid` from the JWT header and looks up the matching key in the JWKS cache. On a cache miss or expiry (`config.jwksTtl`), it fetches `jwks_uri` from the discovery document and refreshes the cache; if that fetch fails, the request is answered with `503 Service Unavailable` (see {ref}`When the identity provider is unavailable <permission-service-authentication-when-the-identity-provider-is-unavailable>`). RSA and elliptic-curve keys are supported.
 - It verifies the signature using the resolved key and checks the time window with `config.jwtLeeway` seconds of clock skew: the token must carry an `exp` claim that has not passed, and a token whose `nbf` (not-before) time is still in the future is rejected.
 - It requires an `aud` claim that matches one of the audiences listed in `allowedJwtAudience`, and, when `allowedJwtIssuers` is set, an `iss` claim that matches one of the listed issuers. A token that omits a required claim is rejected the same way as one whose claim does not match.
-- It extracts the principal id from the `principalIdClaim` claim (falling back to `sub`), checks the JWT claims against `requiredJwtClaims`, and exposes every JWT claim as a principal attribute. `exp` is kept so that the auth cache entry expires when the token itself does.
+- It extracts the principal id from the `principalIdClaim` claim (falling back to `sub`; an empty value counts as missing, and a token with no id is rejected with `401 Unauthorized` unless the `jwtuserinfo` fallback below applies), checks the JWT claims against `requiredJwtClaims`, and exposes every JWT claim as a principal attribute. `exp` is kept so that the auth cache entry expires when the token itself does.
 
 Use this mode when the identity provider issues JWT access tokens and all the claims you need in policies are already embedded in the token. It is the default and the cheapest — there is no per-request round-trip to the IdP after the JWKS has been cached.
 
@@ -216,7 +289,7 @@ Use this mode when the identity provider issues JWT access tokens and all the cl
 The token is treated as an opaque string. Verification is delegated to the provider:
 
 - The service sends `GET <userinfo_endpoint>` with `Authorization: Bearer <token>`. A `200 OK` response means the token is valid; the JSON body of that response is used as the claim set for the principal, and it is the claim set `requiredJwtClaims` is checked against.
-- `401` is cached as a negative result; `403` is returned as `403 Forbidden` to the caller.
+- A `401` response rejects the token and is recorded in the negative cache; a `403` response is returned as `403 Forbidden` to the caller and is not cached. Every other response, including an identity provider that cannot answer, is handled as described in {ref}`When the identity provider is unavailable <permission-service-authentication-when-the-identity-provider-is-unavailable>`.
 - No `aud` check is performed, so `allowedJwtAudience` is not required in this mode.
 - Because opaque tokens do not carry an `exp`, the resulting principal is cached for `config.tokenTtl`. Set `config.tokenTtl` no higher than your provider's actual token lifetime, otherwise a revoked token will keep working until the cache entry expires.
 
@@ -228,7 +301,17 @@ Use this mode when the identity provider hands out opaque reference tokens (comm
 Runs the `jwt` verification first, then additionally calls `userinfo`:
 
 - If the JWT passes every `jwt` check above and its claims satisfy `requiredJwtClaims`, the service fetches `userinfo` with the same bearer token. Claims that only `userinfo` returns cannot be used in `requiredJwtClaims` in this mode.
-- The JSON returned by `userinfo` is merged on top of the JWT claims, so the principal exposes both sets of attributes for Cedar conditions. If the JWT does not carry `principalIdClaim` (nor `sub`), the id is taken from `userinfo` instead.
+- `userinfo` responses are handled as in `opaque` mode: a `401` rejects the token and is recorded in the negative cache, a `403` is returned as `403 Forbidden`, and an identity provider that cannot answer is reported as `503 Service Unavailable`.
+- The JSON returned by `userinfo` is merged on top of the JWT claims, so the principal exposes both sets of attributes for Cedar conditions. If neither `principalIdClaim` nor `sub` in the JWT carries a non-empty value, the id is taken from `userinfo` instead, by the same rule: `principalIdClaim`, then `sub`, an empty value counting as missing. When `userinfo` carries no id either, the token is rejected with `401 Unauthorized` and recorded in the negative cache.
+
+When the JWT and the `userinfo` response carry a claim with the same name, the `userinfo` value replaces the JWT value. This includes `sub`: the service does not check that the `sub` returned by `userinfo` matches the token's `sub`, and it uses the `userinfo` response even when they differ. [OpenID Connect Core 1.0, section 5.3.2](https://openid.net/specs/openid-connect-core-1_0.html#UserInfoResponse) requires a client to verify that the `sub` in a UserInfo response exactly matches the `sub` in the ID Token, and not to use the response values if they differ; the service performs no such check against the access token. The two claim sources are used as follows:
+
+- **Principal id of the caller.** When the JWT carries `principalIdClaim` (or `sub`), the caller's principal id is that JWT value, even if `userinfo` returns a different one. This id identifies the caller in {ref}`meta-permission <permission-service-deployment-granting-administrative-permissions>` checks and is recorded as `created_by` on the policies the caller writes.
+- **Claims seen by policies.** Cedar conditions on principal attributes (for example `principal.email`) and group membership read from `openId.principalGroupsClaim` see the merged claims, so an overlapping claim has its `userinfo` value.
+- **Per-service principal id.** The id an authorization check is evaluated as — the target service's `idClaim`, then `openId.principalIdClaim`, then `sub` (see {ref}`idClaim for principals <permission-service-metadata-idclaim-for-principals>`) — is resolved from the merged claims. A service whose `idClaim` names a claim that both sources carry, or the default `sub`, therefore uses the `userinfo` value.
+- **Required claims.** `openId.requiredJwtClaims` is checked against the JWT claims only, before `userinfo` is called.
+
+The caller's principal id and the id its authorization checks are evaluated as differ when the identity provider returns a `userinfo` value that differs from the token's for the claim a check resolves, for example a different `sub` or a changed `email`. They also differ when the JWT lacks `principalIdClaim` but carries `sub`: the caller's principal id is then the JWT `sub`, while authorization checks read the `principalIdClaim` value that `userinfo` adds. In both cases, an authorization check without a `principal`, or one that names the id from the merged claims, is treated as a check of the caller and needs no `permissions:view`; like any request that names a principal, it is evaluated with the `info` it sends. A check that names the JWT id is treated as a check of another principal and requires `permissions:view`, and meta-permission policies pinned to the merged-claims id do not apply to the caller. Use this mode only with an identity provider whose `userinfo` endpoint describes the same subject as the token it is called with, and with tokens that carry `principalIdClaim`.
 
 Use this mode when the JWT is enough to prove identity but some attributes you want to reference in policies (for example, group memberships, tenant id, or custom profile fields) live only on the `userinfo` endpoint. The cost is one extra HTTP round-trip per token — mitigated by `config.tokenCacheSize` and `config.tokenTtl`.
 
@@ -342,7 +425,7 @@ serviceIdentity:
 | Value                                                            | Purpose |
 |------------------------------------------------------------------|---------|
 | `serviceIdentity.accessTokenFile.enabled`                        | Turns the access-token-file mode on. Default `false`. |
-| `serviceIdentity.accessTokenFile.pollInterval`                   | How often the main container re-reads the shared token file (humantime format, for example `15s`, `1m`). Default `15s`. |
+| `serviceIdentity.accessTokenFile.pollInterval`                   | How often the main container re-reads the shared token file (a duration such as `15s` or `1m`). Default `15s`. |
 | `serviceIdentity.accessTokenFile.provisionerSidecar.container`   | Full container spec for a sidecar that writes the access token to the shared volume. The chart takes this spec verbatim and appends a `token-exchange` volume mount pointing at `/etc/secrets/access-token`, so the sidecar only needs to write `token` into that directory. |
 
 This mode lets you **deploy the Permission Service alongside any token-provisioning container you already use** — a workload-identity helper, a Vault agent, a Kubernetes service-account token projector, or a cloud-specific metadata client. The sidecar runs in the same Pod and shares an in-memory (`emptyDir` with `medium: Memory`) volume called `token-exchange`, mounted at `/etc/secrets/access-token/` in both containers. The sidecar writes (and, over time, rewrites) a single file named `token` containing JSON with `access_token` and `expires_on` fields. `expires_on` must be an RFC3339 timestamp. The access token must be accepted by the downstream services Permission Service talks to — for example, a token with `event-aggregation-service:publish-event` granted when notifications are enabled.
@@ -360,7 +443,15 @@ See {ref}`Service notifications → Authenticating to the Notification Service <
 
 - [OAuth 2.0 Authorization Framework (RFC 6749)](https://datatracker.ietf.org/doc/html/rfc6749) — the client-credentials grant (Section 4.4) that `serviceIdentity.clientCredentials` uses to obtain outbound tokens.
 - [OpenID Connect Core 1.0](https://openid.net/specs/openid-connect-core-1_0.html) — the token and claim semantics (`sub`, `aud`, `exp`) validated on incoming bearer tokens.
+- [OpenID Connect Core 1.0, section 5.3.3](https://openid.net/specs/openid-connect-core-1_0.html#UserInfoError) — `userinfo` errors are returned as defined in section 3 of RFC 6750.
+- [OAuth 2.0 Bearer Token Usage (RFC 6750), section 3.1](https://www.rfc-editor.org/rfc/rfc6750.html#section-3.1) — `401` (`invalid_token`) for an expired, revoked, or otherwise invalid token, and `403` (`insufficient_scope`) for a token without the required privileges.
+- [HTTP Semantics (RFC 9110), section 15.4](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.4) — the redirection status codes and the `Location` header that the identity-provider calls follow.
+- [gRPC status codes](https://grpc.github.io/grpc/core/md_doc_statuscodes.html) — `UNAVAILABLE` marks a transient condition that a client can correct by retrying with backoff.
 - [OpenID Connect Discovery 1.0](https://openid.net/specs/openid-connect-discovery-1_0.html) — the `/.well-known/openid-configuration` document the service reads to locate the `jwks_uri`, `userinfo_endpoint`, and `token_endpoint`.
+- [HTTP State Management Mechanism (RFC 6265)](https://datatracker.ietf.org/doc/html/rfc6265) — the `Cookie` header syntax (section 4.2.1), the cookie name and quoted value grammar (section 4.1.1) used for `openId.cookies.names`, and the warning that servers should not rely on the order of same-named cookies (section 4.2.2).
+- [HTTP Semantics (RFC 9110), section 5.6.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-5.6.2) — the `token` characters allowed in a cookie name.
+- [HTTP/2 (RFC 9113), section 8.2.3](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.2.3) — HTTP/2 clients, including gRPC clients, may split the `Cookie` header into several fields.
+- [Cross-Origin Resource Sharing (CORS) on MDN](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/CORS) — which cross-origin requests are preflighted, and why credentialed requests require `Access-Control-Allow-Credentials: true` and explicit origins, headers, and methods.
 - [JSON Web Token (RFC 7519)](https://datatracker.ietf.org/doc/html/rfc7519) — section 4.1.3 allows the `aud` claim to be a single string or an array, which is why array operators in `requiredJwtClaims` accept a single value; section 4.1.5 defines the `nbf` (not-before) claim.
 - [Microsoft Entra ID documentation](https://learn.microsoft.com/entra/identity/) — the identity provider used in the Entra configuration example above.
 - [Microsoft identity platform access token claims reference](https://learn.microsoft.com/entra/identity-platform/access-token-claims-reference) — the `azp` (v2.0) and `appid` (v1.0) client application id claims used in the Entra `requiredJwtClaims` example.

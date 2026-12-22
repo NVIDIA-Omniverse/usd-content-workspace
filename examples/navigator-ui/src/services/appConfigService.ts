@@ -14,6 +14,7 @@
 // limitations under the License.
 
 import { z } from "zod";
+import { logger } from "@/util/logger";
 
 /**
  * A reference link configured by a system administrator at deployment time.
@@ -38,9 +39,20 @@ const ReferenceSchema = z.object({
 export type AppReference = z.infer<typeof ReferenceSchema>;
 
 /**
+ * Unknown flag names are stripped rather than rejected, so an older image still starts with a
+ * newer chart's configuration. The Helm values schema rejects misspelled flags at install time.
+ */
+export const FeatureFlagsSchema = z.object({
+  archiveService: z.boolean().default(true),
+  usdSearch: z.boolean().default(true),
+});
+export type FeatureFlags = z.infer<typeof FeatureFlagsSchema>;
+export type FeatureFlag = keyof FeatureFlags;
+
+/**
  * Runtime configuration for the SPA, delivered as a static `config.json`.
- * In production, the file is rendered by the Helm chart (see `helm/storage-navigator/templates/app-config.yaml`)
- * and mounted into the nginx static root. In development, `public/config.json` provides the same shape with empty defaults.
+ * In production, the file is rendered by the Helm chart (see `helm/storage-navigator/templates/configmap.yaml`)
+ * and mounted into the nginx static root. In development, copy `config.example.json` to `public/config.json`.
  */
 const AppConfigSchema = z.object({
   /**
@@ -67,16 +79,23 @@ const AppConfigSchema = z.object({
    * Lower values reduce server load; higher values increase throughput. Defaults to 25.
    */
   batchSize: z.number().int().positive().max(500).default(25),
+  /** Deployment-wide feature switches. Omitted flags preserve existing behavior. */
+  features: FeatureFlagsSchema.default({}),
+  /** Optional overrides for USD Search requests. */
+  usdSearch: z
+    .object({
+      /** Minimum raw vector score; omitted values preserve the text/image search defaults. */
+      cutoffThreshold: z.number().finite().nonnegative().optional(),
+    })
+    .optional(),
 });
 
 export type AppConfig = z.infer<typeof AppConfigSchema>;
 
 export const APP_CONFIG_URL = "/config.json";
 
-const EMPTY_CONFIG: AppConfig = { defaultDiscovery: "", references: [], requestTimeout: 30000, batchSize: 25 };
-
 /**
- * Raised when a present `config.json` cannot be parsed or fails schema validation.
+ * Raised when `config.json` cannot be loaded, parsed, or validated.
  * Carries human-readable `issues` (one per offending field) for display to operators.
  */
 export class AppConfigError extends Error {
@@ -92,25 +111,25 @@ export class AppConfigError extends Error {
 /**
  * Fetches and parses the SPA's runtime configuration.
  *
- * A missing file (HTTP 404) or network failure yields an empty config so the app still
- * boots in dev / unconfigured environments. Any other non-2xx status, invalid JSON, or
- * schema validation failure throws {@link AppConfigError} so a misconfiguration or
- * serving error is surfaced to operators rather than silently ignored.
+ * Load and validation failures throw {@link AppConfigError}. Falling back to defaults
+ * could otherwise re-enable a feature the deployment has explicitly disabled.
+ * A valid empty object still uses the built-in defaults.
  */
 export async function fetchAppConfig(): Promise<AppConfig> {
   let response: Response;
   try {
     response = await fetch(APP_CONFIG_URL, { cache: "no-store" });
   } catch {
-    return EMPTY_CONFIG;
-  }
-
-  if (response.status === 404) {
-    return EMPTY_CONFIG;
+    throw new AppConfigError("Configuration file (config.json) could not be loaded. Check the connection and reload.");
   }
 
   if (!response.ok) {
     throw new AppConfigError(`Configuration file (config.json) could not be loaded (HTTP ${response.status}).`);
+  }
+
+  // SPA fallbacks (the Vite dev server, the chart's nginx `try_files`) answer a missing file with index.html.
+  if (response.headers.get("content-type")?.includes("text/html")) {
+    throw new AppConfigError("Configuration file (config.json) was not found: the server returned an HTML page.");
   }
 
   let raw: unknown;
@@ -125,7 +144,25 @@ export async function fetchAppConfig(): Promise<AppConfig> {
     throw new AppConfigError("Configuration file (config.json) failed validation.", formatIssues(result.error));
   }
 
+  warnUnknownFeatureFlags(raw);
+  warnLegacySearchCutoff(raw);
   return result.data;
+}
+
+function warnUnknownFeatureFlags(raw: unknown) {
+  const features = (raw as { features?: object }).features ?? {};
+  const known: string[] = FeatureFlagsSchema.keyof().options;
+  const unknown = Object.keys(features).filter((name) => !known.includes(name));
+  if (unknown.length > 0) {
+    logger.warn(`Ignoring unsupported feature flags in config.json: ${unknown.join(", ")}.`);
+  }
+}
+
+function warnLegacySearchCutoff(raw: unknown) {
+  const search = (raw as { search?: unknown }).search;
+  if (typeof search === "object" && search !== null && "cutoffThreshold" in search) {
+    logger.warn("Ignoring legacy search.cutoffThreshold in config.json; use usdSearch.cutoffThreshold instead.");
+  }
 }
 
 function formatIssues(error: z.ZodError): string[] {

@@ -100,6 +100,14 @@ components:
           minLength: 1
           description: Identifier of the target service, unique within the catalog.
           example: storage
+        version:
+          type: string
+          minLength: 1
+          description: |
+            Version of the target service software (not of the APIs it implements),
+            for example `1.2.5`. Lets clients relate a deployed service release to the
+            API versions listed under `rest` and `grpc`. Omitted when unknown.
+          example: 1.2.5
         capability_source:
           type: string
           description: |

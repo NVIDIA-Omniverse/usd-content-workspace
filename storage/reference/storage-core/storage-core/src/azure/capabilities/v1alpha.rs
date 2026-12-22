@@ -40,31 +40,19 @@ impl CapabilitiesV1Alpha for Storage {
     }
 
     #[instrument(name = "azure::list_routes", skip_all)]
-    async fn list_routes(&self, _request: Request<ListRoutesRequest>) -> Result<ListRoutesResponse> {
-        // When unconfigured endpoints are allowed, start with the broad wildcard that covers
-        // all Azure Blob Storage accounts.  When blocked, omit the wildcard so clients only
-        // discover the explicitly configured storage account routes (added below).
-        let mut items = if self.config.allow_unconfigured_endpoints {
-            vec![Route {
-                route_type: Some(RouteType::WildcardPattern("https://*.blob.core.windows.net/**".into())),
-            }]
-        } else {
-            vec![]
-        };
+    async fn list_routes(&self, mut request: Request<ListRoutesRequest>) -> Result<ListRoutesResponse> {
+        let additional_headers = request.extensions_mut().remove::<AdditionalHeaders>();
 
-        // Always advertise routes for any configured secret hostnames so that
-        // clients can reach them regardless of the allow_unconfigured_endpoints setting.
-        let secrets_guard = self.secrets.read().await;
-        if let Some(secrets) = &*secrets_guard {
-            for key in secrets.keys() {
-                let pattern = format!("{}/**", key);
-                items.push(Route {
+        Ok(ListRoutesResponse {
+            items: self
+                .route_patterns_internal(additional_headers)
+                .await?
+                .into_iter()
+                .map(|pattern| Route {
                     route_type: Some(RouteType::WildcardPattern(pattern)),
-                });
-            }
-        }
-
-        Ok(ListRoutesResponse { items })
+                })
+                .collect(),
+        })
     }
 }
 
@@ -73,7 +61,7 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
-    use crate::azure::secrets::{ClientCredentials, Secrets};
+    use crate::azure::secrets::{ClientCredentials, RoutesGranularity, Secrets};
     use crate::azure::service::Config;
 
     const AZURE_WILDCARD: &str = "https://*.blob.core.windows.net/**";
@@ -91,26 +79,18 @@ mod tests {
     }
 
     fn storage_with(allow_unconfigured_endpoints: bool) -> Storage {
-        let secrets = Secrets(HashMap::from([(
-            format!("https://{CONFIGURED_HOST}"),
-            ClientCredentials {
-                storage_key: Some("key".to_string()),
-                ..Default::default()
-            },
-        )]));
         Storage::new(
             Config {
                 allow_unconfigured_endpoints,
                 ..Config::default()
             },
-            Some(secrets),
+            None,
         )
         .expect("storage construction should succeed")
     }
 
-    /// Default (permissive) config advertises the broad wildcard route alongside
-    /// the configured host — this is the invariant the integration `routes` test
-    /// relies on.
+    /// Default (permissive) config advertises the broad wildcard route — this is
+    /// the invariant the integration `routes` test relies on.
     #[tokio::test]
     async fn list_routes_advertises_wildcard_when_unconfigured_allowed() {
         let storage = storage_with(true);
@@ -123,14 +103,12 @@ mod tests {
         );
 
         assert!(patterns.iter().any(|p| p == AZURE_WILDCARD));
-        assert!(patterns.iter().any(|p| p.contains(CONFIGURED_HOST)));
     }
 
     /// Strict mode drops the wildcard so clients can't discover unconfigured
-    /// accounts, but the configured host is still advertised — keeping accepted
-    /// endpoints and advertised routes consistent.
+    /// accounts.
     #[tokio::test]
-    async fn list_routes_omits_wildcard_but_keeps_configured_host_in_strict_mode() {
+    async fn list_routes_omits_wildcard_in_strict_mode() {
         let storage = storage_with(false);
 
         let patterns = route_patterns(
@@ -141,6 +119,39 @@ mod tests {
         );
 
         assert!(!patterns.iter().any(|p| p == AZURE_WILDCARD));
-        assert!(patterns.iter().any(|p| p.contains(CONFIGURED_HOST)));
+    }
+
+    /// A configured account with account routes granularity is advertised with a single route
+    /// covering the whole account, without listing its containers, in both endpoint modes.
+    #[tokio::test]
+    async fn list_routes_advertises_configured_account_with_account_granularity() {
+        for allow_unconfigured_endpoints in [true, false] {
+            let secrets = Secrets(HashMap::from([(
+                format!("https://{CONFIGURED_HOST}"),
+                ClientCredentials {
+                    routes_granularity: RoutesGranularity::Account,
+                    ..Default::default()
+                },
+            )]));
+            let storage = Storage::new(
+                Config {
+                    allow_unconfigured_endpoints,
+                    ..Config::default()
+                },
+                Some(secrets),
+            )
+            .expect("storage construction should succeed");
+
+            let patterns = route_patterns(
+                storage
+                    .list_routes(Request::new(ListRoutesRequest {}))
+                    .await
+                    .expect("list_routes"),
+            );
+
+            let mut expected = vec![format!("https://{CONFIGURED_HOST}/**")];
+            expected.extend(allow_unconfigured_endpoints.then(|| AZURE_WILDCARD.to_string()));
+            assert_eq!(patterns, expected);
+        }
     }
 }

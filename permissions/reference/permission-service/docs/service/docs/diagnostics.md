@@ -33,13 +33,15 @@ For how the grant is seeded and scoped, see {ref}`Granting administrative permis
 
 | Status                      | Condition                                                                                  |
 |-----------------------------|--------------------------------------------------------------------------------------------|
-| `400 Bad Request`           | The payload parsed, but the request is invalid — for example, a resource id that cannot be encoded. |
+| `400 Bad Request`           | The request body is not valid JSON, or the payload is valid but the request cannot be processed — for example, a resource id that cannot be encoded. |
 | `401 Unauthorized`          | The bearer token is missing, invalid, or expired (authentication enabled).                  |
 | `403 Forbidden`             | The caller is not authorized for `Action::"permissions:diagnostics"`.                       |
-| `422 Unprocessable Entity`  | The request payload failed validation — a missing `action`, or a field that violates its length or pattern constraint. |
+| `413 Payload Too Large`     | The request body is larger than 2 MB.                                                      |
+| `415 Unsupported Media Type` | The `Content-Type` header is missing or is not a JSON media type.                          |
+| `422 Unprocessable Entity`  | The request payload failed validation — the JSON body does not match the request model (for example, a missing `action` or a value of the wrong type), or a field violates its length, pattern, or item-count constraint. |
 | `500 Internal Server Error` | An unexpected error occurred while reading metadata or policies.                            |
 
-Error bodies are a plain JSON string, as specified for the authorization API in the Omniverse Storage Permission API documentation.
+Error bodies are a plain-text message (`Content-Type: text/plain; charset=utf-8`), not JSON, as specified for the authorization API in the Omniverse Storage Permission API documentation.
 
 (permission-service-diagnostics-request-and-response-models)=
 ## Request and response models
@@ -53,7 +55,7 @@ Response of `POST /v1beta/diagnostics/authorize/`.
 
 | Field                 | Type                              | Required | Description                                                                                         |
 |-----------------------|-----------------------------------|----------|-----------------------------------------------------------------------------------------------------|
-| `evaluation_priority` | string                            | yes      | Evaluation priority that would apply: `"forbid"` (default) or `"permit"`. Resolved from the resource type registered in metadata. |
+| `evaluation_priority` | string                            | yes      | Evaluation priority that would apply: `"forbid"` (default) or `"permit"`. Resolved from the resource type registered under the action's service in metadata. |
 | `policies`            | array of {ref}`DiagnosticsPolicy <permission-service-diagnostics-diagnosticspolicy>` | yes | Candidate policies, in the order they would be evaluated.                    |
 
 (permission-service-diagnostics-diagnosticspolicy)=
@@ -70,6 +72,7 @@ One candidate policy. The scope fields are present only when the policy pins tha
 | `group`     | object  | no       | Group scope of a `principal in Group::"<id>"` policy, as `{ "id": "<id>" }`.                 |
 | `action`    | object  | no       | Action scope, as `{ "name": "<name>", "service": "<service>" }`.                             |
 | `resource`  | object  | no       | Resource scope, as `{ "id": "<id>", "type": "<type>", "data": {} }`.                          |
+| `resource_prefix` | object | no | Hierarchy scope of a `resource in <Type>::"<url>/"` policy, as `{ "id": "<url>/", "type": "<Type>", "data": {} }`. Mutually exclusive with `resource`. |
 
 (permission-service-diagnostics-diagnosticsauthorizebatchresponse)=
 ### DiagnosticsAuthorizeBatchResponse
@@ -87,9 +90,9 @@ Diagnostics for one batch entry.
 
 | Field                 | Type                                    | Required | Description                                                                    |
 |-----------------------|-----------------------------------------|----------|--------------------------------------------------------------------------------|
-| `resource`            | object                                  | no       | Resource the batch entry targets, as submitted. Absent when the entry has no resource. |
-| `evaluation_priority` | string                                  | yes      | Evaluation priority for this entry's resource type: `"forbid"` or `"permit"`.    |
-| `actions`             | array of {ref}`DiagnosticsActionPolicies <permission-service-diagnostics-diagnosticsactionpolicies>` | yes | One entry per action in the batch, in request order. |
+| `resource`            | object                                  | no       | Resource the batch entry targets, in canonical form: remapped by the {ref}`URL remapper <permission-service-deployment-url-remapper>` when one is configured, with the id URL-encoded. Absent when the entry has no resource. |
+| `evaluation_priority` | string                                  | yes      | **Deprecated.** Evaluation priority of the entry's **last** action, or `"forbid"` when the entry has no actions. It does not describe the other actions when they belong to different services. Use the per-action `evaluation_priority` of {ref}`DiagnosticsActionPolicies <permission-service-diagnostics-diagnosticsactionpolicies>` instead. |
+| `actions`             | array of {ref}`DiagnosticsActionPolicies <permission-service-diagnostics-diagnosticsactionpolicies>` | yes | One entry per action in the batch, in request order. An action listed more than once has one entry per copy. |
 
 (permission-service-diagnostics-diagnosticsactionpolicies)=
 ### DiagnosticsActionPolicies
@@ -100,6 +103,7 @@ Candidate policies for one action of a batch entry.
 |------------|-----------------------------------|----------|-----------------------------------------------------------|
 | `service`  | string                            | yes      | Service of the action, echoing the request.               |
 | `action`   | string                            | yes      | Action name, echoing the request.                         |
+| `evaluation_priority` | string                 | yes      | Evaluation priority that would apply to this action: `"forbid"` (default) or `"permit"`. Resolved from the resource type registered under this action's service. |
 | `policies` | array of {ref}`DiagnosticsPolicy <permission-service-diagnostics-diagnosticspolicy>` | yes | Candidate policies for this action, in evaluation order. |
 
 (permission-service-diagnostics-post-v1beta-diagnostics-authorize)=
@@ -151,8 +155,8 @@ Content-Type: application/json
          "id": 5,
          "order": 10,
          "policy": "forbid(principal == Principal::\"DdxA9xDiqdUbv\", action, resource);",
-         "principal": {"sub": "DdxA9xDiqdUbv"},
-         "resource": {"id": "/Projects/Scene.usd", "type": "File", "data": {}}
+         "principal": {"sub": "DdxA9xDiqdUbv", "info": null},
+         "resource": {"id": "/Projects/Scene.usd", "type": "File", "data": null}
       }
    ]
 }
@@ -181,10 +185,19 @@ Content-Type: application/json
             {"name": "write", "service": "storage"}
          ],
          "resource": {"id": "/Projects/Scene.usd", "type": "File"}
+      },
+      {
+         "principal": {"sub": "DdxA9xDiqdUbv"},
+         "actions": [
+            {"name": "read", "service": "storage"}
+         ],
+         "resource": {"id": "https://main/docs/My Report.pdf", "type": "object"}
       }
    ]
 }
 ```
+
+The second entry's resource is reported in canonical form, with the space URL-encoded, and its candidate set includes a hierarchy policy on the `https://main/docs/` folder, reported through `resource_prefix`:
 
 ```http
 HTTP/1.1 200 OK
@@ -193,12 +206,13 @@ Content-Type: application/json
 {
    "results": [
       {
-         "resource": {"id": "/Projects/Scene.usd", "type": "File", "data": {}},
+         "resource": {"id": "/Projects/Scene.usd", "type": "File", "data": null},
          "evaluation_priority": "forbid",
          "actions": [
             {
                "service": "storage",
                "action": "read",
+               "evaluation_priority": "forbid",
                "policies": [
                   {
                      "id": 1,
@@ -211,7 +225,35 @@ Content-Type: application/json
             {
                "service": "storage",
                "action": "write",
+               "evaluation_priority": "forbid",
                "policies": []
+            }
+         ]
+      },
+      {
+         "resource": {"id": "https://main/docs/My%20Report.pdf", "type": "object", "data": null},
+         "evaluation_priority": "forbid",
+         "actions": [
+            {
+               "service": "storage",
+               "action": "read",
+               "evaluation_priority": "forbid",
+               "policies": [
+                  {
+                     "id": 1,
+                     "order": 0,
+                     "policy": "permit(principal, action == Action::\"storage:read\", resource);",
+                     "action": {"name": "read", "service": "storage"}
+                  },
+                  {
+                     "id": 7,
+                     "order": 0,
+                     "policy": "permit(principal == Principal::\"DdxA9xDiqdUbv\", action == Action::\"storage:read\", resource in Folder::\"https://main/docs/\");",
+                     "principal": {"sub": "DdxA9xDiqdUbv", "info": null},
+                     "action": {"name": "read", "service": "storage"},
+                     "resource_prefix": {"id": "https://main/docs/", "type": "Folder", "data": null}
+                  }
+               ]
             }
          ]
       }
@@ -226,8 +268,8 @@ For each request — and, in the batched variant, for each action of each batch 
 
 1. Canonicalizes the submitted resource, applying the {ref}`URL remapper <permission-service-deployment-url-remapper>` when one is configured, and URL-encodes the resource id the same way a real authorization request does.
 2. Verifies the caller holds `permissions:diagnostics`, and rejects the request before reading any policy otherwise.
-3. Resolves the resource type's **evaluation priority** from the metadata store, falling back to `forbid` when the resource type is not registered. See {ref}`Evaluation priority for resources <permission-service-metadata-evaluation-priority-for-resources>`.
-4. Fetches the **candidate policies** whose scopes match the principal, group memberships, action, and resource, using the same retrieval filter as a real authorization request.
+3. Resolves the **evaluation priority** of the resource type registered under the action's service, `(action.service, resource.type)`, from the metadata store, falling back to `forbid` when the resource type is not registered for that service. In a batch, actions of different services can therefore report different priorities for the same resource. See {ref}`Evaluation priority for resources <permission-service-metadata-evaluation-priority-for-resources>`.
+4. Fetches the **candidate policies** whose scopes match the principal, group memberships, action, and resource, including hierarchy policies on the resource's ancestor folders, using the same retrieval filter as a real authorization request.
 5. Returns the priority and the candidate policies, sorted by `order` ascending and then by `id` ascending — the ordering the evaluation pipeline applies.
 
 Because the lookups are the same ones a live request performs, a diagnostics call reflects the cached metadata and stored policies the next authorization request would use. It does not run Cedar, so it reports no decision, and it does not populate the evaluation cache.

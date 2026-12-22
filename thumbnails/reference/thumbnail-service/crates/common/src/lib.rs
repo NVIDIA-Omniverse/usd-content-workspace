@@ -18,14 +18,17 @@
 //! The `http` and `grpc` crates should keep transport-specific concerns local and depend on this
 //! crate for the actual thumbnail, storage, auth, and notification workflows.
 
+pub mod access_log_config;
 pub mod auth;
 pub mod config;
 pub mod converters;
 pub mod errors;
+pub mod forward;
 pub mod generation;
 pub mod logging;
 pub mod notifications;
 pub mod outbound;
+pub mod processing_limits;
 pub mod resource;
 pub mod runtime;
 pub mod source_formats;
@@ -63,6 +66,7 @@ pub use notifications::*;
 pub use outbound::{
     build_outbound_clients, OutboundAuthArgs, OutboundClients, OutboundClientsConfig,
 };
+pub use processing_limits::ProcessingLimitsArgs;
 pub use resource::*;
 pub use runtime::{
     initialize_thumbnail_runtime, shutdown_receiver_with_signals, spawn_event_consumer_supervisor,

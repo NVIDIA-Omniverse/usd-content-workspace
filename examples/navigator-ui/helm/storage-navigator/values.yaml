@@ -56,6 +56,17 @@ config:
   #     icon: "lifebuoy"
   references: []
 
+  # Deployment-wide feature flags, loaded once per page load.
+  # Set archiveService to false to use browser downloads instead of the Archive service.
+  # Set usdSearch to false to hide USD Search controls and disable search requests.
+  # Omitted flags keep their application defaults (currently true).
+  features: {}
+
+  # Optional USD Search override applied to all vector queries. Higher cutoffs reject weaker matches.
+  # Empty settings preserve the defaults: 1.6 with an image, 1.1432 for text-only searches.
+  # Example: usdSearch: { cutoffThreshold: 1.5 }
+  usdSearch: {}
+
 serviceAccount:
   # Specifies whether a service account should be created
   create: true

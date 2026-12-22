@@ -4,7 +4,10 @@
 use async_trait::async_trait;
 
 use crate::traits::{
-    capabilities::v1beta::{Capabilities, ListTopLevelAddressesRequest, ListTopLevelAddressesResponse},
+    capabilities::v1beta::{
+        Capabilities, ListRoutesRequest, ListRoutesResponse, ListTopLevelAddressesRequest,
+        ListTopLevelAddressesResponse,
+    },
     error::Result,
     Request,
 };
@@ -31,6 +34,12 @@ where
             self.inner.list_top_level_addresses(request).await
         )
     }
+
+    async fn list_routes(&self, request: Request<ListRoutesRequest>) -> Result<ListRoutesResponse> {
+        let _timer = self.list_routes_metrics_v1beta.latency.start();
+
+        record_operation!(self.list_routes_metrics_v1beta, self.inner.list_routes(request).await)
+    }
 }
 
 #[async_trait]
@@ -52,5 +61,11 @@ where
             self.list_top_level_addresses_metrics_v1beta,
             self.inner.list_top_level_addresses(request).await
         )
+    }
+
+    async fn list_routes(&self, request: Request<ListRoutesRequest>) -> Result<ListRoutesResponse> {
+        let _timer = self.list_routes_metrics_v1beta.latency.start();
+
+        record_operation!(self.list_routes_metrics_v1beta, self.inner.list_routes(request).await)
     }
 }

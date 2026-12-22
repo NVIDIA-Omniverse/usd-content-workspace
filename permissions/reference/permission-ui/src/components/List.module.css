@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright 2026 NVIDIA CORPORATION & AFFILIATES
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -14,16 +14,20 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+
 .values {
-    border: 1px solid var(--table-border-color);
-    margin-top: calc(var(--mantine-spacing-xs) / 2);
+  border: 1px solid var(--table-border-color);
+  margin-top: calc(var(--mantine-spacing-xs) / 2);
 }
 
-.values.error,
-.values.error tr {
-    border: 1px solid var(--mantine-color-error);
+.values.invalid {
+  border-color: var(--mantine-color-error);
+}
+
+.invalidItem {
+  background-color: var(--mantine-color-red-light);
 }
 
 .error {
-    color: var(--mantine-color-error) !important;
+  color: var(--mantine-color-error) !important;
 }

@@ -22,6 +22,7 @@ import {
 } from "@/components/PathTree/types";
 import { useFolderContentQuery } from "@/hooks/useFolderContentQuery";
 import { rootFolderPath, useAppStore } from "@/state/appStore";
+import { FolderListItem, TopLevelAddressItem } from "@/state/path";
 import { folderLikeTreeNode, PathTreeNodeState } from "@/state/slices/pathTreeSlice";
 
 export function usePathTreeNodeQuery(node: PathTreeTopLevelAddressData | PathTreeFolderData | PathTreeConnectionData) {
@@ -38,19 +39,26 @@ export function usePathTreeNodeQuery(node: PathTreeTopLevelAddressData | PathTre
       return;
     }
 
+    const folders = query.data.pages.flatMap((page) => Array.from(page.folders.values()));
+    const orderedFolders = node.type === PathTreeNodeType.Connection ? sortTopLevelAddresses(folders) : folders;
+
     const updates: Record<string, Partial<PathTreeNodeState>> = {};
     const children = [];
-    for (const page of query.data.pages) {
-      for (const folder of page.folders.values()) {
-        const child = folderLikeTreeNode(node.id, folder.resourceAddress);
-        children.push(child);
-        updates[child] = { data: { resourceAddress: folder.resourceAddress } };
-      }
+    for (const folder of orderedFolders) {
+      const child = folderLikeTreeNode(node.id, folder.resourceAddress);
+      children.push(child);
+      updates[child] = { data: { resourceAddress: folder.resourceAddress } };
     }
 
     setTreeNodes(node.id, children);
     setTreeState(updates);
-  }, [node.id, endpoint, query.data, setTreeNodes, setTreeState]);
+  }, [node.id, node.type, endpoint, query.data, setTreeNodes, setTreeState]);
 
   return query;
 }
+
+function sortTopLevelAddresses(folders: (FolderListItem | TopLevelAddressItem)[]) {
+  return folders.sort((a, b) => topLevelAddressCollator.compare(a.resourceAddress, b.resourceAddress));
+}
+
+const topLevelAddressCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });

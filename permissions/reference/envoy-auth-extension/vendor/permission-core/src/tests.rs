@@ -119,6 +119,64 @@ fn test_evaluate_policy_condition() {
 }
 
 #[test]
+fn test_evaluate_policy_context_whole_numbers() {
+    let policy = r#"
+        permit(principal, action == Action::"storage:read", resource)
+        when {
+            context.location.lat == 54 &&
+            context.location.lon == -3 &&
+            context.count == 100 &&
+            context.zero == 0
+        };
+    "#;
+
+    for context in [
+        r#"{"location": {"lat": 54, "lon": -3}, "count": 100, "zero": 0}"#,
+        r#"{"location": {"lat": 54.0, "lon": -3.0}, "count": 1e2, "zero": -0}"#,
+    ] {
+        let response = evaluate_with_context(policy, context).unwrap();
+        assert_eq!(response.decision(), Decision::Allow, "context {context}");
+    }
+}
+
+#[test]
+fn test_evaluate_policy_context_signed_64_bit_limits() {
+    let policy = r#"permit(principal, action == Action::"storage:read", resource);"#;
+
+    let context = r#"{"max": 9223372036854775807, "min": -9223372036854775808}"#;
+    let response = evaluate_with_context(policy, context).unwrap();
+    assert_eq!(response.decision(), Decision::Allow);
+}
+
+#[test]
+fn test_evaluate_policy_context_rejects_unsupported_numbers() {
+    let policy = r#"permit(principal, action == Action::"storage:read", resource);"#;
+
+    for context in [
+        r#"{"location": {"lat": 54.32}}"#,
+        r#"{"values": [1, 2.5]}"#,
+        r#"{"big": 9223372036854775808}"#,
+        r#"{"big": 1e19}"#,
+        r#"{"small": -1e19}"#,
+    ] {
+        let err = evaluate_with_context(policy, context).unwrap_err();
+        assert_eq!(err.kind, PolicyErrKind::InvalidContext, "context {context}");
+    }
+}
+
+fn evaluate_with_context(policy: &str, context: &str) -> Result<Response, PolicyErr> {
+    evaluate_policy(
+        policy,
+        &Authorizer::new(),
+        &new_action(),
+        &new_principal(),
+        Some(&new_resource()),
+        Some(serde_json::from_str(context).unwrap()),
+        "groups",
+    )
+}
+
+#[test]
 fn test_evaluate_policy_resource_condition_with_system_attribute() {
     let policy = r#"
         permit(

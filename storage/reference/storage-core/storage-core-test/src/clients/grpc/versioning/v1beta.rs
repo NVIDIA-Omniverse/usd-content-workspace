@@ -72,7 +72,7 @@ impl Versioning for VersioningClient {
                                         }),
                                     }),
                                     sorting_key: v.sorting_key,
-                                    resource_address: None,
+                                    resource_address: Some(v.resource_address).filter(|a| !a.is_empty()),
                                 })
                                 .collect(),
                             versions_order: response.versions_order,

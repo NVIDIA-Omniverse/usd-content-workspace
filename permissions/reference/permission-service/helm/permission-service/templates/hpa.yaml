@@ -1,0 +1,49 @@
+# SPDX-FileCopyrightText: Copyright 2026 NVIDIA CORPORATION & AFFILIATES
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+{{- if .Values.autoscaling.enabled }}
+{{- $replicas := include "permissions.autoscalingReplicas" . | fromYaml }}
+{{- $metrics := list }}
+{{- range $resource, $target := dict "cpu" .Values.autoscaling.targetCPUUtilizationPercentage "memory" .Values.autoscaling.targetMemoryUtilizationPercentage }}
+{{- if include "permissions.isSet" $target }}
+{{- $name := ternary "autoscaling.targetCPUUtilizationPercentage" "autoscaling.targetMemoryUtilizationPercentage" (eq $resource "cpu") }}
+{{- $utilization := include "permissions.positiveInteger" (dict "name" $name "value" $target) | int64 }}
+{{- $metrics = append $metrics (dict "type" "Resource" "resource" (dict "name" $resource "target" (dict "type" "Utilization" "averageUtilization" $utilization))) }}
+{{- end }}
+{{- end }}
+{{- if not $metrics }}
+{{- fail "autoscaling.enabled requires autoscaling.targetCPUUtilizationPercentage, autoscaling.targetMemoryUtilizationPercentage, or both" }}
+{{- end }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ include "permissions.fullname" . }}
+  labels:
+    {{- include "permissions.labels" . | nindent 4 }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ include "permissions.fullname" . }}
+  minReplicas: {{ $replicas.minReplicas }}
+  maxReplicas: {{ $replicas.maxReplicas }}
+  metrics:
+    {{- toYaml $metrics | nindent 4 }}
+  {{- with .Values.autoscaling.behavior }}
+  behavior:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+{{- end }}

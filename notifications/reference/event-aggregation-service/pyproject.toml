@@ -3,7 +3,7 @@
 
 [project]
 name = "event-aggregation-service"
-version = "1.7.0"
+version = "1.8.0"
 description = ""
 authors = [{ name = "NVIDIA" }]
 readme = "README.md"
@@ -11,7 +11,7 @@ license = "Apache-2.0"
 requires-python = ">=3.14"
 
 dependencies = [
-    "notification-common==7.0.2",
+    "notification-common==8.3.1",
     "grpcio>=1.80.0,<2",
     # Pin the codegen tool (NOT the runtime) to 1.76.0 so regenerated stubs stamp
     # GRPC_GENERATED_VERSION='1.76.0', matching the grpcio shipped in the
@@ -23,6 +23,11 @@ dependencies = [
     "cryptography>=50.0.1",
     "pygments>=2.20.0",
 ]
+
+# ATTRIBUTIONS.md covers what ships: the service's runtime packages plus the
+# conformance-tests image's (generate_attributions reads both locks).
+[tool.notification-common.attributions]
+extra-projects = ["conformance_tests"]
 
 [tool.app]
 api_version = "v1beta"
@@ -97,6 +102,8 @@ extend-exclude = '''
   | notification_protos
   | blib2to3
   | tests/data
+  | docs/service/tools
+  | _repo
 )/
 |
 scripts/demo\.py$

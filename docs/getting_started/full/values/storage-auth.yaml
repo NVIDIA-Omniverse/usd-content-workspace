@@ -1,0 +1,26 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Merge after your source-built Storage image and backend overlay.
+service:
+  annotations:
+    discovery.omniverse.nvidia.com/enabled: "true"
+config:
+  permissions:
+    enabled: true
+    client:
+      grpc:
+        endpoint: http://permission-service:3010
+httpProxy:
+  enabled: true
+  fqdn:
+    host: storage
+    domain: example.com
+  tls:
+    enabled: true
+    secretName: storage-tls
+  authExtension:
+    enabled: true
+    extensionRef:
+      name: auth-extension
+      namespace: storage-apis

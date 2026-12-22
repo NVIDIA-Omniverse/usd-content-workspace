@@ -19,7 +19,7 @@ use tonic::async_trait;
 
 use crate::{
     backend::{
-        metadata::{batch::*, batch_error_entry::Code, resource_location::Resource, *},
+        metadata::{batch::*, batch_error_entry::Code, *},
         url_remapper::service::UrlRemapperService,
     },
     common::{
@@ -100,24 +100,28 @@ impl<T: Metadata, S> UrlRemapperService<T, S> {
     /// Rewrite a single resource location value.
     async fn fwd_rewrite_resource_location_v1alpha(
         &self,
-        mut location: Option<ResourceLocation>,
-    ) -> Result<Option<ResourceLocation>, UrlRewriteError> {
-        self.fwd_mutate_resource_location_v1alpha(location.as_mut()).await?;
+        mut location: ResourceLocation,
+    ) -> Result<ResourceLocation, UrlRewriteError> {
+        self.fwd_mutate_resource_location_v1alpha(&mut location).await?;
+
         Ok(location)
     }
 
     /// Mutate a resource location in place.
     async fn fwd_mutate_resource_location_v1alpha(
         &self,
-        location: Option<&mut ResourceLocation>,
+        location: &mut ResourceLocation,
     ) -> Result<(), UrlRewriteError> {
-        // TODO: Technically, this must be an error.
-        let Some(resource) = location.map(|location| location.resource.as_mut()).unwrap_or_default() else {
-            return Ok(());
-        };
-
-        match resource {
-            Resource::ResourceAddress(value) => {
+        match location {
+            ResourceLocation::ResourceAddress(value, _)
+            | ResourceLocation::ResourceIdentity(value)
+            | ResourceLocation::ContentAtResourceAddress(
+                ContentAtResourceAddress {
+                    resource_address: value,
+                    ..
+                },
+                _,
+            ) => {
                 if let RewriteResult::Mapped(mapped, _) = self
                     .mapper
                     .fwd_rewrite_versioned_url(value, RewriteMode::Precise)
@@ -126,20 +130,11 @@ impl<T: Metadata, S> UrlRemapperService<T, S> {
                     *value = mapped;
                 }
             },
-            Resource::ResourceIdentity(value) => {
-                if let RewriteResult::Mapped(mapped, _) = self
-                    .mapper
-                    .fwd_rewrite_versioned_url(&value.encoded_identity, RewriteMode::Precise)
-                    .await?
-                {
-                    value.encoded_identity = mapped;
-                }
-            },
-            Resource::FolderAddress(value) => {
+            ResourceLocation::FolderAddress(value, _) => {
                 if let RewriteResult::Mapped(mapped, _) =
-                    self.mapper.fwd_rewrite_unversioned_url(&value.uri, RewriteMode::Fuzzy)
+                    self.mapper.fwd_rewrite_unversioned_url(value, RewriteMode::Fuzzy)
                 {
-                    value.uri = mapped;
+                    *value = mapped;
                 }
             },
         }

@@ -133,6 +133,7 @@ __all__ = [
     "parse_read_only",
     "is_versioning_enabled",
     "is_read_only",
+    "versioned_resource_address",
 ]
 
 # =============================================================================
@@ -201,6 +202,24 @@ READ_ONLY = parse_read_only(os.environ.get(FILESERVICE_READ_ONLY_ENV, FILESERVIC
 def is_versioning_enabled() -> bool:
     """True when the backend keeps a version history; false for unversioned storage."""
     return VERSIONING_MODE == VersioningMode.VERSIONED
+
+
+def versioned_resource_address(backend, version_identity: str, version_address: Optional[str] = None) -> Optional[str]:
+    """The versioned resource address of the version a version identity names, or None.
+
+    Storage that keeps versions names each version by its own versioned address: version_address where the caller
+    already has it (EnumerateVersions), else url_from_identity(), which keeps the ";N" suffix. That address is the
+    v1beta2 versioned_resource_address and the v1beta VersionInfo.resource_address.
+
+    Storage without versions (is_versioning_enabled() is false, as IsVersioned reports) has none: the plain resource
+    address already names the only instance, so this returns None and both fields stay unset. The ";N" form the
+    provider still uses internally for that instance is never reported, because it would name a version the storage
+    does not retain.
+    """
+    if not is_versioning_enabled():
+        return None
+    versioned = version_address or backend.url_from_identity(version_identity)
+    return versioned if versioned != backend.address_from_identity(version_identity) else None
 
 
 def is_read_only() -> bool:

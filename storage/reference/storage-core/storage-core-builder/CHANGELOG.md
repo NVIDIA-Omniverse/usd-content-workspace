@@ -5,6 +5,88 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [0.8.0-alpha.10]
+
+
+### Changed
+
+- Update Cargo.toml dependencies
+
+
+## [0.8.0-alpha.9]
+
+
+### Changed
+
+- Update Cargo.toml dependencies
+
+
+## [0.8.0-alpha.8]
+
+
+### Fixed
+
+- **fileobject:** serve v1alpha native metadata writes and support queries as specified
+
+
+## [0.8.0-alpha.7]
+
+
+### Fixed
+
+- move to utoipa 6 and utoipa-swagger-ui 10.0.2 to drop zip 3.0.0
+- **Breaking: public utoipa types are now utoipa 6.** `OpenAPI::new` takes a utoipa 6 `utoipa::openapi::OpenApi`, so consumers that build their OpenAPI documents with utoipa 5 must move to utoipa 6. The Swagger UI mount now comes from utoipa-swagger-ui 10.0.2, which embeds its assets in every build profile.
+
+
+## [0.8.0-alpha.6]
+
+
+### Changed
+
+- Updated the following local packages: storage-core-protos, storage-core-util
+
+
+## [0.8.0-alpha.5]
+
+
+### Added
+
+- **capabilities:** serve ListRoutes in capabilities v1beta
+- v1beta2 REST: /<api>/{address}/<sub-operation> routes, query conditions, own etag header
+- name the v1beta2 operations plainly and serve v1beta2 CreateFolder
+- remove the resource identity from v1beta2
+- **rest:** Forward request extensions in the v1beta2 handlers
+- Serve filefolder v1beta2 with address and etag on ListStat entries
+- Serve fileobject and versioning v1beta2 alongside v1alpha and v1beta
+- **fileobject:** v1beta2 Copy and Move take an optional `if_match_source_etag`; when it is omitted they use the current source
+- **fileobject:** Complete v1 REST surface + integration tests
+- **fileobject:** V1 ResourceIdentity retirement — address+etag, if_match, CopyFromAddress/MoveFromAddress
+
+
+### Changed
+
+- Storage trait implementations now receive the incoming HTTP request extensions for REST calls.
+- Reconcile address operations with trunk after rebase
+- Follow storage-protos' if_match_ rename and destination_precondition oneof
+- Drop the redundant -from-address suffix from the copy route
+- Actually populate the plain/versioned address split
+- Align the fileobject v1alpha surface with storage-protos
+- V1 ResourceIdentity retirement — proto surface + address/etag plumbing
+
+
+### Fixed
+
+- **api-services:** Reject a v1beta2 gRPC FileFolder request without folder
+- **api-services:** Document the served v1beta2 REST paths
+- **rest:** Percent-encode % in v1beta2 address headers
+- Align manifest validators and conditional REST semantics
+- **v1alpha:** Preserve REST resource validators and test address operations
+- **rest:** Plumb if_match_etag and emit resource_address/etag headers
+- **api-services:** Remove duplicated #![allow(deprecated)] inner attributes
+
+
 ## [0.8.0-alpha.2]
 
 ### Changed
@@ -17,7 +99,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- OMPE-104659 route and serve the `IsReadOnly` and `IsVersioned` capability RPCs over gRPC and REST
+- route and serve the `IsReadOnly` and `IsVersioned` capability RPCs over gRPC and REST
 - `RestIngress::without_swagger_ui()` to stop serving the API documentation
 
 
@@ -37,7 +119,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- OMPE-104009 canonicalize resource identity URL paths
+- canonicalize resource identity URL paths
 
 
 ## [0.6.5]
@@ -53,7 +135,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- OMPE-98507 FAILED_PRECONDITION for EnumerateVersions when versioning is configured off
+- FAILED_PRECONDITION for EnumerateVersions when versioning is configured off
 
 
 ## [0.6.3]
@@ -90,7 +172,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- OMPE-94177 update storage protos to 0.28.0
+- update storage protos to 0.28.0
 - Add production boxed builders and shared metrics state
 
 
@@ -99,8 +181,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- OMPE-84310 implement second layer cache using redis/valkey
-- OMPE-84456 Add metadata api trait, implementations, and cache
+- implement second layer cache using redis/valkey
+- Add metadata api trait, implementations, and cache
 
 
 ### Changed
@@ -122,8 +204,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- OMPE-87307 add structured error details for gRPC and REST
-- OMPE-50888 Logging improvements based on Omniverse Logging SRD
+- add structured error details for gRPC and REST
+- Logging improvements based on Omniverse Logging SRD
 
 
 ### Changed
@@ -160,12 +242,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- OMPE-79307 add cloudfront support to s3 backend.
+- add cloudfront support to s3 backend.
 
 
 ### Fixed
 
-- OMPE-80756 mask sensitive gRPC headers in debug output.
+- mask sensitive gRPC headers in debug output.
 
 
 ## [0.5.0]
@@ -173,7 +255,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- OMPE-78424: Change observability stack to OpenTelemetry
+- Change observability stack to OpenTelemetry
 
 
 ### Changed
@@ -186,40 +268,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- OMPE-77492 Add source_location to all errors
+- Add source_location to all errors
 
 
 ## [0.4.1] - 2026-01-14
 
 ### Added
-- OMPE-75559: AWS AssumeRole / STS / IRSA support for S3 backend.
+- AWS AssumeRole / STS / IRSA support for S3 backend.
 
 ## [0.3.2] - 2025-12-01
 
 ### Added
-- OMPE-64175: List cache layer. Replaces stat cache layer, caching results for stat(), list(), and list_stat().
+- List cache layer. Replaces stat cache layer, caching results for stat(), list(), and list_stat().
 - Updated storage-core-protos to 0.25.0
 
 ### Fixed
-- OMPE-69996: Fixed the CreateFolder REST function to return a 409 error when a file already exists at the folder address.
+- Fixed the CreateFolder REST function to return a 409 error when a file already exists at the folder address.
 
 ## [0.3.1] - 2025-10-24
 
 ### Added
-- OMPE-69214: Updated storage-core-protos to 0.24.0
+- Updated storage-core-protos to 0.24.0
 
 ## [0.3.0] - 2025-10-21
 
 ### Added
-- OMPE-64246: Added a serve_with_incoming method to GrpcIngress and RestIngress.
-- OMPE-67765: Update to storage-protos 0.23.0. This added v1beta versions of all services.
+- Added a serve_with_incoming method to GrpcIngress and RestIngress.
+- Update to storage-protos 0.23.0. This added v1beta versions of all services.
 
 ## [0.2.4] - 2025-09-10
 
 ### Added
 
-- OMPE-62594: Refactored test code to use the new storage-core-test crate.
-- OMPE-63352: Implement `list_services` in the StorageService builder itself using the dynamic set of services registered with it.
+- Refactored test code to use the new storage-core-test crate.
+- Implement `list_services` in the StorageService builder itself using the dynamic set of services registered with it.
 - Updated storage-core-protos to 0.2.1
 
 ### Fixed
@@ -229,7 +311,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.2.3] - 2025-08-25
 
 ### Fixed
-- OMPE-60861: Made logging consistent in all GRPC and REST ingress functions to log the error code, the context, and the error message.
+- Made logging consistent in all GRPC and REST ingress functions to log the error code, the context, and the error message.
 
 
 ## [0.2.2] - 2025-08-21

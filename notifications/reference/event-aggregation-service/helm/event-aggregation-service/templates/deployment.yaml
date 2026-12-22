@@ -39,7 +39,8 @@ spec:
       CrashLoopBackOff and a stalled rollout instead of an immediate template
       error. The accepted ranges mirror notification_common CommonSettings
       exactly: the settle and the drain window take any value >= 0 (0 skips the
-      phase), the poll interval is a cadence and must be > 0. The test is on
+      phase), the poll interval is a cadence and must be > 0, and all three
+      must be finite. The test is on
       the rendered text, not on the value's type, because --set delivers a
       float as a string ("0.5") while a values file delivers it as a number --
       both are legitimate, and only the sign and the digits distinguish them
@@ -61,8 +62,11 @@ spec:
       range ("1e400", "1e-400") through the text test while sprig's float64
       swallows ParseFloat's range error and yields 0 -- so the grace-period
       invariant below would compute against 0 and pass, and the ConfigMap
-      would carry the text to pydantic, which reads it as inf and settles
-      until SIGKILL. Text that is numeric and does not spell zero yet
+      would carry the text to the service: an overflow reads as inf, which the
+      settings refuse at startup, so the pods crash-loop naming the setting
+      rather than the chart key; an underflow reads as 0, which the settle
+      delay and the drain window accept, silently skipping the phase.
+      Text that is numeric and does not spell zero yet
       converts to 0 is exactly that overflow/underflow signature, so it is
       rejected here as non-finite.
       */ -}}
@@ -93,24 +97,29 @@ spec:
       and the REST teardown, whose longest step is the default lifespan
       shutdown sleep (notification_rest_server.py, _default_lifespan, 5s).
       10s covers the longer of the two with margin -- re-derive it whenever
-      either of those library values changes. After both legs return, the
-      client close runs (start_servers.py, _close_clients: the RabbitMQ
-      connector, the shared HTTP client, then the Redis client); it is
-      normally sub-second, and the roughly 5s of slack the 10s term carries
-      over those ~5s concurrent legs is what absorbs it -- so it is covered
-      at every grace value this guard admits, including one exactly at the
-      floor. What the term deliberately does NOT cover is that close blocking
-      on an unresponsive broker, nor uvicorn's unbounded wait for open
-      connections. Those tails are bounded only by whatever margin the grace
-      period leaves above this floor -- 30s at the shipped defaults, zero at
-      the floor itself; see the shutdown.terminationGracePeriodSeconds prose
-      in values.yaml.
+      either of those library values changes, or this service's
+      DISCARD_SECONDS (app/rest/middleware/body_size_limit.py, 2s): a
+      discard after a 413 still in flight holds its connection open, and
+      uvicorn waits for open connections before the lifespan sleep, so such a
+      discard can stretch the REST leg to about 7s and leave roughly 3s of
+      the slack described next. After both legs return, the client close
+      runs (start_servers.py, _close_clients: the RabbitMQ connector, the
+      shared HTTP client, then the Redis client); it is normally sub-second,
+      and the roughly 5s of slack the 10s term carries over those ~5s
+      concurrent legs (about 3s while a discard is running) is what absorbs
+      it -- so it is covered at every grace value this guard admits,
+      including one exactly at the floor. What the term deliberately does NOT
+      cover is that close blocking on an unresponsive broker, nor uvicorn's
+      unbounded wait for open connections. Those tails are bounded only by
+      whatever margin the grace period leaves above this floor -- 30s at the
+      shipped defaults, zero at the floor itself; see the
+      shutdown.terminationGracePeriodSeconds prose in values.yaml.
 
       Re-deriving the constant is not a one-file change: the number is a
       literal here and is restated in prose this template cannot
       interpolate, so update these in the same pass -- the shutdown.*
-      "## @param" blocks in values.yaml, the README section on graceful
-      shutdown, the source repository's internal design docs and changelog
+      "## @param" blocks in values.yaml, the operator guide's Operations
+      page (docs/service/docs/operations.md), the source repository's internal design docs and changelog
       (not published), the shutdown entries in CHANGELOG.md, and the
       TEARDOWN_TAIL_SECONDS constant in
       tests/helm/test_drain_lifecycle_template.py, which is asserted against
@@ -125,6 +134,39 @@ spec:
       # legitimate.
       {{- if ne $grace (floor $grace) }}{{ fail (printf "shutdown.terminationGracePeriodSeconds (%v) must be a whole number of seconds" .Values.shutdown.terminationGracePeriodSeconds) }}{{ end }}
       {{- if lt $grace $required }}{{ fail (printf "shutdown.terminationGracePeriodSeconds (%v) must be >= shutdown.settleDelaySeconds (%v) + shutdown.drainWindowSeconds (%v) + %vs post-drain teardown" .Values.shutdown.terminationGracePeriodSeconds .Values.shutdown.settleDelaySeconds .Values.shutdown.drainWindowSeconds $teardownTailSeconds) }}{{ end }}
+      {{- /*
+      Refuse a gRPC probe while gRPC health checking is off. With
+      service.grpc.healthCheckingEnabled false the service does not serve the
+      gRPC health service, so every grpc probe fails: a grpc readinessProbe
+      keeps the pod from ever becoming Ready, and a grpc livenessProbe has the
+      kubelet restart it over and over. The switch is read the way pydantic
+      reads the rendered string (pydanticBool), so a quoted "false" counts as
+      off. A spelling pydantic cannot read does not count as off here; the
+      service refuses it at startup.
+
+      Helm merges a values override into the chart's probe maps rather than
+      replacing them, so an override that only adds an httpGet probe still
+      carries the default grpc key and fails here (Kubernetes would refuse a
+      probe with two handlers anyway). Replacing the probe therefore takes
+      `grpc: null` alongside the new handler, which removes the default key.
+
+      Every offending probe is collected first and named in one failure, so an
+      operator who fixes what the message names does not then meet a second
+      failure for the other probe.
+      */ -}}
+      {{- $healthCheckingOff := eq (include "event-aggregation-service.pydanticBool" .Values.service.grpc.healthCheckingEnabled) "false" }}
+      {{- $grpcProbeKeys := list }}
+      {{- $grpcProbeEffects := list }}
+      {{- range $probe := list "livenessProbe" "readinessProbe" }}
+      {{- if and $healthCheckingOff (get (index $.Values $probe | default dict) "grpc") }}
+      {{- $grpcProbeKeys = append $grpcProbeKeys (printf "%s.grpc" $probe) }}
+      {{- $grpcProbeEffects = append $grpcProbeEffects (printf "%s (%s)" (ternary "is restarted over and over" "never becomes Ready" (eq $probe "livenessProbe")) $probe) }}
+      {{- end }}
+      {{- end }}
+      {{- if $grpcProbeKeys }}
+      {{- $several := gt (len $grpcProbeKeys) 1 }}
+      {{- fail (printf "%s %s set while service.grpc.healthCheckingEnabled is false. With health checking off the service does not serve the gRPC health service, so every grpc probe fails and the pod %s. Either keep service.grpc.healthCheckingEnabled true, or replace %s: set %s to null and supply another handler%s, for example an httpGet probe on the REST health path /api/v1beta/health on the REST port (which needs rest.enabled)." (join " and " $grpcProbeKeys) (ternary "are" "is" $several) (join " and " $grpcProbeEffects) (ternary "the probes" "the probe" $several) (join " and " $grpcProbeKeys) (ternary " for each" "" $several)) }}
+      {{- end }}
       # Total shutdown budget, from pod deletion to SIGKILL. It must cover all
       # three phases, which run in order: the settleDelaySeconds settle, the
       # up-to-drainWindowSeconds drain, then a fixed {{ $teardownTailSeconds }}s post-drain server

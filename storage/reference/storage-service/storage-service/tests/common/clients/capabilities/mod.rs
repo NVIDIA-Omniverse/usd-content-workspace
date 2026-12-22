@@ -97,6 +97,13 @@ pub mod v1beta {
             }
         }
 
+        pub async fn list_routes(&self, request: ListRoutesRequest) -> Result<ListRoutesResponse, Status> {
+            match self {
+                Self::Grpc(client) => client.list_routes(request).await,
+                Self::Rest(client) => client.list_routes(request).await,
+            }
+        }
+
         pub async fn list_top_level_addresses(
             &self,
             request: ListTopLevelAddressesRequest,

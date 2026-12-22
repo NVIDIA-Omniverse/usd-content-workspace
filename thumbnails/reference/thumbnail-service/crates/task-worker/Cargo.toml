@@ -31,7 +31,7 @@ path = "src/main.rs"
 # is a hand-rolled listener in `health.rs` for the same reason.
 [dependencies]
 thumbnail-common = { path = "../common" }
-thumbnail-convert = { path = "../thumbnail-convert" }
+thumbnail-image-generation = { path = "../thumbnail-image-generation" }
 thumbnail-auth = { path = "../auth" }
 notifications-proto = { path = "../proto/notifications" }
 # No `storage-proto`: storage transfers moved into `thumbnail-common` so the
@@ -55,6 +55,8 @@ otel-tools.workspace = true
 opentelemetry.workspace = true
 
 [dev-dependencies]
+thumbnail-convert = { path = "../thumbnail-convert" }
+thumbnail-service = { path = "../service" }
 # Enables the shared test doubles for this crate's own tests only.
 thumbnail-common = { path = "../common", features = ["test-utils"] }
 image = { version = "0.25", default-features = false, features = ["png"] }

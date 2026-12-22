@@ -32,6 +32,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let config = Arc::new(Config::parse());
+    config.validate_root_redirect()?;
     let internal_state = new_shared_state();
     let external_state = new_shared_state();
 
@@ -114,11 +115,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let root_redirect = rest::RootRedirect::new(
         config.root_redirect_url.clone().unwrap_or_default(),
         config.root_redirect_status,
+        config.root_redirect_preserve_path,
     );
     if let Some(redirect) = root_redirect.as_ref() {
         tracing::info!(
             url = %redirect.url(),
             status = %redirect.status().as_u16(),
+            preserve_path = redirect.preserve_path(),
             "root redirect enabled"
         );
     }

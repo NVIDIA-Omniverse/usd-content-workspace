@@ -1,0 +1,17 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# grype configuration for the SBOM and image scans (sbom.yml, ngc-publish.yml).
+#
+# Accepted findings. Fix a vulnerability in the component's source project;
+# add an entry here only when a finding is triaged as not applicable or is
+# accepted until a fix ships, and say why. Each entry needs a reason and the
+# date it was accepted, and is reviewed at the next release.
+#
+# ignore:
+#   - vulnerability: CVE-YYYY-NNNNN
+#     package:
+#       name: <package>
+#       version: <version>
+#     # Reason: <why it does not apply, or which release fixes it>. Accepted YYYY-MM-DD.
+ignore: []

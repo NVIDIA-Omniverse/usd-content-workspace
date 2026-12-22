@@ -1,0 +1,53 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Reusable: helm lint and helm template one chart.
+#
+# Several charts deliberately refuse to render without deployment-specific
+# values (auth mode, endpoints, database host); `values` passes those charts
+# the minimum placeholder set, as public-build.yml does.
+
+name: helm-chart
+
+on:
+  workflow_call:
+    inputs:
+      chart:
+        description: Chart directory, relative to the repository root.
+        required: true
+        type: string
+      values:
+        description: Whitespace-separated --set flags. Leave empty for none.
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  helm:
+    name: helm ${{ inputs.chart }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: azure/setup-helm@v4
+
+      # VALUES is split on whitespace on purpose: it is a list of --set flags.
+      - name: helm lint
+        env:
+          CHART: ${{ inputs.chart }}
+          VALUES: ${{ inputs.values }}
+        run: |
+          # shellcheck disable=SC2086
+          helm lint "$CHART" $VALUES
+
+      - name: helm template
+        env:
+          CHART: ${{ inputs.chart }}
+          VALUES: ${{ inputs.values }}
+        run: |
+          # shellcheck disable=SC2086
+          helm template ci "$CHART" $VALUES > /dev/null

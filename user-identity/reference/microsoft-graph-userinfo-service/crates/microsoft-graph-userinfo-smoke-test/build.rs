@@ -20,7 +20,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .and_then(|crates| crates.parent())
         .ok_or("expected crate at crates/microsoft-graph-userinfo-smoke-test under repo root")?;
     let protos_root = repo_root.join("protos");
-    let proto_file = protos_root.join("nvidia/omniverse/userinfo/v1alpha/user_info_service.proto");
+    let proto_file = protos_root.join("nvidia/omniverse/userinfo/v1beta/user_info_service.proto");
 
     tonic_prost_build::configure()
         .build_server(false)

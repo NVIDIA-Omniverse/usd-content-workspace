@@ -38,9 +38,12 @@ podAnnotations: {}
 podLabels: {}
 
 ## @param securityContext Container security context
+## runAsUser/runAsGroup are the image's non-root `nvs` user (UID/GID 1000),
+## which owns the /app/reports directory the suite writes results to.
 securityContext:
   runAsNonRoot: true
-  runAsUser: 65534
+  runAsUser: 1000
+  runAsGroup: 1000
   allowPrivilegeEscalation: false
   readOnlyRootFilesystem: false
 
@@ -53,6 +56,11 @@ service:
   restEndpoint: "http://event-consumer-service:8000"
   ## @param service.healthEndpoint Health endpoint used to wait for service readiness
   healthEndpoint: "http://event-consumer-service:8000/api/v1beta/health"
+  ## @param service.managementApiEnabled Whether the service under test uses the RabbitMQ management API
+  ## Set it to the service's rabbitmq.managementApi.enabled. UpdateDurableQueue
+  ## answers some requests differently in the two modes, and the suite runs
+  ## the tests for the mode named here.
+  managementApiEnabled: false
 
 ## Authentication settings
 auth:

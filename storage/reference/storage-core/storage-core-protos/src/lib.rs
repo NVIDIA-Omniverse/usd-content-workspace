@@ -16,6 +16,12 @@ pub mod nvidia {
                         tonic::include_file_descriptor_set!("fileobject-v1beta/v1beta");
                     tonic::include_proto!("fileobject-v1beta/nvidia.omniverse.storage.fileobject.v1beta");
                 }
+
+                pub mod v1beta2 {
+                    pub const FILE_DESCRIPTOR_SET: &[u8] =
+                        tonic::include_file_descriptor_set!("fileobject-v1beta2/v1beta2");
+                    tonic::include_proto!("fileobject-v1beta2/nvidia.omniverse.storage.fileobject.v1beta2");
+                }
             }
             pub mod filefolder {
                 pub mod v1alpha {
@@ -28,6 +34,12 @@ pub mod nvidia {
                     pub const FILE_DESCRIPTOR_SET: &[u8] =
                         tonic::include_file_descriptor_set!("filefolder-v1beta/v1beta");
                     tonic::include_proto!("filefolder-v1beta/nvidia.omniverse.storage.filefolder.v1beta");
+                }
+
+                pub mod v1beta2 {
+                    pub const FILE_DESCRIPTOR_SET: &[u8] =
+                        tonic::include_file_descriptor_set!("filefolder-v1beta2/v1beta2");
+                    tonic::include_proto!("filefolder-v1beta2/nvidia.omniverse.storage.filefolder.v1beta2");
                 }
             }
             pub mod capabilities {
@@ -51,9 +63,18 @@ pub mod nvidia {
                 }
 
                 pub mod v1beta {
+                    // The vendored VersionInfo.resource_address comment spells address forms such as
+                    // "<address>?version-id=<id>", which rustdoc would read as HTML tags.
+                    #![allow(rustdoc::invalid_html_tags)]
                     pub const FILE_DESCRIPTOR_SET: &[u8] =
                         tonic::include_file_descriptor_set!("versioning-v1beta/v1beta");
                     tonic::include_proto!("versioning-v1beta/nvidia.omniverse.storage.versioning.v1beta");
+                }
+
+                pub mod v1beta2 {
+                    pub const FILE_DESCRIPTOR_SET: &[u8] =
+                        tonic::include_file_descriptor_set!("versioning-v1beta2/v1beta2");
+                    tonic::include_proto!("versioning-v1beta2/nvidia.omniverse.storage.versioning.v1beta2");
                 }
             }
             pub mod metadata {
@@ -301,6 +322,59 @@ impl<'de> Deserialize<'de> for crate::nvidia::omniverse::storage::filefolder::v1
     }
 }
 
+// The v1beta2 GetFolderModeResponse serializes the folder mode as a string too.
+impl Serialize for crate::nvidia::omniverse::storage::filefolder::v1beta2::GetFolderModeResponse {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut state = serializer.serialize_struct("GetFolderModeResponse", 1)?;
+        let string_value = match self.folder_mode {
+            _ if self.folder_mode
+                == crate::nvidia::omniverse::storage::filefolder::v1beta2::FolderMode::Native as i32 =>
+            {
+                "native"
+            },
+            _ if self.folder_mode
+                == crate::nvidia::omniverse::storage::filefolder::v1beta2::FolderMode::NoEmpty as i32 =>
+            {
+                "no_empty"
+            },
+            _ if self.folder_mode
+                == crate::nvidia::omniverse::storage::filefolder::v1beta2::FolderMode::Hybrid as i32 =>
+            {
+                "hybrid"
+            },
+            _ => return Err(serde::ser::Error::custom("Invalid folder mode")),
+        };
+        state.serialize_field("folder_mode", &string_value)?;
+        state.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for crate::nvidia::omniverse::storage::filefolder::v1beta2::GetFolderModeResponse {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(serde::Deserialize)]
+        struct Helper {
+            folder_mode: String,
+        }
+
+        let helper = Helper::deserialize(deserializer)?;
+
+        let folder_mode = match helper.folder_mode.as_str() {
+            "native" => crate::nvidia::omniverse::storage::filefolder::v1beta2::FolderMode::Native as i32,
+            "no_empty" => crate::nvidia::omniverse::storage::filefolder::v1beta2::FolderMode::NoEmpty as i32,
+            "hybrid" => crate::nvidia::omniverse::storage::filefolder::v1beta2::FolderMode::Hybrid as i32,
+            _ => return Err(serde::de::Error::custom("Invalid folder mode")),
+        };
+
+        Ok(Self { folder_mode })
+    }
+}
+
 impl crate::nvidia::omniverse::storage::fileobject::v1beta::DownloadPreference {
     pub const VARIANTS: &'static [&'static str] = &["body", "redirect", "unspecified"];
 }
@@ -459,6 +533,182 @@ impl<'de> Deserialize<'de> for crate::nvidia::omniverse::storage::fileobject::v1
                 .map(|(name, value)| crate::nvidia::omniverse::storage::fileobject::v1beta::Header { name, value })
                 .collect(),
         })
+    }
+}
+
+impl crate::nvidia::omniverse::storage::fileobject::v1beta2::DownloadPreference {
+    pub const VARIANTS: &'static [&'static str] = &["body", "redirect", "unspecified"];
+}
+
+impl std::fmt::Display for crate::nvidia::omniverse::storage::fileobject::v1beta2::DownloadPreference {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            crate::nvidia::omniverse::storage::fileobject::v1beta2::DownloadPreference::Body => write!(f, "body"),
+            crate::nvidia::omniverse::storage::fileobject::v1beta2::DownloadPreference::Redirect => {
+                write!(f, "redirect")
+            },
+            crate::nvidia::omniverse::storage::fileobject::v1beta2::DownloadPreference::Unspecified => {
+                write!(f, "unspecified")
+            },
+        }
+    }
+}
+
+impl crate::nvidia::omniverse::storage::fileobject::v1beta2::UploadPreference {
+    pub const VARIANTS: &'static [&'static str] = &["body", "redirect", "multipart", "unspecified"];
+}
+
+impl std::fmt::Display for crate::nvidia::omniverse::storage::fileobject::v1beta2::UploadPreference {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            crate::nvidia::omniverse::storage::fileobject::v1beta2::UploadPreference::Body => write!(f, "body"),
+            crate::nvidia::omniverse::storage::fileobject::v1beta2::UploadPreference::Redirect => write!(f, "redirect"),
+            crate::nvidia::omniverse::storage::fileobject::v1beta2::UploadPreference::Multipart => {
+                write!(f, "multipart")
+            },
+            crate::nvidia::omniverse::storage::fileobject::v1beta2::UploadPreference::Unspecified => {
+                write!(f, "unspecified")
+            },
+        }
+    }
+}
+
+/// For the REST implementation, last_modified_timestamp is serialized as an ISO 8601 string.
+impl Serialize for crate::nvidia::omniverse::storage::fileobject::v1beta2::Metadata {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut state = serializer.serialize_struct("Metadata", 2)?;
+        state.serialize_field("data_object_size", &self.data_object_size)?;
+
+        if let Some(timestamp) = self.last_modified_timestamp {
+            let last_modified_timestamp = OffsetDateTime::from_unix_timestamp(timestamp.seconds)
+                .map_err(|e| serde::ser::Error::custom(e.to_string()))?
+                + time::Duration::seconds(timestamp.nanos as i64);
+            state.serialize_field(
+                "last_modified_timestamp",
+                &last_modified_timestamp
+                    .format(&time::format_description::well_known::Iso8601::DEFAULT)
+                    .map_err(|e| serde::ser::Error::custom(e.to_string()))?,
+            )?;
+        }
+        state.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for crate::nvidia::omniverse::storage::fileobject::v1beta2::Metadata {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(serde::Deserialize)]
+        struct Helper {
+            data_object_size: Option<u64>,
+            last_modified_timestamp: Option<String>,
+        }
+
+        let helper = Helper::deserialize(deserializer)?;
+
+        let last_modified_timestamp = if let Some(ts_str) = helper.last_modified_timestamp {
+            let datetime = OffsetDateTime::parse(&ts_str, &time::format_description::well_known::Iso8601::DEFAULT)
+                .map_err(|e| serde::de::Error::custom(e.to_string()))?;
+
+            Some(crate::google::protobuf::Timestamp {
+                seconds: datetime.unix_timestamp(),
+                nanos: datetime.nanosecond() as i32,
+            })
+        } else {
+            None
+        };
+
+        Ok(Self {
+            data_object_size: helper.data_object_size,
+            last_modified_timestamp,
+        })
+    }
+}
+
+/// For the REST implementation, the additional headers are serialized as a map of strings.
+impl Serialize for crate::nvidia::omniverse::storage::fileobject::v1beta2::Redirect {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        // Gather headers as a map of strings
+        let additional_headers: HashMap<String, String> = self
+            .additional_headers
+            .iter()
+            .map(|h| (h.name.clone(), h.value.clone()))
+            .collect();
+        let mut state = serializer.serialize_struct("Redirect", 2)?;
+        state.serialize_field("redirect_target_url", &self.redirect_target_url)?;
+        state.serialize_field("additional_headers", &additional_headers)?;
+        state.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for crate::nvidia::omniverse::storage::fileobject::v1beta2::Redirect {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(serde::Deserialize)]
+        struct Helper {
+            redirect_target_url: String,
+            additional_headers: HashMap<String, String>,
+        }
+
+        let helper = Helper::deserialize(deserializer)?;
+
+        Ok(Self {
+            redirect_target_url: helper.redirect_target_url,
+            additional_headers: helper
+                .additional_headers
+                .into_iter()
+                .map(|(name, value)| crate::nvidia::omniverse::storage::fileobject::v1beta2::Header { name, value })
+                .collect(),
+        })
+    }
+}
+
+/// Convenience accessors over the `destination_precondition` oneof, which makes
+/// `if_match_destination_etag` and `fail_if_exists` mutually exclusive on the wire.
+impl crate::nvidia::omniverse::storage::fileobject::v1beta2::CopyRequest {
+    pub fn if_match_destination_etag(&self) -> Option<&str> {
+        use crate::nvidia::omniverse::storage::fileobject::v1beta2::copy_request::DestinationPrecondition;
+        match &self.destination_precondition {
+            Some(DestinationPrecondition::IfMatchDestinationEtag(etag)) => Some(etag.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn fail_if_exists(&self) -> bool {
+        use crate::nvidia::omniverse::storage::fileobject::v1beta2::copy_request::DestinationPrecondition;
+        matches!(
+            &self.destination_precondition,
+            Some(DestinationPrecondition::FailIfExists(true))
+        )
+    }
+}
+
+/// Convenience accessors over the `destination_precondition` oneof, which makes
+/// `if_match_destination_etag` and `fail_if_exists` mutually exclusive on the wire.
+impl crate::nvidia::omniverse::storage::fileobject::v1beta2::MoveRequest {
+    pub fn if_match_destination_etag(&self) -> Option<&str> {
+        use crate::nvidia::omniverse::storage::fileobject::v1beta2::move_request::DestinationPrecondition;
+        match &self.destination_precondition {
+            Some(DestinationPrecondition::IfMatchDestinationEtag(etag)) => Some(etag.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn fail_if_exists(&self) -> bool {
+        use crate::nvidia::omniverse::storage::fileobject::v1beta2::move_request::DestinationPrecondition;
+        matches!(
+            &self.destination_precondition,
+            Some(DestinationPrecondition::FailIfExists(true))
+        )
     }
 }
 

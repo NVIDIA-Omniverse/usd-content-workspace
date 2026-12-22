@@ -24,6 +24,13 @@ export interface DiscoveryUrls {
   v2Url: string;
 }
 
+// Names a discovery deployment for display: its base URL without the scheme and trailing slashes.
+export function getDiscoveryDisplayName(hostname: string): string {
+  return resolveDiscoveryUrls(hostname)
+    .base.replace(/^https?:\/\//, "")
+    .replace(/\/+$/, "");
+}
+
 // Builds the discovery base and versioned listing URLs from a hostname or full URL.
 export function resolveDiscoveryUrls(hostname: string): DiscoveryUrls {
   const base = hostname.startsWith("http") ? hostname : `https://${hostname}`;
@@ -109,6 +116,7 @@ const DiscoveryV2EndpointSchema = z.object({
 
 const DiscoveryV2ServiceSchema = z.object({
   name: z.string(),
+  version: z.string().optional(),
   rest: z
     .object({
       url: z.string(),

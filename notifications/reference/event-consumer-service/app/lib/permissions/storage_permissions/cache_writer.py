@@ -6,10 +6,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from contextvars import ContextVar, Token
 from typing import Any
 
 from notification_common.redis import redis_client
+from notification_common.observability import safe_exceptions
 
 from app.config import settings
 from app.lib.observability.cache_writer_metrics import cache_writer_metrics
@@ -23,9 +23,9 @@ _DEBOUNCE_SECONDS = 0.050  # 50 ms
 _BATCH_OP_CAP = 100
 
 # When Redis is unreachable for an extended window the drainer can fail
-# every iteration. Suppress the exception traceback after this many
-# consecutive failures to avoid log flooding; the metric still emits
-# every flush failure.
+# every iteration. To avoid log flooding, a flush failure is logged only on
+# the first consecutive failure and on every this-many-th one after it. The
+# failures in between are recorded nowhere: flush failures are not metered.
 _REDIS_FAILURE_LOG_INTERVAL = 50
 
 
@@ -49,13 +49,23 @@ class CacheWriter:
         - ``start()`` creates and stores the drainer task. Callers must
           call ``start()`` before any mutations enqueue Ops.
         - ``drain_and_stop(timeout)`` flushes pending Ops within the
-          timeout, then cancels the drainer. Idempotent.
+          timeout, then cancels the drainer. Every exit from it -- drained,
+          timed out, no running drainer, or the stop itself cancelled --
+          runs one stop tail: no drainer is left running, the Ops still
+          held are counted as abandoned, and the writer's
+          ``cache_writer.queue_depth`` contribution returns to zero.
+          Idempotent.
 
     Failure model:
         - ``enqueue`` never raises. On overflow the OLDEST Op is dropped
           and ``cache_writer.drops`` is incremented.
         - The drainer never raises out of its loop. Redis exceptions are
-          logged (rate-limited); the loop continues.
+          logged (rate-limited); the loop continues. Any other exception
+          is logged and ends the drainer; the Ops it leaves behind are
+          counted when the writer stops.
+        - Ops still buffered, or in a batch whose Redis write had not
+          returned, when the writer stops are discarded: they are counted
+          in ``cache_writer.abandoned`` and logged once per stop.
     """
 
     def __init__(self, scope: CacheScope) -> None:
@@ -68,8 +78,8 @@ class CacheWriter:
         # spans carry, so a metric series joins its trace by exact match.
         # It is queue-only, so the two writers of one queue's two principals
         # report under the same reference -- deliberately; the depth
-        # baseline, which those two must NOT share, is keyed on the scope
-        # key instead.
+        # baseline, which no two writers may share, lives on each writer
+        # (`_last_reported_depth` below).
         self._queue_ref = scope.queue_ref
         self._buffer: asyncio.Queue[Any] = asyncio.Queue(
             maxsize=settings.settings.cache_writer_buffer_cap
@@ -81,11 +91,19 @@ class CacheWriter:
         self._stopped = False
         self._current_pipeline_task: asyncio.Task | None = None
         self._consecutive_redis_failures = 0
-        # True between the drainer's first Op-pull and the end of the
-        # corresponding flush. Closes the shutdown race where the buffer
-        # is empty AND no pipeline task exists yet, but the drainer is
-        # holding ops in a local batch.
-        self._batch_in_flight = False
+        # The number of Ops the drainer has taken from the buffer whose
+        # flush has not yet returned (written, or failed and logged). It
+        # closes the shutdown race where the buffer is empty AND no
+        # pipeline task exists yet, but the drainer holds Ops in a local
+        # batch. It is deliberately NOT cleared when the drainer is
+        # cancelled or crashes: those Ops were never confirmed written, and
+        # the stop tail counts them as abandoned.
+        self._held_ops = 0
+        # The depth this writer last reported to `cache_writer.queue_depth`.
+        # That series sums every writer of one queue, so each writer
+        # reports only the change from its own last sample; see
+        # `_report_depth`.
+        self._last_reported_depth = 0
 
     @property
     def queue_ref(self) -> str:
@@ -108,7 +126,8 @@ class CacheWriter:
         the drainer is NOT created. Subsequent ``enqueue`` calls fill the
         buffer to its cap and then drop-oldest fires from ``enqueue`` —
         keeping drop accounting at the buffer boundary instead of
-        silently losing batches downstream.
+        silently losing batches downstream. The Ops still buffered when
+        the writer stops are counted in ``cache_writer.abandoned``.
         """
         if self._drainer_task is not None:
             return
@@ -157,63 +176,112 @@ class CacheWriter:
         Bounded — returns within ``timeout`` even if Redis hangs. Cancels
         any in-flight pipeline if the timeout fires. Idempotent: calling
         twice after the writer has stopped does not raise.
+
+        Every exit -- drained, timed out, no running drainer, or this call
+        itself cancelled -- runs the same synchronous stop tail: a drainer
+        still running is cancelled, the Ops still held are counted in
+        ``cache_writer.abandoned`` and logged, and this writer's depth
+        contribution is returned to zero. No depth sample follows the
+        tail. In the deployed service "no running drainer" means the
+        drainer crashed. A drainer that was never started -- ``start()``
+        found no Redis client -- is reachable only in tests: settings
+        validation refuses ``redis_enabled`` without ``redis_uri``, and
+        the client is built from that same setting.
+
+        A ``CancelledError`` leaves this call only when this call itself
+        was cancelled, and only after the tail has run; the drainer's own
+        cancellation never propagates. Nothing else is raised. A caller
+        already unwinding a cancellation of its own when it calls this
+        gets a normal return, so its cleanup can finish.
         """
         if self._stopped:
             return
         self._stopped = True
 
         task = self._drainer_task
-        if task is None or task.done():
+        timed_out = False
+        try:
+            if task is not None and not task.done():
+                try:
+                    await asyncio.wait_for(self._wait_for_empty(task), timeout=timeout)
+                except asyncio.TimeoutError:
+                    timed_out = True
+                    # Force-cancel an in-flight pipeline so the drainer can
+                    # exit.
+                    in_flight = self._current_pipeline_task
+                    if in_flight is not None and not in_flight.done():
+                        in_flight.cancel()
+
+                task.cancel()
+                # `asyncio.wait`, not `await task`: it never raises the
+                # drainer's outcome, so a CancelledError out of it is this
+                # call's own. Awaiting the task instead would raise the
+                # drainer's cancellation here, indistinguishable from this
+                # call's, and a cancel of this call would be forwarded to the
+                # drainer rather than kept pending on this call -- lost
+                # outright if the drainer finished without raising it.
+                await asyncio.wait({task})
+                drainer_error = None if task.cancelled() else task.exception()
+                if drainer_error is not None:
+                    safe_exceptions.log_exception(
+                        logger,
+                        logging.ERROR,
+                        "CacheWriter drainer raised on shutdown (queue=%s)",
+                        self._queue_ref,
+                        exc=drainer_error,
+                    )
+        finally:
+            # Synchronous: no await, so nothing interleaves with the tail.
+            # The drainer can still be running here only when this call was
+            # itself cancelled while waiting. Once cancelled it raises at
+            # its current await, and every depth sample in the drain loop
+            # sits after one, so it reports no depth after the zero below.
+            # Nor does it touch `_held_ops` on the way out, so the count
+            # below is exact: an Op whose `buffer.get()` was cancelled
+            # stays in the buffer.
+            if task is not None and not task.done():
+                task.cancel()
             self._drainer_task = None
-            return
+            abandoned = self._buffer.qsize() + self._held_ops
+            if abandoned > 0:
+                _record_abandoned(self._queue_ref, abandoned, timed_out)
+            self._report_depth(0)
 
-        try:
-            await asyncio.wait_for(self._wait_for_empty(), timeout=timeout)
-        except asyncio.TimeoutError:
-            # Force-cancel an in-flight pipeline so the drainer can exit.
-            in_flight = self._current_pipeline_task
-            if in_flight is not None and not in_flight.done():
-                in_flight.cancel()
+    def _report_depth(self, depth: int) -> None:
+        """
+        Report ``depth`` to ``cache_writer.queue_depth`` as the change from
+        this writer's own last report, and remember it as that report.
 
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
-        except Exception:
-            logger.exception(
-                "CacheWriter drainer raised on shutdown (queue=%s)",
-                self._queue_ref,
-            )
-        self._drainer_task = None
+        The series sums every writer of one queue, so the baseline is this
+        writer's alone: a writer never subtracts another writer's
+        contribution, and its final zero on stop removes exactly what it
+        added.
+        """
+        cache_writer_metrics.record_queue_depth(
+            self._queue_ref, depth=depth, previous=self._last_reported_depth
+        )
+        self._last_reported_depth = depth
 
-        # Final depth sample to bring the gauge series to 0, then drop this
-        # scope's baseline so it does not leak across reconnects. The
-        # baseline is keyed on the scope, not the reported reference: the
-        # two writers of one queue's two principals report under one
-        # `queue_ref` and would otherwise share -- and corrupt -- each
-        # other's last-sample state. Writers of the SAME scope (a re-attach
-        # that replaced this writer) do share it: the zero sample below
-        # subtracts the successor's depth along with this writer's, and the
-        # successor's next sample re-adds it.
-        cache_writer_metrics.record_queue_depth(self._queue_ref, 0, self.scope_key)
-        cache_writer_metrics.forget_queue(self.scope_key)
-
-    async def _wait_for_empty(self) -> None:
+    async def _wait_for_empty(self, task: asyncio.Task) -> None:
         """
         Poll until the buffer is empty AND no pipeline is in flight AND
-        the drainer is not holding a batch.
+        the drainer holds no Ops -- or until the drainer ``task`` has
+        ended.
 
-        ``_batch_in_flight`` covers the window between the drainer's
-        first ``buffer.get()`` and the moment the corresponding flush
-        either schedules its pipeline task or returns — without it,
-        ``drain_and_stop`` can return mid-batch and the in-hand Ops are
-        silently dropped on shutdown.
+        ``_held_ops`` covers the window between the drainer's first
+        ``buffer.get()`` and the return of the corresponding flush --
+        without it, ``drain_and_stop`` can return mid-batch and the
+        in-hand Ops are dropped on shutdown.
+
+        A drainer that has already ended (it crashed) will never empty
+        the buffer, so waiting longer cannot help: returning on
+        ``task.done()`` ends the stop at once instead of spending the
+        whole timeout and reporting the stop as a timed-out drain.
         """
-        while True:
+        while not task.done():
             in_flight = self._current_pipeline_task
             pipeline_done = in_flight is None or in_flight.done()
-            if self._buffer.empty() and pipeline_done and not self._batch_in_flight:
+            if self._buffer.empty() and pipeline_done and self._held_ops == 0:
                 return
             await asyncio.sleep(0.005)
 
@@ -222,43 +290,47 @@ class CacheWriter:
         Long-lived drainer. Waits for the first Op, batches more under a
         debounce-or-cap policy, then flushes the batch via a single
         Redis pipeline per iteration.
+
+        ``_held_ops`` tracks the batch as it grows and is cleared only once
+        ``_flush`` returns. A cancellation or crash leaves it set, so the
+        stop tail counts those Ops as abandoned.
         """
         try:
             while True:
                 first = await self._buffer.get()
-                self._batch_in_flight = True
-                try:
-                    batch = [first]
-                    deadline = time.monotonic() + _DEBOUNCE_SECONDS
+                batch = [first]
+                self._held_ops = len(batch)
+                deadline = time.monotonic() + _DEBOUNCE_SECONDS
 
-                    while len(batch) < _BATCH_OP_CAP:
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            break
-                        try:
-                            op = await asyncio.wait_for(
-                                self._buffer.get(), timeout=remaining
-                            )
-                        except asyncio.TimeoutError:
-                            break
-                        batch.append(op)
+                while len(batch) < _BATCH_OP_CAP:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    try:
+                        op = await asyncio.wait_for(
+                            self._buffer.get(), timeout=remaining
+                        )
+                    except asyncio.TimeoutError:
+                        break
+                    batch.append(op)
+                    self._held_ops = len(batch)
 
-                    cache_writer_metrics.record_queue_depth(
-                        self._queue_ref, self._buffer.qsize(), self.scope_key
-                    )
+                self._report_depth(self._buffer.qsize())
 
-                    await self._flush(batch)
-                finally:
-                    self._batch_in_flight = False
+                await self._flush(batch)
+                self._held_ops = 0
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except Exception as exc:
             # The loop must never raise upward. A bug here would silently
             # stop the drainer; loud-log it.
-            logger.exception(
+            safe_exceptions.log_exception(
+                logger,
+                logging.ERROR,
                 "CacheWriter drainer crashed unexpectedly "
                 "(queue=%s); drainer is exiting",
                 self._queue_ref,
+                exc=exc,
             )
 
     async def _flush(self, batch: list[Any]) -> None:
@@ -281,10 +353,13 @@ class CacheWriter:
                 # this, the partial commands staged before the raise
                 # will still execute below.
                 op.apply_to(pipeline)
-            except Exception:
-                logger.exception(
+            except Exception as exc:
+                safe_exceptions.log_exception(
+                    logger,
+                    logging.ERROR,
                     "CacheWriter Op.apply_to raised (queue=%s); skipping op",
                     self._queue_ref,
+                    exc=exc,
                 )
 
         execute_task = asyncio.create_task(pipeline.execute())
@@ -296,186 +371,90 @@ class CacheWriter:
             self._consecutive_redis_failures = 0
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except Exception as exc:
             self._consecutive_redis_failures += 1
             should_log = (
                 self._consecutive_redis_failures == 1
                 or self._consecutive_redis_failures % _REDIS_FAILURE_LOG_INTERVAL == 0
             )
             if should_log:
-                logger.exception(
+                safe_exceptions.log_exception(
+                    logger,
+                    logging.ERROR,
                     "CacheWriter Redis flush failed "
                     "(queue=%s, consecutive_failures=%d, batch_size=%d)",
                     self._queue_ref,
                     self._consecutive_redis_failures,
                     len(batch),
+                    exc=exc,
                 )
         finally:
             self._current_pipeline_task = None
 
 
-# ---------------------------------------------------------------------------
-# Context plumbing: per-scope registry + ContextVar
-# ---------------------------------------------------------------------------
-#
-# DirectoryContents mutators run on the auth-check hot path with no direct
-# reference to the owning stream's CacheWriter. To enqueue per-mutation Ops
-# without changing every mutator's signature, callers (the consumer
-# lifecycle) bind the active cache-scope key to a ContextVar before mutations
-# run, and mutators call ``active_writer()`` to look up the writer via the
-# module-level registry.
-#
-# The registry and the ContextVar are keyed on a CacheScope's ``key`` -- the
-# queue name plus the presenting principal's reference -- so a second
-# principal attaching to the same non-durable queue registers its OWN writer
-# instead of displacing the first's. The functions below keep the
-# ``queue_id`` spelling in their names for now; the value they carry is a
-# cache-scope key.
-#
-# Contracts:
-#   - ``register_writer`` is defensive: a second registration for the same
-#     scope key drains-and-stops the prior writer to avoid leaking its
-#     drainer task.
-#   - ``active_writer()`` NEVER raises. It returns ``None`` when the
-#     ContextVar is unset, when no writer is registered for the bound
-#     scope key, or when ``settings.redis_enabled`` is False.
-
-_writer_registry: dict[str, CacheWriter] = {}
-
-# Anchors drain-and-stop tasks scheduled by `register_writer` for replaced
-# writers. Without a strong reference, the event loop may drop the task
-# (engineering best-practices §`asyncio.create_task` orphan rule). Tasks
-# discard themselves on completion via add_done_callback so the set stays
-# bounded by the number of in-flight replace-drains (typically zero).
-_pending_drain_tasks: set[asyncio.Task] = set()
-
-_active_queue_id_var: ContextVar[str | None] = ContextVar(
-    "cache_writer_active_queue_id", default=None
-)
+# Set by the first stop in this process that abandons Ops because its drain
+# timed out waiting on Redis, so that stop alone logs at WARNING and every
+# later one at DEBUG. Abandoning stops for any other reason log at DEBUG and
+# never set it, so they cannot spend the one WARNING a Redis stall gets. All
+# are counted in ``cache_writer.abandoned``. A plain flag suffices: no await
+# separates its read from its write. Process lifetime; nothing clears it.
+# Tests reset it with ``mocker.patch.object(cache_writer_module,
+# "_abandoned_warned", False)``.
+_abandoned_warned = False
 
 
-def register_writer(writer: CacheWriter) -> None:
+def _record_abandoned(queue_ref: str, count: int, drain_timed_out: bool) -> None:
     """
-    Register ``writer`` under its own cache-scope key.
+    Count and log the Ops a stopping writer still held.
 
-    Takes the writer rather than a key and a writer because the registry
-    is keyed on the writer's cache-scope key, so the key is the writer's
-    to supply: passing both makes a key/writer mismatch representable, and
-    a mismatched pair would register a writer where no lookup can reach it
-    while shadowing the one that belongs there. The call site already
-    holds the writer, so passing it alone costs nothing there, and it is
-    symmetric with :func:`unregister_writer`.
+    ``count`` is the Ops still buffered plus those in a batch whose Redis
+    write had not returned; the caller passes only a positive count.
+    ``drain_timed_out`` is True only when the stop gave up waiting on the
+    drain. Otherwise the Ops were left because no drainer was running,
+    because the stop itself was cancelled, or because they were enqueued
+    after the drain had finished. In the deployed service no drainer is
+    running only when it crashed; a drainer that was never started (no
+    Redis client) is reachable only in tests, because settings validation
+    refuses ``redis_enabled`` without ``redis_uri`` and the client is built
+    from that same setting.
 
-    If a writer is already registered for this scope key, drain-and-stop
-    the prior writer (best-effort, bounded) and replace it. This handles
-    the corner case where a consumer's cleanup path raced ahead of a
-    reconnect attempt — the old drainer task would otherwise leak. A
-    re-attach by the same principal reaches that replacement, and so does a
-    second CONCURRENT client of that principal sharing its token on this
-    pod: both resolve to one scope key. A different principal on the same
-    queue has a different scope key and registers alongside.
-
-    For two concurrent same-principal streams that is a live limitation: the
-    second registration drains and stops the first stream's writer, the
-    surviving first stream's mutators then enqueue onto the successor's
-    writer, and if the successor ends first the survivor's write-through is
-    silently lost (redesign filed on b.uze).
-
-    The registry is keyed on the raw scope key (which embeds a non-durable
-    broker name, and so the stream's reconnect token) because lookups must
-    match the value mutators bind to the ContextVar. That value is never
-    written down: the task name and the log line below both use the
-    writer's redacted ``queue_ref`` instead.
+    The values go into the message arguments as well as ``extra``, because
+    pod stdout shows only the message. Only ``queue_ref`` is written down,
+    never the scope key or the queue name. The first stop in the process
+    whose drain timed out logs at WARNING, because that is a Redis stall an
+    operator can act on. Every later timed-out stop, and every abandoning
+    stop whose drain did not time out, logs at DEBUG; the latter never
+    spend the WARNING. Every abandoning stop is counted.
     """
-    scope_key = writer.scope_key
-    existing = _writer_registry.get(scope_key)
-    if existing is not None and existing is not writer:
-        queue_ref = writer.queue_ref
-        # Bound before the call so the failure path below can dispose of
-        # it: the coroutine object exists as soon as the argument is
-        # evaluated, i.e. before `create_task` runs.
-        coro = existing.drain_and_stop(timeout=1.0)
-        try:
-            task = asyncio.create_task(
-                coro, name=f"cache-writer-replace-drain:{queue_ref}"
-            )
-        except RuntimeError:
-            # No running loop. Close the coroutine that will now never be
-            # scheduled, else it warns "was never awaited" at GC time.
-            coro.close()
-            # Nothing we can do here; the prior writer is orphaned but the
-            # new one supersedes it in the registry.
-            logger.warning(
-                "register_writer could not schedule drain of replaced "
-                "writer (queue=%s): no running event loop",
-                queue_ref,
-            )
-        else:
-            # Anchor the task so the loop doesn't GC it mid-drain; the
-            # callback removes it on completion to keep the set bounded.
-            _pending_drain_tasks.add(task)
-            task.add_done_callback(_pending_drain_tasks.discard)
-    _writer_registry[scope_key] = writer
+    global _abandoned_warned
 
+    cache_writer_metrics.record_abandoned(queue_ref, count)
 
-def unregister_writer(writer: CacheWriter) -> None:
-    """
-    Remove ``writer``'s registry entry, if ``writer`` still owns it.
-
-    Takes the writer rather than a scope key because the entry belongs to
-    a writer and not to the key. A same-scope re-attach replaces the entry
-    (see :func:`register_writer`), and the replaced writer's own cleanup
-    path runs afterwards; popping by key there would remove the LIVE
-    successor, after which ``active_writer()`` returns ``None`` in the
-    successor's context and its write-through is silently lost. Both call
-    sites already hold the writer object, so passing it costs nothing at
-    the call site and makes a key/writer mismatch unrepresentable.
-
-    Idempotent — a missing entry, or an entry owned by a successor writer,
-    is left alone.
-    """
-    scope_key = writer.scope_key
-    if _writer_registry.get(scope_key) is writer:
-        del _writer_registry[scope_key]
-
-
-def get_writer_for_queue(queue_id: str) -> CacheWriter | None:
-    """
-    Return the registered writer for the cache-scope key ``queue_id``, or
-    ``None``.
-    """
-    return _writer_registry.get(queue_id)
-
-
-def set_active_queue_id(queue_id: str) -> Token:
-    """
-    Bind the cache-scope key ``queue_id`` to the current async context and
-    return a Token so the caller can restore the prior value via
-    ``reset_active_queue_id``.
-    """
-    return _active_queue_id_var.set(queue_id)
-
-
-def reset_active_queue_id(token: Token) -> None:
-    """Restore the prior ContextVar value captured by ``set_active_queue_id``."""
-    _active_queue_id_var.reset(token)
-
-
-def active_writer() -> CacheWriter | None:
-    """
-    Return the CacheWriter for the cache-scope key bound to the current
-    context, or ``None`` if any of the following holds:
-
-    - ``settings.redis_enabled`` is False (no write-through configured).
-    - The ContextVar has not been set in this context.
-    - No writer is registered for the bound scope key.
-
-    Never raises. Mutators on the auth hot path call this and silently
-    skip enqueueing when it returns ``None``.
-    """
-    if not settings.settings.redis_enabled:
-        return None
-    queue_id = _active_queue_id_var.get()
-    if queue_id is None:
-        return None
-    return _writer_registry.get(queue_id)
+    extra = {
+        "queue_ref": queue_ref,
+        "abandoned_ops": count,
+        "drain_timed_out": drain_timed_out,
+    }
+    if drain_timed_out and not _abandoned_warned:
+        _abandoned_warned = True
+        logger.warning(
+            "CacheWriter stopped with auth-cache Ops not confirmed written to "
+            "Redis (queue=%s, ops=%d, drain_timed_out=%s). The drain timed out "
+            "waiting on Redis, which was too slow or unreachable to write them "
+            "within the stop timeout. A reconnect can hydrate state missing "
+            "these changes until TTL expiry or a refetch; check Redis. Later "
+            "occurrences log at DEBUG and are counted in cache_writer.abandoned.",
+            queue_ref,
+            count,
+            drain_timed_out,
+            extra=extra,
+        )
+        return
+    logger.debug(
+        "CacheWriter stopped with auth-cache Ops not confirmed written to "
+        "Redis (queue=%s, ops=%d, drain_timed_out=%s)",
+        queue_ref,
+        count,
+        drain_timed_out,
+        extra=extra,
+    )

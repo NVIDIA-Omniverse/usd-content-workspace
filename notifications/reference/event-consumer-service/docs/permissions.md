@@ -12,7 +12,9 @@ The Notifications Service integrates with a permissions API to control:
 
 ## Authentication
 
-All requests to both the Event Aggregation Service and Event Consumer Service require authentication via bearer tokens.
+Requests to both the Event Aggregation Service and the Event Consumer Service carry a bearer token. The exceptions are the health checks and the API documentation (`/openapi.json`, `/docs` and `/redoc`), which need no token, and deployments where the operator has turned authentication off.
+
+The service reads your identity (your principal) from the token, from its `sub` claim by default, though a deployment can choose another claim, such as `oid` on Azure AD. Permission checks pass your token on to the deployment's permissions service, which decides who you are for its policies.
 
 ### Including Auth Token
 
@@ -26,6 +28,13 @@ Authorization: Bearer YOUR_JWT_TOKEN
 metadata = [('authorization', 'Bearer YOUR_JWT_TOKEN')]
 stub.PublishEvent(request, metadata=metadata)
 ```
+
+### Authentication Errors
+
+| HTTP Status / gRPC Code | Cause | Action |
+|------------------------|-------|--------|
+| `401` / `UNAUTHENTICATED` | No `Authorization` header, a header without the `Bearer ` prefix, a token that cannot be decoded, an expired token (refused by the service or by the deployment's gateway), or a token whose principal claim is missing or empty | Send a valid, unexpired token whose principal claim is set |
+| `500` / `INTERNAL` | The service could not reach the identity provider to check the token. Your credentials are not at fault | Retry after a delay |
 
 ### Token Expiration
 
@@ -52,12 +61,12 @@ The Event Aggregation Service checks permissions using:
 
 ### Example Policy
 
-In your permissions service (e.g., Cedar policy):
+In your permissions service (e.g., Cedar policy). A policy names a principal by the id your permissions service reads from the bearer token; the ids in these examples are placeholders:
 
 ```
 // Allow user to publish storage events
 permit(
-  principal == Principal::"user@example.com",
+  principal == Principal::"user-1234",
   action == Action::"event-aggregation-service:publish-event",
   resource == EventType::"storage.file.created"
 );
@@ -99,11 +108,15 @@ The Event Aggregation Service is configured via environment variables:
 
 | Variable | Description |
 |----------|-------------|
-| `OMNI_EVENTS_PERMISSIONS_ENDPOINT` | URL of the permissions service. If not set, permissions checks are **disabled**. |
+| `OMNI_EVENTS_PERMISSIONS_ENABLED` | Turns permission checks on (`true`) or off (`false`, the default). While it is off, every check is allowed. |
+| `OMNI_EVENTS_PERMISSIONS_ENDPOINT` | URL of the permissions service. Required when `OMNI_EVENTS_PERMISSIONS_ENABLED` is `true`. |
 | `OMNI_EVENTS_PERMISSIONS_TTL_SECONDS` | Cache TTL for permissions checks (default: 600) |
+
+The Event Consumer Service reads the same three variables. Its per-queue durable-queue switch is described under [Per-Queue Authorization](#per-queue-authorization).
 
 **Example**:
 ```bash
+OMNI_EVENTS_PERMISSIONS_ENABLED=true
 OMNI_EVENTS_PERMISSIONS_ENDPOINT=https://permissions.example.com
 OMNI_EVENTS_PERMISSIONS_TTL_SECONDS=300
 ```
@@ -119,74 +132,204 @@ Consuming permissions are more complex because they involve:
 
 To work with durable queues, principals need specific permissions:
 
-There are three of them — `create-durable-queues`, `consume-durable-queues`, and `delete-durable-queues` — covering four operations: updating a queue's filters is authorized by `create-durable-queues`, and there is no separate update action.
+There are three of them — `create-durable-queues`, `consume-durable-queues`, and `delete-durable-queues` — covering four operations: updating a queue's filters is authorized by `create-durable-queues`, and there is no separate update action. Creating a queue with an id that already exists attaches to that queue, and is authorized as a create.
 
-Each is a service-level permission, not a per-queue one: a principal granted `consume-durable-queues` may consume from any durable queue whose `queue_id` it knows, one granted `delete-durable-queues` may delete any durable queue in the deployment, and one granted `create-durable-queues` may re-filter any of them as well as create new ones. Grant them to the service accounts that operate durable queues rather than to broad user groups — see [Use Service Accounts for Durable Queues](#1-use-service-accounts-for-durable-queues).
+Each operation is checked before the service looks the queue up, so a refused call gets `PERMISSION_DENIED` (HTTP `403`) whether or not the queue exists.
+
+How far a grant reaches depends on whether the Event Consumer Service enforces [per-queue authorization](#per-queue-authorization), which is off by default:
+
+- **Deployment-wide (the default).** The checks name no resource. Any authenticated principal that knows a durable queue's id can create (attach to), consume from, update or delete that queue if it holds the deployment-wide action, and receives only the events its own event permissions allow. Grant these actions to the service accounts that operate durable queues rather than to broad user groups — see [Use Service Accounts for Durable Queues](#1-use-service-accounts-for-durable-queues).
+- **Per-queue.** Each check names the queue it is about as the resource `DurableQueue::"<queue_id>"`. A principal can create (attach to), consume from, update or delete a queue only if a policy grants it that action on that queue, or on every queue; knowing the id grants nothing by itself.
+
+The policy examples below leave `resource` unconstrained, so each one covers every durable queue in both modes.
 
 #### Create Durable Queue
 
 - **Action**: `create-durable-queues`
-- **Resource**: None (service-level permission)
+- **Resource**: None by default. With per-queue authorization, `DurableQueue::"<queue_id>"`. A create that omits `queue_id` is checked against the id the service assigns to the new queue, so it needs a grant that covers every queue.
 
 **Policy Example**:
 ```
 permit(
   principal == Principal::"thumbnail-service",
-  action == Action::"event-consumer-service:create-durable-queues"
+  action == Action::"event-consumer-service:create-durable-queues",
+  resource
 );
 ```
 
 #### Update Durable Queue
 
 - **Action**: `create-durable-queues`
-- **Resource**: None (service-level permission)
+- **Resource**: None by default. With per-queue authorization, `DurableQueue::"<queue_id>"`.
 
 Updating the filters on an existing durable queue is authorized by the same action as creating one, so the policy example above covers it. No `update-durable-queues` action exists.
 
 #### Consume from Durable Queue
 
 - **Action**: `consume-durable-queues`
-- **Resource**: None (service-level permission)
+- **Resource**: None by default. With per-queue authorization, `DurableQueue::"<queue_id>"`.
 
 **Policy Example**:
 ```
 permit(
   principal == Principal::"thumbnail-service",
-  action == Action::"event-consumer-service:consume-durable-queues"
+  action == Action::"event-consumer-service:consume-durable-queues",
+  resource
 );
 ```
 
 #### Delete Durable Queue
 
 - **Action**: `delete-durable-queues`
-- **Resource**: None (service-level permission)
+- **Resource**: None by default. With per-queue authorization, `DurableQueue::"<queue_id>"`.
 
 **Policy Example**:
 ```
 permit(
   principal == Principal::"thumbnail-service",
-  action == Action::"event-consumer-service:delete-durable-queues"
+  action == Action::"event-consumer-service:delete-durable-queues",
+  resource
 );
 ```
+
+### Per-Queue Authorization
+
+Per-queue authorization lets each durable queue have its own policies: for example, service A may use queue A, service B may use its two queues, and administrators may delete any queue. It is optional and off by default.
+
+With per-queue authorization on, each durable-queue check names its queue as the resource `DurableQueue::"<queue_id>"`. The actions are the same three, and updating a queue stays under `create-durable-queues`. Each call is still one check, and the permission service decides it from your policies:
+
+- A policy whose `resource` names a queue, such as `resource == DurableQueue::"service-a-events"`, applies to that queue only.
+- A policy that leaves `resource` unconstrained applies to every queue. This is how an "all queues" grant is written, and it is what every durable-queue grant written for the deployment-wide checks already looks like.
+
+#### Configuration
+
+| Variable | Helm value | Description |
+|----------|------------|-------------|
+| `OMNI_EVENTS_PER_QUEUE_PERMISSIONS_ENABLED` | `permissions.per_queue.enabled` | Name the queue in every durable-queue check (`true`), or name no resource (`false`, the default). Requires `OMNI_EVENTS_PERMISSIONS_ENABLED` (Helm `permissions.enabled`) to be `true`; otherwise the service refuses to start and the chart refuses to render. |
+
+#### Turning It On
+
+1. **Register `DurableQueue` and `EventResourceId` as resource types of `event-consumer-service` in the permission service.** This step is required. The service names `DurableQueue` in per-queue checks and `EventResourceId` in [fine-grained event checks](#fine-grained-permissions-for-arbitrary-event-types). Register both, and keep them registered together: when only some of a service's resource types are registered, a permission service that stores its metadata in a database can identify callers by a different principal claim on checks for the unregistered ones, so existing grants for them stop matching. Leave both at the default evaluation priority, `forbid`, so that a `forbid` policy always wins over a `permit` in the same order group. That is also how the permission service treats them while they are unregistered, so registering them changes no decision by itself. In a permission service whose service metadata is seeded from its Helm values, add both types under the `event-consumer-service` entry's `resourceTypes`. Keep everything the entry already has: its actions, and its `principal.idClaim` if it sets one.
+
+   ```yaml
+   database:
+     init:
+       services:
+         - name: "event-consumer-service"
+           actions:
+             - "consume-all-storage-create-events"
+             - "consume-all-storage-delete-events"
+             - "consume-durable-queues"
+             - "create-durable-queues"
+             - "delete-durable-queues"
+             - "inspect-and-replay-all-dlq"
+           resourceTypes:
+             - type: "DurableQueue"
+             - type: "EventResourceId"
+   ```
+
+   A permission service that stores its metadata in a database can register the types through its service-metadata API instead, with one `PUT /v1beta/services/event-consumer-service/resource-types/<type>/` per type. Register `EventResourceId` first, so `DurableQueue` is never registered without it.
+2. **Turn on the switch.** Your existing durable-queue grants leave `resource` unconstrained, so they keep matching every queue: turning the switch on changes no decision.
+3. **Add per-queue grants** for every queue each principal uses. The service's INFO log lines `Durable queue created` and `Durable queue attached (existing)` name each queue id with the principal that created or attached to it. Take consumers from your clients' own configuration, where each client's `queue_id` is set; the service's logs name a consuming principal only in some cases, so they do not list every consumer.
+4. **Narrow or remove the broad grants** of the three durable-queue actions only (see [What To Know Before Narrowing Grants](#what-to-know-before-narrowing-grants)). Isolation starts here: until the unconstrained grants are gone, they still cover every queue.
+
+#### Policy Examples
+
+```
+// Service A may create, update and consume from its one queue.
+permit(
+  principal == Principal::"service-a",
+  action in [
+    Action::"event-consumer-service:create-durable-queues",
+    Action::"event-consumer-service:consume-durable-queues"
+  ],
+  resource == DurableQueue::"service-a-events"
+);
+```
+
+```
+// Service B may use two queues: one policy per queue.
+permit(
+  principal == Principal::"service-b",
+  action in [
+    Action::"event-consumer-service:create-durable-queues",
+    Action::"event-consumer-service:consume-durable-queues"
+  ],
+  resource == DurableQueue::"service-b-events"
+);
+```
+
+```
+permit(
+  principal == Principal::"service-b",
+  action in [
+    Action::"event-consumer-service:create-durable-queues",
+    Action::"event-consumer-service:consume-durable-queues"
+  ],
+  resource == DurableQueue::"service-b-backfill"
+);
+```
+
+```
+// Administrators may delete any durable queue: resource is left unconstrained.
+permit(
+  principal in Group::"queue-admins",
+  action == Action::"event-consumer-service:delete-durable-queues",
+  resource
+);
+```
+
+```
+// Service C may use every queue whose id starts with "service-c-".
+permit(
+  principal == Principal::"service-c",
+  action in [
+    Action::"event-consumer-service:create-durable-queues",
+    Action::"event-consumer-service:consume-durable-queues"
+  ],
+  resource
+)
+when { resource.id like "service-c-*" };
+```
+
+End a prefix with a delimiter, as `"service-c-*"` does: `like "service-c*"` would also match a queue named `service-cache`. A group in the policy head (`principal in Group::"<group>"`) grants a queue to every member of the group.
+
+#### What To Know Before Narrowing Grants
+
+- **Server-assigned ids.** A create that omits `queue_id` is checked against the id the service assigns, which no per-queue grant can name in advance. Only a principal whose create grant covers every queue can create such queues; a principal whose grants name its queues supplies its own `queue_id`.
+- **Sharing a queue.** Two principals granted the same queue share it, which is how a queue is shared on purpose. A create naming a queue the caller is not granted is refused with `PERMISSION_DENIED` whether or not the queue exists.
+- **A missing consume grant can lose messages.** A consumer that a too-narrow grant refuses cannot attach to its queue, and a durable queue that goes without a consumer for the deployment's idle window (24 hours by default) is deleted along with its messages. Add the consume grants before you narrow the broad ones.
+- **Changes take time to reach every pod.** Each service pod caches both allowed and refused decisions for `OMNI_EVENTS_PERMISSIONS_TTL_SECONDS` (600 seconds by default), so a new grant or a revocation takes up to that long to apply. A consume stream that is already open is not checked again; it keeps running, and each event on it is still checked against the consumer's event permissions.
+- **Handing a queue over.** Moving a queue to another principal, or following an identity-provider migration, means editing its policies; the queue and its messages are untouched.
+- **Deleted queues keep their policies.** A policy that names a queue stays in the permission service after the queue is deleted, and it also covers a new queue created later with the same id.
+- **Turning it off again.** Turning per-queue authorization off, or moving to a release without it, removes the resource from every check. Policies that depend on the resource (`resource == DurableQueue::"…"`, `resource is DurableQueue`, or a condition on `resource`) then stop matching, so a principal that holds only per-queue grants is refused every durable-queue operation until it has a grant that leaves `resource` unconstrained. Per-queue `forbid` policies stop applying the same way, so a grant that leaves `resource` unconstrained reaches the queues they protected again.
+- **Dead-letter access stays deployment-wide.** `inspect-and-replay-all-dlq` names no queue in either mode. Per-event authorization of the events on a queue works the same in both modes.
+- **Event permissions stay as they are.** The storage-event actions (`consume-all-storage-create-events`, `consume-all-storage-delete-events`) are checked with no resource in both modes, and configured event permissions are checked on `EventResourceId`. A grant of them limited to a durable queue never matches, so the stream's events of those types are refused and removed from the queue. Narrow only the three durable-queue actions.
+- **Delegating policy editing.** The permission service's own `permissions:edit` action can be granted on `DurableQueue::"<queue_id>"`, which lets a team manage the policies that name its own queue.
 
 ### Durable Queue Event Permissions
 
 When consuming from a durable queue, **additional permissions checks** are performed on individual events based on their event type.
 
 **For storage events**, the service checks:
-- `storage.file.created` → Action: `consume-all-storage-create-events`
-- `storage.file.deleted` → Action: `consume-all-storage-delete-events`
+- `omni.storage.created` (file created) → Action: `consume-all-storage-create-events`
+- `omni.storage.dir_created` (directory created) → Action: `consume-all-storage-create-events`
+- `omni.storage.deleted` (file deleted) → Action: `consume-all-storage-delete-events`
+- `omni.storage.dir_deleted` (directory deleted) → Action: `consume-all-storage-delete-events`
 
 **Policy Example**:
 ```
-// Allow thumbnail service to consume all file creation events
+// Allow thumbnail service to consume all file and directory creation events
 permit(
   principal == Principal::"thumbnail-service",
-  action == Action::"event-consumer-service:consume-all-storage-create-events"
+  action == Action::"event-consumer-service:consume-all-storage-create-events",
+  resource
 );
 ```
 
 **For non-storage events** with configured permissions (see the Fine-Grained Permissions for Arbitrary Event Types section below), the action and resource from the configuration are used.
+
+An event on a durable queue that the consuming principal is not authorized for is removed from the queue without being delivered, and granting the permission later does not bring it back. Grant the event permissions before the principal starts consuming.
 
 ### Non-Durable Queue Permissions
 
@@ -211,41 +354,39 @@ The following event types are treated as storage events:
 - `omni.storage.dir_created` - Directory created
 - `omni.storage.dir_deleted` - Directory deleted
 
-(Note: The actual event type strings may vary based on your storage service configuration)
-
 ### How Storage Permissions Work
 
 **For non-durable queues**, the Event Consumer Service queries the **Storage API** to check if the user has access to the files/directories in the events.
 
 This is sometimes called **"docs" permissions** because it's based on the actual documents/files the user can access in storage.
 
-#### For `storage.file.created` Events
+#### For `omni.storage.created` Events
 
 When a file is created:
-1. The consumer service checks if the user has access to the **parent directory**
-2. If they have any files in that directory (i.e., they can "see" the directory), they receive the event
+1. The consumer service checks if the user may list the **parent directory** in storage (an empty listing counts)
+2. If they may, they receive the event
 3. The file is added to a cache so that if it's deleted later, the service knows they should receive the delete event
 
-#### For `storage.file.deleted` Events
+#### For `omni.storage.deleted` Events
 
 When a file is deleted:
-1. The service checks if the user had access to that file (from the cache or by checking the parent directory)
-2. If they had access, they receive the delete event
+1. The service checks that it already knows the user could see the file (it is in the cache) and that the user may still list the parent directory
+2. If both hold, they receive the delete event
 3. The file is removed from the cache
 
-#### For `storage.dir_created` Events
+#### For `omni.storage.dir_created` Events
 
 When a directory is created:
-1. The service checks if the user has access to the **parent directory**
-2. It queries the Storage API to see if they have any files in the **new directory**
-3. If they have files in the new directory, they receive the event
+1. The service checks if the user may list the **parent directory**
+2. It checks if they may list the **new directory**
+3. If they may list both, they receive the event
 4. The directory is added to the cache
 
-#### For `storage.dir_deleted` Events
+#### For `omni.storage.dir_deleted` Events
 
 When a directory is deleted:
-1. The service checks if the user had access to the directory (from the cache)
-2. It checks if they still have files in that "deleted" directory (in case it's a synthetic delete event)
+1. The service checks that it already knows the user could see the directory (it is in the cache) and that the user may still list the parent directory
+2. It checks that the directory can no longer be listed (in case it's a synthetic delete event)
 3. If the directory was truly deleted for them, they receive the event
 4. The directory is removed from the cache
 
@@ -282,15 +423,15 @@ storage_permissions_endpoints:
   - https://s3-storage-api.example.com
 ```
 
-Currently, the first endpoint in the list is used. In the future, routing rules will determine which endpoint to use based on the event's `resource_id`.
+Only the first endpoint in the list is used; any others are ignored.
 
 ### Storage Permissions with Durable Queues
 
 **Important difference**: When using **durable queues**, storage events don't use the Storage API "docs" permissions.
 
 Instead, they use simple action-based permissions:
-- `storage.file.created` → `consume-all-storage-create-events`
-- `storage.file.deleted` → `consume-all-storage-delete-events`
+- `omni.storage.created` and `omni.storage.dir_created` → `consume-all-storage-create-events`
+- `omni.storage.deleted` and `omni.storage.dir_deleted` → `consume-all-storage-delete-events`
 
 **Why?** Durable queues are typically used by services (not end users) that need to process all storage events, not just those for files they own.
 
@@ -299,13 +440,15 @@ Instead, they use simple action-based permissions:
 // Thumbnail service can consume all file creation events
 permit(
   principal == Principal::"thumbnail-service",
-  action == Action::"event-consumer-service:consume-all-storage-create-events"
+  action == Action::"event-consumer-service:consume-all-storage-create-events",
+  resource
 );
 
 // Audit service can consume all file deletion events
 permit(
   principal == Principal::"audit-service",
-  action == Action::"event-consumer-service:consume-all-storage-delete-events"
+  action == Action::"event-consumer-service:consume-all-storage-delete-events",
+  resource
 );
 ```
 
@@ -377,7 +520,7 @@ The service makes this permissions check:
 ```
 // Allow user to see events for project-123
 permit(
-  principal == Principal::"user@example.com",
+  principal == Principal::"user-1234",
   action == Action::"event-consumer-service:read-project",
   resource == EventResourceId::"/projects/project-123"
 );
@@ -387,23 +530,26 @@ permit(
 ```
 // Allow admin to see all project events
 permit(
-  principal == Principal::"admin@example.com",
-  action == Action::"event-consumer-service:read-project"
+  principal == Principal::"admin-5678",
+  action == Action::"event-consumer-service:read-project",
+  resource
 );
 ```
 
-**Hierarchical Policy**:
+**Hierarchical Policy** (a resource_id prefix):
 ```
-// Allow user to see events for any project they own
+// Allow user to see events for every project under /projects/team-a/
 permit(
-  principal == Principal::"user@example.com",
+  principal == Principal::"user-1234",
   action == Action::"event-consumer-service:read-project",
-  resource == EventResourceId
+  resource is EventResourceId
 )
 when {
-  resource in Principal::"user@example.com"
+  resource.id like "/projects/team-a/*"
 };
 ```
+
+The resource the service sends carries only its type and its id (the event's `resource_id`), so conditions can read `resource.id` and `resource.type` and nothing else.
 
 ### Complete Configuration Example
 
@@ -438,38 +584,36 @@ event_permissions:
 
 **Corresponding Policies**:
 ```
-// User can see their own project events
+// User can see events for the projects under their team's folder
 permit(
-  principal == Principal::"user@example.com",
+  principal == Principal::"user-1234",
   action in [
     Action::"event-consumer-service:read-project"
   ],
-  resource == EventResourceId
+  resource is EventResourceId
 )
 when {
-  // Check if resource (project) is owned by user
-  resource.owner == principal.id
+  resource.id like "/projects/team-a/*"
 };
 
-// User can see thumbnails for files they can access
+// User can see thumbnails for the files under their own folder
 permit(
-  principal == Principal::"user@example.com",
+  principal == Principal::"user-1234",
   action == Action::"event-consumer-service:read-thumbnail",
-  resource == EventResourceId
+  resource is EventResourceId
 )
 when {
-  // Check via storage permissions
-  resource.accessible_by(principal)
+  resource.id like "/users/user-1234/*"
 };
 
-// All users can see notification events for their own notifications
+// Members of the support group can see support notification events
 permit(
-  principal,
+  principal in Group::"support",
   action == Action::"event-consumer-service:read-notification",
-  resource == EventResourceId
+  resource is EventResourceId
 )
 when {
-  resource.recipient == principal.id
+  resource.id like "/notifications/support/*"
 };
 ```
 
@@ -487,7 +631,7 @@ Here's how permissions are checked when consuming events:
                  ▼
 ┌─────────────────────────────────────────┐
 │ Is it a storage event?                  │
-│ (storage.created, storage.deleted, etc) │
+│ (the four omni.storage.* event types)   │
 └────────┬─────────────────────┬──────────┘
          │ Yes                 │ No
          ▼                     ▼
@@ -532,16 +676,19 @@ Here's how permissions are checked when consuming events:
          ▼                     ▼
 ┌────────────────────┐  ┌──────────────────────────┐
 │ Check:             │  │ Is event_type configured │
-│ - storage.created  │  │ in permissions.yml?      │
-│   → consume-all-   │  └──────┬──────────────┬────┘
-│     storage-create │         │ Yes          │ No
-│     -events        │         ▼              ▼
-│ - storage.deleted  │  ┌────────────────┐ ┌───────┐
-│   → consume-all-   │  │ Check perms    │ │ Allow │
-│     storage-delete │  │ API with       │ └───────┘
-│     -events        │  │ action +       │
-└────────┬───────────┘  │ resource_id    │
-         │              └────────┬───────┘
+│ - omni.storage.    │  │ in permissions.yml?      │
+│   created and      │  └──────┬──────────────┬────┘
+│   dir_created      │         │ Yes          │ No
+│   → consume-all-   │         ▼              ▼
+│     storage-create │  ┌────────────────┐ ┌───────┐
+│     -events        │  │ Check perms    │ │ Allow │
+│ - omni.storage.    │  │ API with       │ └───────┘
+│   deleted and      │  │ action +       │
+│   dir_deleted      │  │ resource_id    │
+│   → consume-all-   │  └────────┬───────┘
+│     storage-delete │           │
+│     -events        │           │
+└────────┬───────────┘           │
          │                       │
          ▼                       ▼
 ┌─────────────────────────────────────────┐
@@ -558,12 +705,14 @@ Here's how permissions are checked when consuming events:
 
 | Scenario | Queue Type | Event Type | Permission Check |
 |----------|-----------|------------|------------------|
-| Create queue | Durable | N/A | `create-durable-queues` |
-| Delete queue | Durable | N/A | `delete-durable-queues` |
-| Consume from queue | Durable | N/A | `consume-durable-queues` |
-| Storage create event | Durable | storage.* | `consume-all-storage-create-events` |
-| Storage delete event | Durable | storage.* | `consume-all-storage-delete-events` |
-| Storage event | Non-durable | storage.* | Storage API "docs" permissions |
+| Create queue (or attach to an existing one) | Durable | N/A | `create-durable-queues`; with [per-queue authorization](#per-queue-authorization), on `DurableQueue::"<queue_id>"` |
+| Update queue filters | Durable | N/A | `create-durable-queues`; with per-queue authorization, on `DurableQueue::"<queue_id>"` |
+| Delete queue | Durable | N/A | `delete-durable-queues`; with per-queue authorization, on `DurableQueue::"<queue_id>"` |
+| Consume from queue | Durable | N/A | `consume-durable-queues`; with per-queue authorization, on `DurableQueue::"<queue_id>"` |
+| Inspect and replay dead-lettered messages | Durable | N/A | `inspect-and-replay-all-dlq` (deployment-wide in both modes) |
+| Storage create event | Durable | `omni.storage.created`, `omni.storage.dir_created` | `consume-all-storage-create-events` |
+| Storage delete event | Durable | `omni.storage.deleted`, `omni.storage.dir_deleted` | `consume-all-storage-delete-events` |
+| Storage event | Non-durable | The four `omni.storage.*` [event types](#storage-event-types) | Storage API "docs" permissions |
 | Configured event | Either | Any | Configured action + EventResourceId |
 | Unconfigured event | Either | Any | No check (allowed) |
 | Publishing | N/A | Any | `publish-event` with EventType |
@@ -578,21 +727,26 @@ The thumbnail service needs to process all file creation events.
 ```
 permit(
   principal == Principal::"thumbnail-service",
-  action == Action::"event-consumer-service:create-durable-queues"
+  action == Action::"event-consumer-service:create-durable-queues",
+  resource
 );
 
 permit(
   principal == Principal::"thumbnail-service",
-  action == Action::"event-consumer-service:consume-durable-queues"
+  action == Action::"event-consumer-service:consume-durable-queues",
+  resource
 );
 
 permit(
   principal == Principal::"thumbnail-service",
-  action == Action::"event-consumer-service:consume-all-storage-create-events"
+  action == Action::"event-consumer-service:consume-all-storage-create-events",
+  resource
 );
 ```
 
 **No YAML configuration needed** - the service uses simple action-based permissions.
+
+The first two policies cover every durable queue. Where the deployment enforces [per-queue authorization](#per-queue-authorization), limit them to the service's own queue by replacing `resource` with `resource == DurableQueue::"thumbnail-uploads"` (the service's `queue_id`). Leave the third policy as it is: a storage-event grant limited to a queue never matches (see [What To Know Before Narrowing Grants](#what-to-know-before-narrowing-grants)).
 
 ### Example 2: User Dashboard (Non-Durable Queue)
 
@@ -616,17 +770,14 @@ A service that shows users events for projects they have access to.
 
 **Permissions Policies**:
 ```
+// Members of a project's group see that project's events
 permit(
-  principal,
+  principal in Group::"project-123-members",
   action in [
     Action::"event-consumer-service:read-project"
   ],
-  resource == EventResourceId
-)
-when {
-  // User has access if they're a member of the project
-  resource.members.contains(principal.id)
-};
+  resource == EventResourceId::"/projects/project-123"
+);
 ```
 
 **YAML Configuration**:
@@ -651,11 +802,12 @@ Create dedicated service principals for services using durable queues:
 ```
 permit(
   principal == Principal::"service:thumbnail-generator",
-  action == Action::"event-consumer-service:create-durable-queues"
+  action == Action::"event-consumer-service:create-durable-queues",
+  resource
 );
 ```
 
-The durable-queue actions are deployment-wide rather than per-queue, so anyone granted them can reach any durable queue whose `queue_id` they know. Keep the grants on named service principals rather than on broad user groups, and give each service a namespaced `queue_id` (`<service-name>-<purpose>`) so queues stay attributable.
+By default the durable-queue actions are deployment-wide, so anyone granted them can reach any durable queue whose `queue_id` they know. Keep the grants on named service principals rather than on broad user groups, and give each service a namespaced `queue_id` (`<service-name>-<purpose>`) so queues stay attributable. To limit each service to its own queues, turn on [per-queue authorization](#per-queue-authorization) and grant each service its queues by id or by id prefix.
 
 ### 2. Document Your Permission Requirements
 
@@ -675,11 +827,10 @@ Consuming Permission (fine-grained):
   
 Example policy:
   permit(
-    principal,
+    principal in Group::"project-123-members",
     action == Action::"event-consumer-service:read-project",
-    resource == EventResourceId
-  )
-  when { resource.members.contains(principal.id) };
+    resource == EventResourceId::"/projects/project-123"
+  );
 """
 ```
 
@@ -703,14 +854,14 @@ Log and monitor permission denials to detect:
 For resource hierarchies, use hierarchical policies:
 
 ```
-// Allow user to see events for anything in their workspace
+// Allow user to see events for anything in their team's workspace
 permit(
-  principal == Principal::"user@example.com",
+  principal == Principal::"user-1234",
   action == Action::"event-consumer-service:read-file",
-  resource == EventResourceId
+  resource is EventResourceId
 )
 when {
-  resource.path.startsWith("/workspaces/" + principal.workspace_id + "/")
+  resource.id like "/workspaces/team-a/*"
 };
 ```
 
@@ -719,22 +870,23 @@ when {
 ### "Permission denied" when publishing
 
 **Check**:
-1. Is `OMNI_EVENTS_PERMISSIONS_ENDPOINT` configured?
-2. Does your principal have `publish-event` permission for the EventType?
-3. Is your auth token valid and not expired?
+1. Does your principal have `publish-event` permission for the EventType? This error means the deployment checks permissions (`OMNI_EVENTS_PERMISSIONS_ENABLED=true`) and your permissions service denied the request.
+2. Is your auth token valid and not expired?
+3. Was the permission granted only recently? The service caches permission decisions, by default for 600 seconds, so a change can take that long to apply.
 
 ### "Permission denied" when creating durable queue
 
 **Check**:
 1. Does your principal have `create-durable-queues` permission?
-2. Is your auth token valid?
+2. If the deployment enforces [per-queue authorization](#per-queue-authorization), does a policy grant `create-durable-queues` on `DurableQueue::"<queue_id>"`, or on every queue? A create that omits `queue_id` needs a grant on every queue.
+3. Is your auth token valid?
 
 ### Not receiving storage events (non-durable)
 
 **Check**:
 1. Is `storage_permissions_endpoints` configured correctly in the YAML file?
-2. Does the Storage API show that the user has access to files in the relevant directories?
-3. Are the event types correct? (Check the actual event type strings used by your storage service)
+2. Can the user list the relevant directories in the Storage API?
+3. Do your filters name the storage event types exactly as listed in [Storage Event Types](#storage-event-types)?
 
 ### Not receiving events with fine-grained permissions
 

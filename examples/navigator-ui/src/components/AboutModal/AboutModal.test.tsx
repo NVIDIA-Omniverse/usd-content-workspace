@@ -13,8 +13,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import { act } from "@testing-library/react";
+import { http, HttpResponse } from "msw";
+import { setupServer } from "msw/node";
+import { useAppStore } from "@/state/appStore";
 import { screen, userEvent } from "@/test-utils";
+import { testConnection, testEndpoints } from "@/test-utils/msw";
 import { renderModal, TestModalProps } from "@/test-utils/render";
+
+vi.mock("@/hooks/useAppConfig", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/hooks/useAppConfig")>();
+  return {
+    ...actual,
+    useAppConfig: () => ({ defaultDiscovery: "", requestTimeout: 30000, batchSize: 25 }),
+  };
+});
 
 const onClose = vi.fn();
 
@@ -25,6 +38,10 @@ const modal: TestModalProps<"about"> = {
 };
 
 describe("AboutModal", () => {
+  afterEach(() => {
+    onClose.mockClear();
+  });
+
   it("displays the application name", async () => {
     await renderModal(modal);
 
@@ -53,6 +70,12 @@ describe("AboutModal", () => {
     expect(link.target).toBe("_blank");
   });
 
+  it("does not display services without a connection", async () => {
+    await renderModal(modal);
+
+    expect(screen.queryByText("Services")).toBeNull();
+  });
+
   it("displays a close button", async () => {
     await renderModal(modal);
 
@@ -65,5 +88,94 @@ describe("AboutModal", () => {
     await userEvent.click(screen.getByRole("button", { name: "Close" }));
 
     expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  describe("with a connection", () => {
+    const server = setupServer(...testEndpoints);
+
+    const connectionModal: TestModalProps<"about"> = {
+      ...modal,
+      innerProps: { endpoint: testConnection.endpoint },
+    };
+
+    beforeAll(() => {
+      server.listen();
+    });
+
+    afterAll(() => {
+      server.close();
+    });
+
+    beforeEach(() => {
+      act(() => {
+        useAppStore.setState(useAppStore.getInitialState());
+        useAppStore.setState({
+          endpoints: new Set([testConnection.endpoint]),
+          connections: { [testConnection.endpoint]: testConnection },
+        });
+        useAppStore.getState().clearDiscoveryCache();
+      });
+      vi.spyOn(console, "warn").mockReturnValue(undefined);
+    });
+
+    afterEach(() => {
+      server.resetHandlers(...testEndpoints);
+      vi.restoreAllMocks();
+    });
+
+    it("displays the discovery deployment under the services heading", async () => {
+      await renderModal(connectionModal);
+
+      expect(screen.getByRole("heading", { name: "Services" })).toBeVisible();
+      expect(screen.getByText("discovery")).toBeVisible();
+      expect(screen.queryByText("test-endpoint")).toBeNull();
+    });
+
+    it("displays all services with their versions from discovery v2", async () => {
+      server.use(
+        http.get("http://discovery/api/v2/services", () =>
+          HttpResponse.json({
+            "schema-version": 2,
+            services: [
+              { name: "storage-service", version: "1.2.5-hf.6" },
+              { name: "usdsearch-api-gateway", version: "1.29.5" },
+              { name: "static-service" },
+            ],
+          })
+        )
+      );
+
+      await renderModal(connectionModal);
+
+      expect(await screen.findByText("storage-service")).toBeVisible();
+      expect(screen.getByText("1.2.5-hf.6")).toBeVisible();
+      expect(screen.getByText("usdsearch-api-gateway")).toBeVisible();
+      expect(screen.getByText("1.29.5")).toBeVisible();
+      expect(screen.getByText("static-service").closest("li")).toHaveTextContent(/^static-service$/);
+    });
+
+    it("displays service names without versions on the discovery v1 fallback", async () => {
+      await renderModal(connectionModal);
+
+      const service = await screen.findByText("Storage Service");
+      expect(service.closest("li")).toHaveTextContent(/^Storage Service$/);
+    });
+
+    it("displays an error when discovery fails", async () => {
+      server.use(
+        http.get("http://discovery/api/v2/services", () => new HttpResponse(null, { status: 404 })),
+        http.get("http://discovery/api/v1/services", () => new HttpResponse(null, { status: 500 }))
+      );
+
+      await renderModal(connectionModal);
+
+      expect(await screen.findByText("Failed to load services")).toBeVisible();
+    });
+
+    it("does not display services when the connection no longer exists", async () => {
+      await renderModal({ ...modal, innerProps: { endpoint: "http://removed-endpoint" } });
+
+      expect(screen.queryByText("Services")).toBeNull();
+    });
   });
 });

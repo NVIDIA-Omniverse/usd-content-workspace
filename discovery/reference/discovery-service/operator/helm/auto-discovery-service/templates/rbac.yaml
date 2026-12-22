@@ -14,32 +14,60 @@
 # limitations under the License.
 
 {{- if .Values.rbac.create }}
+{{- $name := include "discovery.rbacName" . }}
+{{- $rules := include "discovery.rbacRules" . }}
+{{- if .Values.rbac.clusterWide }}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: {{ include "discovery.fullname" . }}
+  name: {{ $name }}
   labels:
     {{- include "discovery.labels" . | nindent 4 }}
-rules:
-  - apiGroups: [""]
-    resources: ["services"]
-    verbs: ["list", "watch", "get"]
-  - apiGroups: ["projectcontour.io"]
-    resources: ["httpproxies"]
-    verbs: ["list", "watch", "get"]
+{{ $rules }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
-  name: {{ include "discovery.fullname" . }}
+  name: {{ $name }}
   labels:
     {{- include "discovery.labels" . | nindent 4 }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
-  name: {{ include "discovery.fullname" . }}
+  name: {{ $name }}
 subjects:
   - kind: ServiceAccount
     name: {{ include "discovery.serviceAccountName" . }}
     namespace: {{ .Release.Namespace }}
+{{- else }}
+{{- range $i, $ns := include "discovery.watchedNamespaces" . | splitList "," }}
+{{- if $i }}
+---
+{{- end }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "discovery.labels" $ | nindent 4 }}
+{{ $rules }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "discovery.labels" $ | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "discovery.serviceAccountName" $ }}
+    namespace: {{ $.Release.Namespace }}
+{{- end }}
+{{- end }}
 {{- end }}

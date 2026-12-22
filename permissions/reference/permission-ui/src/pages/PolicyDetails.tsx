@@ -1,19 +1,18 @@
-/*
- * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
- * SPDX-License-Identifier: Apache-2.0
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+// SPDX-FileCopyrightText: Copyright 2026 NVIDIA CORPORATION & AFFILIATES
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 import { CodeHighlight } from "@mantine/code-highlight";
 import {
   Alert,
@@ -184,9 +183,7 @@ export function PolicyDetails() {
               </Table.Tr>
               <Table.Tr>
                 <Table.Th>Order</Table.Th>
-                <Table.Td>
-                  {data.order != null ? data.order : "Auto"}
-                </Table.Td>
+                <Table.Td>{data.order != null ? data.order : "Auto"}</Table.Td>
               </Table.Tr>
               <Table.Tr>
                 <Table.Th>Comment</Table.Th>
@@ -214,9 +211,7 @@ export function PolicyDetails() {
               {data.created_at && (
                 <Table.Tr>
                   <Table.Th>Created at</Table.Th>
-                  <Table.Td>
-                    {data.created_at.toLocaleString()}
-                  </Table.Td>
+                  <Table.Td>{data.created_at.toLocaleString()}</Table.Td>
                 </Table.Tr>
               )}
             </Table.Tbody>

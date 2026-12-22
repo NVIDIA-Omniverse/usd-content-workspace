@@ -30,7 +30,10 @@ pub mod v1alpha {
     use futures::{stream::BoxStream, TryStreamExt};
     use tonic::Status;
 
-    use crate::common::clients::filefolder::{grpc, rest, types::v1alpha::*};
+    use crate::common::clients::{
+        filefolder::{grpc, rest, types::v1alpha::*},
+        utils::Request,
+    };
 
     #[derive(Debug, Clone)]
     pub enum Client {
@@ -53,17 +56,23 @@ pub mod v1alpha {
             }
         }
 
-        pub async fn delete_folder(&self, request: DeleteFolderRequest) -> Result<DeleteFolderResponse, Status> {
+        pub async fn delete_folder(
+            &self,
+            request: impl Into<Request<DeleteFolderRequest>>,
+        ) -> Result<DeleteFolderResponse, Status> {
             match self {
-                Self::Grpc(client) => client.delete_folder(request).await,
-                Self::Rest(client) => client.delete_folder(request).await,
+                Self::Grpc(client) => client.delete_folder(request.into()).await,
+                Self::Rest(client) => client.delete_folder(request.into()).await,
             }
         }
 
-        pub async fn create_folder(&self, request: CreateFolderRequest) -> Result<CreateFolderResponse, Status> {
+        pub async fn create_folder(
+            &self,
+            request: impl Into<Request<CreateFolderRequest>>,
+        ) -> Result<CreateFolderResponse, Status> {
             match self {
-                Self::Grpc(client) => client.create_folder(request).await,
-                Self::Rest(client) => client.create_folder(request).await,
+                Self::Grpc(client) => client.create_folder(request.into()).await,
+                Self::Rest(client) => client.create_folder(request.into()).await,
             }
         }
 
@@ -102,7 +111,10 @@ pub mod v1beta {
     use futures::{stream::BoxStream, TryStreamExt};
     use tonic::Status;
 
-    use crate::common::clients::filefolder::{grpc, rest, types::v1beta::*};
+    use crate::common::clients::{
+        filefolder::{grpc, rest, types::v1beta::*},
+        utils::Request,
+    };
 
     #[derive(Debug, Clone)]
     pub enum Client {
@@ -125,10 +137,13 @@ pub mod v1beta {
             }
         }
 
-        pub async fn delete_folder(&self, request: DeleteFolderRequest) -> Result<DeleteFolderResponse, Status> {
+        pub async fn delete_folder(
+            &self,
+            request: impl Into<Request<DeleteFolderRequest>>,
+        ) -> Result<DeleteFolderResponse, Status> {
             match self {
-                Self::Grpc(client) => client.delete_folder(request).await,
-                Self::Rest(client) => client.delete_folder(request).await,
+                Self::Grpc(client) => client.delete_folder(request.into()).await,
+                Self::Rest(client) => client.delete_folder(request.into()).await,
             }
         }
 

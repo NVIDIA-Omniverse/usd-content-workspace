@@ -14,3 +14,4 @@
 // limitations under the License.
 
 pub mod capabilities;
+pub mod rest_capabilities;

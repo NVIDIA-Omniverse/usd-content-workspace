@@ -93,11 +93,10 @@ humantime = "2.3.0"
 [dev-dependencies]
 # Self-dependency with the feature on, so `tests/` binaries see the doubles.
 thumbnail-common = { path = ".", features = ["test-utils"] }
-# Dev-only, and it must stay that way: `thumbnail-common` is linked by `server`,
-# so a real dependency here would put the image codecs on the API deployment —
-# exactly what keeping `thumbnail-convert` a leaf crate prevents. Tests use it to
-# check `ALLOWED_EXTENSIONS` against the decoder set it publishes, instead of
-# maintaining a second copy of that list.
+# Dev-only to keep `thumbnail-common`'s production dependency graph codec-free.
+# `server` links codecs separately through `thumbnail-image-generation`. Tests
+# use this dependency to compare `ALLOWED_EXTENSIONS` with the converter's
+# published decoder set instead of maintaining a second copy of that list.
 thumbnail-convert = { path = "../thumbnail-convert" }
 tempfile.workspace = true
 serial_test.workspace = true

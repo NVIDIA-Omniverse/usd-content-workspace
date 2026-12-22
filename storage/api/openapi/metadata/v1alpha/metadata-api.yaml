@@ -15,9 +15,10 @@
 
 openapi: 3.0.0
 info:
-  description: NVIDIA Omniverse Storage API Metadata service
+  description: |
+    NVIDIA Omniverse Storage API Metadata service. Deprecated: superseded by the standalone metadata API (metadata-protos); will not be carried into v1beta2/v1. The operations keep working unchanged in v1alpha.
   title: nvidia.omniverse.storage.metadata.v1alpha
-  version: 1.0.0-beta.6.dev26+gfa7f6fe
+  version: 1.0.0-beta.11
 security:
   - bearerAuth: []
 paths:
@@ -44,6 +45,7 @@ paths:
         responses to requests via the `request_index` field on each response
         entry (the zero-based position of the originating entry in the
         request's `requests` array).
+      deprecated: true
       operationId: update_metadata_batch
       requestBody:
         content:
@@ -60,6 +62,7 @@ paths:
                 $ref: '#/components/schemas/UpdateMetadataBatchResponse'
     delete:
       summary: Delete one or more metadata values in a batch.
+      deprecated: true
       operationId: delete_metadata_batch
       requestBody:
         content:
@@ -77,6 +80,7 @@ paths:
   /metadata/query:
     post:
       summary: Query metadata values for a resource within a namespace.
+      deprecated: true
       operationId: query_metadata
       requestBody:
         content:
@@ -94,6 +98,7 @@ paths:
   /metadata/get:
     post:
       summary: Read one or more metadata values in a batch.
+      deprecated: true
       operationId: get_metadata_batch
       requestBody:
         content:

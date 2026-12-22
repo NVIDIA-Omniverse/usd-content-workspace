@@ -1,30 +1,28 @@
 <!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-# Choosing components
+# Capabilities
 
-Start from what your workflow needs to do, and stand up only the services that serve it. Most workflows start with the Storage Service; the others are optional.
+Follow a client connection from ingress through authentication and service discovery to content access. Applications use the remaining capabilities as needed. For installation steps, see [Full Deployment](deploy.md).
 
-| Your workflow needs to | Use |
+| Name | Capability |
 | --- | --- |
-| Browse content on an existing deployment | The [Navigator UI](connect.md) |
-| Embed content access in an application | [ovstorage](https://github.com/NVIDIA-Omniverse/ovstorage), whose `services-client` plugin reaches the Storage Service |
-| Serve content from S3 or Azure Blob Storage over gRPC and REST | Storage Service |
-| Let clients find the services and their API versions | Discovery operator |
-| Enforce access policy | Permission Service, with the Envoy auth extension for bearer-token authorization |
-| Look up users and groups | Microsoft Graph User Info Service |
-| Read and write key/value metadata on content | Metadata API, implemented by the Storage Service |
-| React to content changes | Event Aggregation Service (publish) and Event Consumer Service (consume), over RabbitMQ |
-| Generate previews of stored content | Thumbnail Service and its conversion worker |
+| [**Contour ingress**](full/ingress.md) | Routes HTTPS and gRPC requests from outside the cluster to the right services. |
+| [**Envoy authentication extension**](full/authentication.md) | Validates access tokens issued by your identity provider before requests reach protected services. |
+| [**Discovery Service**](full/discovery.md) | Gives clients one URL for finding service endpoints and supported API versions. |
+| [**User Info Service**](full/userinfo.md) | Looks up users, groups and memberships in Microsoft Entra ID through Microsoft Graph. |
+| [**Storage Service**](full/storage.md) | Reads and writes files and folders in S3 or Azure Blob Storage. Returns file contents or a temporary download URL and exposes available versions. With a metadata database, it also serves the [Metadata API](metadata.md). |
+| [**Permission Service**](full/permissions.md) | Evaluates whether a user or service can perform an action on a resource. Administrators manage policies through the Permission UI. |
+| [**Notifications**](full/notifications.md) | The **Event Aggregation Service** sends changes to **RabbitMQ**, which queues them for delivery. The **Event Consumer Service** delivers matching events to subscribers watching a file or directory. |
+| [**Thumbnail Service**](full/thumbnails.md) | Generates previews with a conversion worker and associates each preview with its source asset. |
+| [**Storage Navigator**](full/navigator.md) | Gives users a browser interface for finding, uploading and downloading content and inspecting metadata. |
+| [**Live Edit Service**](full/live-edit.md) | Lets multiple users edit USD layers together. This optional service comes from the companion ovlive project. |
+| [**USD Search (experimental)**](full/usd-search.md) | Finds assets by text or image. All search users share the indexer’s view of Storage. |
 
-## Order to stand them up
+## Discovery is always required
 
-1. **Storage Service** over your bucket or container. It implements the Storage and Metadata APIs.
-2. **Discovery**, so clients resolve service endpoints from one discovery URL. The Storage Service advertises its capabilities through the Discovery `CapabilitiesService`.
-3. **Permissions and user identity**, when access must be checked per user or group. The Storage Service calls the Permission Service for access checks.
-4. **Notifications**, when consumers must react to changes. The Storage Service publishes change events through the publisher API.
-5. **Thumbnails**, when you need previews. The Thumbnail Service reads from Storage gRPC and generates thumbnails from storage create events.
+Every supported deployment includes the Discovery Service, even a minimal one with only Storage. Clients such as Kit, the Client Library and Storage Navigator start from a Discovery URL. From it they get each service's endpoint, the API versions it supports and the sign-in settings for your identity provider. Add other capabilities only when a workflow needs them.
 
-## Related repositories
+Some clients can also connect to a Storage endpoint directly, for example with the Client Library's `OMNI_STORAGE_HOST` and `OMNI_STORAGE_PORT` settings or a `grpc://` address in ovstorage. Use a direct connection only for development and testing. It skips the API versions and sign-in settings that Discovery provides, so it isn't a supported way to deploy.
 
-Packaging, live editing, caching, and search are separate products. See [where usd-content-workspace fits](../overview/content_services.md).
+Choose a [Quickstart](quickstart.rst) or [customize an API implementation](customize.rst). If an operator gave you a Discovery URL, [test with curl](full/test-with-curl.md). For search, packaging and caching, see [how the repositories fit together](../overview/content_services.md#how-the-repositories-fit-together).

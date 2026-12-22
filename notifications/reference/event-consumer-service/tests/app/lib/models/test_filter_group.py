@@ -84,32 +84,6 @@ def test_raises_value_error_for_invalid_model():
         FilterGroup.from_json_string(json_str)
 
 
-class TestAddedGroups:
-    def test_returns_groups_that_are_in_new_list_and_not_in_old_list(self, mocker):
-        old_groups = [filter_group()]
-        new_groups = [filter_group()]
-        spy = mocker.patch.object(
-            FilterGroup, "_groups_in_first_list_but_not_second", return_value="results"
-        )
-
-        assert FilterGroup.added_groups(old_groups, new_groups) == "results"
-
-        spy.assert_called_once_with(new_groups, old_groups)
-
-
-class TestRemovedGroups:
-    def test_returns_groups_that_are_in_old_list_and_not_in_new_list(self, mocker):
-        old_groups = [filter_group()]
-        new_groups = [filter_group()]
-        spy = mocker.patch.object(
-            FilterGroup, "_groups_in_first_list_but_not_second", return_value="results"
-        )
-
-        assert FilterGroup.removed_groups(old_groups, new_groups) == "results"
-
-        spy.assert_called_once_with(old_groups, new_groups)
-
-
 class TestValidateStorageEventsRequireResourceFilters:
     @pytest.mark.parametrize("event_type", STORAGE_EVENTS)
     def test_raises_error_for_storage_events_with_no_resource_filter(self, event_type):
@@ -173,22 +147,6 @@ class TestValidateStorageEventGroups:
                 "folders values are supported",
             ):
                 FilterGroup(event_type=STORAGE_CREATED, filters=(rf,))
-
-
-class TestGroupsInFirstListButNotSecond:
-    def test_returns_only_groups_that_are_in_the_first_list_and_not_in_the_second_list(
-        self,
-    ):
-        only_in_first = filter_group()
-        in_both = filter_group()
-        only_in_second = filter_group()
-
-        first_group = [only_in_first, in_both]
-        second_group = [in_both, only_in_second]
-
-        assert FilterGroup._groups_in_first_list_but_not_second(
-            first_group, second_group
-        ) == [only_in_first]
 
 
 def test_extends_schema_model():

@@ -4,7 +4,7 @@
 (userinfo-api-authentication-and-authorization-api-versioning)=
 ## API versioning
 
-The API follows a graduation model with three maturity levels: **alpha**, **beta**, and **stable**. The current API version is `v1alpha`.
+The API follows a graduation model with three maturity levels: **alpha**, **beta**, and **stable**. The current API version is `v1beta` (`/api/v1beta/…`, `nvidia.omniverse.userinfo.v1beta`). The `v1alpha` version (`/api/v1alpha/…`, `nvidia.omniverse.userinfo.v1alpha`) defines the identical contract and remains available alongside it; new integrations SHOULD use `v1beta`.
 
 (userinfo-api-authentication-and-authorization-maturity-levels)=
 ### Maturity levels
@@ -34,7 +34,7 @@ Multiple API versions MAY be served concurrently. Each version MUST be independe
 
 All API operations require the caller to present a valid bearer token in the request's `Authorization` header (REST) or `authorization` metadata (gRPC). The service MUST reject requests that do not carry a bearer token with `401 Unauthorized` (REST) or `UNAUTHENTICATED` (gRPC).
 
-Token authentication MUST be performed by the deployment infrastructure before requests reach the service — for example, by an API gateway, ingress controller, or service mesh sidecar. Implementations MAY additionally validate tokens within the service itself, but MUST NOT rely on this as the sole authentication mechanism.
+An implementation MAY validate bearer tokens within the service, MAY delegate token validation to deployment infrastructure in front of the service (for example, an API gateway or service mesh), or MAY combine both. Whichever approach is used, a request without a valid bearer token MUST NOT be processed, and the caller MUST receive `401 Unauthorized` (REST) or `UNAUTHENTICATED` (gRPC).
 
 Beyond authentication, implementations MAY use the bearer token for purposes such as:
 

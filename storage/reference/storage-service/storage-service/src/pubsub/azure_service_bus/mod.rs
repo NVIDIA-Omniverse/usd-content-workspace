@@ -263,6 +263,7 @@ impl<T: Consumer> SubscriberWorkerContext<T> {
 
             let mut events = Vec::new();
             let mut event_message_indices = Vec::new();
+            let mut stale_message_indices = Vec::new();
 
             for (message_index, message) in messages.iter().enumerate() {
                 let message_id = message.message_id();
@@ -277,11 +278,14 @@ impl<T: Consumer> SubscriberWorkerContext<T> {
                 };
 
                 match try_parse_event(message_body, &*self.identity_resolver).await {
-                    Ok(Some(event)) => {
+                    Ok(EventParseOutcome::Parsed(event)) => {
                         events.push(event);
                         event_message_indices.push(message_index);
                     },
-                    Ok(None) => {},
+                    Ok(EventParseOutcome::Stale) => {
+                        warn!(?message_id, "stale notification has been received");
+                        stale_message_indices.push(message_index);
+                    },
                     Err(error) => {
                         error!(error = %error.pretty(), ?message_id, "failed to parse a message");
                     },
@@ -307,7 +311,7 @@ impl<T: Consumer> SubscriberWorkerContext<T> {
                 });
             }
 
-            for message_index in event_message_indices {
+            for message_index in stale_message_indices.into_iter().chain(event_message_indices) {
                 let message = &messages[message_index];
                 if let Err(error) = self.complete_message(receiver, message).await {
                     error!(error = %error.pretty(), message_id = ?message.message_id(), "failed to complete a message");
@@ -342,7 +346,6 @@ impl<T: Consumer> SubscriberWorkerContext<T> {
     }
 
     /// Complete a message.
-    #[instrument(skip_all)]
     async fn complete_message(
         &self,
         receiver: &mut ServiceBusReceiver,
@@ -350,8 +353,6 @@ impl<T: Consumer> SubscriberWorkerContext<T> {
     ) -> Result<(), SubscriberError> {
         receiver
             .complete_message(message)
-            .with_active_call_count_metric(&self.metrics.complete_message_active_requests)
-            .with_latency_metric(&self.metrics.complete_message_latency)
             .inspect(record_metric(&self.metrics.complete_message_count))
             .await
             .map_err(SubscriberError::complete_message_failed)
@@ -383,46 +384,56 @@ struct CloudSchema10BlobEventData {
     sequencer: String,
 }
 
+/// Outcome of parsing an event from a message body.
+#[derive(Debug, PartialEq)]
+enum EventParseOutcome {
+    /// The message carries an event that must be consumed.
+    Parsed(StorageEvent),
+    /// The message carries an event for a resource state that is no longer reachable, so it must not be consumed.
+    Stale,
+}
+
 /// Parse an event from a message body.
 async fn try_parse_event(
     body: &[u8],
     identity_resolver: &dyn types::IdentityResolver,
-) -> Result<Option<StorageEvent>, SubscriberError> {
+) -> Result<EventParseOutcome, SubscriberError> {
     let message: CloudSchema10Event =
         serde_json::from_slice(body).map_err(|source| EventParseFailedSnafu.into_error(source))?;
 
     match message.data {
         CloudSchema10EventData::BlobCreated(body) => {
             let resource_address = format_blob_address(&body.url)?;
-            let maybe_resource_identity = identity_resolver
+            let resolution = identity_resolver
                 .resolve_identity(&resource_address, &body.etag)
                 .await
                 .map_err(|source| error::MessageIdentityResolveSnafu.into_error(source))?;
 
-            if maybe_resource_identity.is_none() {
-                warn!(
-                    ?resource_address,
-                    etag = ?body.etag,
-                    "resource is unreachable, BlobCreated event will be ignored",
-                );
-            }
+            match resolution {
+                types::IdentityResolution::Resolved(resource_identity) => Ok(EventParseOutcome::Parsed(
+                    StorageEvent::ObjectCreated(ObjectCreatedEventData {
+                        source: StorageEventSource::AzureBlob,
+                        time: message.time,
+                        sequencer: body.sequencer,
+                        resource_address,
+                        resource_identity,
+                    }),
+                )),
+                types::IdentityResolution::Stale => {
+                    debug!(?resource_address, etag = ?body.etag, "resource state is unreachable");
 
-            Ok(maybe_resource_identity.map(|resource_identity| {
-                StorageEvent::ObjectCreated(ObjectCreatedEventData {
-                    source: StorageEventSource::AzureBlob,
-                    time: message.time,
-                    sequencer: body.sequencer,
-                    resource_address,
-                    resource_identity,
-                })
-            }))
+                    Ok(EventParseOutcome::Stale)
+                },
+            }
         },
-        CloudSchema10EventData::BlobDeleted(body) => Ok(Some(StorageEvent::ObjectDeleted(ObjectDeletedEventData {
-            source: StorageEventSource::AzureBlob,
-            time: message.time,
-            sequencer: body.sequencer,
-            resource_address: format_blob_address(&body.url)?,
-        }))),
+        CloudSchema10EventData::BlobDeleted(body) => Ok(EventParseOutcome::Parsed(StorageEvent::ObjectDeleted(
+            ObjectDeletedEventData {
+                source: StorageEventSource::AzureBlob,
+                time: message.time,
+                sequencer: body.sequencer,
+                resource_address: format_blob_address(&body.url)?,
+            },
+        ))),
     }
 }
 
@@ -476,7 +487,8 @@ mod tests {
     use crate::pubsub::{
         azure_service_bus::{
             format_blob_address, try_parse_event,
-            types::{BoxError, IdentityResolver},
+            types::{BoxError, IdentityResolution, IdentityResolver},
+            EventParseOutcome,
         },
         types::{ObjectCreatedEventData, ObjectDeletedEventData, StorageEvent, StorageEventSource},
     };
@@ -488,8 +500,8 @@ mod tests {
 
     #[async_trait::async_trait]
     impl IdentityResolver for MockIdentityResolver {
-        async fn resolve_identity(&self, address: &str, etag: &str) -> Result<Option<String>, BoxError> {
-            Ok(Some(format!("{address}?etag={etag}")))
+        async fn resolve_identity(&self, address: &str, etag: &str) -> Result<IdentityResolution, BoxError> {
+            Ok(IdentityResolution::Resolved(format!("{address}?etag={etag}")))
         }
     }
 
@@ -546,7 +558,7 @@ mod tests {
 
         assert_eq!(
             event,
-            Some(StorageEvent::ObjectCreated(ObjectCreatedEventData {
+            EventParseOutcome::Parsed(StorageEvent::ObjectCreated(ObjectCreatedEventData {
                 source: StorageEventSource::AzureBlob,
                 resource_address: "https://mystorageacc.blob.core.windows.net/stuff/stuff.zip".into(),
                 resource_identity: "https://mystorageacc.blob.core.windows.net/stuff/stuff.zip?etag=0x8DDBE01246030B0"
@@ -586,7 +598,7 @@ mod tests {
 
         assert_eq!(
             event,
-            Some(StorageEvent::ObjectDeleted(ObjectDeletedEventData {
+            EventParseOutcome::Parsed(StorageEvent::ObjectDeleted(ObjectDeletedEventData {
                 source: StorageEventSource::AzureBlob,
                 resource_address: "https://mystorageacc.blob.core.windows.net/stuff/stuff.zip".into(),
                 sequencer: "0000000000000000000000000000A69A0000000000408fe3".into(),

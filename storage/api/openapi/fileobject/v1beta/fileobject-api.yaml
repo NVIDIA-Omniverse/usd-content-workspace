@@ -17,7 +17,7 @@ openapi: 3.0.0
 info:
   description: NVIDIA Omniverse Storage API File Object service.
   title: nvidia.omniverse.storage.fileobject.v1beta
-  version: 1.0.0-beta.6.dev26+gfa7f6fe
+  version: 1.0.0-beta.11
 security:
   - bearerAuth: []
 paths:
@@ -40,6 +40,7 @@ paths:
                 format: json-metadata
                 maxLength: 4096
             x-nvidia-omniverse-storage-resource-identity:
+              deprecated: true
               description: The identity of the referenced file object that can be used by a subsequent read operation.
               required: true
               schema:
@@ -65,6 +66,7 @@ paths:
                 format: json-metadata
                 maxLength: 4096
             x-nvidia-omniverse-storage-resource-identity:
+              deprecated: true
               description: The identity of the referenced file object.
               required: true
               schema:
@@ -159,6 +161,7 @@ paths:
   /fileobject/by-identity/{resource_identity}:
     get:
       operationId: read
+      deprecated: true
       summary: Download data object referenced by the given resource identity
       description: Download data object, either via 200/Body octet stream or by a 300 redirect response.
       parameters:
@@ -176,6 +179,7 @@ paths:
                 format: json-metadata
                 maxLength: 4096
             x-nvidia-omniverse-storage-resource-identity:
+              deprecated: true
               description: The identity of the referenced file object.
               required: true
               schema:
@@ -290,9 +294,11 @@ components:
           format: page_handle
           nullable: true
           title: A handle by which enumerating can be continued.
+          description: 'Opaque handle for the next page: pass it as the continuation_handle query parameter of the next request. Null or absent on the last page.'
         items:
           type: array
           title: A single page of entries.
+          description: One page of the data objects below the enumerated address, at any depth, each with its resource address and metadata.
           maxItems: 65536
           items:
             $ref: '#/components/schemas/AddressInfo'
@@ -308,6 +314,7 @@ components:
           maxLength: 4096
           format: uri
           title: The request URL.
+          description: URL from which the client downloads the data object.
         additional_headers:
           additionalProperties:
             type: string
@@ -315,6 +322,7 @@ components:
             format: http_header
           type: object
           title: The associated request headers.
+          description: HTTP headers, as a map of header name to value, that the client should send with its request to redirect_target_url. May be empty.
       type: object
       required:
         - redirect_target_url
@@ -328,6 +336,7 @@ components:
       properties:
         write_type_intervals:
           title: A list of limits for upload methods.
+          description: A non-empty list of data object size intervals, each with the upload method the service prefers for objects of that size.
           type: array
           maxItems: 32
           items:
@@ -341,18 +350,21 @@ components:
       properties:
         minimum_data_object_size:
           title: The minimum data object size for which this upload method is recommended.
+          description: Lower bound of the data object sizes this interval covers, in bytes, inclusive.
           type: integer
           format: int64
           minimum: 0
           maximum: 9007199254740991
         maximum_data_object_size:
           title: The maximum data object size, it must be smaller than the maximum size for this upload method to be recommended
+          description: 'Upper bound of the data object sizes this interval covers, in bytes, exclusive: the data object must be smaller than this for the method to be recommended.'
           type: integer
           format: int64
           minimum: 0
           maximum: 9007199254740991
         preferred_upload_method:
           title: Preferred upload method.
+          description: The upload method preferred for data objects in this size interval. The service selects it on its own from the size, so a client only sets upload_preference on a write to deviate from it.
           allOf:
             - $ref: '#/components/schemas/UploadPreference'
       required:
@@ -366,8 +378,10 @@ components:
           maxLength: 4096
           format: uri
           title: The request URL.
+          description: Presigned URL to upload the data to.
         method:
           title: The request method.
+          description: The HTTP method to use for the upload to redirect_target_url.
           type: string
           enum:
             - post
@@ -375,6 +389,7 @@ components:
         additional_headers:
           type: array
           title: List of HTTP headers to be used alongside the redirect_target_url to upload the data.
+          description: Additional HTTP headers to send with the upload request to redirect_target_url.
           maxItems: 100
           items:
             $ref: '#/components/schemas/HttpHeader'
@@ -407,6 +422,7 @@ components:
         additional_headers:
           type: array
           title: List of HTTP headers gathered from the redirected upload operation.
+          description: The HTTP headers named in completion_header_names of the write redirect, taken from the response of the upload to redirect_target_url.
           maxItems: 100
           items:
             $ref: '#/components/schemas/HttpHeader'
@@ -434,6 +450,7 @@ components:
           maxLength: 128
           format: upload_id
           title: ID that identifies this multipart upload operation.
+          description: ID of this multipart upload. Pass it to the multipart prepare, complete and abort operations.
         first_part_write_redirect:
           $ref: '#/components/schemas/WriteRedirectProperties'
         minimum_size_per_part:
@@ -467,11 +484,13 @@ components:
           maxLength: 128
           format: upload_id
           title: ID that identifies this multipart upload operation.
+          description: ID of the multipart upload the parts belong to, as returned in the multipart properties when the upload was started.
         part_number:
           type: integer
           minimum: 0
           maximum: 65535
           title: Sequential part number.
+          description: Number of the part to upload, starting from 0; with part_count, the first of the consecutive parts requested. Parts are assembled in part-number order when the upload is completed.
         part_count:
           type: integer
           format: int32
@@ -488,6 +507,7 @@ components:
     UploadPartResponse:
       properties:
         part_write_redirects:
+          description: One write redirect per requested part, in consecutive part-number order starting with part_number. Upload each part to its redirect_target_url with the given method and headers.
           type: array
           maxItems: 65536
           items:
@@ -504,9 +524,11 @@ components:
           maxLength: 128
           format: upload_id
           title: ID that identifies this multipart upload operation.
+          description: ID of the multipart upload to complete, as returned in the multipart properties when the upload was started.
         parts:
           type: array
           title: List of all CompletedUploadPart parts needed to assemble the data object.
+          description: Every uploaded part needed to assemble the data object, each with its part number and the HTTP headers named in completion_header_names of its redirect, taken from the response of its upload.
           maxItems: 2147483647
           items:
             $ref: '#/components/schemas/CompletedUploadPart'
@@ -523,9 +545,11 @@ components:
           minimum: 0
           maximum: 2147483647
           title: Sequential part number.
+          description: Number of the uploaded part, as given when the part was prepared. Parts are assembled in part-number order.
         additional_headers:
           type: array
           title: List of HTTP headers gathered from the HTTP operation on the presigned URL.
+          description: The HTTP headers named in completion_header_names of this part's redirect, taken from the response of the upload of this part to its redirect URL and passed back as-is. A list rather than a map, because a header name may repeat and the order of repeated headers is significant.
           maxItems: 100
           items:
             $ref: '#/components/schemas/HttpHeader'
@@ -542,6 +566,7 @@ components:
           maxLength: 128
           format: upload_id
           title: ID that identifies this multipart upload operation.
+          description: ID of the multipart upload to abort, as returned in the multipart properties when the upload was started.
       required:
         - upload_id
       type: object
@@ -554,9 +579,11 @@ components:
         - redirect
         - multipart
     ResourceIdentity:
+      deprecated: true
       type: string
       maxLength: 4096
       format: resource_identity
+      description: 'Deprecated: use v1beta2, which addresses resources by resource_address + etag.'
     Metadata:
       properties:
         data_object_size:
@@ -564,12 +591,14 @@ components:
           minimum: 0
           maximum: 9007199254740991
           title: The size of the asset, in bytes.
+          description: Total size of the data object, in bytes.
           format: int64
         last_modified_timestamp:
           type: string
           format: date-time
           maxLength: 32
           title: Timestamp (ISO-8601 UTC) of the last modification of the object. Exact semantics and precision are storage-type specific. This field may be omitted.
+          description: Time of the last modification of the data object, an ISO 8601 date-time in UTC. Exact semantics and precision are storage-type specific, and the field may be omitted.
       type: object
       required:
         - data_object_size
@@ -594,11 +623,13 @@ components:
           maxLength: 4096
           format: http_header
           title: HTTP header name.
+          description: The HTTP header name. Header names are case-insensitive.
         value:
           type: string
           maxLength: 4096
           format: http_header
           title: HTTP header value.
+          description: The HTTP header value.
       required:
         - name
         - value
@@ -608,6 +639,7 @@ components:
     AddressInfo:
       properties:
         resource_address:
+          description: The resource address of the enumerated data object.
           type: string
           maxLength: 4096
           format: resource_address
@@ -641,6 +673,7 @@ components:
           - body
         nullable: true
     previous_version:
+      deprecated: true
       description: Resource Identity of previous version.
       required: false
       schema:
@@ -676,6 +709,7 @@ components:
         minimum: 0
         maximum: 9007199254740991
     resource_identity:
+      deprecated: true
       required: true
       description: A Resource Identity references an immutable data object version.
       schema:

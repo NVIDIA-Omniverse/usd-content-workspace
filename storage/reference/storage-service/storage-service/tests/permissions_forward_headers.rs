@@ -27,6 +27,7 @@ use crate::common::clients::fileobject::types::v1beta::{EnumerateRequest, StatRe
 use crate::common::clients::utils::Request;
 use crate::common::random::get_random_path;
 use crate::common::service::Service as StorageService;
+use crate::common::trace_context::{TraceParent, TRACEPARENT};
 
 const USER_ID: HeaderName = HeaderName::from_static("user-id");
 const X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
@@ -70,7 +71,7 @@ struct StorageFixture {
 }
 
 impl StorageFixture {
-    fn new(forward_headers: Option<&[&str]>) -> Self {
+    fn new(forward_headers: Option<&[&str]>, trace_export_enabled: bool) -> Self {
         let rest_permission_context = Context::new();
         let rest_permission_service = RestPermissionService::new(rest_permission_context.clone());
 
@@ -82,9 +83,14 @@ impl StorageFixture {
                 .enable_az(true)
                 .enable_postgres_metadata()
                 .enable_permissions(backend, endpoint, false);
-            match forward_headers {
+            let builder = match forward_headers {
                 Some(names) => builder.forward_headers(names.iter().copied()),
                 None => builder,
+            };
+            if trace_export_enabled {
+                builder.enable_trace_export()
+            } else {
+                builder
             }
         };
 
@@ -115,13 +121,19 @@ impl StorageFixture {
 #[fixture]
 #[once]
 fn forwarding_fixture() -> StorageFixture {
-    StorageFixture::new(Some(&["X-Request-Id", "user-id"]))
+    StorageFixture::new(Some(&["X-Request-Id", "user-id"]), false)
 }
 
 #[fixture]
 #[once]
 fn default_fixture() -> StorageFixture {
-    StorageFixture::new(None)
+    StorageFixture::new(None, false)
+}
+
+#[fixture]
+#[once]
+fn tracing_fixture() -> StorageFixture {
+    StorageFixture::new(None, true)
 }
 
 /// Build the headers of a request carrying identity headers, one of them multi-valued.
@@ -286,4 +298,56 @@ fn forwarded_request_id(headers: &HeaderMap) -> &str {
         .expect("x-request-id was not forwarded")
         .to_str()
         .unwrap()
+}
+
+// The permission check runs in a span of the storage request, so the permission service continues the
+// caller's trace with a storage-service span as the parent.
+#[rstest]
+#[case(PermissionBackend::Grpc, Interface::Grpc)]
+#[case(PermissionBackend::Grpc, Interface::Rest)]
+#[case(PermissionBackend::Rest, Interface::Grpc)]
+#[case(PermissionBackend::Rest, Interface::Rest)]
+#[test_log::test(tokio::test)]
+async fn test_permission_check_continues_request_trace(
+    tracing_fixture: &StorageFixture,
+    #[case] backend: PermissionBackend,
+    #[case] interface: Interface,
+) {
+    let service_set = tracing_fixture.service_set(backend);
+    let rule_set = service_set.permission_context.new_rule_set();
+    let client = service_set.storage_service.fileobject_v1beta_client(interface).await;
+
+    let resource_address = service_set
+        .storage_service
+        .az_url_builder()
+        .path(get_random_path())
+        .to_string();
+    service_set.create_random_object(&resource_address).await;
+    rule_set.allow_object_read(&resource_address);
+    let request_trace = TraceParent::random();
+    let mut headers = HeaderMap::new();
+    headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer valid.token"));
+    headers.insert(
+        TRACEPARENT,
+        HeaderValue::from_str(&request_trace.to_header_value()).unwrap(),
+    );
+
+    client
+        .stat(Request {
+            message: StatRequest {
+                resource_address: resource_address.clone(),
+            },
+            headers,
+        })
+        .await
+        .expect("object stat failed");
+
+    let recorded = service_set.permission_context.take_recorded_headers(&resource_address);
+    assert_eq!(recorded.len(), 1);
+    let traceparents = header_values(&recorded[0], &TRACEPARENT);
+    assert_eq!(traceparents.len(), 1);
+    let permission_trace = TraceParent::parse(traceparents[0]);
+    assert_eq!(permission_trace.trace_id, request_trace.trace_id);
+    assert_ne!(permission_trace.parent_id, request_trace.parent_id);
+    assert!(permission_trace.sampled);
 }

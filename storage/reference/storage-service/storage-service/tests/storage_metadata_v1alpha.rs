@@ -57,6 +57,16 @@ impl TestServices {
         }
     }
 
+    fn storage_service(&self, backend: Backend) -> &StorageService {
+        match backend {
+            #[cfg(feature = "dynamodb")]
+            Backend::DynamoDB => &self.dynamodb_storage_service,
+            #[cfg(feature = "cosmosdb")]
+            Backend::CosmosDB => &self.cosmosdb_storage_service,
+            Backend::Postgres => &self.postgres_storage_service,
+        }
+    }
+
     fn url_builder(&self, backend: Backend) -> UrlBuilder {
         match backend {
             #[cfg(feature = "dynamodb")]
@@ -581,6 +591,120 @@ async fn test_get_metadata_returns_invalid_argument_on_unsupported_uri(
         .expect_err("get metadata is expected to fail");
 
     assert_eq!(error.code(), Code::InvalidArgument);
+}
+
+/// A batch with an entry without a resource location is rejected as a whole, without writing its other entries.
+#[rstest]
+#[case(Backend::Postgres)]
+#[cfg_attr(feature = "dynamodb", case(Backend::DynamoDB))]
+#[cfg_attr(feature = "cosmosdb", case(Backend::CosmosDB))]
+#[test_log::test(tokio::test)]
+async fn test_update_batch_missing_resource_location_is_rejected(
+    test_services: &TestServices,
+    #[case] backend: Backend,
+) {
+    use crate::common::clients::metadata::types::v1alpha::ResourceLocationExt as _;
+    use get_metadata_batch_response_entry::Outcome;
+
+    let client = test_services.metadata_v1alpha_client(backend, Interface::Grpc).await;
+    let uri = test_services.url_builder(backend).path(get_random_path()).to_string();
+    let entry = |resource_location: Option<ResourceLocation>| UpdateMetadataBatchRequestEntry {
+        resource_location,
+        user_metadata_key: "key".into(),
+        user_metadata: Some(create_string_value("value")),
+        expected_etag: None,
+        namespace: None,
+    };
+
+    let status = client
+        .update_metadata_batch_sorted(UpdateMetadataBatchRequest {
+            requests: vec![entry(Some(ResourceLocation::resource_address(&uri))), entry(None)],
+        })
+        .await
+        .expect_err("update metadata batch succeeded");
+    let response = client
+        .get_metadata_batch_sorted(GetMetadataBatchRequest {
+            requests: vec![GetMetadataBatchRequestEntry {
+                resource_location: Some(ResourceLocation::resource_address(&uri)),
+                user_metadata_key: "key".into(),
+                namespace: None,
+            }],
+        })
+        .await
+        .expect("get metadata batch failed");
+
+    assert_eq!(status.code(), Code::InvalidArgument);
+    assert!(
+        matches!(
+            &response.results[0].outcome,
+            Some(Outcome::Error(error)) if error.code == batch_error_entry::Code::NotFound as i32
+        ),
+        "{response:?}"
+    );
+}
+
+/// A REST batch entry without a resource location, or with a resource location of an unknown kind, rejects the batch
+/// as a whole.
+#[rstest]
+#[case::missing(Backend::Postgres, None)]
+#[case::empty(Backend::Postgres, Some(serde_json::json!({})))]
+#[cfg_attr(feature = "dynamodb", case::missing_dynamodb(Backend::DynamoDB, None))]
+#[cfg_attr(feature = "dynamodb", case::empty_dynamodb(Backend::DynamoDB, Some(serde_json::json!({}))))]
+#[cfg_attr(feature = "cosmosdb", case::missing_cosmosdb(Backend::CosmosDB, None))]
+#[cfg_attr(feature = "cosmosdb", case::empty_cosmosdb(Backend::CosmosDB, Some(serde_json::json!({}))))]
+#[test_log::test(tokio::test)]
+async fn test_update_batch_missing_resource_location_is_rejected_over_rest(
+    test_services: &TestServices,
+    #[case] backend: Backend,
+    #[case] resource_location: Option<serde_json::Value>,
+) {
+    use crate::common::clients::metadata::types::v1alpha::ResourceLocationExt as _;
+    use crate::common::clients::utils::get_headers;
+    use get_metadata_batch_response_entry::Outcome;
+    use serde_json::json;
+
+    let client = test_services.metadata_v1alpha_client(backend, Interface::Rest).await;
+    let uri = test_services.url_builder(backend).path(get_random_path()).to_string();
+    let mut entry = json!({ "user_metadata_key": "key", "user_metadata": "value" });
+    if let Some(resource_location) = resource_location {
+        entry["resource_location"] = resource_location;
+    }
+    let body = json!({
+        "requests": [
+            { "resource_location": { "resource_address": uri }, "user_metadata_key": "key", "user_metadata": "value" },
+            entry,
+        ],
+    });
+
+    let response = reqwest::Client::new()
+        .post(format!(
+            "{}/v1alpha/metadata",
+            test_services.storage_service(backend).rest_endpoint()
+        ))
+        .headers(get_headers())
+        .json(&body)
+        .send()
+        .await
+        .expect("update metadata batch request failed");
+    let written = client
+        .get_metadata_batch_sorted(GetMetadataBatchRequest {
+            requests: vec![GetMetadataBatchRequestEntry {
+                resource_location: Some(ResourceLocation::resource_address(&uri)),
+                user_metadata_key: "key".into(),
+                namespace: None,
+            }],
+        })
+        .await
+        .expect("get metadata batch failed");
+
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert!(
+        matches!(
+            &written.results[0].outcome,
+            Some(Outcome::Error(error)) if error.code == batch_error_entry::Code::NotFound as i32
+        ),
+        "{written:?}"
+    );
 }
 
 fn create_string_value(value: impl Into<String>) -> google::protobuf::Value {

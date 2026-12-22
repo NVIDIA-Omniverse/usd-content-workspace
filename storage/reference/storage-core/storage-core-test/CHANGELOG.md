@@ -5,11 +5,83 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0-alpha.7]
+
+
+### Changed
+
+- Updated the following local packages: storage-core-builder, storage-core, storage-core-util
+
+
+## [0.9.0-alpha.6]
+
+
+### Changed
+
+- Updated the following local packages: storage-core-builder, storage-core, storage-core-util
+
+
+## [0.9.0-alpha.5]
+
+
+### Changed
+
+- Updated the following local packages: storage-core-util, storage-core-builder, storage-core
+
+
+## [0.9.0-alpha.4]
+
+
+### Changed
+
+- Updated the following local packages: storage-core-builder, storage-core, storage-core-util
+
+
+## [0.9.0-alpha.3]
+
+
+### Added
+
+- restore v1beta VersionInfo.resource_address and etag pinning for reads and copy/move sources
+
+
+## [0.9.0-alpha.2]
+
+
+### Added
+
+- **capabilities:** serve ListRoutes in capabilities v1beta
+- v1beta2 REST: /<api>/{address}/<sub-operation> routes, query conditions, own etag header
+- name the v1beta2 operations plainly and serve v1beta2 CreateFolder
+- remove the resource identity from v1beta2
+- Serve filefolder v1beta2 with address and etag on ListStat entries
+- Serve fileobject and versioning v1beta2 alongside v1alpha and v1beta
+- **fileobject:** v1beta2 Copy and Move take an optional `if_match_source_etag`; when it is omitted they use the current source
+- **fileobject:** Complete v1 REST surface + integration tests
+- **fileobject:** V1 ResourceIdentity retirement — address+etag, if_match, CopyFromAddress/MoveFromAddress
+
+
+### Changed
+
+- Use uris for list cache continuation handles
+- Follow storage-protos' if_match_ rename and destination_precondition oneof
+- Drop the redundant -from-address suffix from the copy route
+- Read the standard ETag header in the REST test client
+- Align the fileobject v1alpha surface with storage-protos
+
+
+### Fixed
+
+- **metrics:** Raise the per-stream cardinality limit above the OpenTelemetry default
+- **v1alpha:** Preserve REST resource validators and test address operations
+- **rest:** Plumb if_match_etag and emit resource_address/etag headers
+
+
 ## [0.9.0-alpha.1]
 
 ### Added
 
-- gRPC and REST test clients for the `IsReadOnly` and `IsVersioned` capability RPCs (OMPE-104659)
+- gRPC and REST test clients for the `IsReadOnly` and `IsVersioned` capability RPCs
 
 
 ## [0.8.0]
@@ -22,7 +94,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- OMPE-104009 canonicalize resource identity URL paths
+- canonicalize resource identity URL paths
 
 
 ## [0.7.3]
@@ -38,7 +110,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- OMPE-98507 FAILED_PRECONDITION for EnumerateVersions when versioning is configured off
+- FAILED_PRECONDITION for EnumerateVersions when versioning is configured off
 
 
 ## [0.7.1]
@@ -54,7 +126,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- OMPE-96515 workspace manifest overlay (.wkspc/.manifest)
+- workspace manifest overlay (.wkspc/.manifest)
 
 
 ### Changed
@@ -83,8 +155,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- OMPE-94177 update storage protos to 0.28.0
-- OMPE-89612 Consistent Resource IDs
+- update storage protos to 0.28.0
+- Consistent Resource IDs
 
 
 ## [0.5.13]
@@ -92,8 +164,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- OMPE-84310 implement second layer cache using redis/valkey
-- OMPE-84456 Add metadata api trait, implementations, and cache
+- implement second layer cache using redis/valkey
+- Add metadata api trait, implementations, and cache
 
 
 ## [0.5.12]
@@ -117,7 +189,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- OMPE-50888 Logging improvements based on Omniverse Logging SRD
+- Logging improvements based on Omniverse Logging SRD
 
 
 ## [0.5.9]
@@ -173,12 +245,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- OMPE-79307 add cloudfront support to s3 backend.
+- add cloudfront support to s3 backend.
 
 
 ### Fixed
 
-- OMPE-80756 mask sensitive gRPC headers in debug output.
+- mask sensitive gRPC headers in debug output.
 
 
 ## [0.5.2]
@@ -202,7 +274,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- OMPE-78424: Change observability stack to OpenTelemetry
+- Change observability stack to OpenTelemetry
 
 
 ## [0.4.2]
@@ -216,12 +288,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.4.1] - 2026-01-14
 
 ### Added
-- OMPE-75559: AWS AssumeRole / STS / IRSA support for S3 backend.
+- AWS AssumeRole / STS / IRSA support for S3 backend.
 
 ## [0.3.3] - 2025-12-01
 
 ### Added
-- OMPE-64175: List cache layer. Replaces stat cache layer, caching results for stat(), list(), and list_stat().
+- List cache layer. Replaces stat cache layer, caching results for stat(), list(), and list_stat().
 - Updated storage-core to 0.3.3
 - Updated storage-core-builder to 0.3.2
 - Updated storage-core-util to 0.3.2
@@ -229,24 +301,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.3.2] - 2025-11-04
 
 ### Added
-- OMPE-70304: Updated storage-core to 0.3.2
+- Updated storage-core to 0.3.2
 
 ## [0.3.1] - 2025-10-24
 
 ### Added
-- OMPE-69214: Updated storage-core to 0.3.1
-- OMPE-69214: Updated storage-core-builder to 0.3.1
-- OMPE-69214: Updated storage-core-util to 0.3.1
+- Updated storage-core to 0.3.1
+- Updated storage-core-builder to 0.3.1
+- Updated storage-core-util to 0.3.1
 
 ## [0.3.0] - 2025-10-21
 
 ### Added
-- OMPE-64246: Added a new `StorageServiceRunner` helper to launch a storage service in a new thread and provide clients attached to it.
-- OMPE-64246: Now uses the exported types from `storage-core` instead of the types directly from `storage-core-protos`.
-- OMPE-67765: Update to storage-protos 0.23.0. This added v1beta versions of all services.
+- Added a new `StorageServiceRunner` helper to launch a storage service in a new thread and provide clients attached to it.
+- Now uses the exported types from `storage-core` instead of the types directly from `storage-core-protos`.
+- Update to storage-protos 0.23.0. This added v1beta versions of all services.
 
 ## [0.2.4] - 2025-09-10
 
 ### Added
-- OMPE-62594: Initial Release. Refactored from storage-core to be a standalone crate.
+- Initial Release. Refactored from storage-core to be a standalone crate.
 - Updated storage-core-protos to 0.2.1

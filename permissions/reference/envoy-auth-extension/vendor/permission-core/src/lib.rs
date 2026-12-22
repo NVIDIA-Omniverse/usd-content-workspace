@@ -21,7 +21,7 @@ use cedar_policy::{
 };
 use garde::Validate;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Number, Value};
 use std::collections::{HashMap, HashSet};
 use std::fmt::{Debug, Display, Formatter};
 use std::str::FromStr;
@@ -548,13 +548,43 @@ fn parse_context(
     builder: RequestBuilder<UnsetSchema>,
     context: Value,
 ) -> Result<RequestBuilder<UnsetSchema>, PolicyErr> {
-    if let Ok(context) = Context::from_json_value(context, None) {
+    if let Ok(context) = Context::from_json_value(whole_numbers_as_integers(context), None) {
         Ok(builder.context(context))
     } else {
         Err(PolicyErr {
             msg: "Failed to parse request context.".to_string(),
             kind: PolicyErrKind::InvalidContext,
         })
+    }
+}
+
+fn whole_numbers_as_integers(value: Value) -> Value {
+    match value {
+        Value::Number(number) => Value::Number(whole_number_as_integer(number)),
+        Value::Array(values) => {
+            Value::Array(values.into_iter().map(whole_numbers_as_integers).collect())
+        }
+        Value::Object(fields) => Value::Object(
+            fields
+                .into_iter()
+                .map(|(key, value)| (key, whole_numbers_as_integers(value)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+fn whole_number_as_integer(number: Number) -> Number {
+    match number.as_f64() {
+        Some(n)
+            if number.is_f64()
+                && n.fract() == 0.0
+                && n >= i64::MIN as f64
+                && n < i64::MAX as f64 =>
+        {
+            Number::from(n as i64)
+        }
+        _ => number,
     }
 }
 

@@ -17,15 +17,33 @@ openapi: 3.0.0
 info:
   description: NVIDIA Omniverse Storage API Metadata service
   title: nvidia.omniverse.metadata.v1beta
-  version: metadata-protos-0.1.0-14-g41e6e34
+  version: 1.0.0-beta.4
 security:
   - bearerAuth: []
 paths:
   /metadata:
     post:
+      summary: Read one or more metadata values in a batch.
+      operationId: get_metadata_batch
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/GetMetadataBatchRequest'
+        required: true
+      responses:
+        '200':
+          description: Successful response.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GetMetadataBatchResponse'
+    put:
       summary: Update metadata for multiple uri/key pairs in a single request.
       description: |
         Apply a batch of metadata updates with best-effort, per-entry semantics.
+        Entries rejected by an allow-list carry failed_precondition and do not
+        modify stored metadata; other entries are processed normally.
 
         Each entry is processed independently with the same rules as a single
         update_metadata call (including its own optional `expected_etag` and
@@ -91,24 +109,11 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/QueryMetadataResponse'
-  /metadata/get:
-    post:
-      summary: Read one or more metadata values in a batch.
-      operationId: get_metadata_batch
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/GetMetadataBatchRequest'
-        required: true
-      responses:
-        '200':
-          description: Successful response.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/GetMetadataBatchResponse'
 components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
   schemas:
     UserMetadataValue:
       type: object
@@ -356,6 +361,13 @@ components:
           type: string
           maxLength: 4096
           format: resource_address
+        resource_identity:
+          description: |-
+            A resource identity: the encoded identity string.
+            Deprecated: use metadata v1beta2, which keys metadata by a (versioned) resource_address, or by the content at a resource address with its ETag (content_at_resource_address).
+          type: string
+          maxLength: 4096
+          deprecated: true
         folder_address:
           type: string
           maxLength: 4096
@@ -363,6 +375,8 @@ components:
       oneOf:
         - required:
             - resource_address
+        - required:
+            - resource_identity
         - required:
             - folder_address
     BatchErrorEntry:

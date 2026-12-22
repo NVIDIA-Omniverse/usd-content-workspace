@@ -59,19 +59,22 @@ def create_grpc_channel_from_url(grpc_url: str):
     return _create_grpc_channel(clean_endpoint, skip_tls)
 
 
+def smoke_tests_timeout() -> float:
+    """Return the per-call timeout in seconds (SMOKE_TESTS_TIMEOUT, default 5)."""
+    return float(os.environ.get("SMOKE_TESTS_TIMEOUT", 5))
+
+
 def timeout_rest_request(request_func, *args, **kwargs):
     """Execute a REST request with timeout."""
-    timeout_seconds = float(os.environ.get("SMOKE_TESTS_TIMEOUT", 5))
     if "timeout" not in kwargs:
-        kwargs["timeout"] = timeout_seconds
+        kwargs["timeout"] = smoke_tests_timeout()
     return request_func(*args, **kwargs)
 
 
 def timeout_grpc_call(grpc_func, *args, **kwargs):
     """Execute a gRPC call with timeout."""
-    timeout_seconds = float(os.environ.get("SMOKE_TESTS_TIMEOUT", 5))
     if "timeout" not in kwargs:
-        kwargs["timeout"] = timeout_seconds
+        kwargs["timeout"] = smoke_tests_timeout()
     return grpc_func(*args, **kwargs)
 
 
@@ -164,7 +167,7 @@ def get_access_token():
 
 
 # Wall-clock budget for the REST retry helper below, mirroring the gRPC
-# side's _UNAVAILABLE_RETRY_SECONDS. The bound is wall-clock rather than
+# side's _RETRY_SECONDS. The bound is wall-clock rather than
 # attempt-count so that one persistently failing call costs about a minute
 # whatever SMOKE_TESTS_TIMEOUT is set to: these helpers run inside a Helm
 # hook Job with backoffLimit 0, and an attempt-count bound at a raised
@@ -177,6 +180,7 @@ _REST_RETRY_DELAY = 2
 # parentheses from an inline tuple, see issues ticket b.8qg).
 _RETRYABLE_REST_EXC = (
     requests.exceptions.ConnectionError,
+    requests.exceptions.Timeout,
     requests.exceptions.HTTPError,
     AssertionError,
 )
@@ -184,7 +188,9 @@ _RETRYABLE_REST_EXC = (
 
 def _is_retryable_rest_error(error) -> bool:
     """Return True for an exception retry_on_503_rest should retry."""
-    if isinstance(error, requests.exceptions.ConnectionError):
+    if isinstance(
+        error, (requests.exceptions.ConnectionError, requests.exceptions.Timeout)
+    ):
         return True
     if isinstance(error, requests.exceptions.HTTPError):
         status_code = getattr(getattr(error, "response", None), "status_code", None)
@@ -195,12 +201,15 @@ def _is_retryable_rest_error(error) -> bool:
 
 
 def retry_on_503_rest(rest_func, *args, **kwargs):
-    """Retry a REST call that failed with 503 or a connection failure.
+    """Retry a REST call that failed with 503, a connection failure or a timeout.
 
-    Tolerates exactly two things, both of which occur transiently while a
+    Tolerates exactly three things, all of which occur transiently while a
     rolling upgrade settles: an HTTP 503 (the proxy has no healthy pod to
-    give the request to yet) and a ``requests`` ConnectionError (the proxy
-    still routed to a pod whose servers have already stopped). Anything
+    give the request to yet), a ``requests`` ConnectionError (the proxy
+    still routed to a pod whose servers have already stopped), and a
+    ``requests`` Timeout (the proxy is still trying to connect to a pod
+    whose address no longer answers: its connect timeout can be longer
+    than the request timeout, so it never gets to retry elsewhere). Anything
     else -- any other status, and any other exception -- propagates on the
     first attempt. A bare 5xx in particular is NOT retried, because the
     application may already have processed the request.
@@ -210,15 +219,12 @@ def retry_on_503_rest(rest_func, *args, **kwargs):
     urllib3's ProtocolError / http.client's RemoteDisconnected, which is
     what a peer closing a pooled keep-alive connection after the request
     bytes were written looks like, so a retried request may in fact have
-    been processed. The callers tolerate that: create supplies its own
-    queue_id and is therefore ensure-exists, update resolves to RabbitMQ
-    bind / unbind calls that are idempotent, and the SSE connect is
-    read-only. Do not route a non-idempotent call through this helper.
-
-    Note which timeouts are covered: requests' ConnectTimeout subclasses
-    both ConnectionError and Timeout, so a timed-out connect IS retried; a
-    read Timeout is only a Timeout and is raised immediately, since the
-    request had already been written when it expired.
+    been processed; and a read Timeout says only that no response came in
+    time, not that no work was done. The callers tolerate that: create
+    supplies its own queue_id and is therefore ensure-exists, update
+    resolves to RabbitMQ bind / unbind calls that are idempotent, and the
+    SSE connect is read-only. Do not route a non-idempotent call through
+    this helper.
 
     The retry budget is wall-clock -- about ``_REST_RETRY_SECONDS`` in
     total, shared by every caller regardless of SMOKE_TESTS_TIMEOUT -- and

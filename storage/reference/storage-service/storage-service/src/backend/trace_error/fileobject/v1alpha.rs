@@ -41,6 +41,26 @@ impl<S: FileObject> FileObject for TraceErrorService<S> {
             .inspect_err(|error| log_storage_error(error, "is_read_only"))
     }
 
+    async fn get_optimistic_locking_support(
+        &self,
+        request: Request<GetOptimisticLockingSupportRequest>,
+    ) -> Result<GetOptimisticLockingSupportResponse> {
+        self.inner
+            .get_optimistic_locking_support(request)
+            .await
+            .inspect_err(|error| log_storage_error(error, "get_optimistic_locking_support"))
+    }
+
+    async fn get_native_metadata_support(
+        &self,
+        request: Request<GetNativeMetadataSupportRequest>,
+    ) -> Result<GetNativeMetadataSupportResponse> {
+        self.inner
+            .get_native_metadata_support(request)
+            .await
+            .inspect_err(|error| log_storage_error(error, "get_native_metadata_support"))
+    }
+
     async fn read(&self, request: Request<ReadRequest>) -> Result<BoxStream<ReadResponse>> {
         self.inner
             .read(request)

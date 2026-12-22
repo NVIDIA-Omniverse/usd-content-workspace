@@ -83,9 +83,9 @@ async def list_services_api_beta() -> ListServicesResponse:
     return ListServicesResponse(
         services=[
             ServiceEntry(service_name="capabilities", service_versions=["v1beta"]),
-            ServiceEntry(service_name="fileobject", service_versions=["v1beta"]),
-            ServiceEntry(service_name="filefolder", service_versions=["v1beta"]),
-            ServiceEntry(service_name="versioning", service_versions=["v1beta"]),
+            ServiceEntry(service_name="fileobject", service_versions=["v1beta", "v1beta2"]),
+            ServiceEntry(service_name="filefolder", service_versions=["v1beta", "v1beta2"]),
+            ServiceEntry(service_name="versioning", service_versions=["v1beta", "v1beta2"]),
         ]
     )
 
@@ -116,9 +116,9 @@ async def list_services_api_alpha() -> ListServicesResponse:
     return ListServicesResponse(
         services=[
             ServiceEntry(service_name="capabilities", service_versions=["v1alpha", "v1beta"]),
-            ServiceEntry(service_name="fileobject", service_versions=["v1alpha", "v1beta"]),
-            ServiceEntry(service_name="filefolder", service_versions=["v1alpha", "v1beta"]),
-            ServiceEntry(service_name="versioning", service_versions=["v1alpha", "v1beta"]),
+            ServiceEntry(service_name="fileobject", service_versions=["v1alpha", "v1beta", "v1beta2"]),
+            ServiceEntry(service_name="filefolder", service_versions=["v1alpha", "v1beta", "v1beta2"]),
+            ServiceEntry(service_name="versioning", service_versions=["v1alpha", "v1beta", "v1beta2"]),
             ServiceEntry(service_name="metadata", service_versions=["v1alpha"]),
         ]
     )
@@ -164,6 +164,16 @@ async def list_top_level_addresses_api() -> ListTopLevelAddressesResponse:
     )
 
 
+@capabilities_service.get(
+    "/routes",
+    status_code=status.HTTP_200_OK,
+    responses={
+        status.HTTP_200_OK: {
+            "description": "Success response.",
+        },
+        status.HTTP_422_UNPROCESSABLE_ENTITY: {"content": {"application/json": HTTPValidationError.model_json_schema()}},
+    },
+)
 @capabilities_service_alpha.get(
     "/routes",
     status_code=status.HTTP_200_OK,
@@ -195,8 +205,7 @@ async def list_routes_api() -> ListRoutesResponse:
         }
 
     Note:
-        This method is only available in v1alpha, not in v1beta.
-        The '**' wildcard matches any path under the base.
+        Served by both v1alpha and v1beta. The '**' wildcard matches any path under the base.
     """
     parsed_base = urllib.parse.urlparse(get_backend().base_uri)
     return ListRoutesResponse(

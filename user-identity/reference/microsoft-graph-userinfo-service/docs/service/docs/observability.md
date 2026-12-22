@@ -9,7 +9,7 @@ flows through a request, and how to configure the three signals in the Helm char
 
 Both roles emit all three signals. Readers report on the requests they serve; the writer reports
 on directory synchronization and its calls to the identity provider. For the readiness and health
-probes referenced below, see {ref}`User Info Service Configuration <userinfo-service-deployment-configuration>`; for how the two
+probes referenced below, see {ref}`User Info Service Configuration <userinfo-service-deployment-user-info-service-configuration>`; for how the two
 roles relate, see {ref}`Directory Synchronization and Data Freshness <userinfo-service-directory-synchronization-directory-synchronization-and-data-freshness>`.
 
 (userinfo-service-observability-logging)=
@@ -37,7 +37,7 @@ the requested operation runs (authentication failures, unknown routes and method
 requests), for audit and request-level troubleshooting. Access logging is off by default and is described in
 {ref}`API Access Logs <userinfo-service-access-logs-api-access-logs>`.
 
-(userinfo-service-observability-tracing)=
+(userinfo-service-observability-distributed-tracing)=
 ## Distributed Tracing
 
 When tracing is enabled, the service exports spans over OTLP/gRPC to the collector endpoint an
@@ -45,7 +45,7 @@ operator configures. Each incoming REST or gRPC request becomes a server span, a
 calls made while serving it — to Microsoft Graph and, when authorization is enabled, to the
 Permission Service — become child spans, so a single trace shows the whole path of a request.
 
-(userinfo-service-observability-trace-propagation)=
+(userinfo-service-observability-trace-context-propagation)=
 ### Trace Context Propagation
 
 The service participates in a caller's existing trace using the W3C Trace Context standard. It
@@ -76,7 +76,7 @@ and snapshot metrics while serving; the writer emits the synchronization and com
 the Microsoft Graph metrics come from whichever role calls Graph — the writer during
 synchronization, or a reader in live mode.
 
-(userinfo-service-observability-metrics-requests)=
+(userinfo-service-observability-request-metrics)=
 ### Request Metrics
 
 Request metrics follow the RED pattern (rate, errors, duration) and are the basis for
@@ -91,7 +91,13 @@ service-level dashboards and alerts. REST and gRPC have parallel instruments.
 | `rpc.server.request.count` | Counter | — | `rpc.service`, `rpc.method`, `rpc.grpc.status_code` | Total gRPC requests received. |
 | `rpc.server.request.error.count` | Counter | — | `rpc.service`, `rpc.method`, `rpc.grpc.status_code` | gRPC requests that resulted in a non-OK status code. |
 
-(userinfo-service-observability-metrics-graph)=
+Both served API versions are measured separately: the REST `route` carries the version prefix
+(for example `/api/v1beta/users` or `/api/v1alpha/users`), and `rpc.service` names the versioned
+gRPC service (`nvidia.omniverse.userinfo.v1beta.UserInfoService` or
+`nvidia.omniverse.userinfo.v1alpha.UserInfoService`). Aggregate across both values for a
+service-wide view.
+
+(userinfo-service-observability-microsoft-graph-client-metrics)=
 ### Microsoft Graph Client Metrics
 
 These measure the outgoing calls the service makes to Microsoft Graph, including retries against
@@ -103,7 +109,7 @@ the identity provider's rate limits.
 | `graph.client.request.count` | Counter | — | `operation`, `status` | Total Graph API calls, including retries. |
 | `graph.client.retry.count` | Counter | — | `operation`, `reason` | Graph call retries, labeled with the reason for the retry. |
 
-(userinfo-service-observability-metrics-authorization)=
+(userinfo-service-observability-authorization-metrics)=
 ### Authorization Metrics
 
 These are emitted only when Permission Service integration is enabled. They cover the outgoing
@@ -117,12 +123,12 @@ authorization calls and the in-memory decision cache described in
 | `permission.cache.hit_count` | Counter | — | — | Permission decision cache hits. |
 | `permission.cache.miss_count` | Counter | — | — | Permission decision cache misses. |
 
-(userinfo-service-observability-metrics-synchronization)=
+(userinfo-service-observability-directory-synchronization-metrics)=
 ### Directory Synchronization Metrics
 
 These describe the writer's synchronization cycles and the freshness of the directory each
 instance holds. The snapshot age is the primary freshness signal — see
-{ref}`Data Freshness and Eventual Consistency <userinfo-service-directory-synchronization-data-freshness>`.
+{ref}`Data Freshness and Eventual Consistency <userinfo-service-directory-synchronization-data-freshness-and-eventual-consistency>`.
 
 | Metric | Type | Unit | Attributes | Description |
 |---|---|---|---|---|
@@ -133,7 +139,7 @@ instance holds. The snapshot age is the primary freshness signal — see
 | `directory.snapshot.memberships` | Gauge | — | — | Number of membership edges in the current snapshot. |
 | `directory.snapshot.age_seconds` | Observable gauge | s | — | Seconds since the last successful synchronization cycle completed. |
 
-(userinfo-service-observability-metrics-persistence)=
+(userinfo-service-observability-postgresql-persistence-metrics)=
 ### PostgreSQL Persistence Metrics
 
 These measure the shared store operations: loading the snapshot into memory at startup, and (for
@@ -145,7 +151,7 @@ the writer) committing it after a synchronization cycle.
 | `snapshot.postgres.commit.duration` | Histogram | s | — | Duration of committing the snapshot after a synchronization cycle. |
 | `snapshot.postgres.pool.active_connections` | Observable gauge | — | — | Number of active connections in the instance's database pool. |
 
-(userinfo-service-observability-header-forwarding)=
+(userinfo-service-observability-request-header-forwarding)=
 ## Request Header Forwarding
 
 When the service handles a REST or gRPC request and, while serving it, calls another Omniverse
@@ -163,7 +169,7 @@ service's decision cache is unaffected. The list is empty by default, so no head
 unless configured. This is distinct from trace-context propagation, which the service always
 performs when tracing is enabled.
 
-(userinfo-service-observability-readiness)=
+(userinfo-service-observability-readiness-and-health-signals)=
 ## Readiness and Health Signals
 
 Alongside the exported telemetry, the service exposes two HTTP probes on the REST port that are
@@ -184,7 +190,7 @@ does not show that data has arrived. To confirm that it has, check that the writ
 and that the readers' snapshot size metrics (`directory.snapshot.users`,
 `directory.snapshot.groups`) show the expected counts; each reader also logs how many users and
 groups it loaded and whether the loaded directory is complete. See
-{ref}`Memory and CPU Sizing <userinfo-service-scaling-sizing>` for how long the writer's first
+{ref}`Memory and CPU Sizing <userinfo-service-scaling-memory-and-cpu-sizing>` for how long the writer's first
 synchronization can take on a large directory.
 
 (userinfo-service-observability-configuration)=
@@ -199,6 +205,8 @@ enable text logging at `info` and leave tracing and metrics off.
 | Structured logs | `logging.structured.enabled` | `false` | Emit logs as one JSON object per line instead of human-readable text. |
 | Enable access logs | `logging.access.enabled` | `false` | Emit access records for REST/gRPC service access, including requests rejected before the requested operation runs. See {ref}`API Access Logs <userinfo-service-access-logs-api-access-logs>`. |
 | Access-log header map | `logging.access.headers` | `{}` | Request headers copied onto each access record as top-level fields. |
+| Access-log included operations | `logging.access.operations.include` | `[]` | Operation names to log; when set, other operations are not logged. See {ref}`Filtering Operations <userinfo-service-access-logs-filtering-operations>`. |
+| Access-log excluded operations | `logging.access.operations.exclude` | `[]` | Operation names never logged. Must be empty when the include list is set. |
 | Forwarded headers | `headers.forward` | `[]` | Incoming request headers forwarded to other Omniverse services (currently the Permission Service). |
 | Enable tracing | `tracing.enabled` | `false` | Export traces over OTLP/gRPC. |
 | Trace endpoint | `tracing.endpoint.grpc` | `""` | OTLP/gRPC collector address (e.g. `http://collector:4317`); required when tracing is enabled. |
@@ -216,7 +224,7 @@ These settings render as environment variables in the reader and writer pod spec
 changing any of them and upgrading the release rolls the affected pods automatically. Each value
 takes effect when the pod starts.
 
-(userinfo-service-observability-helm)=
+(userinfo-service-observability-configuring-observability-in-the-helm-chart)=
 ### Configuring Observability in the Helm Chart
 
 Add the `observability` section to `userinfo-values.yaml`. The example below emits structured logs
@@ -240,7 +248,7 @@ observability:
 ```
 
 Install or upgrade the release with the same commands used for the synchronized directory
-deployment in {ref}`User Info Service Configuration <userinfo-service-deployment-configuration>`.
+deployment in {ref}`User Info Service Configuration <userinfo-service-deployment-user-info-service-configuration>`.
 
 (userinfo-service-observability-references)=
 ## References
@@ -256,4 +264,4 @@ deployment in {ref}`User Info Service Configuration <userinfo-service-deployment
 (userinfo-service-observability-see-next)=
 ## See next
 
-- {ref}`Troubleshooting and Error Behavior <userinfo-service-troubleshooting-troubleshooting-and-error-behavior>`
+- {ref}`API Access Logs <userinfo-service-access-logs-api-access-logs>`

@@ -20,11 +20,9 @@ use indexmap::IndexMap;
 use percent_encoding::percent_decode;
 use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, collections::HashMap, fmt::Debug, mem::take, ops::Index, slice::SliceIndex, sync::Arc};
-use storage_core::traits::{
-    capabilities::{v1alpha, v1beta},
-    Request,
-};
+use storage_core::traits::Request;
 use tracing::{debug, warn};
+use url::form_urlencoded;
 
 use storage_service_protos::google::protobuf::Value;
 
@@ -33,7 +31,7 @@ use crate::{
     common::{
         error::PrettyPrintErrorExt,
         iterator::TryCollectExt,
-        url::{get_etag_query_parameter, parse_checkpoint_number, split_query_from_url},
+        url::{parse_checkpoint_number, split_query_from_url},
         url_remapper::error::{CheckpointMetadataParseError, ConfigError, UrlParseError, UrlRewriteError},
     },
 };
@@ -105,56 +103,22 @@ pub struct RewriteRule {
 }
 
 impl RewriteRule {
-    /// Get a top leve address entry for this rule.
-    pub fn get_top_level_address_entry_v1alpha(&self) -> v1alpha::TopLevelAddressEntry {
+    /// Get the top-level address of this rule: the address it rewrites from.
+    pub fn get_top_level_address(&self) -> String {
         debug_assert!(self.url_prefix_from.encoded_path.ends_with("/"));
         debug_assert!(self.url_prefix_from.encoded_path.starts_with("/"));
         debug_assert!(self.url_prefix_from.decoded_path.ends_with(b"/"));
         debug_assert!(self.url_prefix_from.decoded_path.starts_with(b"/"));
 
-        v1alpha::TopLevelAddressEntry {
-            top_level_address: format!(
-                "{}://{}{}",
-                self.url_prefix_from.scheme, self.url_prefix_from.authority, self.url_prefix_from.encoded_path
-            ),
-        }
-    }
-
-    /// Get a top leve address entry for this rule.
-    pub fn get_top_level_address_entry_v1beta(&self) -> v1beta::TopLevelAddressEntry {
-        debug_assert!(self.url_prefix_from.encoded_path.ends_with("/"));
-        debug_assert!(self.url_prefix_from.encoded_path.starts_with("/"));
-        debug_assert!(self.url_prefix_from.decoded_path.ends_with(b"/"));
-        debug_assert!(self.url_prefix_from.decoded_path.starts_with(b"/"));
-
-        v1beta::TopLevelAddressEntry {
-            top_level_address: format!(
-                "{}://{}{}",
-                self.url_prefix_from.scheme, self.url_prefix_from.authority, self.url_prefix_from.encoded_path
-            ),
-        }
+        format!(
+            "{}://{}{}",
+            self.url_prefix_from.scheme, self.url_prefix_from.authority, self.url_prefix_from.encoded_path
+        )
     }
 
     /// Get the original folder address this rule rewrites to.
     pub fn get_target_folder_address(&self) -> &str {
         &self.target_folder_address
-    }
-
-    /// Get a route for this rule.
-    pub fn get_route_v1alpha(&self) -> v1alpha::Route {
-        use v1alpha::{route::RouteType, Route};
-
-        debug_assert!(self.url_prefix_from.encoded_path.ends_with("/"));
-        debug_assert!(self.url_prefix_from.encoded_path.starts_with("/"));
-        debug_assert!(self.url_prefix_from.decoded_path.ends_with(b"/"));
-        debug_assert!(self.url_prefix_from.decoded_path.starts_with(b"/"));
-
-        Route {
-            route_type: Some(RouteType::WildcardPattern(format!(
-                "{}://{}{}**",
-                self.url_prefix_from.scheme, self.url_prefix_from.authority, self.url_prefix_from.encoded_path
-            ))),
-        }
     }
 }
 
@@ -322,6 +286,7 @@ impl<T: Metadata> UrlRemapper<T> {
         } else {
             SyntheticChildrenIndex::default()
         };
+        let route_index = RouteIndex::from_rewrite_rules(rewrite_rules.iter());
 
         Ok(Some(Self {
             inner: Arc::new(UrlRemapperInner {
@@ -330,6 +295,7 @@ impl<T: Metadata> UrlRemapper<T> {
                 checkpoint_metadata_key: config.checkpoint_metadata_key,
                 expose_child_rules_as_folders: config.expose_child_rules_as_folders,
                 synthetic_index,
+                route_index,
                 endpoint_roots,
             }),
         }))
@@ -369,9 +335,9 @@ impl<T: Metadata> UrlRemapper<T> {
         self.inner.is_mount_point(url)
     }
 
-    /// Iterate over rewrite rules.
-    pub fn rewrite_rules(&self) -> impl Iterator<Item = &RewriteRule> {
-        self.inner.rewrite_rules.iter()
+    /// The routes advertised through `ListRoutes`, collapsed to the outermost rule sources.
+    pub fn route_index(&self) -> &RouteIndex {
+        &self.inner.route_index
     }
 
     /// The rewrite rules surfaced as top-level addresses. Rules that opted out of
@@ -420,6 +386,14 @@ impl<T: Metadata> UrlRemapper<T> {
         self.inner.rev_rewrite_unversioned_url(Some(tag), url, mode)
     }
 
+    /// Rewrite an unversioned resource URL with every rule whose alias a request rewrites back to that URL.
+    pub fn rev_rewrite_unversioned_url_with_all_rules<'a>(
+        &'a self,
+        url: &'a str,
+    ) -> impl Iterator<Item = (String, RuleTag)> + 'a {
+        self.inner.rev_rewrite_unversioned_url_with_all_rules(url)
+    }
+
     /// Rewrite a versioned resource URL using the specified rule.
     pub async fn rev_rewrite_versioned_url_with_tag(
         &self,
@@ -427,7 +401,23 @@ impl<T: Metadata> UrlRemapper<T> {
         url: &str,
         cache: Option<&mut CheckpointMetadataCache>,
     ) -> Result<Option<(String, bool)>, UrlRewriteError> {
-        self.inner.rev_rewrite_versioned_url_with_tag(tag, url, cache).await
+        self.inner
+            .rev_rewrite_versioned_url_with_tag(tag, url, None, cache)
+            .await
+    }
+
+    /// Rewrite a versioned resource address using the specified rule. The etag of the addressed version
+    /// identifies its checkpoint when the address carries no identity parameter that does.
+    pub async fn rev_rewrite_versioned_address_with_tag(
+        &self,
+        tag: RuleTag,
+        url: &str,
+        etag: Option<&str>,
+        cache: Option<&mut CheckpointMetadataCache>,
+    ) -> Result<Option<(String, bool)>, UrlRewriteError> {
+        self.inner
+            .rev_rewrite_versioned_url_with_tag(tag, url, etag, cache)
+            .await
     }
 
     /// Rewrite versioned resource URLs in a batch using the specified rule.
@@ -460,6 +450,7 @@ pub struct UrlRemapperInner<T> {
     pub(super) checkpoint_metadata_key: String,
     pub(super) expose_child_rules_as_folders: bool,
     pub(super) synthetic_index: SyntheticChildrenIndex,
+    route_index: RouteIndex,
     // The backend endpoint roots and what each one hosts; the single source of truth for the
     // remapper's endpoint-aware behavior. See [`EndpointRoots`].
     endpoint_roots: EndpointRoots,
@@ -563,6 +554,85 @@ impl SyntheticChildrenIndex {
             .map(|child| child.synthetic_url.clone())
             .collect()
     }
+}
+
+/// The wildcard routes of the rewrite rules, baked once at construction.
+///
+/// A rule source nested under another rule source is already covered by the outer wildcard, so
+/// only the outermost sources are advertised. Each route stands for every rule beneath it and is
+/// visible when the caller may see any of their target folders.
+#[derive(Debug, Default)]
+pub struct RouteIndex {
+    /// Distinct target folder addresses, checked by the visibility filter in this order.
+    targets: Vec<String>,
+    routes: Vec<RouteIndexEntry>,
+}
+
+impl RouteIndex {
+    /// Whether no route is advertised.
+    pub fn is_empty(&self) -> bool {
+        self.routes.is_empty()
+    }
+
+    /// The distinct target folder addresses the route visibility depends on. The indices passed to
+    /// the [`patterns`](Self::patterns) predicate follow this order.
+    pub fn targets(&self) -> impl Iterator<Item = &str> + Send {
+        self.targets.iter().map(String::as_str)
+    }
+
+    /// The route wildcard patterns with at least one retained target. `retain_target` receives an
+    /// index into [`targets`](Self::targets).
+    pub fn patterns(&self, mut retain_target: impl FnMut(usize) -> bool + Send) -> impl Iterator<Item = &str> + Send {
+        self.routes
+            .iter()
+            .filter(move |route| route.delegates.iter().any(|&target| retain_target(target)))
+            .map(|route| route.pattern.as_str())
+    }
+
+    fn from_rewrite_rules<'a>(rules: impl DoubleEndedIterator<Item = &'a RewriteRule> + Clone) -> Self {
+        debug_assert!(rules
+            .clone()
+            .is_sorted_by(|a, b| a.url_prefix_from.decoded_path.len() >= b.url_prefix_from.decoded_path.len()));
+
+        let mut targets = Vec::new();
+        let mut target_indices = HashMap::new();
+        let mut roots: Vec<(&UrlPrefixComponents, RouteIndexEntry)> = Vec::new();
+        for rule in rules.rev() {
+            let target = *target_indices
+                .entry(rule.target_folder_address.as_str())
+                .or_insert_with(|| {
+                    targets.push(rule.target_folder_address.clone());
+
+                    targets.len() - 1
+                });
+            let from = &rule.url_prefix_from;
+            if let Some((_, root)) = roots.iter_mut().find(|(root, _)| root.is_same_or_ancestor_of(from)) {
+                if !root.delegates.contains(&target) {
+                    root.delegates.push(target);
+                }
+            } else {
+                roots.push((
+                    from,
+                    RouteIndexEntry {
+                        pattern: format!("{}://{}{}**", from.scheme, from.authority, from.encoded_path),
+                        delegates: vec![target],
+                    },
+                ));
+            }
+        }
+
+        Self {
+            targets,
+            routes: roots.into_iter().map(|(_, route)| route).collect(),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct RouteIndexEntry {
+    pattern: String,
+    /// Indices into [`RouteIndex::targets`] of the rules this route covers.
+    delegates: Vec<usize>,
 }
 
 fn decoded_path_segments(decoded_path: &[u8]) -> impl Iterator<Item = &[u8]> + '_ {
@@ -701,6 +771,40 @@ impl<T: Metadata> UrlRemapperInner<T> {
         }
     }
 
+    /// Reverse-rewrite an unversioned url with every rule whose alias a request rewrites back to that url.
+    fn rev_rewrite_unversioned_url_with_all_rules<'a>(
+        &'a self,
+        url: &'a str,
+    ) -> impl Iterator<Item = (String, RuleTag)> + 'a {
+        let components = UrlComponents::parse(url).inspect_invalid_response_url().ok();
+
+        self.rewrite_rules
+            .iter()
+            .enumerate()
+            .filter_map(move |(rule_id, rule)| {
+                let components = components.as_ref()?;
+                let path_suffix = rule.url_prefix_to.strip_from(
+                    components.scheme(),
+                    components.authority(),
+                    components.path(),
+                    RewriteMode::Precise,
+                )?;
+                let alias =
+                    rule.url_prefix_from
+                        .format_with_suffix(path_suffix, components.query(), components.fragment());
+
+                // A rule with a longer source prefix can capture the alias and send it to another resource.
+                match self.fwd_rewrite_unversioned_url(&alias, RewriteMode::Precise) {
+                    RewriteResult::Mapped(_, RuleTag(selected_rule_id))
+                        if selected_rule_id == rule_id && alias != url =>
+                    {
+                        Some((alias, RuleTag(rule_id)))
+                    },
+                    _ => None,
+                }
+            })
+    }
+
     /// Reverse-rewrite an unversioned url using one or more selected rules.
     fn rev_rewrite_unversioned_url_with_rules<'a>(
         &'a self,
@@ -737,6 +841,7 @@ impl<T: Metadata> UrlRemapperInner<T> {
         &self,
         rule_tag: RuleTag,
         url: &str,
+        etag: Option<&str>,
         cache: Option<&mut CheckpointMetadataCache>,
     ) -> Result<Option<(String, bool)>, UrlRewriteError> {
         debug_assert!(self.rewrite_rules.len() > rule_tag.0);
@@ -746,7 +851,6 @@ impl<T: Metadata> UrlRemapperInner<T> {
         };
 
         let rule = &self.rewrite_rules[rule_tag.0];
-        let maybe_original_etag = components.query().map(get_etag_query_parameter).unwrap_or_default();
         let Some(path_suffix) = rule.url_prefix_to.strip_from(
             components.scheme(),
             components.authority(),
@@ -756,27 +860,24 @@ impl<T: Metadata> UrlRemapperInner<T> {
             return Ok(None);
         };
 
-        // Proceed to the checkpoint remapping if the source URL is an Omniverse URL, and if its query parameters
-        // contain the etag value that we can use for mapping between identities and checkpoint numbers.
-        let (true, Some(original_query), Some(original_etag)) = (
-            rule.supports_checkpoint_mapping,
-            components.query(),
-            maybe_original_etag,
-        ) else {
+        // Proceed to the checkpoint remapping if the source URL is an Omniverse URL, and if there is an etag or
+        // a version ID that we can use for mapping between versions and checkpoint numbers.
+        let mut key = components.query().map(CheckpointKey::from_query).unwrap_or_default();
+        if key.etag.is_none() {
+            key.etag = etag.map(Cow::Borrowed);
+        }
+
+        let checkpoint = if rule.supports_checkpoint_mapping && !key.is_empty() {
+            self.resolve_versioned_url_to_checkpoint_id(components.resource_url(), &key, cache)
+                .await?
+        } else {
+            None
+        };
+
+        let Some(checkpoint) = checkpoint else {
             return Ok(Some((
                 rule.url_prefix_from
                     .format_with_suffix(path_suffix, components.query(), components.fragment()),
-                false,
-            )));
-        };
-
-        let Some(checkpoint) = self
-            .resolve_resorce_identity_to_checkpoint_id(components.resource_url(), original_etag, cache)
-            .await?
-        else {
-            return Ok(Some((
-                rule.url_prefix_from
-                    .format_with_suffix(path_suffix, Some(original_query), components.fragment()),
                 false,
             )));
         };
@@ -798,27 +899,23 @@ impl<T: Metadata> UrlRemapperInner<T> {
 
         debug_assert!(self.rewrite_rules.len() > rule_tag.0);
 
-        // For each url, we parse its url components and check whether an etag query parameter is in the query string.
+        // For each url, we parse its url components and check whether the query string has an etag or a version ID.
         let rule = &self.rewrite_rules[rule_tag.0];
         let mut components_or_urls: Vec<_> = urls
             .into_iter()
             .map(|url| match UrlComponents::parse(url).inspect_invalid_response_url() {
                 Ok(url_components) => {
-                    if rule.supports_checkpoint_mapping {
-                        if url_components.query().and_then(get_etag_query_parameter).is_some() {
-                            Either::Left((url_components, true))
-                        } else {
-                            Either::Left((url_components, false))
-                        }
-                    } else {
-                        Either::Left((url_components, false))
-                    }
+                    let has_checkpoint_key = rule.supports_checkpoint_mapping
+                        && url_components
+                            .query()
+                            .is_some_and(|query| !CheckpointKey::from_query(query).is_empty());
+                    Either::Left((url_components, has_checkpoint_key))
                 },
                 Err((url, _)) => Either::Right(url),
             })
             .collect();
 
-        // Query metadata for the urls that contain the etag query parameter. We don't want to query metadata if the
+        // Query metadata for the urls that contain an etag or a version ID. We don't want to query metadata if the
         // backend is not configured or if the rule does not support checkpoint mapping.
         let metadata = if let (true, Some(metadata)) = (rule.supports_checkpoint_mapping, self.metadata.as_ref()) {
             let requests: Vec<_> = components_or_urls
@@ -882,17 +979,11 @@ impl<T: Metadata> UrlRemapperInner<T> {
             };
 
             let original_query = components.query();
-            let maybe_original_etag = if *rewrite_query {
-                original_query.and_then(get_etag_query_parameter)
-            } else {
-                None
-            };
+            let maybe_key = original_query.filter(|_| *rewrite_query).map(CheckpointKey::from_query);
 
-            // If the etag value is missing from the original query or the checkpoint metadata could not be
-            // found for the entry, replace the url prefix only.
-            let (Some(original_query), Some(original_etag), Some(checkpoint_metadata_value)) =
-                (original_query, maybe_original_etag, maybe_checkpoint_metadata_value)
-            else {
+            // If neither the etag nor the version ID is in the original query or the checkpoint metadata could
+            // not be found for the entry, replace the url prefix only.
+            let (Some(key), Some(checkpoint_metadata_value)) = (maybe_key, maybe_checkpoint_metadata_value) else {
                 *components_or_url = Either::Right(rule.url_prefix_from.format_with_suffix(
                     path_suffix,
                     original_query,
@@ -901,13 +992,12 @@ impl<T: Metadata> UrlRemapperInner<T> {
                 continue;
             };
 
-            // Try to find the checkpoint number by the etag value.
             let checkpoint_metadata = CheckpointMetadata::parse_all(checkpoint_metadata_value)
                 .map_err(UrlRewriteError::CheckpointMetadataParseFailed)?;
-            let Some(checkpoint) = self.find_checkpoint_by_etag(&checkpoint_metadata, original_etag) else {
+            let Some(checkpoint) = find_checkpoint(&checkpoint_metadata, &key) else {
                 *components_or_url = Either::Right(rule.url_prefix_from.format_with_suffix(
                     path_suffix,
-                    Some(original_query),
+                    original_query,
                     components.fragment(),
                 ));
                 continue;
@@ -929,21 +1019,21 @@ impl<T: Metadata> UrlRemapperInner<T> {
             .collect())
     }
 
-    /// Resolve a resource identity by the checkpoint etag.
-    async fn resolve_resorce_identity_to_checkpoint_id(
+    /// Resolve a version of a resource to its checkpoint number.
+    async fn resolve_versioned_url_to_checkpoint_id(
         &self,
         address: &str,
-        etag: &str,
+        key: &CheckpointKey<'_>,
         mut cache: Option<&mut CheckpointMetadataCache>,
     ) -> Result<Option<u64>, UrlRewriteError> {
         if let Some(cache) = cache.as_mut() {
             if cache.last_resource_address.as_deref() == Some(address) {
-                return Ok(self.find_checkpoint_by_etag(&cache.last_metadata_entries, etag));
+                return Ok(find_checkpoint(&cache.last_metadata_entries, key));
             }
         }
 
         let metadata_entries = self.fetch_checkpoint_metadata(address).await?;
-        let checkpoint_id = self.find_checkpoint_by_etag(&metadata_entries, etag);
+        let checkpoint_id = find_checkpoint(&metadata_entries, key);
 
         if let Some(cache) = cache.as_mut() {
             cache.last_resource_address = Some(address.into());
@@ -951,28 +1041,6 @@ impl<T: Metadata> UrlRemapperInner<T> {
         }
 
         Ok(checkpoint_id)
-    }
-
-    /// Find checkpoint id by its etag.
-    fn find_checkpoint_by_etag(&self, metadata: &[CheckpointMetadata], etag: &str) -> Option<u64> {
-        metadata
-            .iter()
-            .filter_map(|CheckpointMetadata { id, resource_identity }| {
-                if let Some(checkpoint_etag) = split_query_from_url(resource_identity)
-                    .1
-                    .map(get_etag_query_parameter)
-                    .unwrap_or_default()
-                {
-                    if etag == checkpoint_etag {
-                        Some(*id)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            })
-            .next()
     }
 
     /// Fetch checkpoint metadata for the specified URI.
@@ -1009,12 +1077,10 @@ impl<T: Metadata> UrlRemapperInner<T> {
 
     /// Create a request entry for a GetMetadataBatch request.
     fn create_batch_get_request_entry(&self, resource_address: impl Into<String>) -> GetMetadataBatchRequestEntry {
-        use crate::backend::metadata::{resource_location::Resource, GetMetadataBatchRequestEntry, ResourceLocation};
+        use crate::backend::metadata::{GetMetadataBatchRequestEntry, ResourceLocation};
 
         GetMetadataBatchRequestEntry {
-            resource_location: Some(ResourceLocation {
-                resource: Some(Resource::ResourceAddress(resource_address.into())),
-            }),
+            resource_location: ResourceLocation::ResourceAddress(resource_address.into(), None),
             user_metadata_key: self.checkpoint_metadata_key.clone(),
             namespace: None,
         }
@@ -1051,6 +1117,62 @@ impl<T: Debug> Debug for UrlRemapperInner<T> {
             .field("checkpoint_metadata_key", &self.checkpoint_metadata_key)
             .finish()
     }
+}
+
+/// The identity parameters of a resource version that checkpoint metadata entries are matched by.
+#[derive(Debug, Default)]
+struct CheckpointKey<'a> {
+    etag: Option<Cow<'a, str>>,
+    version_id: Option<Cow<'a, str>>,
+}
+
+impl<'a> CheckpointKey<'a> {
+    /// Parse the identity parameters the way the storage backends do, decoding the query as
+    /// `application/x-www-form-urlencoded`.
+    fn from_query(query: &'a str) -> Self {
+        let mut key = Self::default();
+        for (name, value) in form_urlencoded::parse(query.as_bytes()) {
+            if name.eq_ignore_ascii_case("etag") {
+                key.etag = Some(value);
+            } else if name.eq_ignore_ascii_case("version-id") {
+                key.version_id = Some(value);
+            }
+        }
+
+        key
+    }
+
+    fn is_empty(&self) -> bool {
+        self.etag.is_none() && self.version_id.is_none()
+    }
+
+    /// Versions with identical content share an etag, so the etag only decides when either side lacks
+    /// a version ID.
+    fn matches(&self, other: &CheckpointKey) -> CheckpointKeyMatch {
+        if let (Some(version_id), Some(other_version_id)) = (&self.version_id, &other.version_id) {
+            if version_id == other_version_id {
+                CheckpointKeyMatch::VersionId
+            } else {
+                CheckpointKeyMatch::None
+            }
+        } else if let (Some(etag), Some(other_etag)) = (&self.etag, &other.etag) {
+            if etag == other_etag {
+                CheckpointKeyMatch::Etag
+            } else {
+                CheckpointKeyMatch::None
+            }
+        } else {
+            CheckpointKeyMatch::None
+        }
+    }
+}
+
+/// How a checkpoint metadata entry matched a [`CheckpointKey`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CheckpointKeyMatch {
+    VersionId,
+    Etag,
+    None,
 }
 
 /// URL components of a URL prefix.
@@ -1101,6 +1223,18 @@ impl UrlPrefixComponents {
         } else {
             None
         }
+    }
+
+    /// Whether `other` equals this prefix or lies beneath it.
+    fn is_same_or_ancestor_of(&self, other: &UrlPrefixComponents) -> bool {
+        debug_assert!(self.encoded_path.ends_with("/"));
+        debug_assert!(other.encoded_path.ends_with("/"));
+        debug_assert!(self.decoded_path.ends_with(b"/"));
+        debug_assert!(other.decoded_path.ends_with(b"/"));
+
+        self.scheme.eq_ignore_ascii_case(&other.scheme)
+            && self.authority.eq_ignore_ascii_case(&other.authority)
+            && other.decoded_path.starts_with(&self.decoded_path)
     }
 
     /// Rewrite the prefix for a matching suffix.
@@ -1574,6 +1708,29 @@ fn percent_decode_next_hex(iter: &mut (impl Iterator<Item = u8> + Clone)) -> Opt
     Some(h as u8 * 0x10 + l as u8)
 }
 
+/// Find the checkpoint number of a resource version.
+///
+/// An entry without a version ID can share its etag with a later version of identical content, so it
+/// must not shadow an entry that matches the version ID exactly, regardless of the entry order.
+fn find_checkpoint(metadata: &[CheckpointMetadata], key: &CheckpointKey) -> Option<u64> {
+    let mut etag_match = None;
+    for CheckpointMetadata { id, resource_identity } in metadata {
+        let Some(query) = split_query_from_url(resource_identity).1 else {
+            continue;
+        };
+
+        match key.matches(&CheckpointKey::from_query(query)) {
+            CheckpointKeyMatch::VersionId => return Some(*id),
+            CheckpointKeyMatch::Etag => {
+                etag_match.get_or_insert(*id);
+            },
+            CheckpointKeyMatch::None => {},
+        }
+    }
+
+    etag_match
+}
+
 fn get_user_metadata_value(entry: GetMetadataBatchResponseEntry) -> Result<Option<Value>, UrlRewriteError> {
     use crate::backend::metadata::{batch_error_entry::Code, get_metadata_batch_response_entry::Outcome};
 
@@ -1668,10 +1825,10 @@ pub(crate) mod test_helpers {
 mod tests {
     use crate::common::url_remapper::{
         error::{ConfigError, UrlParseError},
-        percent_decode_and_strip_prefix, RewriteMode, RewriteRuleConfig, RootListing, UrlComponents,
-        UrlPrefixComponents, UrlRemapper, UrlRemapperConfig,
+        find_checkpoint, percent_decode_and_strip_prefix, CheckpointKey, CheckpointMetadata, RewriteMode,
+        RewriteRuleConfig, RootListing, UrlComponents, UrlPrefixComponents, UrlRemapper, UrlRemapperConfig,
     };
-    use std::collections::HashMap;
+    use std::{borrow::Cow, collections::HashMap};
 
     use crate::common::url_remapper::test_helpers::{make_remapper, make_remapper_with_endpoints, UnreachableMetadata};
 
@@ -1680,7 +1837,7 @@ mod tests {
     fn top_level_addresses(mapper: &UrlRemapper<UnreachableMetadata>) -> Vec<String> {
         let mut addresses: Vec<String> = mapper
             .top_level_rewrite_rules()
-            .map(|rule| rule.get_top_level_address_entry_v1alpha().top_level_address)
+            .map(|rule| rule.get_top_level_address())
             .collect();
         addresses.sort();
         addresses
@@ -2482,5 +2639,77 @@ mod tests {
             top_level_addresses(&mapper),
             vec!["omniverse://host-a/".to_string(), "omniverse://host-b/".to_string()]
         );
+    }
+
+    #[rstest]
+    #[case::s3_version_id("version-id=bpaUN81PEU9jGOg5lk7KDlOYwJgyMtiJ", None, Some(1))]
+    #[case::azure_version_id("version-id=2026-04-07T03%3A18%3A17.5620612Z", None, Some(2))]
+    #[case::azure_version_id_lowercase_hex("version-id=2026-04-07T03%3a18%3a17.5620612Z", None, Some(2))]
+    #[case::etag_only_identity_by_etag("version-id=unknown", Some("\"e3\""), Some(3))]
+    #[case::same_content_other_version("version-id=unknown", Some("\"0f343b0931126a20f133d67c2b018a3b\""), None)]
+    #[case::v1alpha_identity(
+        "etag=%220f343b0931126a20f133d67c2b018a3b%22&version-id=bpaUN81PEU9jGOg5lk7KDlOYwJgyMtiJ",
+        None,
+        Some(1)
+    )]
+    #[case::v1alpha_etag_only_identity("etag=%22e3%22", None, Some(3))]
+    #[case::unknown_version_id("version-id=unknown", None, None)]
+    #[case::no_identity_parameters("download=1", None, None)]
+    fn test_find_checkpoint_matches_migrated_identities(
+        #[case] query: &str,
+        #[case] etag: Option<&str>,
+        #[case] expected: Option<u64>,
+    ) {
+        let metadata = [
+            CheckpointMetadata {
+                id: 1,
+                resource_identity: "https://bucket.s3.us-west-2.amazonaws.com/file.usd?etag=%220f343b0931126a20f133d67c2b018a3b%22&version-id=bpaUN81PEU9jGOg5lk7KDlOYwJgyMtiJ".into(),
+            },
+            CheckpointMetadata {
+                id: 2,
+                resource_identity: "https://account.blob.core.windows.net/container/file.usd?etag=%220x8DE9454501FBF22%22&last-modified=Tue%2C+07+Apr+2026+03%3A18%3A17+GMT&version-id=2026-04-07T03%3A18%3A17.5620612Z".into(),
+            },
+            CheckpointMetadata {
+                id: 3,
+                resource_identity: "https://bucket.s3.us-west-2.amazonaws.com/file.usd?etag=%22e3%22".into(),
+            },
+        ];
+        let mut key = CheckpointKey::from_query(query);
+        if key.etag.is_none() {
+            key.etag = etag.map(Cow::Borrowed);
+        }
+
+        let checkpoint = find_checkpoint(&metadata, &key);
+
+        assert_eq!(checkpoint, expected);
+    }
+
+    #[rstest]
+    #[case::version_id_behind_etag_only_entry("etag=%22e1%22&version-id=v2", Some(2))]
+    #[case::version_id_behind_two_etag_matches("etag=%22e1%22&version-id=v3", Some(3))]
+    #[case::unknown_version_id_falls_back_to_etag("etag=%22e1%22&version-id=v9", Some(1))]
+    #[case::etag_only_identity_takes_first_etag_match("etag=%22e1%22", Some(1))]
+    fn test_find_checkpoint_prefers_version_id_over_shared_etag(#[case] query: &str, #[case] expected: Option<u64>) {
+        let metadata = [
+            CheckpointMetadata {
+                id: 1,
+                resource_identity: "https://bucket.s3.us-west-2.amazonaws.com/file.usd?etag=%22e1%22".into(),
+            },
+            CheckpointMetadata {
+                id: 2,
+                resource_identity: "https://bucket.s3.us-west-2.amazonaws.com/file.usd?etag=%22e1%22&version-id=v2"
+                    .into(),
+            },
+            CheckpointMetadata {
+                id: 3,
+                resource_identity: "https://bucket.s3.us-west-2.amazonaws.com/file.usd?etag=%22e1%22&version-id=v3"
+                    .into(),
+            },
+        ];
+        let key = CheckpointKey::from_query(query);
+
+        let checkpoint = find_checkpoint(&metadata, &key);
+
+        assert_eq!(checkpoint, expected);
     }
 }

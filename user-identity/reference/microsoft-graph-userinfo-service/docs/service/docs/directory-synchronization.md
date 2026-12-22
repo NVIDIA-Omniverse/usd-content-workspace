@@ -10,7 +10,7 @@ expect as a result.
 Synchronization applies to the recommended deployment, in which a shared store carries directory
 data between instances. It does **not** apply to the reader-only live mode, in which every
 request is answered directly from the identity provider and nothing is synchronized. See
-{ref}`User Info Service Configuration <userinfo-service-deployment-configuration>` for how to choose between the two
+{ref}`User Info Service Configuration <userinfo-service-deployment-user-info-service-configuration>` for how to choose between the two
 deployments, and {ref}`Live Mode <userinfo-service-directory-synchronization-live-mode>` below
 for how the live mode differs.
 
@@ -32,7 +32,7 @@ ready and starts serving within seconds by loading what the writer has already s
 waiting for a directory synchronization to finish. For how the shared store is configured and
 what it holds, see {ref}`Database Configuration <userinfo-service-database-database-configuration>`.
 
-(userinfo-service-directory-synchronization-initial-and-incremental)=
+(userinfo-service-directory-synchronization-initial-and-incremental-synchronization)=
 ## Initial and Incremental Synchronization
 
 The writer keeps the replica current using the identity provider's incremental-change mechanism,
@@ -54,7 +54,7 @@ because they carry only the changes. See
 {ref}`What Gets Synchronized <userinfo-service-directory-synchronization-what-gets-synchronized>`
 for the effect of membership synchronization on synchronization time and memory use.
 
-(userinfo-service-directory-synchronization-reading-from-graph)=
+(userinfo-service-directory-synchronization-reading-changes-from-microsoft-graph)=
 ## Reading Changes from Microsoft Graph
 
 The writer reads directory data through the [Microsoft Graph API][graph], the programming
@@ -115,7 +115,7 @@ For how the writer authenticates to the provider as an application, the director
 requires, and how it honors the provider's request limits, see
 {ref}`Microsoft Entra ID Integration <userinfo-service-identity-provider-microsoft-entra-id-integration>`.
 
-(userinfo-service-directory-synchronization-interval-and-jitter)=
+(userinfo-service-directory-synchronization-synchronization-interval-and-startup-jitter)=
 ## Synchronization Interval and Startup Jitter
 
 After each cycle completes, the writer waits a fixed interval before starting the next one. An
@@ -131,7 +131,7 @@ The interval is measured from the end of one cycle to the start of the next, so 
 not overlap the following one. The startup jitter is applied a single time, before the writer's
 first cycle; every cycle after that follows the fixed interval.
 
-(userinfo-service-directory-synchronization-how-readers-refresh)=
+(userinfo-service-directory-synchronization-how-readers-load-and-refresh-the-replica)=
 ## How Readers Load and Refresh the Replica
 
 When a reader starts, it loads whatever the shared store currently holds into memory and becomes
@@ -155,7 +155,7 @@ Two rules keep a reader from serving worse data than it already has:
   directory. A reader adopts that partial data only until it has loaded a complete directory;
   once it holds a complete copy, a later partial state never replaces it.
 
-(userinfo-service-directory-synchronization-single-full-sync)=
+(userinfo-service-directory-synchronization-coordinating-a-single-full-synchronization)=
 ## Coordinating a Single Full Synchronization
 
 A full synchronization rebuilds the stored directory from scratch, so only one may run at a time.
@@ -190,12 +190,19 @@ limits accordingly when enabling it. When a category is turned off, requests
 for that kind of data are answered directly from the identity provider instead of from the
 replica.
 
+When memberships are synchronized but users are not, listing a user's groups
+(`GET /users/{userId}/groups` and `ListUserGroups`) is still answered from the replica. If the
+replica holds no memberships for the requested user, the service looks the user up in the
+identity provider to tell an unknown user, which is reported as not found, from a user who
+belongs to no groups. Users with at least one synchronized membership are answered without
+contacting the identity provider.
+
 Changing which categories are enabled invalidates the stored directory: the next cycle discards
 the saved progress and performs a fresh full synchronization so the stored data matches the new
 configuration. The served directory can also be narrowed to a single enterprise application
 rather than the whole tenant; see {ref}`Directory Scoping <userinfo-service-directory-scoping-directory-scoping>`.
 
-(userinfo-service-directory-synchronization-data-freshness)=
+(userinfo-service-directory-synchronization-data-freshness-and-eventual-consistency)=
 ## Data Freshness and Eventual Consistency
 
 The service is **eventually consistent**. A change made in the identity provider becomes visible
@@ -230,7 +237,7 @@ resync is required. When this happens the writer discards the saved link and per
 full synchronization on the next cycle. Readers are unaffected and continue serving the last
 complete directory they loaded.
 
-(userinfo-service-directory-synchronization-rate-limits)=
+(userinfo-service-directory-synchronization-rate-limits-and-transient-errors)=
 ## Rate Limits and Transient Errors
 
 The identity provider limits how quickly it will answer requests and may occasionally return
@@ -245,7 +252,7 @@ next scheduled interval and tries again. Meanwhile it keeps the last directory i
 in the store, so readers continue serving the most recent good data rather than losing the
 directory because of a transient provider problem.
 
-(userinfo-service-directory-synchronization-helm-configuration)=
+(userinfo-service-directory-synchronization-configuring-synchronization-in-the-helm-chart)=
 ## Configuring Synchronization in the Helm Chart
 
 The Helm chart deploys the writer and the readers as two separate workloads and sets each one's
@@ -270,8 +277,8 @@ Synchronization itself is turned on and shaped under `providers.cache`. Enabling
 what makes the deployment a synchronized-directory deployment; the same block selects which
 categories are synchronized and how often, using the settings already described in
 {ref}`What Gets Synchronized <userinfo-service-directory-synchronization-what-gets-synchronized>`,
-{ref}`Synchronization Interval and Startup Jitter <userinfo-service-directory-synchronization-interval-and-jitter>`,
-and {ref}`How Readers Load and Refresh the Replica <userinfo-service-directory-synchronization-how-readers-refresh>`:
+{ref}`Synchronization Interval and Startup Jitter <userinfo-service-directory-synchronization-synchronization-interval-and-startup-jitter>`,
+and {ref}`How Readers Load and Refresh the Replica <userinfo-service-directory-synchronization-how-readers-load-and-refresh-the-replica>`:
 
 ```yaml
 writer:
@@ -305,7 +312,7 @@ Two related topics affect synchronization even though they are not part of the `
   `/healthz`) keeps passing while it synchronizes. Readers become ready without waiting for the
   writer and serve an empty or partial directory until the complete directory has been saved and
   reloaded; see
-  {ref}`Readiness and Health Signals <userinfo-service-observability-readiness>` for how to
+  {ref}`Readiness and Health Signals <userinfo-service-observability-readiness-and-health-signals>` for how to
   confirm that data has reached the readers.
 - **Scoped synchronization.** To narrow synchronization to the users and groups assigned to a
   single enterprise application, enable it under `appRoleAssignments`; the writer then reads the
@@ -314,7 +321,7 @@ Two related topics affect synchronization even though they are not part of the `
 
 For the complete chart values, including the identity-provider and shared-store settings that a
 synchronized deployment also requires, see
-{ref}`User Info Service Configuration <userinfo-service-deployment-configuration>` and {ref}`Database Configuration <userinfo-service-database-database-configuration>`.
+{ref}`User Info Service Configuration <userinfo-service-deployment-user-info-service-configuration>` and {ref}`Database Configuration <userinfo-service-database-database-configuration>`.
 
 (userinfo-service-directory-synchronization-live-mode)=
 ## Live Mode
@@ -330,7 +337,7 @@ In the Helm chart, live mode is a matter of turning synchronization off: set
 `providers.cache.enabled` to `false`, disable the writer with `writer.enabled: false`, and drop
 the shared store with `providers.cache.postgres.enabled: false`. Only the readers remain, each
 answering requests directly from the identity provider. See
-{ref}`User Info Service Configuration <userinfo-service-deployment-configuration>` for the full live-mode values.
+{ref}`User Info Service Configuration <userinfo-service-deployment-user-info-service-configuration>` for the full live-mode values.
 
 (userinfo-service-directory-synchronization-references)=
 ## References

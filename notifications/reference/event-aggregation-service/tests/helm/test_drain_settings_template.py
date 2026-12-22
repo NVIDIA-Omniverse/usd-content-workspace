@@ -111,17 +111,11 @@ def default_render() -> str:
     """The raw stdout of a stock settings-ConfigMap-scoped render. Shared.
 
     A per-test `helm template` subprocess is the dominant cost of this file, so
-    the single default render is shared by every test that needs it -- both the
-    parsed-mapping tests, via `default_data` below, and the raw-text duplicate
-    count, which needs the pre-parse text.
+    the default render is run once and shared by every row of the duplicate
+    count, which needs the pre-parse text. The parsed-mapping tests use the
+    shared `default_data` fixture from conftest.py instead.
     """
     return render(show_only=SETTINGS_CONFIGMAP_TEMPLATE)
-
-
-@pytest.fixture(scope="module")
-def default_data(default_render) -> dict:
-    """The settings ConfigMap data of a stock render. Read-only; shared."""
-    return single_document(default_render, "ConfigMap")["data"]
 
 
 class TestDrainKnobIsTemplated:

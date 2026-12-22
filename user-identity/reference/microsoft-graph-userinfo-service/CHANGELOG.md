@@ -8,21 +8,47 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Add new entries under the planned version read from the package manifest, in the matching `Added`, `Changed`,
 `Removed`, `Fixed`, or `Security` section. Create the section if needed. Do not add release dates.
 
+## [0.0.10]
+
+### Added
+
+- Add an operation filter for API access logs (`observability.logging.access.operations.include` and `.exclude`, or `ACCESS_LOG_INCLUDE_OPERATIONS` and `ACCESS_LOG_EXCLUDE_OPERATIONS`) that logs only the listed operations or every operation except the listed ones. Requests that match no published operation (unknown paths, unsupported methods, and unknown gRPC methods) are logged whatever the lists contain; infrastructure and discovery endpoints are still never logged. When access logging is enabled, the service refuses to start on an unknown operation name or when both lists are set, and the chart refuses to render malformed lists.
+
+### Changed
+
+- Update the runtime base image to `nvcr.io/nvidia/distroless/cc:v4.2.1`.
+- Default the smoke test's `smokeTest.image.tag` and `smokeTest.image.pullPolicy` to the service's `image.tag` and `image.pullPolicy` when they are empty.
+- Allow an implementation of the API specification to validate bearer tokens itself, rely on infrastructure in front of it, or both; a request without a valid token still receives `401 Unauthorized` / `UNAUTHENTICATED`.
+- List the `400`, `403`, `429`, `500`, and `502` error responses of every endpoint in the OpenAPI specifications.
+- Redraw the use-case diagrams in the API documentation and the architecture diagram in the service documentation.
+- Regenerate `ATTRIBUTIONS.md` with the third-party copyright and license notices found in the source of the shipped dependencies.
+
+### Removed
+
+- Remove the unused `serviceIdentity.accessTokenFile.pollInterval` value from the service and conformance-test charts; the test Jobs read the token file once at startup.
+
+### Fixed
+
+- Correct the operator documentation of the PostgreSQL token-file default, the Workload Identity service-account annotation, and the Permission Service integration, and document the smoke-test chart values.
+- Return `400 Bad Request` with the JSON error body (`bad_request`) instead of a plain-text response when a REST query or path parameter cannot be parsed, for example a non-numeric `limit`.
+
 ## [0.0.9]
 
 ### Added
 
-- Add optional API access logs for REST and gRPC (`ACCESS_LOG_ENABLED`, `ACCESS_LOG_HEADERS`), recording all service access — including requests rejected before a handler (authentication failures, unknown routes and methods, malformed requests) — while excluding infrastructure and discovery endpoints.
+- Add optional API access logs for REST and gRPC (`ACCESS_LOG_ENABLED`, `ACCESS_LOG_HEADERS`), recording all service access — including requests rejected before a handler (authentication failures, unknown routes and methods, malformed requests) — while excluding infrastructure and discovery endpoints. Each record names the transport- and version-agnostic `operation` (the OpenAPI operation ID, shared by the REST endpoint and its gRPC method) and the `endpoint` that served the call (the REST method and route, or the gRPC method path).
 - Forward configured incoming request headers to the Permission Service (`observability.headers.forward`).
+- Serve the `v1beta` REST (`/api/v1beta/...`) and gRPC (`nvidia.omniverse.userinfo.v1beta.UserInfoService`) API alongside the identical `v1alpha` API, advertise both versions through the `CapabilitiesService`, and publish both OpenAPI specifications and protos.
 
 ### Changed
 
 - Rename the `LOG_STRUCTURED` environment variable to `STRUCTURED_LOGGING`.
-- Pull the distroless runtime base image from `nvcr.io/nvidia/distroless/cc:v4.1.4`, which NGC serves anonymously, in the service, smoke-test, and conformance-test images alike, so the published source builds on the same image that is built and scanned here. The smoke-test and conformance-test images move from `v4.1.2` to `v4.1.4` with it.
+- Update the runtime base image to `nvcr.io/nvidia/distroless/cc:v4.1.6`.
 - Default the conformance-test chart's `conformanceTest.restUrl` and `conformanceTest.grpcUrl` to the in-cluster `userinfo-service` REST and gRPC addresses.
 - Set default resource requests and limits for the conformance-test Job.
 - Mount the smoke-test and conformance-test access-token volume in memory at the directory of `serviceIdentity.accessTokenFile.path` (now configurable in the conformance-test chart).
 - Regenerate `ATTRIBUTIONS.md` from the Linux production dependency set of the shipped service, smoke-test, and conformance-test binaries.
+- Point the API and service documentation, Postman collection, smoke test, and conformance test to the `v1beta` API, and publish the API reference as version `1.0.0-beta.1`.
 
 ### Fixed
 
@@ -30,12 +56,18 @@ Add new entries under the planned version read from the package manifest, in the
 - Apply the conformance-test chart's `podAnnotations` to the test pod instead of the Job object.
 - Correct the operator documentation of reader readiness, readiness probe behavior, and Helm value defaults.
 - Remove implementation-specific requirements (local replica, cache design, notification-service integration) from the API specification and add the required `username` field to its User examples.
+- Return `404 Not Found` / `NOT_FOUND` instead of an empty group list when listing the groups of a user who does not exist while membership caching is enabled.
+- Remove an extra delay of about 40 ms from REST responses. The service now disables Nagle's algorithm (`TCP_NODELAY`) on accepted HTTP connections, so responses are no longer held back waiting for the client to acknowledge earlier packets. gRPC connections already had it disabled.
 
 ### Security
 
 - Run the conformance-test Job with a hardened security context by default (non-root, read-only root filesystem, no privilege escalation, all capabilities dropped, runtime-default seccomp profile).
 
 ## [0.0.8]
+
+### Added
+
+- Add CapabilitiesService ListServices for dynamic API discovery.
 
 ### Fixed
 
@@ -55,7 +87,6 @@ Add new entries under the planned version read from the package manifest, in the
 - Implement structured JSON logging (`LOG_STRUCTURED`).
 - Add PostgreSQL TLS connection support (`POSTGRES_SSL_MODE`, default `prefer`).
 - Default the Permission Service URL in Helm values.
-- Add CapabilitiesService ListServices for dynamic API discovery
 
 ### Changed
 

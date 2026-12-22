@@ -14,38 +14,49 @@
 # limitations under the License.
 
 import argparse
-import json
+import sys
 import urllib.parse
 
 import requests
+from utils import (
+    REST_API_ROOT,
+    unexpected_response,
+)
 
 # start example
 
 
 def delete(
-    example_server_address: str,
+    api_root: str,
     resource_address: str,
 ):
-    api_url = example_server_address + f"/by-address/{urllib.parse.quote_plus(resource_address)}"
+    api_url = api_root + f"/fileobject/by-address/{urllib.parse.quote_plus(resource_address)}"
     response = requests.delete(api_url)
     if response.status_code == 204:
         print(f"Done deleting via rest, file {resource_address}!")
     else:
-        print(f"Error deleting {resource_address}, result code is {response.status_code}")
-        print(response.json())
-        raise Exception("Could not delete")
+        raise unexpected_response(response)
 
 
 # end example
 
-if __name__ == "__main__":
 
+def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("server_address", help="The REST endpoint of the fileobject service, e.g. http://127.0.0.1:8011/fileobject")
-    parser.add_argument("resource_address", help="The resource address of the data object to download")
+    parser.add_argument("resource_address", help="The resource address of the data object to delete")
+    parser.add_argument(
+        "--server-address",
+        default=REST_API_ROOT,
+        help=f"The root URL of the REST API, below which /fileobject and /filefolder are served (default: {REST_API_ROOT})",
+    )
     args = parser.parse_args()
 
-    delete(
-        example_server_address=args.server_address,
-        resource_address=args.resource_address,
-    )
+    try:
+        delete(api_root=args.server_address, resource_address=args.resource_address)
+    except (requests.RequestException, RuntimeError) as exception:
+        print(f"Failed to delete {args.resource_address}: {exception}", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

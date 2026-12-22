@@ -165,6 +165,10 @@ fn build_metadata_protos(out_dir: PathBuf) -> Result<(), Box<dyn std::error::Err
             "#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]",
         )
         .type_attribute(
+            "nvidia.omniverse.storage.metadata.v1alpha.GetMetadataBatchResponseEntry.outcome",
+            "#[serde(rename_all = \"snake_case\")]",
+        )
+        .type_attribute(
             "nvidia.omniverse.storage.metadata.v1alpha.QueryMetadataResponseEntry",
             "#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]",
         )
@@ -179,6 +183,10 @@ fn build_metadata_protos(out_dir: PathBuf) -> Result<(), Box<dyn std::error::Err
         .type_attribute(
             "nvidia.omniverse.storage.metadata.v1alpha.UpdateMetadataBatchResponseEntry.outcome",
             "#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]",
+        )
+        .type_attribute(
+            "nvidia.omniverse.storage.metadata.v1alpha.UpdateMetadataBatchResponseEntry.outcome",
+            "#[serde(rename_all = \"snake_case\")]",
         )
         .type_attribute(
             "nvidia.omniverse.storage.metadata.v1alpha.UpdateMetadataBatchResponseEntrySuccess",
@@ -207,6 +215,10 @@ fn build_metadata_protos(out_dir: PathBuf) -> Result<(), Box<dyn std::error::Err
         .type_attribute(
             "nvidia.omniverse.storage.metadata.v1alpha.DeleteMetadataBatchResponseEntry.outcome",
             "#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]",
+        )
+        .type_attribute(
+            "nvidia.omniverse.storage.metadata.v1alpha.DeleteMetadataBatchResponseEntry.outcome",
+            "#[serde(rename_all = \"snake_case\")]",
         )
         .type_attribute(
             "nvidia.omniverse.storage.metadata.v1alpha.DeleteMetadataBatchResponseEntrySuccess",
@@ -268,7 +280,7 @@ fn build_metadata_protos(out_dir: PathBuf) -> Result<(), Box<dyn std::error::Err
     Ok(())
 }
 
-fn build_metadata_api_protos(out_dir: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
+fn build_metadata_api_v1beta_protos(out_dir: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     let metadata_proto_dir = out_dir.join("metadata-api-v1beta");
     create_dir_all(&metadata_proto_dir).expect("failed to create build artifact directories");
 
@@ -324,6 +336,10 @@ fn build_metadata_api_protos(out_dir: PathBuf) -> Result<(), Box<dyn std::error:
             "#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]",
         )
         .type_attribute(
+            "nvidia.omniverse.metadata.v1beta.GetMetadataBatchResponseEntry.outcome",
+            "#[serde(rename_all = \"snake_case\")]",
+        )
+        .type_attribute(
             "nvidia.omniverse.metadata.v1beta.QueryMetadataResponseEntry",
             "#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]",
         )
@@ -338,6 +354,10 @@ fn build_metadata_api_protos(out_dir: PathBuf) -> Result<(), Box<dyn std::error:
         .type_attribute(
             "nvidia.omniverse.metadata.v1beta.UpdateMetadataBatchResponseEntry.outcome",
             "#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]",
+        )
+        .type_attribute(
+            "nvidia.omniverse.metadata.v1beta.UpdateMetadataBatchResponseEntry.outcome",
+            "#[serde(rename_all = \"snake_case\")]",
         )
         .type_attribute(
             "nvidia.omniverse.metadata.v1beta.UpdateMetadataBatchResponseEntrySuccess",
@@ -368,11 +388,137 @@ fn build_metadata_api_protos(out_dir: PathBuf) -> Result<(), Box<dyn std::error:
             "#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]",
         )
         .type_attribute(
+            "nvidia.omniverse.metadata.v1beta.DeleteMetadataBatchResponseEntry.outcome",
+            "#[serde(rename_all = \"snake_case\")]",
+        )
+        .type_attribute(
             "nvidia.omniverse.metadata.v1beta.DeleteMetadataBatchResponseEntrySuccess",
             "#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]",
         )
         .file_descriptor_set_path(metadata_proto_dir.join("v1beta.bin"))
         .compile_protos(&["proto/nvidia/omniverse/metadata/v1beta/metadata.proto"], &["proto"])?;
+
+    Ok(())
+}
+
+fn build_metadata_api_v1beta2_protos(out_dir: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
+    let metadata_proto_dir = out_dir.join("metadata-api-v1beta2");
+    create_dir_all(&metadata_proto_dir).expect("failed to create build artifact directories");
+
+    tonic_prost_build::configure()
+        .build_client(true)
+        .build_server(true)
+        .build_transport(true)
+        .compile_well_known_types(true)
+        .bytes(".")
+        .codec_path("crate::codec::InvalidArgumentProstCodec")
+        .out_dir(&metadata_proto_dir)
+        .type_attribute(
+            "nvidia.omniverse.metadata.v1beta2.GetMetadataBatchRequest",
+            "#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]",
+        )
+        .type_attribute(
+            "nvidia.omniverse.metadata.v1beta2.GetMetadataBatchResponse",
+            "#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]",
+        )
+        .type_attribute(
+            "nvidia.omniverse.metadata.v1beta2.QueryMetadataRequest",
+            "#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]",
+        )
+        .type_attribute(
+            "nvidia.omniverse.metadata.v1beta2.QueryMetadataResponse",
+            "#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]",
+        )
+        .type_attribute(
+            "nvidia.omniverse.metadata.v1beta2.UpdateMetadataBatchRequest",
+            "#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]",
+        )
+        .type_attribute(
+            "nvidia.omniverse.metadata.v1beta2.UpdateMetadataBatchResponse",
+            "#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]",
+        )
+        .type_attribute(
+            "nvidia.omniverse.metadata.v1beta2.DeleteMetadataBatchRequest",
+            "#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]",
+        )
+        .type_attribute(
+            "nvidia.omniverse.metadata.v1beta2.DeleteMetadataBatchResponse",
+            "#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]",
+        )
+        .type_attribute(
+            "nvidia.omniverse.metadata.v1beta2.GetMetadataBatchRequestEntry",
+            "#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]",
+        )
+        .type_attribute(
+            "nvidia.omniverse.metadata.v1beta2.GetMetadataBatchResponseEntry",
+            "#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]",
+        )
+        .type_attribute(
+            "nvidia.omniverse.metadata.v1beta2.GetMetadataBatchResponseEntry.outcome",
+            "#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]",
+        )
+        .type_attribute(
+            "nvidia.omniverse.metadata.v1beta2.GetMetadataBatchResponseEntry.outcome",
+            "#[serde(rename_all = \"snake_case\")]",
+        )
+        .type_attribute(
+            "nvidia.omniverse.metadata.v1beta2.QueryMetadataResponseEntry",
+            "#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]",
+        )
+        .type_attribute(
+            "nvidia.omniverse.metadata.v1beta2.UpdateMetadataBatchRequestEntry",
+            "#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]",
+        )
+        .type_attribute(
+            "nvidia.omniverse.metadata.v1beta2.UpdateMetadataBatchResponseEntry",
+            "#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]",
+        )
+        .type_attribute(
+            "nvidia.omniverse.metadata.v1beta2.UpdateMetadataBatchResponseEntry.outcome",
+            "#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]",
+        )
+        .type_attribute(
+            "nvidia.omniverse.metadata.v1beta2.UpdateMetadataBatchResponseEntry.outcome",
+            "#[serde(rename_all = \"snake_case\")]",
+        )
+        .type_attribute(
+            "nvidia.omniverse.metadata.v1beta2.UpdateMetadataBatchResponseEntrySuccess",
+            "#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]",
+        )
+        .type_attribute(
+            "nvidia.omniverse.metadata.v1beta2.UserMetadataValue",
+            "#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema, get_size2::GetSize)]",
+        )
+        .type_attribute(
+            "nvidia.omniverse.metadata.v1beta2.BatchErrorEntry",
+            "#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]",
+        )
+        .field_attribute(
+            "nvidia.omniverse.metadata.v1beta2.BatchErrorEntry.code",
+            "#[serde(with = \"crate::batch_entry_error_code_serde_v1beta2\")]",
+        )
+        .type_attribute(
+            "nvidia.omniverse.metadata.v1beta2.DeleteMetadataBatchRequestEntry",
+            "#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]",
+        )
+        .type_attribute(
+            "nvidia.omniverse.metadata.v1beta2.DeleteMetadataBatchResponseEntry",
+            "#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]",
+        )
+        .type_attribute(
+            "nvidia.omniverse.metadata.v1beta2.DeleteMetadataBatchResponseEntry.outcome",
+            "#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]",
+        )
+        .type_attribute(
+            "nvidia.omniverse.metadata.v1beta2.DeleteMetadataBatchResponseEntry.outcome",
+            "#[serde(rename_all = \"snake_case\")]",
+        )
+        .type_attribute(
+            "nvidia.omniverse.metadata.v1beta2.DeleteMetadataBatchResponseEntrySuccess",
+            "#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]",
+        )
+        .file_descriptor_set_path(metadata_proto_dir.join("v1beta2.bin"))
+        .compile_protos(&["proto/nvidia/omniverse/metadata/v1beta2/metadata.proto"], &["proto"])?;
 
     Ok(())
 }
@@ -401,6 +547,8 @@ fn main() {
         .expect("failed to compile notification service protos");
     build_permissions_protos(out_dir.clone()).expect("failed to compile permissions service protos");
     build_metadata_protos(out_dir.clone()).expect("failed to compile metadata service protos");
-    build_metadata_api_protos(out_dir.clone()).expect("failed to compile top-level metadata API protos");
+    build_metadata_api_v1beta_protos(out_dir.clone()).expect("failed to compile top-level metadata API v1beta protos");
+    build_metadata_api_v1beta2_protos(out_dir.clone())
+        .expect("failed to compile top-level metadata API v1beta2 protos");
     build_discovery_protos(out_dir).expect("failed to compile discovery service protos");
 }

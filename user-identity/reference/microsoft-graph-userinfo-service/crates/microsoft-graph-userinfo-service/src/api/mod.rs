@@ -32,30 +32,22 @@ use crate::permission::{
 use crate::provider::IdentityProvider;
 
 pub mod errors;
+pub mod extract;
 pub mod groups;
 pub mod users;
 
 #[cfg(test)]
 mod tests;
 
-/// Single source of truth for the public REST API version, used by the axum
-/// route declarations and advertised by the capabilities API.
-macro_rules! rest_api_version {
-    () => {
-        "v1alpha"
-    };
-}
-pub(crate) use rest_api_version;
+/// Single source of truth for the served public REST API versions, newest
+/// first, used by the axum route declarations, the permission route map, and
+/// the capabilities API.
+pub(crate) const REST_API_VERSIONS: [&str; 2] = ["v1beta", "v1alpha"];
 
-/// Single source of truth for the public REST API URL prefix (including the
-/// `/api/` mount), used by the axum route declarations and advertised by the
-/// capabilities API.
-macro_rules! rest_api_prefix {
-    () => {
-        concat!("/api/", rest_api_version!())
-    };
+/// Public REST API URL prefix (including the `/api/` mount) for a version.
+pub(crate) fn rest_api_prefix(version: &str) -> String {
+    format!("/api/{version}")
 }
-pub(crate) use rest_api_prefix;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -134,7 +126,8 @@ async fn trace_middleware(
 /// (`message`). A matched business route yields a combined record with
 /// `request.params`; a request rejected before a handler — an unknown route,
 /// an unauthenticated call, or a malformed request — yields a call-level record
-/// with no `request`. Health and readiness probes are never logged.
+/// with no `request`. Health and readiness probes are never logged, and neither
+/// is a call whose operation the operation filter drops.
 async fn access_log_middleware(
     State(state): State<AppState>,
     request: axum::extract::Request,
@@ -158,7 +151,14 @@ async fn access_log_middleware(
         .as_deref()
         .map(crate::access::is_business_route)
         .unwrap_or(false);
-    let operation = match &route {
+    let operation = route
+        .as_deref()
+        .filter(|_| is_business)
+        .and_then(|template| crate::access::rest_operation(request.method(), template));
+    if !state.access.logs(operation) {
+        return next.run(request).await;
+    }
+    let endpoint = match &route {
         Some(template) if is_business => format!("{} {template}", request.method()),
         _ => format!("{} {}", request.method(), request.uri().path()),
     };
@@ -188,7 +188,7 @@ async fn access_log_middleware(
 
     state
         .access
-        .emit_rest(header_fields, operation, params, status, detail);
+        .emit_rest(header_fields, operation, endpoint, params, status, detail);
     response
 }
 
@@ -274,45 +274,14 @@ where
 }
 
 pub fn router(state: AppState) -> Router {
-    Router::new()
+    let probes = Router::new()
         .route("/healthz", get(health))
-        .route("/readyz", get(readyz))
-        .route(
-            concat!(rest_api_prefix!(), "/users/me"),
-            get(users::get_current_user),
-        )
-        .route(
-            concat!(rest_api_prefix!(), "/users"),
-            get(users::list_users),
-        )
-        .route(
-            concat!(rest_api_prefix!(), "/users/{userId}"),
-            get(users::get_user),
-        )
-        .route(
-            concat!(rest_api_prefix!(), "/users/{userId}/groups"),
-            get(users::list_user_groups),
-        )
-        .route(
-            concat!(rest_api_prefix!(), "/users/{userId}/groups/{groupId}"),
-            get(users::get_user_group),
-        )
-        .route(
-            concat!(rest_api_prefix!(), "/groups"),
-            get(groups::list_groups),
-        )
-        .route(
-            concat!(rest_api_prefix!(), "/groups/{groupId}"),
-            get(groups::get_group),
-        )
-        .route(
-            concat!(rest_api_prefix!(), "/groups/{groupId}/users"),
-            get(groups::list_group_members),
-        )
-        .route(
-            concat!(rest_api_prefix!(), "/groups/{groupId}/users/{userId}"),
-            get(groups::get_group_member),
-        )
+        .route("/readyz", get(readyz));
+    REST_API_VERSIONS
+        .into_iter()
+        .fold(probes, |router, version| {
+            versioned_routes(router, &rest_api_prefix(version))
+        })
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             permission_middleware,
@@ -323,6 +292,34 @@ pub fn router(state: AppState) -> Router {
             access_log_middleware,
         ))
         .with_state(state)
+}
+
+fn versioned_routes(router: Router<AppState>, prefix: &str) -> Router<AppState> {
+    router
+        .route(&format!("{prefix}/users/me"), get(users::get_current_user))
+        .route(&format!("{prefix}/users"), get(users::list_users))
+        .route(&format!("{prefix}/users/{{userId}}"), get(users::get_user))
+        .route(
+            &format!("{prefix}/users/{{userId}}/groups"),
+            get(users::list_user_groups),
+        )
+        .route(
+            &format!("{prefix}/users/{{userId}}/groups/{{groupId}}"),
+            get(users::get_user_group),
+        )
+        .route(&format!("{prefix}/groups"), get(groups::list_groups))
+        .route(
+            &format!("{prefix}/groups/{{groupId}}"),
+            get(groups::get_group),
+        )
+        .route(
+            &format!("{prefix}/groups/{{groupId}}/users"),
+            get(groups::list_group_members),
+        )
+        .route(
+            &format!("{prefix}/groups/{{groupId}}/users/{{userId}}"),
+            get(groups::get_group_member),
+        )
 }
 
 /// Minimal router exposing only the health and readiness probes, used by the

@@ -30,6 +30,12 @@ fn main() -> std::io::Result<()> {
     {
         add_nspect_id(&mut openapi, &id);
     }
+    if let Some(version) = std::env::var("OPENAPI_INFO_VERSION")
+        .ok()
+        .filter(|version| !version.is_empty())
+    {
+        openapi.info.version = version;
+    }
     let openapi_json = openapi
         .to_pretty_json()
         .expect("Failed to serialize OpenAPI spec to JSON");

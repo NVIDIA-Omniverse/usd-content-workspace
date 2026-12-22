@@ -2,10 +2,16 @@
 # AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import logging
+
 import pytest
 import aiohttp
+from multidict import CIMultiDict, CIMultiDictProxy
+from tenacity import wait_none
 from unittest.mock import AsyncMock, MagicMock
+from yarl import URL
 
+from notification_common.auth import openid_discovery
 from notification_common.auth.auth_tokens import opaque_token_decoder
 
 # noinspection PyProtectedMember
@@ -17,16 +23,26 @@ from notification_common.config.auth_settings import auth_settings
 from notification_common.errors.errors import AuthenticationError
 from notification_common.http_client.http_client import http_client
 
-
-@pytest.fixture(autouse=True)
-def mock_logger(mocker):
-    mocked_logger = mocker.patch.object(opaque_token_decoder, "logger")
-    return mocked_logger
+#: The IdP's userinfo endpoint, which no log line may carry.
+USERINFO_ENDPOINT = "https://fake-userinfo.com/userinfo"
 
 
 @pytest.fixture
 def userinfo_endpoint() -> str:
-    return "https://fake-userinfo.com/userinfo"
+    return USERINFO_ENDPOINT
+
+
+def userinfo_error(status: int) -> aiohttp.ClientResponseError:
+    """An HTTP error from the userinfo endpoint, whose text holds its URL."""
+    url = URL(USERINFO_ENDPOINT)
+    return aiohttp.ClientResponseError(
+        request_info=aiohttp.RequestInfo(
+            url=url, method="GET", headers=CIMultiDictProxy(CIMultiDict()), real_url=url
+        ),
+        history=(),
+        status=status,
+        message=f"{status} Error",
+    )
 
 
 @pytest.fixture
@@ -118,41 +134,24 @@ class TestGetUserId:
     async def test_http_error_raises_exception_and_logs(
         self,
         mock_fetch_userinfo: AsyncMock,
-        mock_logger,
+        debug_logs,
         test_token: str,
     ):
-        error_status = 500
-        log_message = f"HTTP status error {error_status}"
-        # noinspection PyTypeChecker
-        error = aiohttp.ClientResponseError(
-            request_info=MagicMock(),
-            history=(),
-            status=error_status,
-            message=f"{error_status} Error",
-        )
-        mock_fetch_userinfo.side_effect = error
+        mock_fetch_userinfo.side_effect = userinfo_error(500)
 
         with pytest.raises(aiohttp.ClientResponseError):
             await get_user_id(test_token)
 
-        assert any(
-            log_message in call.args[0] for call in mock_logger.exception.call_args_list
-        ), f"Expected log message containing '{log_message}'"
+        assert [
+            r.getMessage() for r in debug_logs.records if r.levelno == logging.ERROR
+        ] == ["[Auth] The userinfo endpoint returned HTTP 500"]
 
     async def test_401_http_error_raises_authentication_error(
         self,
         mock_fetch_userinfo: AsyncMock,
         test_token: str,
     ):
-        error_status = 401
-        # noinspection PyTypeChecker
-        error = aiohttp.ClientResponseError(
-            request_info=MagicMock(),
-            history=(),
-            status=error_status,
-            message=f"{error_status} Error",
-        )
-        mock_fetch_userinfo.side_effect = error
+        mock_fetch_userinfo.side_effect = userinfo_error(401)
 
         with pytest.raises(
             AuthenticationError,
@@ -315,6 +314,20 @@ class TestFetchUserinfoWithRetry:
                 assert exc_info.value.status == side_effects_config[-1]["status"]
         assert self.mock_session.get.call_count == expected_calls
 
+    async def test_sends_only_its_own_headers_while_serving(
+        self, omniverse_call_context
+    ):
+        # The IdP userinfo endpoint is not an Omniverse service: no forwarded
+        # header and no trace context, even inside a request with a span.
+        self._prepare_side_effects([{"type": "success"}])
+
+        with omniverse_call_context():
+            await _fetch_userinfo_with_retry(self.token)
+
+        self.mock_session.get.assert_called_once_with(
+            self.userinfo_endpoint, headers={"Authorization": f"Bearer {self.token}"}
+        )
+
     async def test_success_on_first_attempt(self):
         side_effects_config = [{"type": "success"}]
         self._prepare_side_effects(side_effects_config)
@@ -382,3 +395,71 @@ class TestFetchUserinfoWithRetry:
             expected_exception=aiohttp.ClientOSError,
             side_effects_config=side_effects_config,
         )
+
+
+@pytest.mark.asyncio
+class TestUserinfoUrlNeverLogged:
+    """
+    A 503 from the real retry path, retried to exhaustion: neither the DEBUG
+    call line, the retry warnings nor the final error record carry the URL.
+    """
+
+    @pytest.fixture
+    def failing_userinfo(self, mocker):
+        """Make every userinfo request answer 503, with no wait between tries."""
+        mocker.patch.object(
+            openid_discovery,
+            "get_userinfo_endpoint",
+            AsyncMock(return_value=USERINFO_ENDPOINT),
+        )
+        mocker.patch.object(
+            opaque_token_decoder._fetch_userinfo_with_retry.retry,
+            "wait",
+            new=wait_none(),
+        )
+        response = AsyncMock(spec=aiohttp.ClientResponse)
+        response.raise_for_status = MagicMock(side_effect=userinfo_error(503))
+        request = AsyncMock()
+        request.__aenter__.return_value = response
+        request.__aexit__.return_value = None
+        session = MagicMock()
+        session.get.return_value = request
+        mocker.patch.object(http_client, "session", new=session)
+
+    async def test_the_response_error_propagates(self, failing_userinfo, test_token):
+        with pytest.raises(aiohttp.ClientResponseError):
+            await get_user_id(test_token)
+
+    async def test_no_log_line_carries_the_url(
+        self, failing_userinfo, debug_logs, test_token
+    ):
+        with pytest.raises(aiohttp.ClientResponseError):
+            await get_user_id(test_token)
+
+        assert USERINFO_ENDPOINT not in debug_logs.text
+
+    async def test_logs_the_call_each_retry_and_the_failure(
+        self, failing_userinfo, debug_logs, test_token
+    ):
+        with pytest.raises(aiohttp.ClientResponseError):
+            await get_user_id(test_token)
+
+        retry = (
+            "Retrying _fetch_userinfo_with_retry in 0 seconds after "
+            "ClientResponseError (HTTP 503)"
+        )
+        call = "[Auth] Calling the userinfo endpoint"
+        assert [
+            r.getMessage()
+            for r in debug_logs.records
+            if r.name == opaque_token_decoder.__name__
+        ] == [
+            call,
+            retry,
+            call,
+            retry,
+            call,
+            retry,
+            call,
+            "[Auth] The userinfo endpoint returned HTTP 503",
+        ]

@@ -20,6 +20,7 @@ import { http, HttpResponse } from "msw";
 import { setupServer } from "msw/node";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { Connection } from "@/state/slices/connectionSlice";
+import { populateSearchCacheForInvalidationTests } from "@/test-utils/searchQueries";
 import { createTestAuth, createTestQueryClient } from "@/test-utils/utils";
 import { useSetTagsMutation } from "./useSetTagsMutation";
 
@@ -73,6 +74,8 @@ describe("useSetTagsMutation", () => {
   });
 
   it("sets tags successfully with etag", async () => {
+    const queryClient = createTestQueryClient();
+    const { searchKeys, otherEndpointKey } = populateSearchCacheForInvalidationTests(queryClient, endpoint);
     server.use(
       http.put(`${endpoint}/v1alpha/metadata/*/tags`, async ({ request }) => {
         const body = await request.text();
@@ -87,7 +90,11 @@ describe("useSetTagsMutation", () => {
       })
     );
 
-    const { result } = renderHook(() => useSetTagsMutation(connection), { wrapper });
+    const { result } = renderHook(() => useSetTagsMutation(connection), {
+      wrapper: ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+      ),
+    });
 
     const tags = { "test-key": "test-value", "another-key": "another-value" };
     const resourceAddress = "file-storage://fileservice/test-file.txt";
@@ -96,6 +103,11 @@ describe("useSetTagsMutation", () => {
     await result.current.mutateAsync({ resourceAddress, metadata: tags, etag });
 
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    for (const key of searchKeys) {
+      expect(queryClient.getQueryState(key)?.isInvalidated).toBe(true);
+    }
+    expect(queryClient.getQueryState(otherEndpointKey)?.isInvalidated).toBe(false);
+    queryClient.clear();
   });
 
   it("handles API errors when setting tags", async () => {

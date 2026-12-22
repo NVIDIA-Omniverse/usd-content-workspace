@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -13,6 +14,25 @@ from notification_common.rabbitmq.publisher import (
 
 from app.lib.rabbitmq import publishing_client
 from app.rest.rest_server import rest_server
+
+from nvidia.omniverse.notifications.publisher.v1beta.event_publisher_pb2 import (
+    Event,
+)
+
+# Values in the fields of a published event, and in its caller's identity, that
+# no log line may carry. No access record may carry the message or principal
+# sentinel either; the resource sentinel may appear in one, but only as
+# `request.params.resource_id`. The modules that check this drive the four
+# publish entry points through `rig` with the sentinel events below, and
+# resolve the caller to the principal sentinel with `sentinel_principal`.
+MESSAGE_SENTINEL = "message-sentinel-q9v"
+RESOURCE_SENTINEL = "resource-sentinel-q9v"
+PRINCIPAL_SENTINEL = "principal-sentinel-q9v"
+
+
+def entry_point_params(entry_points: dict) -> list:
+    """Return one pytest param per entry point, its id the entry point's name."""
+    return [pytest.param(entry, id=name) for name, entry in entry_points.items()]
 
 
 @pytest.fixture
@@ -83,3 +103,67 @@ def failed_result(mocked_omni_event):
 def setup_auth(mocker, mock_principal):
     mocker.patch.object(principal_id, "principal_id", return_value=mock_principal)
     mocker.patch.object(publishing_client, "raise_if_cant_publish")
+
+
+@pytest.fixture
+def sentinel_principal(mocker, setup_auth):
+    """Resolve every request's caller to the principal sentinel.
+
+    It depends on `setup_auth`, so its patch is applied after, and replaces,
+    that fixture's principal.
+    """
+    mocker.patch.object(principal_id, "principal_id", return_value=PRINCIPAL_SENTINEL)
+
+
+@pytest.fixture
+def sentinel_rest_event(sample_event):
+    """Return a factory for a REST event of a type, carrying the sentinels."""
+
+    def _build(event_type: str) -> dict:
+        return {
+            **sample_event,
+            "event_type": event_type,
+            "message": {"note": MESSAGE_SENTINEL},
+            "resource": {"resource_id": RESOURCE_SENTINEL},
+        }
+
+    return _build
+
+
+@pytest.fixture
+def sentinel_grpc_event(mocked_event):
+    """Return a factory for a gRPC event of a type, carrying the sentinels."""
+
+    def _build(event_type: str) -> Event:
+        event = Event()
+        event.CopyFrom(mocked_event)
+        event.event_type = event_type
+        event.resource.resource_id = RESOURCE_SENTINEL
+        event.message.Clear()
+        event.message.update({"note": MESSAGE_SENTINEL})
+        return event
+
+    return _build
+
+
+@pytest.fixture
+def rig(
+    client,
+    auth_headers,
+    event_aggregation_stub,
+    metadata,
+    sentinel_rest_event,
+    sentinel_grpc_event,
+):
+    """Everything an entry-point driver needs, for either transport.
+
+    `rest_event` and `grpc_event` build a sentinel event of a given type.
+    """
+    return SimpleNamespace(
+        client=client,
+        headers=auth_headers,
+        stub=event_aggregation_stub,
+        metadata=metadata,
+        rest_event=sentinel_rest_event,
+        grpc_event=sentinel_grpc_event,
+    )

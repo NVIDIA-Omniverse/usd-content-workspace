@@ -119,63 +119,32 @@ Content-Type: application/json
 }
 ```
 
-An implementation completes this call in one of two ways and signals which by the status code. Callers MUST
-treat either as success and MUST NOT assume one or the other; which mode an implementation uses is a property
-of the deployment, not of the request.
+An implementation MAY complete generation synchronously or accept work for later
+processing. Both completion modes return `202 Accepted` for full or partial success.
+In asynchronous mode, success means the specification was accepted for later
+processing. In synchronous mode, it means generation, upload, and association
+completed before the service answered. The mode is deployment configuration,
+not a request field or a difference in the response shape.
 
-- **`202 Accepted` — asynchronous completion.** Every generation request was accepted for processing later. No
-  thumbnail need exist yet; the caller discovers them through `GET /v1alpha/thumbnails` (see
-  {ref}`What the generation API returns <thumbnail-api-thumbnail-generation-acceptance-is-not-completion>`).
-- **`200 OK` — synchronous completion.** The implementation generated, wrote, and associated the thumbnails
-  before answering. Every specification absent from `failed` exists and is readable through
-  `GET /v1alpha/thumbnails` at the moment the response arrives.
-
-The body has the same shape in both modes: `succeeded` names each specification that was handled and where its
-thumbnail is, `failed` names each that was not. Under `200 OK` every `succeeded` entry exists and carries
-`resource_identity`; under `202 Accepted` entries carry the destination address and no identity, and an
-implementation MAY return `succeeded` empty. Full success:
+A full success contains only an empty failure list:
 
 ```text
 HTTP/1.1 202 Accepted
 Content-Type: application/json
 
 {
-   "succeeded": [
-      {
-         "specification": {
-            "image_to_image": {
-               "width": 256,
-               "height": 256,
-               "encoding_format": "PNG",
-               "transform_type": "FIT",
-               "crop_strategy": "CENTER",
-               "quality": 85,
-               "preserve_aspect_ratio": true
-            }
-         },
-         "thumbnail": {
-            "resource_address": "https://account.blob.core.windows.net/container/.thumbs/photos/image.jpg/256x256.png"
-         }
-      }
-   ],
    "failed": []
 }
 ```
 
-Under synchronous completion the same body is returned with `HTTP/1.1 200 OK`, and each `succeeded[].thumbnail`
-also carries `resource_identity`.
-
-When some, but not all, specifications could be handled, the status is unchanged (`202` or `200`) and `failed`
-names each specification that was not, in its fully resolved form, with the reason. Under asynchronous
-completion the reason is why the request could not be accepted; under synchronous completion it is why the
-thumbnail could not be produced:
+For partial success the status stays `202`, and `failed` names each unsuccessful
+specification in its resolved form with a human-readable reason. For example:
 
 ```text
 HTTP/1.1 202 Accepted
 Content-Type: application/json
 
 {
-   "succeeded": [],
    "failed": [
       {
          "specification": {
@@ -189,65 +158,22 @@ Content-Type: application/json
                "preserve_aspect_ratio": true
             }
          },
-         "error_message": "publish deadline exceeded"
+         "error_message": "thumbnail upload failed"
       }
    ]
 }
 ```
 
-```text
-HTTP/1.1 200 OK
-Content-Type: application/json
+There is no `succeeded` field; use `GET /v1alpha/thumbnails` to read successful
+thumbnail resources. In asynchronous mode a failure entry describes acceptance;
+in synchronous mode it describes generation or association. Do not compare the
+failure count with the input count: omitted/empty specifications expand to defaults.
+When every output fails, the service returns `502 Bad Gateway` with the existing
+error envelope instead of a success response listing all specifications.
 
-{
-   "succeeded": [
-      {
-         "specification": {
-            "image_to_image": {
-               "width": 256,
-               "height": 256,
-               "encoding_format": "PNG",
-               "transform_type": "FIT",
-               "crop_strategy": "CENTER",
-               "quality": 85,
-               "preserve_aspect_ratio": true
-            }
-         },
-         "thumbnail": {
-            "resource_address": "https://account.blob.core.windows.net/container/.thumbs/photos/image.jpg/256x256.png",
-            "resource_identity": "fileobject:thumb-abc123:v7"
-         }
-      }
-   ],
-   "failed": [
-      {
-         "specification": {
-            "image_to_image": {
-               "width": 1024,
-               "height": 768,
-               "encoding_format": "JPEG",
-               "transform_type": "SCALE_AND_CROP",
-               "crop_strategy": "SMART",
-               "quality": 90,
-               "preserve_aspect_ratio": true
-            }
-         },
-         "error_message": "source could not be decoded as an image"
-      }
-   ]
-}
-```
-
-Callers MUST NOT compare `failed.length` with `specifications.length`: with an absent or empty `specifications`
-the implementation fans out over its configured defaults, so `failed` can describe specifications the caller
-never sent. A `202` always means at least one specification was accepted, and a `200` always means at least one
-thumbnail was produced; a request in which nothing was accepted or nothing was produced does not return a
-success status with a fully populated `failed` list — it fails with the status of its cause, listed under
-{ref}`Error conditions <thumbnail-api-rest-api-post-v1alpha-thumbnails-error-conditions>`.
-`502 Bad Gateway` is reserved for one case: the request was valid, but under asynchronous completion the
-implementation could not hand any of it to the downstream system that performs generation, or could not reach
-its storage backend to look up the source. A problem with the request itself — a malformed body, an invalid
-specification, a missing or rejected token, a source that does not exist — is never reported as `502`.
+A lost response, timed-out write, or failed association can leave a thumbnail
+resource without an association; `GET /v1alpha/thumbnails` only finds associated
+thumbnails. See {ref}`generation completion <thumbnail-api-thumbnail-generation-acceptance-is-not-completion>`.
 
 (thumbnail-api-rest-api-post-v1alpha-thumbnails-error-conditions)=
 ### Error conditions
@@ -256,15 +182,15 @@ Every status this endpoint can return, in one place:
 
 | Status                       | Meaning                                                                                       |
 |------------------------------|-----------------------------------------------------------------------------------------------|
-| `200 OK`                     | Request valid; generation completed synchronously — a specification absent from `failed` has been produced and associated |
-| `202 Accepted`               | Request valid; at least one generation request accepted for asynchronous completion (`failed` lists any that were not) |
+| `202 Accepted`               | At least one specification accepted (asynchronous) or generated and associated (synchronous); `failed` lists the unsuccessful specifications |
 | `400 Bad Request`            | Request invalid — refused before the storage backend is contacted                              |
-| `401 Unauthorized`           | Missing, malformed, or rejected token                                                          |
-| `403 Forbidden`              | Token valid, caller not authorized to read the source                                          |
-| `404 Not Found`              | Source `resource_address` does not exist                                                       |
-| `422 Unprocessable Content`  | Synchronous completion: the source cannot be processed (undecodable, unsupported, over bounds) |
-| `502 Bad Gateway`            | Asynchronous completion: request valid, but nothing could be handed downstream or the source lookup could not complete |
-| `503 Service Unavailable`    | Synchronous completion: transient dependency failure or load shedding; retry                    |
+| `401 Unauthorized`           | Missing/malformed token, or token rejected during the initial source lookup                    |
+| `403 Forbidden`              | Initial source lookup accepted the token but denied access to the source                       |
+| `404 Not Found`              | Initial source lookup found no `resource_address`                                              |
+| `502 Bad Gateway`            | Initial source lookup could not complete, or every specification failed acceptance (asynchronous) or generation/association (synchronous) |
+
+After a successful source lookup, failures during synchronous execution use per-specification
+reporting and the total-failure rule, including a later source Read authentication or access failure.
 
 The following error conditions are defined:
 
@@ -323,39 +249,10 @@ Content-Type: application/json
 }
 ```
 
-**Synchronous completion: no specification produced a thumbnail because the source cannot be processed** — it is
-not a decodable image, its format is not supported by the implementation, or it exceeds the implementation's
-decode bounds. The message names the cause.
-
-```text
-HTTP/1.1 422 Unprocessable Content
-Content-Type: application/json
-
-{
-   "source": "thumbnail-service",
-   "error_message": "source could not be decoded as an image"
-}
-```
-
-**Synchronous completion: a transient failure prevented every thumbnail** — the storage backend or the
-association write failed transiently, or the implementation shed the request because its in-flight conversion
-bound was reached. The request MAY succeed if retried.
-
-```text
-HTTP/1.1 503 Service Unavailable
-Retry-After: 5
-Content-Type: application/json
-
-{
-   "source": "thumbnail-service",
-   "error_message": "conversion capacity exhausted; retry later"
-}
-```
-
-**The request was valid, but a downstream dependency failed: the source lookup could not complete, or no
-generation request could be handed to the system that performs generation.** A failed lookup accepts nothing; a
-hand-off that timed out MAY nevertheless have been received downstream, so the caller SHOULD read the
-associations before retrying.
+**The source lookup could not complete, or every specification failed acceptance (asynchronous) or
+generation/association (synchronous).** A failed initial lookup starts no generation. A
+timed-out submission or write MAY still have effects; query associations
+before retrying, while remembering they cannot expose unassociated uploads.
 
 ```text
 HTTP/1.1 502 Bad Gateway
@@ -367,8 +264,8 @@ Content-Type: application/json
 }
 ```
 
-`502` applies to asynchronous completion only; a synchronous implementation has no downstream system to hand
-work to and reports its own failures as `422` or `503` above.
+Both completion modes use this error shape and status when every specification
+fails. A conversion failure during synchronous completion follows the same rule.
 
 (thumbnail-api-rest-api-get-v1alpha-thumbnails)=
 ## GET /v1alpha/thumbnails
@@ -648,9 +545,13 @@ Other messages of this class: `specification is required`,
 `specification width and height must both be between 1 and 8192`,
 `specification quality must be between 1 and 100 for JPEG/WebP`, and `invalid JSON body: ...`.
 
-**Recording the association failed for a reason other than authentication.** If the second of the two writes
-failed, the first has been rolled back; if the rollback itself failed, the message names both failures and the
-entry that must be removed by hand.
+**Recording the association failed for a reason other than authentication.** If recovery from a partial
+update succeeds and no concurrent associate or disassociate changed the same association, the previous
+association is restored, or the new entry is removed when no prior association existed. Recovery can
+overwrite a concurrent update or recreate an entry removed concurrently; a failed request does not prove
+that the previous state was preserved. If recovery itself fails, the message identifies both failures and
+the affected entry. Restore or reconcile that entry with the intended association state; deleting it may
+discard a valid earlier association.
 
 ```text
 HTTP/1.1 500 Internal Server Error
@@ -675,8 +576,11 @@ same target are left untouched, and the thumbnail resource itself remains for it
 deleted from storage.
 
 `association_target_resource_address` and `thumbnail_resource_address` are REQUIRED and MUST be non-blank. The
-target address selects the metadata collection; the thumbnail address selects the single entry whose stored
-`thumbnail.resource_address` matches it.
+target address selects the metadata collection; the thumbnail address selects every entry whose stored
+`thumbnail.resource_address` matches it. If at least one entry matches, the service MUST attempt every
+matching removal and report the thumbnail once: in `succeeded` when all removals succeed, or in `failed`
+if any removal fails. Failed removals can leave matching entries for a later retry. If no entry matches,
+both arrays MUST be empty.
 
 `target_type` is OPTIONAL and defaults to `FILE`. The two identity parameters are OPTIONAL and are ignored: only
 addresses locate and remove entries, for `FILE` and `FOLDER` targets alike.

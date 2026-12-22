@@ -1,0 +1,39 @@
+# SPDX-FileCopyrightText: Copyright 2026 NVIDIA CORPORATION & AFFILIATES
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+{{- if .Values.podDisruptionBudget.enabled }}
+{{- $minAvailable := .Values.podDisruptionBudget.minAvailable }}
+{{- $maxUnavailable := .Values.podDisruptionBudget.maxUnavailable }}
+{{- $hasMinAvailable := include "permissions.isSet" $minAvailable }}
+{{- if eq $hasMinAvailable (include "permissions.isSet" $maxUnavailable) }}
+{{- fail "podDisruptionBudget.enabled requires exactly one of podDisruptionBudget.minAvailable and podDisruptionBudget.maxUnavailable" }}
+{{- end }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "permissions.fullname" . }}
+  labels:
+    {{- include "permissions.labels" . | nindent 4 }}
+spec:
+  {{- if $hasMinAvailable }}
+  minAvailable: {{ include "permissions.disruptionBudgetValue" (dict "name" "podDisruptionBudget.minAvailable" "value" $minAvailable) }}
+  {{- else }}
+  maxUnavailable: {{ include "permissions.disruptionBudgetValue" (dict "name" "podDisruptionBudget.maxUnavailable" "value" $maxUnavailable) }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "permissions.selectorLabels" . | nindent 6 }}
+{{- end }}

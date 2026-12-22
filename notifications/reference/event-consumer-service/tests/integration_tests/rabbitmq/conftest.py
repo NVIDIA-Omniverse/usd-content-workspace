@@ -2,22 +2,33 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """
-Module-scoped fixtures for the REAL-broker dead-letter capture tests.
+Live-broker fixtures shared by this package's REAL-broker test modules.
 
-These tests exercise RabbitMQ's quorum dead-lettering against a live
-RabbitMQ 4.x broker (the conformance/CI broker is ``rabbitmq:4.1.3``).
-They deliberately bypass the fakes installed by the autouse fixtures in
-``tests/conftest.py`` (``before_each`` patches ``aio_pika.connect_robust``)
-and ``tests/integration_tests/conftest.py`` (``mock_queue_iterator`` patches
-``RabbitMQBase.get_queue`` / ``_consume_with_*`` / ``DurableQueueConsumer``):
+Those modules run against a live RabbitMQ 4.x broker (in CI, each broker in
+the ``integration:`` job's matrix). What this conftest hosts:
 
-- We capture a reference to the genuine ``aio_pika.connect_robust`` at import
-  time of this conftest, before any test-setup patching runs, and open our own
-  connection with it. The autouse patches therefore never intercept this
-  module's broker traffic.
-- We never call the patched ``RabbitMQBase`` / ``DurableQueueConsumer``
-  consume helpers; all queue declaration, publishing, and consumption here
-  go straight through ``aio_pika``.
+- ``live_broker_connection``: a real AMQP connection for one test. Its
+  class- and module-scoped twins, ``class_live_broker_connection`` and
+  ``module_live_broker_connection``, serve modules whose single expensive
+  live drive is read by many tests.
+- ``live_consume_loop``: the live connection with the ``RabbitMQBase``
+  connector redirected to it, for modules that drive the real
+  ``RabbitMQBase`` consume loops, so the loops' liveness poll sees a live
+  broker.
+- ``shared_dead_letter_queue_lock``: a broker-held mutex that serialises the
+  tests that must use the service's shared dead-letter queue.
+
+The connections bypass the fake ``before_each`` (``tests/conftest.py``)
+installs by patching ``aio_pika.connect_robust``: a reference to the genuine
+``aio_pika.connect_robust`` is captured at import time of this conftest,
+before any test-setup patching runs, and every connection here is opened
+with it. The autouse ``mock_queue_iterator``
+(``tests/integration_tests/conftest.py``) replaces ``RabbitMQBase.get_queue``
+and the ``RabbitMQBase._consume_with_*`` loops, so a module that drives a
+real consume loop captures the genuine loop at its own import time.
+
+No broker: ``OMNI_EVENTS_REQUIRE_LIVE_BROKER`` decides, via
+``_connect_or_skip`` -- set means a hard failure, unset means a clean skip.
 """
 
 import asyncio
@@ -35,17 +46,20 @@ import pytest_asyncio
 from aiormq.exceptions import ChannelLockedResource
 from notification_common.config.common_settings import common_settings
 
+from app.lib.rabbitmq.rabbitmq_base import RabbitMQBase
+
 # Captured at conftest import time, before the autouse ``before_each``
 # fixture patches ``aio_pika.connect_robust`` for each test. Using this
 # reference guarantees we reach the real broker.
 _REAL_CONNECT_ROBUST = aio_pika.connect_robust
 
 # The environment variable the ``integration:`` CI job (`.gitlab-ci.yml`) sets
-# to ``"1"`` when it starts a ``rabbitmq:4.1.3`` service beside the tests. When
-# it is set, a broker MUST be reachable, so a connect failure is a HARD error
-# rather than a skip -- this is the guard that stops the live-broker arms from
-# silently skipping to an illusory green (issue b.y7y). When it is unset (local
-# dev without a broker), a connect failure skips cleanly as before.
+# to ``"1"`` when it starts a broker service (each in the job's matrix) beside
+# the tests. When it is set, a broker MUST be reachable, so a connect failure is
+# a HARD error rather than a skip -- this is the guard that stops the
+# live-broker arms from silently skipping to an illusory green (issue b.y7y).
+# When it is unset (local dev without a broker), a connect failure skips
+# cleanly as before.
 _REQUIRE_LIVE_BROKER_ENV = "OMNI_EVENTS_REQUIRE_LIVE_BROKER"
 
 # Name of the exclusive queue used as a cross-worker mutex; see
@@ -79,8 +93,8 @@ async def _connect_or_skip():
     ``OMNI_EVENTS_REQUIRE_LIVE_BROKER``:
 
     - When it is set/truthy -- as the ``integration:`` CI job in
-      ``.gitlab-ci.yml`` sets it (``"1"``), running these tests against a
-      ``rabbitmq:4.1.3`` service -- a connect failure is a HARD failure. A
+      ``.gitlab-ci.yml`` sets it (``"1"``), running these tests against each
+      broker in the job's matrix -- a connect failure is a HARD failure. A
       broker was promised; its absence is an error, not a reason to skip. This
       is what keeps the live-broker arms from silently skipping to an illusory
       green.
@@ -110,6 +124,17 @@ async def live_broker_connection():
         yield connection
     finally:
         await connection.close()
+
+
+@pytest.fixture
+def live_consume_loop(live_broker_connection, mocker):
+    """
+    The live connection, with the connector pointed at it, so the consume
+    loop's liveness poll sees a live broker.
+    """
+    mocker.patch.object(RabbitMQBase.connector, "_connection", live_broker_connection)
+    mocker.patch.object(RabbitMQBase.connector, "closing", False)
+    return live_broker_connection
 
 
 @pytest_asyncio.fixture

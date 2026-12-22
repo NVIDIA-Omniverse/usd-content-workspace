@@ -194,8 +194,16 @@ impl Address {
         self.resource_address.path().ends_with(FOLDER_PLACEHOLDER)
     }
 
+    /// Whether the address names one instance rather than the object: a `version-id`, or the
+    /// etag-versioned address a caller passes on storage without versions (`<address>?etag=<etag>`).
+    /// Mutations reject both, so a retained instance address can never write or delete the
+    /// object's current instance.
     pub fn is_versioned(&self) -> bool {
         self.version_id().is_some()
+            || self
+                .resource_address
+                .query_pairs()
+                .any(|(name, _)| name.eq_ignore_ascii_case(ETAG))
     }
 
     pub fn version_id(&self) -> Option<Cow<'_, str>> {
@@ -258,8 +266,32 @@ pub struct Identity {
 }
 
 impl Identity {
+    /// First-class versioned resource address (address + version-id, no etag) usable with ReadFromAddress.
+    pub fn versioned_resource_address(&self) -> String {
+        match &self.version_id {
+            Some(v) => self.resource_address.create_versioned_resource_address(v),
+            None => self.resource_address.resource_address.to_string(),
+        }
+    }
+
+    /// First-class validator (etag) of the instance, or empty if the backend did not provide one.
+    pub fn etag_string(&self) -> String {
+        self.etag.clone().unwrap_or_default()
+    }
+
     pub fn parse(resource_identity: impl AsRef<str>) -> Result<Self, Error> {
-        let mut url = Url::parse(resource_identity.as_ref())?;
+        Self::parse_inner(resource_identity, true)
+    }
+
+    /// Parse a by-address reference (head or a specific `version-id`) without requiring an etag.
+    /// Any etag in the address is dropped; read/copy/move callers explicitly attach their
+    /// caller-supplied `if_match_*` validator. The resulting identity retains its version ID.
+    pub fn parse_at_address(address: impl AsRef<str>) -> Result<Self, Error> {
+        Self::parse_inner(address, false)
+    }
+
+    fn parse_inner(input: impl AsRef<str>, require_etag: bool) -> Result<Self, Error> {
+        let mut url = Url::parse(input.as_ref())?;
 
         let mut etag = None;
         let mut version_id = None;
@@ -283,11 +315,16 @@ impl Identity {
             }
         }
 
-        let etag = match etag {
-            Some(etag) if !etag.is_empty() => Some(etag),
-            _ => {
-                return Err(Error::invalid_argument(format!("etag is missing for '{url}'")));
-            },
+        let etag = if require_etag {
+            match etag {
+                Some(etag) if !etag.is_empty() => Some(etag),
+                _ => {
+                    return Err(Error::invalid_argument(format!("etag is missing for '{url}'")));
+                },
+            }
+        } else {
+            // By-address reference: not etag-conditional on the source.
+            None
         };
 
         url.set_query(None);
@@ -362,6 +399,12 @@ impl From<(Url, Blob, Option<String>)> for WrappedResourceInfo {
 impl From<(Url, &Blob, &Option<String>)> for WrappedResourceInfo {
     fn from(value: (Url, &Blob, &Option<String>)) -> Self {
         Self(ResourceInfo {
+            resource_address: Identity::create_url(value.0.clone(), None, None),
+            versioned_resource_address: value
+                .2
+                .as_ref()
+                .map(|_| Identity::create_url(value.0.clone(), None, value.2.clone())),
+            etag: quote_etag_if_needed(value.1.properties.etag.as_ref()),
             // Blob metadata is already present on the GetProperties/stat response — no extra call.
             native_metadata: value
                 .1
@@ -388,6 +431,13 @@ impl From<(Url, &Blob, &Option<String>)> for WrappedResourceInfo {
 impl From<(Url, PutBlockBlobResponse, u64)> for WrappedResourceInfo {
     fn from(value: (Url, PutBlockBlobResponse, u64)) -> Self {
         Self(ResourceInfo {
+            resource_address: Identity::create_url(value.0.clone(), None, None),
+            versioned_resource_address: value
+                .1
+                .version_id
+                .as_ref()
+                .map(|_| Identity::create_url(value.0.clone(), None, value.1.version_id.clone())),
+            etag: value.1.etag.clone(),
             native_metadata: Default::default(),
             encoded_identity: Identity::create_url(value.0, Some(value.1.etag.clone()), value.1.version_id),
             data_object_size: Some(value.2),
@@ -402,6 +452,13 @@ impl From<(Url, PutBlockBlobResponse, u64)> for WrappedResourceInfo {
 impl From<(Url, CopyBlobResponse, Option<u64>)> for WrappedResourceInfo {
     fn from(value: (Url, CopyBlobResponse, Option<u64>)) -> Self {
         Self(ResourceInfo {
+            resource_address: Identity::create_url(value.0.clone(), None, None),
+            versioned_resource_address: value
+                .1
+                .version_id
+                .as_ref()
+                .map(|_| Identity::create_url(value.0.clone(), None, value.1.version_id.clone())),
+            etag: value.1.etag.clone(),
             native_metadata: Default::default(),
             encoded_identity: Identity::create_url(value.0, Some(value.1.etag), value.1.version_id),
             data_object_size: value.2,
@@ -416,6 +473,13 @@ impl From<(Url, CopyBlobResponse, Option<u64>)> for WrappedResourceInfo {
 impl From<(Url, PutBlockListResponse)> for WrappedResourceInfo {
     fn from(value: (Url, PutBlockListResponse)) -> Self {
         Self(ResourceInfo {
+            resource_address: Identity::create_url(value.0.clone(), None, None),
+            versioned_resource_address: value
+                .1
+                .version_id
+                .as_ref()
+                .map(|_| Identity::create_url(value.0.clone(), None, value.1.version_id.clone())),
+            etag: value.1.etag.clone(),
             native_metadata: Default::default(),
             encoded_identity: Identity::create_url(value.0, Some(value.1.etag), value.1.version_id),
             data_object_size: None,
@@ -431,6 +495,8 @@ impl From<(Url, &Blob)> for WrappedAddressInfo {
     fn from(value: (Url, &Blob)) -> Self {
         Self(AddressInfo {
             resource_address: value.0.to_string(),
+            versioned_resource_address: None,
+            etag: quote_etag_if_needed(value.1.properties.etag.as_ref()),
             data_object_size: Some(value.1.properties.content_length),
             last_modified_timestamp: Some(google::protobuf::Timestamp {
                 seconds: value.1.properties.last_modified.unix_timestamp(),
@@ -606,6 +672,26 @@ mod tests {
     use super::*;
     use rstest::rstest;
 
+    #[test]
+    fn etag_versioned_addresses_are_versioned_for_the_mutation_guards() {
+        let plain =
+            Address::parse_blob(Url::parse("https://exampleaccount.blob.core.windows.net/container/key").unwrap())
+                .unwrap();
+        assert!(!plain.is_versioned());
+        for versioned in [
+            "https://exampleaccount.blob.core.windows.net/container/key?version-id=v1",
+            "https://exampleaccount.blob.core.windows.net/container/key?etag=%22e1%22",
+            "https://exampleaccount.blob.core.windows.net/container/key?ETag=%22e1%22",
+        ] {
+            assert!(
+                Address::parse_blob(Url::parse(versioned).unwrap())
+                    .unwrap()
+                    .is_versioned(),
+                "{versioned}"
+            );
+        }
+    }
+
     fn assert_missing_container_error<T>(result: std::result::Result<T, Error>) {
         match result {
             Ok(_) => panic!("expected missing container error"),
@@ -622,6 +708,53 @@ mod tests {
         let address = Address::parse_blob(url).unwrap();
         assert_eq!(address.container().unwrap(), "container");
         assert_eq!(address.blob(), "blob");
+    }
+
+    #[test_log::test()]
+    fn parse_at_address_does_not_require_etag() {
+        // A CopyFromAddress source is a bare address (no etag). Identity::parse rejects it, but
+        // parse_at_address must succeed with etag: None — otherwise a head copy fails with
+        // "etag is missing" (the CI bug this guards).
+        let bare = "https://account.blob.core.windows.net/container/blob";
+        assert!(
+            Identity::parse(bare).is_err(),
+            "etag-required parse must reject a bare address"
+        );
+        let id = Identity::parse_at_address(bare).expect("bare address should parse without an etag");
+        assert!(id.etag.is_none());
+        assert!(id.version_id.is_none());
+    }
+
+    #[test_log::test()]
+    fn parse_at_address_preserves_version_id_and_drops_etag() {
+        let id =
+            Identity::parse_at_address("https://account.blob.core.windows.net/container/blob?etag=abc&version-id=v3")
+                .expect("versioned address should parse");
+        assert!(id.etag.is_none(), "any etag on a by-address reference is ignored");
+        assert_eq!(id.version_id.as_deref(), Some("v3"));
+    }
+
+    #[test_log::test()]
+    fn copy_source_identity_keeps_version_and_stat_etag() {
+        // Match CopyFromAddress: parse the caller's versioned source, then attach the
+        // validator returned by stat (or supplied by the caller).
+        let mut source = Identity::parse_at_address(
+            "https://account.blob.core.windows.net/container/blob?version-id=v3&tenant=west",
+        )
+        .expect("versioned source should parse");
+        source.etag = Some("\"abc123\"".to_string());
+        let encoded = Identity::create_url(
+            source.resource_address.resource_address.clone(),
+            source.etag.clone(),
+            source.version_id.clone(),
+        );
+        let parsed = Identity::parse(encoded).expect("copy source should be a valid identity");
+        assert_eq!(parsed.etag.as_deref(), Some("\"abc123\""));
+        assert_eq!(parsed.version_id.as_deref(), Some("v3"));
+        assert_eq!(
+            Identity::create_url(parsed.resource_address.resource_address, None, None),
+            "https://account.blob.core.windows.net/container/blob?tenant=west"
+        );
     }
 
     #[test_log::test()]

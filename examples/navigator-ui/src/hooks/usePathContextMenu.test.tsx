@@ -15,15 +15,24 @@
 
 import React from "react";
 import { QueryClientProvider } from "@tanstack/react-query";
-import { render, screen } from "@testing-library/react";
+import { act, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { ContextMenuProvider } from "mantine-contextmenu";
 import { http, HttpResponse } from "msw";
 import { setupServer } from "msw/node";
+import { BrowserRouter } from "react-router-dom";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { MantineProvider } from "@mantine/core";
+import { AppConfigProvider } from "@/providers/AppConfigProvider";
 import { ModalsProvider } from "@/providers/ModalsProvider/ModalsProvider";
-import { createFileListItem, createFolderListItem, createTopLevelAddressListItem, Path } from "@/state/path";
+import { useAppStore } from "@/state/appStore";
+import {
+  createFileListItem,
+  createFolderListItem,
+  createSearchResultListItem,
+  createTopLevelAddressListItem,
+  Path,
+} from "@/state/path";
 import { Connection } from "@/state/slices/connectionSlice";
 import { testConnection } from "@/test-utils/msw";
 import { createTestQueryClient } from "@/test-utils/utils";
@@ -50,15 +59,20 @@ vi.mock("@/hooks/useFileDownload", () => ({
   },
 }));
 
-vi.mock("@/hooks/useArchiveDownload", () => ({
-  useArchiveDownload: (connection: Connection | undefined) => {
-    mockUseArchiveDownload(connection);
-    return {
-      available: mockArchiveAvailable,
-      download: mockArchiveDownload,
-    };
-  },
-}));
+vi.mock("@/hooks/useArchiveDownload", async () => {
+  const { useFeatureFlag } = await import("@/hooks/useFeatureFlag");
+  return {
+    useArchiveDownload: (connection: Connection | undefined) => {
+      mockUseArchiveDownload(connection);
+      // Like the real hook, the service is unavailable while its flag is off.
+      const enabled = useFeatureFlag("archiveService");
+      return {
+        available: enabled && mockArchiveAvailable,
+        download: mockArchiveDownload,
+      };
+    },
+  };
+});
 
 vi.mock("@/hooks/useDeletePathMutation", () => ({
   useDeletePathMutation: (connection: Connection | undefined) => {
@@ -82,10 +96,18 @@ vi.mock("@/hooks/usePathClipboard", () => ({
 vi.stubGlobal("showDirectoryPicker", mockShowDirectoryPicker);
 
 const server = setupServer(
-  http.get("http://*/api/v2/services", () => new HttpResponse(null, { status: 404 })),
-  http.get("http://*/api/v1/services", () =>
+  http.get("http://*/api/v2/services", () =>
     HttpResponse.json({
-      services: [{ id: "storage", name: "Storage Service", type: "storage", rest: "http://test-endpoint" }],
+      "schema-version": 2,
+      services: [
+        {
+          name: "storage",
+          rest: {
+            url: "http://test-endpoint",
+            endpoints: [{ name: "metadata", versions: { v1alpha: { path: "/v1alpha" } } }],
+          },
+        },
+      ],
     })
   ),
   http.post("http://*/v1alpha/metadata/*", () => {
@@ -99,6 +121,7 @@ const server = setupServer(
 );
 
 beforeAll(() => server.listen());
+beforeEach(() => useAppStore.getState().clearDiscoveryCache());
 afterEach(() => {
   server.resetHandlers();
   vi.clearAllMocks();
@@ -121,13 +144,17 @@ const TestComponent = ({ connection, paths }: { connection: Connection; paths: P
   );
 };
 
-const component = (connection: Connection, paths: Path[]) => {
+const component = (connection: Connection, paths: Path[], archiveService = true) => {
   return (
-    <QueryClientProvider client={createTestQueryClient()}>
+    <QueryClientProvider client={createTestQueryClient({ features: { archiveService, usdSearch: true } })}>
       <MantineProvider>
         <ContextMenuProvider>
           <ModalsProvider>
-            <TestComponent connection={connection} paths={paths} />
+            <AppConfigProvider>
+              <BrowserRouter>
+                <TestComponent connection={connection} paths={paths} />
+              </BrowserRouter>
+            </AppConfigProvider>
           </ModalsProvider>
         </ContextMenuProvider>
       </MantineProvider>
@@ -170,6 +197,40 @@ describe("usePathContextMenu", () => {
     expect(await screen.findByText("Rename")).toBeVisible();
     expect(await screen.findByText("Cut")).toBeVisible();
     expect(await screen.findByText("Delete")).toBeVisible();
+    expect(screen.queryByText("Open file location")).not.toBeInTheDocument();
+  });
+
+  it.each([
+    {
+      url: "https://storage.example.com/bucket/other%20folder/asset.usd",
+      folder: "https://storage.example.com/bucket/other%20folder/",
+    },
+    { url: "https://storage.example.com/asset.usd", folder: "https://storage.example.com/" },
+  ])("opens a search result's containing folder for $url", async ({ url, folder }) => {
+    window.history.replaceState(null, "", "/?query=asset&fileType=usd");
+    const searchResult = createSearchResultListItem({ url, score: 1 });
+    render(component(mockConnection, [searchResult]));
+
+    await userEvent.pointer({ keys: "[MouseRight]", target: screen.getByText("Test Area") });
+    await userEvent.click(await screen.findByText("Open file location"));
+
+    expect(window.location.pathname).toBe(
+      `/${encodeURIComponent(mockConnection.endpoint)}/path/${encodeURIComponent(folder)}`
+    );
+    expect(window.location.search).toBe("");
+    expect(screen.queryByText("Open file location")).not.toBeInTheDocument();
+  });
+
+  it("does not offer a single file location for multiple search results", async () => {
+    const paths = ["https://storage.example.com/a/one.usd", "https://storage.example.com/b/two.usd"].map((url) =>
+      createSearchResultListItem({ url, score: 1 })
+    );
+    render(component(mockConnection, paths));
+
+    await userEvent.pointer({ keys: "[MouseRight]", target: screen.getByText("Test Area") });
+
+    expect(await screen.findByText("Download")).toBeVisible();
+    expect(screen.queryByText("Open file location")).not.toBeInTheDocument();
   });
 
   it("should show context menu options for multiple paths", async () => {
@@ -333,6 +394,48 @@ describe("usePathContextMenu", () => {
 
     expect(mockArchiveDownload).toHaveBeenCalledWith([testFile]);
     expect(mockShowDirectoryPicker).not.toHaveBeenCalled();
+  });
+
+  it("falls back to the browser download when the Archive service is disabled", async () => {
+    mockArchiveAvailable = true;
+    const directory = {} as FileSystemDirectoryHandle;
+    mockShowDirectoryPicker.mockResolvedValue(directory);
+    render(component(mockConnection, [testFile], false));
+
+    await userEvent.pointer({ keys: "[MouseRight]", target: screen.getByText("Test Area") });
+    await userEvent.click(await screen.findByText("Download"));
+
+    expect(mockArchiveDownload).not.toHaveBeenCalled();
+    expect(mockDownload).toHaveBeenCalledWith([testFile], directory);
+  });
+
+  it("honors a console override after the context menu has already opened", async () => {
+    mockArchiveAvailable = true;
+    const directory = {} as FileSystemDirectoryHandle;
+    mockShowDirectoryPicker.mockResolvedValue(directory);
+    render(component(mockConnection, [testFile]));
+
+    await userEvent.pointer({ keys: "[MouseRight]", target: screen.getByText("Test Area") });
+    const download = await screen.findByText("Download");
+    act(() => window.navigatorFeatures!.set("archiveService", false));
+    await userEvent.click(download);
+
+    expect(mockArchiveDownload).not.toHaveBeenCalled();
+    expect(mockDownload).toHaveBeenCalledWith([testFile], directory);
+  });
+
+  it("uses the Archive service when enabled after the context menu has already opened", async () => {
+    mockArchiveAvailable = true;
+    render(component(mockConnection, [testFile], false));
+
+    await userEvent.pointer({ keys: "[MouseRight]", target: screen.getByText("Test Area") });
+    const download = await screen.findByText("Download");
+    act(() => window.navigatorFeatures!.set("archiveService", true));
+    await userEvent.click(download);
+
+    expect(mockArchiveDownload).toHaveBeenCalledWith([testFile]);
+    expect(mockShowDirectoryPicker).not.toHaveBeenCalled();
+    expect(mockDownload).not.toHaveBeenCalled();
   });
 
   it("should resolve download, archive, and delete actions for the menu's connection", () => {

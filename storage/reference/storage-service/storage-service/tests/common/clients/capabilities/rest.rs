@@ -205,6 +205,23 @@ pub mod v1beta {
     pub mod models {
         use crate::common::clients::capabilities::types::v1beta;
         use serde::{Deserialize, Serialize};
+        use storage_core::traits::capabilities::v1beta::route::RouteType;
+
+        #[derive(Serialize, Deserialize, Debug)]
+        pub enum Route {
+            #[serde(rename = "wildcard_pattern")]
+            WildcardPattern(String),
+        }
+
+        impl From<Route> for v1beta::Route {
+            fn from(value: Route) -> Self {
+                Self {
+                    route_type: Some(match value {
+                        Route::WildcardPattern(value) => RouteType::WildcardPattern(value),
+                    }),
+                }
+            }
+        }
 
         #[derive(Serialize, Deserialize, Debug)]
         pub struct TopLevelAddressEntry {
@@ -215,6 +232,19 @@ pub mod v1beta {
             fn from(value: TopLevelAddressEntry) -> Self {
                 Self {
                     top_level_address: value.top_level_address,
+                }
+            }
+        }
+
+        #[derive(Serialize, Deserialize, Debug)]
+        pub struct ListRoutesResponse {
+            pub items: Vec<Route>,
+        }
+
+        impl From<ListRoutesResponse> for v1beta::ListRoutesResponse {
+            fn from(value: ListRoutesResponse) -> Self {
+                Self {
+                    items: value.items.into_iter().map(Into::into).collect(),
                 }
             }
         }
@@ -278,7 +308,7 @@ pub mod v1beta {
         pub async fn list_services(&self, _request: ListServicesRequest) -> Result<ListServicesResponse, Status> {
             let response = self
                 .client
-                .get(format!("{}/v1alpha/capabilities/services", self.base_url))
+                .get(format!("{}/v1beta/capabilities/services", self.base_url))
                 .headers(get_headers())
                 .send_with_retry()
                 .await
@@ -293,13 +323,31 @@ pub mod v1beta {
             Ok(response.into())
         }
 
+        pub async fn list_routes(&self, _request: ListRoutesRequest) -> Result<ListRoutesResponse, Status> {
+            let response = self
+                .client
+                .get(format!("{}/v1beta/capabilities/routes", self.base_url))
+                .headers(get_headers())
+                .send_with_retry()
+                .await
+                .expect("list routes request failed");
+
+            if response.status() != StatusCode::OK {
+                return Err(response.to_tonic_status());
+            }
+
+            let response: models::ListRoutesResponse = response.json().await.expect("response body read failed");
+
+            Ok(response.into())
+        }
+
         pub async fn list_top_level_addresses(
             &self,
             _request: ListTopLevelAddressesRequest,
         ) -> Result<ListTopLevelAddressesResponse, Status> {
             let response = self
                 .client
-                .get(format!("{}/v1alpha/capabilities/top-level-addresses", self.base_url))
+                .get(format!("{}/v1beta/capabilities/top-level-addresses", self.base_url))
                 .headers(get_headers())
                 .send_with_retry()
                 .await

@@ -19,11 +19,12 @@ pub mod rest;
 pub mod v2alpha {
     use std::sync::Arc;
 
+    use serde_json::json;
     use storage_core::service_registry::ServiceInfoProvider;
     use storage_service_protos::nvidia::omniverse::{
         discovery::capabilities::v2alpha::{
-            GrpcEndpoint, GrpcService, ListServicesResponse, RestEndpoint, RestService, RestVersion, RestVersionDetail,
-            ServiceEntry,
+            GrpcEndpoint, GrpcService, ListServicesRequest, ListServicesResponse, RestEndpoint, RestService,
+            RestVersion, RestVersionDetail, ServiceEntry,
         },
         storage::metadata,
     };
@@ -44,6 +45,24 @@ pub mod v2alpha {
             Self {
                 services: Arc::new(services),
             }
+        }
+
+        pub(super) fn list_services(
+            &self,
+            request: storage_core::traits::Request<ListServicesRequest>,
+        ) -> Result<ListServicesResponse, InvalidPageToken> {
+            use crate::access_log::context::AccessContext;
+
+            let Some(context) = AccessContext::try_register_unary(request.extensions(), || {
+                get_list_services_request_params(request.get_ref())
+            }) else {
+                return self.list_services_page(request.get_ref().page_size, &request.get_ref().page_token);
+            };
+
+            let response = self.list_services_page(request.get_ref().page_size, &request.get_ref().page_token)?;
+            context.stage_unary(get_list_services_response_detail(&response));
+
+            Ok(response)
         }
 
         /// Return one page of the service list. A non-positive page size returns the
@@ -95,6 +114,20 @@ pub mod v2alpha {
         vec![storage_service_entry(metadata_enabled)]
     }
 
+    fn get_list_services_request_params(message: &ListServicesRequest) -> serde_json::Value {
+        json!({
+            "page_size": message.page_size,
+            "page_token": message.page_token,
+        })
+    }
+
+    fn get_list_services_response_detail(message: &ListServicesResponse) -> serde_json::Value {
+        json!({
+            "services_len": message.services.len(),
+            "next_page_token": message.next_page_token,
+        })
+    }
+
     /// One entry for every API group `storage-service` serves. The storage-core routers mount a
     /// group's REST routes under `/{version}/{group}`, but discovery advertises only the version
     /// mount base `/{version}`: the resource name is carried by `RestEndpoint.name` and the group's
@@ -105,42 +138,26 @@ pub mod v2alpha {
     fn storage_service_entry(metadata_enabled: bool) -> ServiceEntry {
         use storage_core_protos::nvidia::omniverse::storage::{capabilities, filefolder, fileobject, versioning};
 
-        // (group name, [(version, fully-qualified gRPC service name, served over REST)]). Every
-        // storage group is served on gRPC at both versions, but its REST surface is a single
-        // `/v1alpha` space -- v1beta REST clients call the v1alpha routes and convert -- so only
-        // v1alpha is advertised under `rest_services`. The metadata group is the exception: its
-        // top-level `nvidia.omniverse.metadata.v1beta` API has its own `/v1beta/metadata` REST
-        // routes, so both of its versions are advertised over REST.
-        type ApiGroup = (&'static str, Vec<(&'static str, &'static str, bool)>);
+        // (group name, [(version, fully-qualified gRPC service name)]). Every group is served over
+        // both gRPC and REST at every listed version (capabilities has no v1beta2): storage-core mounts each version's REST
+        // routes under `/{version}/{group}`, so every version is advertised under both
+        // `grpc_services` and `rest_services`.
+        type ApiGroup = (&'static str, Vec<(&'static str, &'static str)>);
         let mut groups: Vec<ApiGroup> = vec![
             (
                 "fileobject",
                 vec![
-                    (
-                        "v1alpha",
-                        fileobject::v1alpha::file_object_service_server::SERVICE_NAME,
-                        true,
-                    ),
-                    (
-                        "v1beta",
-                        fileobject::v1beta::file_object_service_server::SERVICE_NAME,
-                        false,
-                    ),
+                    ("v1alpha", fileobject::v1alpha::file_object_service_server::SERVICE_NAME),
+                    ("v1beta", fileobject::v1beta::file_object_service_server::SERVICE_NAME),
+                    ("v1beta2", fileobject::v1beta2::file_object_service_server::SERVICE_NAME),
                 ],
             ),
             (
                 "filefolder",
                 vec![
-                    (
-                        "v1alpha",
-                        filefolder::v1alpha::file_folder_service_server::SERVICE_NAME,
-                        true,
-                    ),
-                    (
-                        "v1beta",
-                        filefolder::v1beta::file_folder_service_server::SERVICE_NAME,
-                        false,
-                    ),
+                    ("v1alpha", filefolder::v1alpha::file_folder_service_server::SERVICE_NAME),
+                    ("v1beta", filefolder::v1beta::file_folder_service_server::SERVICE_NAME),
+                    ("v1beta2", filefolder::v1beta2::file_folder_service_server::SERVICE_NAME),
                 ],
             ),
             (
@@ -149,28 +166,19 @@ pub mod v2alpha {
                     (
                         "v1alpha",
                         capabilities::v1alpha::capabilities_service_server::SERVICE_NAME,
-                        true,
                     ),
                     (
                         "v1beta",
                         capabilities::v1beta::capabilities_service_server::SERVICE_NAME,
-                        false,
                     ),
                 ],
             ),
             (
                 "versioning",
                 vec![
-                    (
-                        "v1alpha",
-                        versioning::v1alpha::versioning_service_server::SERVICE_NAME,
-                        true,
-                    ),
-                    (
-                        "v1beta",
-                        versioning::v1beta::versioning_service_server::SERVICE_NAME,
-                        false,
-                    ),
+                    ("v1alpha", versioning::v1alpha::versioning_service_server::SERVICE_NAME),
+                    ("v1beta", versioning::v1beta::versioning_service_server::SERVICE_NAME),
+                    ("v1beta2", versioning::v1beta2::versioning_service_server::SERVICE_NAME),
                 ],
             ),
         ];
@@ -178,22 +186,21 @@ pub mod v2alpha {
         if metadata_enabled {
             use storage_service_protos::nvidia::omniverse::metadata as top_level_metadata;
 
-            // The metadata group is served under two proto packages: the storage-namespace
-            // `nvidia.omniverse.storage.metadata.v1alpha` and the top-level
-            // `nvidia.omniverse.metadata.v1beta` (see `crate::api::metadata_api`). Both are served
-            // over gRPC and REST, at `/v1alpha/metadata` and `/v1beta/metadata` respectively.
+            // The metadata group is served under the storage-namespace proto package
+            // `nvidia.omniverse.storage.metadata.v1alpha` and the top-level packages
+            // `nvidia.omniverse.metadata.v1beta` and `nvidia.omniverse.metadata.v1beta2` (see
+            // `crate::api::metadata_api`). Each is served over gRPC and REST, at `/{version}/metadata`.
             groups.push((
                 "metadata",
                 vec![
-                    (
-                        "v1alpha",
-                        metadata::v1alpha::metadata_service_server::SERVICE_NAME,
-                        true,
-                    ),
+                    ("v1alpha", metadata::v1alpha::metadata_service_server::SERVICE_NAME),
                     (
                         "v1beta",
                         top_level_metadata::v1beta::metadata_service_server::SERVICE_NAME,
-                        true,
+                    ),
+                    (
+                        "v1beta2",
+                        top_level_metadata::v1beta2::metadata_service_server::SERVICE_NAME,
                     ),
                 ],
             ));
@@ -202,7 +209,7 @@ pub mod v2alpha {
         let grpc_endpoints: Vec<GrpcEndpoint> = groups
             .iter()
             .flat_map(|(_, versions)| versions.iter())
-            .map(|(_, service, _)| GrpcEndpoint {
+            .map(|(_, service)| GrpcEndpoint {
                 service_name: (*service).into(),
             })
             .collect();
@@ -220,8 +227,7 @@ pub mod v2alpha {
                         name: (*name).into(),
                         versions: versions
                             .iter()
-                            .filter(|(_, _, served_over_rest)| *served_over_rest)
-                            .map(|(version, _, _)| RestVersion {
+                            .map(|(version, _)| RestVersion {
                                 version: (*version).into(),
                                 // Advertise the version mount base only; `name` above and the
                                 // group's OpenAPI paths already carry the resource segment.
@@ -298,14 +304,18 @@ mod tests {
             [
                 "nvidia.omniverse.storage.fileobject.v1alpha.FileObjectService",
                 "nvidia.omniverse.storage.fileobject.v1beta.FileObjectService",
+                "nvidia.omniverse.storage.fileobject.v1beta2.FileObjectService",
                 "nvidia.omniverse.storage.filefolder.v1alpha.FileFolderService",
                 "nvidia.omniverse.storage.filefolder.v1beta.FileFolderService",
+                "nvidia.omniverse.storage.filefolder.v1beta2.FileFolderService",
                 "nvidia.omniverse.storage.capabilities.v1alpha.CapabilitiesService",
                 "nvidia.omniverse.storage.capabilities.v1beta.CapabilitiesService",
                 "nvidia.omniverse.storage.versioning.v1alpha.VersioningService",
                 "nvidia.omniverse.storage.versioning.v1beta.VersioningService",
+                "nvidia.omniverse.storage.versioning.v1beta2.VersioningService",
                 "nvidia.omniverse.storage.metadata.v1alpha.MetadataService",
                 "nvidia.omniverse.metadata.v1beta.MetadataService",
+                "nvidia.omniverse.metadata.v1beta2.MetadataService",
             ]
         );
     }
@@ -330,42 +340,47 @@ mod tests {
             .collect();
 
         // Every group advertises the version mount base only; the resource name lives in
-        // `RestEndpoint.name`. The storage groups expose a single `/v1alpha` REST space, while the
-        // metadata group also advertises its top-level `/v1beta` surface.
+        // `RestEndpoint.name`. Each group is served over REST at every one of its versions.
         assert_eq!(
             rest_paths,
-            ["/v1alpha", "/v1alpha", "/v1alpha", "/v1alpha", "/v1alpha", "/v1beta"]
+            [
+                "/v1alpha", "/v1beta", "/v1beta2", "/v1alpha", "/v1beta", "/v1beta2", "/v1alpha", "/v1beta",
+                "/v1alpha", "/v1beta", "/v1beta2", "/v1alpha", "/v1beta", "/v1beta2"
+            ]
         );
     }
 
-    // The storage groups advertise v1beta over gRPC only, while the metadata group advertises its
-    // top-level v1beta over both gRPC and REST.
+    // REST advertises exactly the versions gRPC does: storage-core serves every version of a group
+    // over both transports, so a REST client must see the v1beta groups too.
     #[test]
-    fn test_metadata_v1beta_is_advertised_over_rest() {
+    fn test_rest_advertises_every_grpc_version() {
         let entry = storage_entry(true);
 
-        let metadata_rest_versions: Vec<_> = entry
+        let rest_versions = entry
             .rest_services
             .iter()
             .flat_map(|transport| transport.endpoints.iter())
-            .filter(|endpoint| endpoint.name == "metadata")
-            .flat_map(|endpoint| endpoint.versions.iter())
-            .map(|version| version.version.as_str())
-            .collect();
-        assert_eq!(metadata_rest_versions, ["v1alpha", "v1beta"]);
+            .map(|endpoint| {
+                (
+                    endpoint.name.as_str(),
+                    endpoint
+                        .versions
+                        .iter()
+                        .map(|version| version.version.as_str())
+                        .collect(),
+                )
+            })
+            .collect::<Vec<_>>();
 
-        // The storage groups keep REST at v1alpha only.
-        let storage_rest_versions: Vec<_> = entry
-            .rest_services
-            .iter()
-            .flat_map(|transport| transport.endpoints.iter())
-            .filter(|endpoint| endpoint.name != "metadata")
-            .flat_map(|endpoint| endpoint.versions.iter())
-            .map(|version| version.version.as_str())
-            .collect();
-        assert!(
-            storage_rest_versions.iter().all(|version| *version == "v1alpha"),
-            "storage groups must advertise only v1alpha over REST, got {storage_rest_versions:?}"
+        assert_eq!(
+            rest_versions,
+            [
+                ("fileobject", vec!["v1alpha", "v1beta", "v1beta2"]),
+                ("filefolder", vec!["v1alpha", "v1beta", "v1beta2"]),
+                ("capabilities", vec!["v1alpha", "v1beta"]),
+                ("versioning", vec!["v1alpha", "v1beta", "v1beta2"]),
+                ("metadata", vec!["v1alpha", "v1beta", "v1beta2"]),
+            ]
         );
     }
 

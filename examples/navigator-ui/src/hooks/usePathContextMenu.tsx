@@ -15,35 +15,38 @@
 
 import React, { useCallback } from "react";
 import { useContextMenu } from "mantine-contextmenu";
+import { useNavigate } from "react-router-dom";
+import { useCallbackRef } from "@mantine/hooks";
 import { modals } from "@mantine/modals";
 import { PathContextMenuContent } from "@/components/PathContextMenu";
 import { useArchiveDownload } from "@/hooks/useArchiveDownload";
 import { useDeletePathMutation } from "@/hooks/useDeletePathMutation";
 import { useFileDownload } from "@/hooks/useFileDownload";
 import { usePathClipboard } from "@/hooks/usePathClipboard";
+import { constructPathNavLink } from "@/hooks/usePathNavigation";
 import { Connection } from "@/state/appStore";
 import { Path } from "@/state/path";
 import { getParentPath } from "@/util/url";
 
 export function usePathContextMenu(connection: Connection | undefined) {
   const contextMenu = useContextMenu();
+  const navigate = useNavigate();
   const clipboard = usePathClipboard(connection?.endpoint ?? "");
   const { download } = useFileDownload(connection);
   const archive = useArchiveDownload(connection);
   const deleteMutation = useDeletePathMutation(connection);
 
-  const handleDownload = useCallback(
-    (paths: Path[]) => {
-      if (archive.available) {
-        archive.download(paths);
-        return;
-      }
-      void showDirectoryPicker({ mode: "readwrite" }).then((directoryHandle) => {
-        void download(paths, directoryHandle);
-      });
-    },
-    [archive, download]
-  );
+  // An open context menu retains this handler; use the latest render's download hooks, whose
+  // `archive.available` already reflects the Archive service feature flag.
+  const handleDownload = useCallbackRef((paths: Path[]) => {
+    if (archive.available) {
+      archive.download(paths);
+      return;
+    }
+    void showDirectoryPicker({ mode: "readwrite" }).then((directoryHandle) => {
+      void download(paths, directoryHandle);
+    });
+  });
 
   const onRename = useCallback(
     (path: Path) => {
@@ -74,17 +77,20 @@ export function usePathContextMenu(connection: Connection | undefined) {
       void contextMenu.showContextMenu((close) => {
         return (
           <PathContextMenuContent
-            paths={paths}
-            connection={connection}
             clipboard={clipboard}
+            connection={connection}
+            paths={paths}
             onClose={close}
-            onDownload={handleDownload}
             onDelete={(p: Path[]) => deleteMutation.mutate(p)}
+            onDownload={handleDownload}
+            onOpenFileLocation={(path) => {
+              void navigate(constructPathNavLink(connection.endpoint, getParentPath(path.resourceAddress)));
+            }}
             onRename={onRename}
           />
         );
       })(event);
     },
-    [connection, contextMenu, deleteMutation, handleDownload, onRename, clipboard]
+    [connection, contextMenu, deleteMutation, handleDownload, onRename, clipboard, navigate]
   );
 }

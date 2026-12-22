@@ -38,10 +38,11 @@ import pytest
 import pytest_asyncio
 from notification_common.redis import redis_client
 
+from app.config import settings as _settings_module
 from app.lib.permissions.storage_permissions import storage_cache as sc_module
 from app.lib.permissions.storage_permissions.cache_scope import CacheScope
-from app.lib.permissions.storage_permissions.cache_writer import (
-    CacheWriter,
+from app.lib.permissions.storage_permissions.cache_writer import CacheWriter
+from app.lib.permissions.storage_permissions.cache_writer_registry import (
     register_writer,
     reset_active_queue_id,
     set_active_queue_id,
@@ -125,31 +126,14 @@ def isolate_storage_cache():
 @pytest.fixture
 def storage_permissions_enabled(mocker):
     """
-    Enable the storage permission gate the readers actually consult.
+    Enable the storage permission gate the readers consult.
 
-    After the settings+readers re-gating, the storage readers
-    (``can_access_*_event``) short-circuit on
-    ``settings.storage_permissions_enabled`` rather than on
-    ``common_settings.permissions_enabled``. ``storage_permissions.py``
-    binds the settings instance directly at import time
-    (``from app.config.settings import settings``), so it keeps reading
-    whatever object that name pointed at when the module was imported —
-    NOT the live ``app.config.settings.settings`` module attribute.
-    ``reset_env_vars()`` in the config tests calls
-    ``importlib.reload(settings)``, which rebinds the module attribute to
-    a fresh instance while ``storage_permissions``'s captured reference
-    stays on the pre-reload object. Patching the module attribute would
-    therefore miss the object the reader consults once a config test has
-    run earlier in the worker's order. Patch the bound reference the
-    reader actually holds — matching the unit-test fixture in
-    ``test_storage_permissions.py`` — so the gate is observed regardless
-    of any reload.
+    The storage readers (``can_access_*_event``) short-circuit on
+    ``storage_permissions_enabled``, read from the live
+    ``app.config.settings.settings`` instance at each call, so patching
+    that instance is observed even after another test reloaded the module.
     """
-    from app.lib.permissions.storage_permissions import storage_permissions
-
-    mocker.patch.object(
-        storage_permissions.settings, "storage_permissions_enabled", True
-    )
+    mocker.patch.object(_settings_module.settings, "storage_permissions_enabled", True)
 
 
 @pytest.fixture
@@ -157,15 +141,11 @@ def redis_enabled(mocker):
     """
     Enable redis for the integration code paths.
 
-    Production modules now read settings via the module-import form
-    (``from app.config import settings`` then ``settings.settings.X``),
-    so patching the live ``app.config.settings.settings`` instance is
-    transparently observed by every consumer regardless of any
-    ``importlib.reload`` performed by other test fixtures.
+    Every consumer reads ``redis_enabled`` from the live
+    ``app.config.settings.settings`` instance at each call, so patching
+    that instance is observed even after another test reloaded the module.
     """
-    import app.config.settings as _config_module
-
-    mocker.patch.object(_config_module.settings, "redis_enabled", True)
+    mocker.patch.object(_settings_module.settings, "redis_enabled", True)
 
 
 @pytest.fixture
@@ -225,14 +205,14 @@ def _staged(commands: list[tuple], op_name: str, key: str | None = None) -> list
 
 async def _setup_writer(scope: CacheScope):
     """
-    Build and start a CacheWriter, register it, and bind the active
-    cache-scope key. Returns ``(writer, token)``; caller is responsible
+    Build and start a CacheWriter, register it, and bind the scope as the
+    active one. Returns ``(writer, token)``; caller is responsible
     for drain_and_stop + unregister + reset_active_queue_id.
     """
     writer = CacheWriter(scope)
     writer.start()
     register_writer(writer)
-    token = set_active_queue_id(scope.key)
+    token = set_active_queue_id(scope)
     return writer, token
 
 

@@ -1,0 +1,22 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+service:
+  annotations:
+    discovery.omniverse.nvidia.com/enabled: "true"
+    discovery.omniverse.nvidia.com/grpc-port: "50001"
+authorization:
+  enabled: true
+  protocol: rest
+  storageServiceEndpoint: https://storage.example.com
+envSecretName: live-edit-env
+httpProxy:
+  enabled: true
+  fqdn: {host: grpc.live-edit, domain: example.com}
+  tls: {enabled: true, secretName: live-edit-tls}
+  authExtension:
+    enabled: true
+    extensionRef: {name: auth-extension, namespace: storage-apis}
+# This example requires Valkey appendonly=yes on persistent storage.
+checkpoint:
+  enabled: false

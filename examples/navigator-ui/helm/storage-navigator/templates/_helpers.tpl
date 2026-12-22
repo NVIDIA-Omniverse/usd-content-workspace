@@ -121,3 +121,13 @@ imagePullSecrets:
 {{- $name := default $defaultname .Values.httpProxy.tls.secretName }}
 {{- printf "%s" $name | trunc 63 | trimSuffix "-" }}
 {{- end }}
+
+{{/*
+Reject removed configuration keys before rendering the runtime config.
+Use presence rather than truthiness so zero and null legacy cutoffs also fail.
+*/}}
+{{- define "storage-navigator.validateConfig" -}}
+{{- if and (kindIs "map" .Values.config.search) (hasKey .Values.config.search "cutoffThreshold") -}}
+{{- fail "config.search.cutoffThreshold has been renamed to config.usdSearch.cutoffThreshold. Remove the old key and migrate its value to config.usdSearch.cutoffThreshold." -}}
+{{- end -}}
+{{- end -}}

@@ -101,20 +101,20 @@ are for work in the source repository.
 ### The contract, by API group
 
 Both a gRPC and a REST definition per group, under matching version directory names. The groups
-are **not** all at the same version — check before assuming a version exists.
+are **not** all at the same version — check before assuming a version exists. `v1beta2` exists only
+for the groups that gained the address+etag surface that replaces `ResourceIdentity`.
 
 | Group | Proto | OpenAPI | Versions |
 |---|---|---|---|
-| Object read/write, copy, move, multipart | `proto/nvidia/omniverse/storage/fileobject/` | `openapi/fileobject/` | `v1alpha`, `v1beta` |
-| Folder listing and enumeration | `proto/nvidia/omniverse/storage/filefolder/` | `openapi/filefolder/` | `v1alpha`, `v1beta` |
-| Versions of an object | `proto/nvidia/omniverse/storage/versioning/` | `openapi/versioning/` | `v1alpha`, `v1beta` |
-| User metadata | `proto/nvidia/omniverse/storage/metadata/` | `openapi/metadata/` | `v1alpha` only |
+| Object read/write, copy, move, multipart | `proto/nvidia/omniverse/storage/fileobject/` | `openapi/fileobject/` | `v1alpha`, `v1beta`, `v1beta2` |
+| Folder listing and enumeration | `proto/nvidia/omniverse/storage/filefolder/` | `openapi/filefolder/` | `v1alpha`, `v1beta`, `v1beta2` |
+| Versions of an object | `proto/nvidia/omniverse/storage/versioning/` | `openapi/versioning/` | `v1alpha`, `v1beta`, `v1beta2` |
+| User metadata (deprecated) | `proto/nvidia/omniverse/storage/metadata/` | `openapi/metadata/` | `v1alpha` only |
 | Route discovery and capability queries | `proto/nvidia/omniverse/storage/capabilities/` | `openapi/capabilities/` | `v1alpha`, `v1beta` |
 
-The `v1alpha` metadata surface shipped here is the supported one, and it is still being changed
-here — `CHANGELOG.md` is the record of what the Metadata API currently offers. If that surface is
-ever split out of this repository, record the new location in `CHANGELOG.md` and link it from here;
-do not route metadata work elsewhere on the strength of this skill alone.
+The `v1alpha` metadata surface shipped here is **deprecated**: it is superseded by the standalone
+metadata API in the metadata-protos repository and will not be carried into v1beta2 or v1. It keeps
+working unchanged in v1alpha; `CHANGELOG.md` records the deprecation.
 
 Version directories whose name contains `test` — `openapi/fileobject/v1testcopy`,
 `openapi/fileobject/v1testmove`, `openapi/metadata/v1testmetadata` — declare **experimental** APIs.
@@ -165,13 +165,13 @@ behaviour — not a quality or performance benchmark.
 There is **no infrastructure to deploy here** — no database, no cluster, no credentials. What it
 needs is a toolchain:
 
-- **Python 3.10–3.12**, and **Poetry** for the two standalone packages (`conformance_tests/`,
+- **Python 3.11–3.12**, and **Poetry** for the two standalone packages (`conformance_tests/`,
   `examples/filesystem_server/`). For a fresh source checkout, first generate and copy the ignored
   `src/nvidia` protobuf files for **both** packages; `README.md` gives the no-Packman commands.
   A prepared wheel includes them. This path works without NVIDIA-internal access and is the one to
   use when you only want to run the suite against someone's service.
 - **`bootstrap.sh` / `bootstrap.bat`** for full repo development. It uses **packman**
-  (`tools/packman`, `deps/packman.deps.xml`) to fetch a pinned Python 3.10.13 into `venv/` and
+  (`tools/packman`, `deps/packman.deps.xml`) to fetch a pinned Python 3.12.12 into `venv/` and
   `oasdiff` into `.build/oasdiff/`, so it needs access to NVIDIA's packman repositories. Without
   packman, fall back to the Poetry path above and install `oasdiff` yourself.
 - **`protoc`** via `grpc_tools` (`make protoc`) to generate Python stubs after bootstrapping;

@@ -13,24 +13,26 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Turning an eligible source into published generate work.
+//! Turning an eligible source into published work or an inline generation call.
 //!
 //! Both producers of thumbnail work land here: the storage-CREATE consumer,
 //! which fans out one event per configured size, and the `CreateThumbnails` API,
 //! which fans out one per caller-supplied specification. They share the
-//! destination template, the message builder, and the publisher, and differ only
+//! destination template, the message builder, and the async publisher, and differ
 //! in how they report a partial failure — which follows from who is listening.
 //!
 //! A CREATE delivery has an acknowledgement to decide and nobody to tell, so any
 //! failure fails the batch. An API caller can act on knowing which specification
-//! failed, so that path reports per-specification outcomes.
+//! failed, so that path reports per-specification outcomes. In synchronous mode,
+//! the API uses an inline executor in place of the publisher.
 
 use tracing::{error, info};
 
 use super::{
     build_generate_message, publish_generate_event, resolve_generate_spec, GenerateContractError,
-    GenerateMessageParams, GeneratePublishError, WorkResource,
+    GenerateMessageParams, GeneratePublishError, GenerateWorkMessage, WorkResource,
 };
+use crate::access_log_config::redact_address_for_log;
 use crate::config::RuntimeConfigArgs;
 use crate::outbound::OutboundClients;
 use crate::storage::AssociationTargetKind;
@@ -65,9 +67,31 @@ pub enum GenerateDispatchError {
 
     #[error(transparent)]
     Publish(#[from] GeneratePublishError),
+
+    #[error("{0}")]
+    Inline(String),
+
+    #[error("inline generation timed out; issued Storage calls may still commit")]
+    InlineTimeout,
 }
 
 impl GenerateDispatchError {
+    /// Log only safe context when a failure contains an address or free-form
+    /// execution detail. Callers still receive the original error.
+    fn log_detail(&self) -> String {
+        match self {
+            Self::Template(ThumbnailPathError::InvalidSourceAddress(_)) => {
+                "destination template could not use the source address".into()
+            }
+            Self::Template(ThumbnailPathError::NonAbsoluteAddress(_))
+            | Self::Contract(GenerateContractError::RelativeDestination(_)) => {
+                "generate destination is not an absolute storage address".into()
+            }
+            Self::Inline(_) => "inline generation failed".into(),
+            _ => self.to_string(),
+        }
+    }
+
     /// Whether the originating delivery should be left unacknowledged.
     ///
     /// Only a publish failure can be retryable. A blank identity, a template that
@@ -80,7 +104,9 @@ impl GenerateDispatchError {
             Self::MissingResourceIdentity
             | Self::MissingResourceAddress
             | Self::Template(_)
-            | Self::Contract(_) => false,
+            | Self::Contract(_)
+            | Self::Inline(_)
+            | Self::InlineTimeout => false,
         }
     }
 }
@@ -93,6 +119,27 @@ pub async fn dispatch_generate_event(
     runtime: &RuntimeConfigArgs,
     outbound: &OutboundClients,
 ) -> Result<String, GenerateDispatchError> {
+    let message = prepare_generate_message(source, specification, runtime)?;
+    publish_generate_event(outbound, &message).await?;
+    Ok(message.destination_resource_address)
+}
+
+/// The inline mode implements only this hook; common keeps Stat, defaults and
+/// per-specification reporting without depending on image codecs.
+#[tonic::async_trait]
+pub trait GenerationExecutor: Send + Sync {
+    async fn process(
+        &self,
+        message: GenerateWorkMessage,
+        auth_token: &str,
+    ) -> Result<String, GenerateDispatchError>;
+}
+
+fn prepare_generate_message(
+    source: GenerateSource<'_>,
+    specification: &ImageProcessingSpec,
+    runtime: &RuntimeConfigArgs,
+) -> Result<GenerateWorkMessage, GenerateDispatchError> {
     let resource_identity = source.resource_identity.trim();
     if resource_identity.is_empty() {
         return Err(GenerateDispatchError::MissingResourceIdentity);
@@ -129,9 +176,7 @@ pub async fn dispatch_generate_event(
         specification,
     })?;
 
-    publish_generate_event(outbound, &message).await?;
-
-    Ok(destination)
+    Ok(message)
 }
 
 /// A CREATE fan-out that did not fully succeed.
@@ -162,7 +207,7 @@ pub async fn dispatch_generate_for_configured_sizes(
     let sizes = &runtime.thumbnail_defaults.thumbnail_sizes;
 
     info!(
-        resource_address = source.resource_address,
+        resource_address = %redact_address_for_log(source.resource_address),
         sizes = sizes.len(),
         "Dispatching generate work for an eligible source"
     );
@@ -176,21 +221,22 @@ pub async fn dispatch_generate_for_configured_sizes(
         match dispatch_generate_event(source, &specification, runtime, outbound).await {
             Ok(destination) => {
                 info!(
-                    resource_address = source.resource_address,
-                    destination, width, height, "Published generate work"
+                    resource_address = %redact_address_for_log(source.resource_address),
+                    destination = %redact_address_for_log(&destination), width, height, "Published generate work"
                 );
                 destinations.push(destination);
             }
             Err(error) => {
                 retryable |= error.is_retryable();
+                let log_detail = error.log_detail();
                 error!(
-                    resource_address = source.resource_address,
+                    resource_address = %redact_address_for_log(source.resource_address),
                     width,
                     height,
-                    %error,
+                    error = %log_detail,
                     "Failed to publish generate work"
                 );
-                failures.push(format!("{width}x{height}: {error}"));
+                failures.push(format!("{width}x{height}: {log_detail}"));
             }
         }
     }
@@ -210,6 +256,7 @@ pub async fn dispatch_generate_for_configured_sizes(
 /// One specification that could not be dispatched, reported back to an API caller.
 #[derive(Debug)]
 pub struct SpecificationDispatchFailure {
+    pub index: usize,
     /// The fully resolved specification that was attempted.
     pub specification: ImageProcessingSpec,
     pub error: GenerateDispatchError,
@@ -230,18 +277,52 @@ pub async fn dispatch_generate_per_specification(
     runtime: &RuntimeConfigArgs,
     outbound: &OutboundClients,
 ) -> SpecificationDispatchOutcome {
+    dispatch_generate_per_specification_with_executor(
+        source,
+        specifications,
+        runtime,
+        outbound,
+        None,
+        "",
+    )
+    .await
+}
+
+pub async fn dispatch_generate_per_specification_with_executor(
+    source: GenerateSource<'_>,
+    specifications: &[ImageProcessingSpec],
+    runtime: &RuntimeConfigArgs,
+    outbound: &OutboundClients,
+    executor: Option<&dyn GenerationExecutor>,
+    auth_token: &str,
+) -> SpecificationDispatchOutcome {
     let mut outcome = SpecificationDispatchOutcome::default();
 
-    for specification in specifications {
-        match dispatch_generate_event(source, specification, runtime, outbound).await {
+    let mut timed_out = false;
+    for (index, specification) in specifications.iter().enumerate() {
+        let result = if timed_out {
+            Err(GenerateDispatchError::Inline(
+                "not attempted after an earlier inline generation timeout".to_string(),
+            ))
+        } else if let Some(executor) = executor {
+            match prepare_generate_message(source, specification, runtime) {
+                Ok(message) => executor.process(message, auth_token).await,
+                Err(error) => Err(error),
+            }
+        } else {
+            dispatch_generate_event(source, specification, runtime, outbound).await
+        };
+        match result {
             Ok(destination) => outcome.destinations.push(destination),
             Err(error) => {
+                timed_out |= matches!(error, GenerateDispatchError::InlineTimeout);
                 error!(
-                    resource_address = source.resource_address,
-                    %error,
-                    "Failed to publish caller-requested generate work"
+                    resource_address = %redact_address_for_log(source.resource_address),
+                    error = %error.log_detail(),
+                    "Failed to dispatch caller-requested generate work"
                 );
                 outcome.failed.push(SpecificationDispatchFailure {
+                    index,
                     specification: specification.clone(),
                     error,
                 });
@@ -652,6 +733,27 @@ mod tests {
             outcome.failed
         );
 
+        publisher.shutdown().await;
+    }
+    #[tokio::test]
+    async fn repeated_specification_failure_keeps_its_input_index() {
+        let runtime = runtime_with_sizes("128x128");
+        let publisher = MockPublisherServer::start_with(PublisherBehavior::RejectAfter {
+            successes: 1,
+            reason: "second publish rejected".into(),
+        })
+        .await;
+        let spec = crate::converters::create_processing_spec_with(&runtime, 128, 128);
+        let outcome = dispatch_generate_per_specification(
+            source(),
+            &[spec.clone(), spec],
+            &runtime,
+            &publisher.outbound(),
+        )
+        .await;
+        assert_eq!(outcome.destinations.len(), 1);
+        assert_eq!(outcome.failed.len(), 1);
+        assert_eq!(outcome.failed[0].index, 1);
         publisher.shutdown().await;
     }
 }

@@ -56,6 +56,11 @@ TOP_LEVEL_ADDRESS_TYPE = Annotated[str, WithJsonSchema({"type": "string", "maxLe
 METADATA_URI_TYPE = Annotated[str, WithJsonSchema({"type": "string", "maxLength": 4096, "format": "uri"})]
 METADATA_KEY_TYPE = Annotated[str, WithJsonSchema({"type": "string", "maxLength": 1024, "format": "key"})]
 METADATA_ETAG_TYPE = Annotated[str, WithJsonSchema({"type": "string", "maxLength": 256, "format": "etag"})]
+# A strong entity-tag (RFC 9110 section 8.8.3), quotes included: the same value as the ETag header.
+FILEOBJECT_ETAG_TYPE = Annotated[
+    str, WithJsonSchema({"type": "string", "minLength": 2, "maxLength": 4096, "pattern": '^"[\\x21\\x23-\\x7E\\x80-\\xFF]*"$'})
+]
+OPTIONAL_FILEOBJECT_ETAG_TYPE = Annotated[str | None, WithJsonSchema({"type": "string", "maxLength": 4096, "nullable": True})]
 
 
 class ServiceEntry(BaseModel):
@@ -189,8 +194,8 @@ class ListRoutesResponse(BaseModel):
     items: List[Route]
 
 
-class Metadata(BaseModel):
-    """Additional metadata common to all storages."""
+class MetadataV1Beta2(BaseModel):
+    """The v1beta2 Metadata: the size and timestamp only. v1beta2 does not carry FileObject-native metadata yet."""
 
     data_object_size: int = Field(json_schema_extra={"format": "int64"})
     last_modified_timestamp: Optional[str] = Field(
@@ -198,6 +203,11 @@ class Metadata(BaseModel):
         title="Last modification timestamp in ISO format",
         json_schema_extra={"type": "string", "format": "date-time", "maxLength": 32},
     )
+
+
+class Metadata(MetadataV1Beta2):
+    """Additional metadata common to all storages."""
+
     native_metadata: Dict[str, Any] = Field(
         default_factory=dict,
         title="Native storage metadata.",
@@ -249,6 +259,26 @@ class ResourceInfo(BaseModel):
     metadata: Metadata
 
 
+class ResourceInfoV1Beta2(BaseModel):
+    """The v1beta2 ResourceInfo: the addresses, strong ETag and metadata of one exact instance."""
+
+    resource_address: RESOURCE_ADDRESS_TYPE = Field(
+        description="The plain, unversioned address of the object. Pass this to a later write/delete/move."
+    )
+    metadata: MetadataV1Beta2
+    etag: FILEOBJECT_ETAG_TYPE = Field(description="Strong ETag of the exact instance (RFC 9110), quotes included.")
+    versioned_resource_address: OPTIONAL_RESOURCE_ADDRESS_TYPE = Field(
+        default=None,
+        description="The versioned address of this exact instance, where the backend has one. Read it back via ReadFromAddress.",
+    )
+
+
+class EnumerateResponseV1Beta2(EnumerateResponse):
+    """A page of v1beta2 enumerate entries: the ResourceInfo of each data object found."""
+
+    items: list[ResourceInfoV1Beta2] = Field(description="A page of matching resource info entries.")  # type: ignore[assignment]
+
+
 class VersionInfo(BaseModel):
     """A ResourceInfo with Optional sorting_key"""
 
@@ -261,6 +291,17 @@ class VersionInfo(BaseModel):
     resource_address: OPTIONAL_RESOURCE_ADDRESS_TYPE = Field(
         default=None,
         description="The resource address for each version that can be used with ReadFromAddress",
+    )
+
+
+class VersionInfoV1Beta2(BaseModel):
+    """A v1beta2 ResourceInfo with Optional sorting_key. The versioned address is resource_info.versioned_resource_address."""
+
+    resource_info: ResourceInfoV1Beta2
+    sorting_key: KEY_HANDLE_TYPE = Field(
+        default=None,
+        description="The optional sorting_key",
+        max_length=512,
     )
 
 
@@ -391,6 +432,12 @@ class EnumerateVersionsResponse(BaseModel):
     versions_order: VersionsOrder = Field(description="Returned versions order.")
 
 
+class EnumerateVersionsResponseV1Beta2(EnumerateVersionsResponse):
+    """A page of v1beta2 versions infos."""
+
+    items: list[VersionInfoV1Beta2] = Field(description="A page of version info entries.")  # type: ignore[assignment]
+
+
 class ListItem(BaseModel):
     """One entry with metadata and resource identity."""
 
@@ -407,6 +454,24 @@ class ListStatResponse(BaseModel):
     next_continuation_handle: PAGE_HANDLE_TYPE = Field(
         default=None, description="A token by which listing can be continued.", max_length=512
     )
+
+
+class ListItemV1Beta2(BaseModel):
+    """A v1beta2 ListStat entry: the same address, etag and versioned address a fileobject v1beta2 Stat reports."""
+
+    resource_address: RESOURCE_ADDRESS_TYPE
+    metadata: MetadataV1Beta2
+    etag: FILEOBJECT_ETAG_TYPE = Field(description="Strong ETag of the listed instance (RFC 9110), quotes included.")
+    versioned_resource_address: OPTIONAL_RESOURCE_ADDRESS_TYPE = Field(
+        default=None,
+        description="The versioned address of the listed instance, where the backend has one.",
+    )
+
+
+class ListStatResponseV1Beta2(ListStatResponse):
+    """A page of v1beta2 ListStat entries."""
+
+    entries: List[ListItemV1Beta2] = Field(description="List of items with resource address, etag, versioned address and metadata.")  # type: ignore[assignment]
 
 
 class ListResponse(BaseModel):
@@ -440,6 +505,28 @@ class CopyRequest(BaseModel):
 
 class CopyResponse(BaseModel):
     resource_identity: RESOURCE_IDENTITY_TYPE
+
+
+class CopyRequestV1Beta2(BaseModel):
+    """The JSON body of a v1beta2 copy. Its conditions (if_match_source_etag, if_match_destination_etag,
+    fail_if_exists) are query parameters."""
+
+    destination_resource_address: RESOURCE_ADDRESS_TYPE
+
+
+class CopyResponseV1Beta2(BaseModel):
+    resource_info: ResourceInfoV1Beta2 = Field(description="The newly created copy at the destination.")
+
+
+class MoveRequestV1Beta2(BaseModel):
+    """The JSON body of a v1beta2 move. Its conditions (if_match_source_etag, if_match_destination_etag,
+    fail_if_exists) are query parameters."""
+
+    destination_resource_address: RESOURCE_ADDRESS_TYPE
+
+
+class MoveResponseV1Beta2(BaseModel):
+    resource_info: ResourceInfoV1Beta2 = Field(description="The newly created data object at the destination.")
 
 
 UserMetadataKeys = Annotated[

@@ -26,9 +26,21 @@ import hashlib
 import argparse
 import tempfile
 import contextlib
+import csv
+import itertools
 
 
 logger = logging.getLogger("attributions")
+
+# Licenses that require the license text to ship with the binary, so packages carrying them must be attributed even
+# when they are only transitive dependencies.
+MPL_LICENSES = frozenset({"MPL-2.0", "MPL-2.0+", "MPL-2.0-or-later"})
+
+# Where the Dockerfile ships the vendored third-party sources (`cargo vendor --versioned-dirs` into
+# /root/.cache/vendor, archived as /vendor.tar.bz2 with tar's leading "/" stripped). The rendered attributions point
+# recipients at the source of each crate inside that archive.
+VENDOR_ARCHIVE = "/vendor.tar.bz2"
+VENDOR_DIR = "root/.cache/vendor"
 
 
 class Package(typing.TypedDict):
@@ -119,6 +131,12 @@ def is_first_party(name: str) -> bool:
     return name == "url_normalizer" or name == "storage-core" or name.startswith("storage-core-")
 
 
+def requires_transitive_attribution(license: str | None) -> bool:
+    """Whether a package must be attributed even when it is only a transitive dependency."""
+
+    return license in MPL_LICENSES
+
+
 def collect_dependencies(manifest: Manifest) -> list[PackageMetadata]:
     """Collect dependency metadata from a manifest."""
 
@@ -129,13 +147,13 @@ def collect_dependencies(manifest: Manifest) -> list[PackageMetadata]:
     visited: set[int] = set()
     dependency_node_ids: set[int] = set()
 
-    def add_dependencies_of(node_id: int):
+    def add_dependencies_of(node_id: int, transitive: bool):
         if node_id in visited:
             return
 
         visited.add(node_id)
 
-        logger.info("Collecting package dependencies; pkg=%r", packages[node_id]["name"])
+        logger.info("Collecting package dependencies; pkg=%r, transitive=%r", packages[node_id]["name"], transitive)
 
         node = resolve_nodes[node_id]
         for dependency in node["deps"]:
@@ -143,24 +161,27 @@ def collect_dependencies(manifest: Manifest) -> list[PackageMetadata]:
             dependency_pkg = dependency["pkg"]
             dependency_node_id = package_node_id_by_package_id[dependency_pkg]
             if dependency_pkg in manifest["workspace_members"]:
-                add_dependencies_of(dependency_node_id)
+                add_dependencies_of(dependency_node_id, transitive)
                 continue
 
             # Include dependencies of private packages.
             if is_first_party(packages[dependency_node_id]["name"]):
-
-                add_dependencies_of(dependency_node_id)
+                add_dependencies_of(dependency_node_id, False)
                 continue
 
             # We don't want to include dev or build dependencies.
             if all(d["kind"] is not None for d in dependency["dep_kinds"]):
                 continue
 
-            dependency_node_ids.add(dependency_node_id)
+            if not transitive or requires_transitive_attribution(packages[dependency_node_id]["license"]):
+                dependency_node_ids.add(dependency_node_id)
+
+            add_dependencies_of(dependency_node_id, True)
 
     # Start with the storage-service and gradually add the rest of the workspace members' dependencies.
     add_dependencies_of(
-        next(idx for idx, p in enumerate(packages) if p["name"] == "storage-service")
+        next(idx for idx, p in enumerate(packages) if p["name"] == "storage-service"),
+        False,
     )
 
     metadata = [
@@ -195,6 +216,11 @@ def get_license_file_candidates(license: str) -> list[tuple[str, list[str]]]:
     elif license == "CC0-1.0":
         return [
             ("CC0-1.0", ["license"]),
+        ]
+    elif license in MPL_LICENSES:
+        return [
+            ("MPL-2.0", ["licence"]),
+            ("MPL-2.0", ["license"]),
         ]
     elif license == "BSL-1.0":
         return [
@@ -347,7 +373,7 @@ def get_package_metadata(package: PackageMetadata, repository: Repository, with_
 def read_attributions(file: pathlib.Path | None) -> AttributionsRoot:
     """Read the attributions file."""
 
-    if file is not None:
+    if file is not None and file != pathlib.Path("-"):
         logger.info("Reading attributions file; file=%r", file)
 
         with open(file, mode="r") as f:
@@ -456,6 +482,15 @@ def render_attributions_md(file: pathlib.Path | None):
         print("This document contains the licenses for all third-party dependencies used in this project.")
         print()
         print("Generated on:", datetime.datetime.now(datetime.UTC).isoformat("T", "minutes"))
+        print()
+        print("## Source code")
+        print()
+        print(
+            f"The complete source code of every third-party Rust crate built into this image, including each crate's "
+            f"license and notice files, is distributed inside the image in the archive `{VENDOR_ARCHIVE}`. Each crate "
+            f"is in its own directory, `{VENDOR_DIR}/<crate>-<version>/`; the exact path for each crate is listed "
+            f"below. To extract it, run `tar -xjf {VENDOR_ARCHIVE}`."
+        )
 
         for package in attributions["packages"]:
             print()
@@ -464,6 +499,8 @@ def render_attributions_md(file: pathlib.Path | None):
             print("**License**:", package["license"])
             print()
             print("**Repository**:", package["repository"])
+            print()
+            print(f"**Source code**: `{VENDOR_ARCHIVE}`, under `{VENDOR_DIR}/{package['name']}-{package['version']}/`")
 
             for license_file in package["license_data"]:
                 print()
@@ -532,6 +569,62 @@ def render_summary_md(file: pathlib.Path | None):
 
     logger.info("Summary file rendered.")
 
+
+def render_table_csv(header: typing.Sequence[str], rows: typing.Iterable[typing.Sequence[str]]):
+    writer = csv.writer(sys.stdout, lineterminator="\n")
+    writer.writerow(header)
+    writer.writerows(rows)
+
+
+def render_table_html(header: typing.Sequence[str], rows: typing.Iterable[typing.Sequence[str]]):
+    print("<table><tbody>", end="")
+    for row in itertools.chain((header,), rows):
+        print("<tr>" + "".join(f"<td>{value}</td>" for value in row) + "</tr>", end="")
+
+    print("</tbody></table>")
+
+
+def get_table_renderer(output_format: str):
+    if output_format == "csv":
+        return render_table_csv
+    elif output_format == "html":
+        return render_table_html
+
+    raise ValueError(f"invalid output format: {output_format!r}")
+
+
+def render_diff(
+    previous_file: pathlib.Path,
+    current_file: pathlib.Path,
+    output_format: str,
+):
+    """Render newly added packages as CSV or HTML."""
+
+    render_table = get_table_renderer(output_format)
+    previous = read_attributions(previous_file)
+    current = read_attributions(current_file)
+
+    try:
+        previous_names = {package["name"] for package in previous["packages"]}
+
+        def rows():
+            for package in current["packages"]:
+                if package["name"] in previous_names:
+                    continue
+
+                fields = [package["name"], package["version"], package["license"], package["repository"]]
+                licenses = iter(package["license_data"])
+                first_license = next(licenses, None)
+                yield [*fields, first_license["url"] if first_license is not None else ""]
+                for license_data in licenses:
+                    yield ["", "", "", "", license_data["url"]]
+
+        render_table(["Package", "Version", "License", "Repository", "License Link"], rows())
+
+    except (LookupError, TypeError) as ex:
+        raise RuntimeError("attributions file is malformed") from ex
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("-v", "--verbose", action="store_true", dest="verbose", help="Enable verbose output.")
@@ -553,6 +646,11 @@ def main():
     render_summary = subcommand.add_parser("render-summary", help="Render the summary document.")
     render_summary.add_argument("-f", "--file", dest="file", type=pathlib.Path, help="Path to the attributions file.")
 
+    diff_parser = subcommand.add_parser("diff", help="Render newly added packages as CSV or HTML.")
+    diff_parser.add_argument("-p", "--previous", required=True, type=pathlib.Path, help="Previous attributions file, or '-' for stdin.")
+    diff_parser.add_argument("-c", "--current", required=True, type=pathlib.Path, help="Current attributions file, or '-' for stdin.")
+    diff_parser.add_argument("--format", choices=("csv", "html"), default="csv", help="Output format (default: csv).")
+
     args = parser.parse_args()
     if args.verbose:
         logging.basicConfig(level=logging.DEBUG)
@@ -567,5 +665,7 @@ def main():
         render_attributions_md(args.file)
     elif args.command == "render-summary":
         render_summary_md(args.file)
+    elif args.command == "diff":
+        render_diff(args.previous, args.current, args.format)
 
 main()

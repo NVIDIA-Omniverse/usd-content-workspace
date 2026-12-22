@@ -56,13 +56,14 @@ pub struct Args {
     /// against. Must already exist in storage: the association cases need no
     /// seeded data, but CreateThumbnails resolves the source identity with a
     /// storage Stat. The run also generates thumbnails from it that the suite
-    /// cannot remove. And against a deployment that does not enforce the
-    /// 1000-specification bound, the case checking that bound leaves one
-    /// association per specification here, which can make this object's
-    /// metadata too large to enumerate and break reads for it permanently — a
-    /// conformant deployment refuses the request and writes nothing. Name an
-    /// object whose associations can be abandoned. See AGENTS.md "Fixture
-    /// sampling".
+    /// cannot remove. Against a deployment that does not enforce the
+    /// 1000-specification bound, the bound probe can enqueue excess generation
+    /// work and leave blobs and associations. Current streaming enumeration
+    /// avoids the former unary entry limit, but large collections still consume
+    /// memory and add read/removal latency; older deployments may hit that limit.
+    /// A conformant deployment refuses the probe and writes nothing. Use a
+    /// disposable object whose generated artifacts and associations can be
+    /// abandoned. See AGENTS.md "Fixture sampling".
     #[arg(long, env = "SOURCE_FILE")]
     pub source_file: String,
 

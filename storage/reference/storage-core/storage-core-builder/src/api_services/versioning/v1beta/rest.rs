@@ -9,12 +9,13 @@ use axum::{
     routing::*,
 };
 use futures::StreamExt;
-use http::{HeaderMap, StatusCode};
+use http::StatusCode;
 use serde::{Deserialize, Serialize};
-use storage_core_util::{error_limited, log_if_slow};
+use storage_core_util::{axum::RequestParts, error_limited, log_if_slow};
 use tracing::instrument;
 
 use crate::api_services::error::{log_http_error, ProblemDetails};
+use crate::traits::MetadataMap;
 use utoipa::{IntoParams, OpenApi, ToSchema};
 
 use crate::{
@@ -25,7 +26,7 @@ use crate::{
             EnumerateVersionsRequest, EnumerateVersionsResponseWithContinueToken, VersionInfo,
             Versioning as VersioningTrait,
         },
-        Extensions, MetadataMap, Pagination, StreamingOptions,
+        Pagination, StreamingOptions,
     },
 };
 
@@ -69,10 +70,10 @@ where
 )]
 #[instrument(name = "rest::enumerate_versions", skip_all, fields(request_id = REQUEST_ID.fetch_add(1, Ordering::Relaxed)))]
 async fn enumerate_versions<S: VersioningTrait>(
-    headers: HeaderMap,
     State(state): State<Versioning<S>>,
     Path(folder_address): Path<String>,
     Query(query): Query<EnumerateVersionsQueryParams>,
+    RequestParts(headers, extensions, _): RequestParts,
 ) -> Result<AxumResponse, ProblemDetails> {
     let _slow = log_if_slow!(guard: "rest::enumerate_versions").with_context(folder_address.as_str());
     let request = EnumerateVersionsRequest {
@@ -83,7 +84,7 @@ async fn enumerate_versions<S: VersioningTrait>(
     let mut stream = state
         .versioning
         .enumerate_versions(
-            tonic::Request::from_parts(MetadataMap::from_headers(headers), Extensions::new(), request).into(),
+            tonic::Request::from_parts(MetadataMap::from_headers(headers), extensions, request).into(),
             StreamingOptions::Paginated(Pagination {
                 continuation_handle,
                 max_page_size: query.max_page_size,

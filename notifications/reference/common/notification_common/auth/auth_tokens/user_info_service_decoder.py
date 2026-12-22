@@ -11,6 +11,13 @@ service over REST and forwarding the caller's token:
     GET {user_info_service_uri}/api/v1alpha/users/me
     Authorization: Bearer <token>
 
+The user-info service is an Omniverse service, so the headers are built by
+``header_forwarding.omniverse_call_headers``: the request also carries the
+headers listed in OMNI_EVENTS_FORWARD_HEADERS that the request being
+authenticated carries, and, with tracing on, the current span's W3C trace
+context. The caller's ``Authorization`` is passed through its merge, which
+compares names case-insensitively, so a forwarded header can never replace it.
+
 PRINCIPAL EQUIVALENCE
 ---------------------
 The service returns a JSON body shaped like
@@ -31,7 +38,17 @@ SECURITY
 Token material, the bearer header, the full URL, and backend response bodies
 are never echoed into exception messages or logs (mirrors the reference's
 URL/body scrubbing, ``classify_request_error`` ~147-180 and
-``read_bounded_body`` ~182-215).
+``read_bounded_body`` ~182-215). This holds as follows:
+
+- the module's exception messages carry no token, header, URL or body, and the
+  exceptions it raises from an aiohttp failure chain no aiohttp cause
+  (``from None``): the text of aiohttp's ``ClientResponseError`` holds the full
+  request URL;
+- its own log lines name an HTTP status or an exception class only;
+- its retry warnings name the exception's class and, for an HTTP error, its
+  status (``safe_exceptions.log_before_retry``), never its text;
+- nc's generic sinks render any other exception that passes through by its
+  class (``notification_common.observability.safe_exceptions``).
 """
 
 import json
@@ -40,16 +57,17 @@ import time
 
 from aiohttp import ClientError, ClientResponseError, ClientTimeout
 from tenacity import (
-    before_sleep_log,
     retry,
     retry_if_exception,
     stop_after_attempt,
     wait_random_exponential,
 )
 
+from notification_common import header_forwarding
 from notification_common.config.auth_settings import auth_settings
 from notification_common.errors.errors import AuthenticationError, ServerError
 from notification_common.http_client.http_client import http_client
+from notification_common.observability.safe_exceptions import log_before_retry
 
 logger = logging.getLogger(__name__)
 
@@ -91,18 +109,23 @@ async def get_user_id(token: str) -> tuple[str, float] | None:
     except ClientResponseError as e:
         # Status-only message — never include the reason phrase, body, or URL.
         logger.warning("[Auth] user-info service returned HTTP %s", e.status)
+        # `from None` here and below: the aiohttp cause's text holds the full
+        # URL, so it is never chained where a sink could render it.
         if e.status in (401, 403):
             raise AuthenticationError(
                 "Unauthorized: The token is invalid or has expired"
-            ) from e
+            ) from None
         # 5xx / 429 / any other non-2xx is a backend fault, not an auth
         # decision -> distinct unreachable/server-error class.
-        raise ServerError(f"user-info service returned HTTP {e.status}") from e
+        raise ServerError(f"user-info service returned HTTP {e.status}") from None
     except ClientError as e:
         # Connect error / timeout / transport error: scrub the exception so no
         # URL or token material leaks; surface only the exception type name.
         logger.warning("[Auth] user-info service unreachable: %s", type(e).__name__)
-        raise ServerError(f"user-info service unreachable: {type(e).__name__}") from e
+        # The aiohttp cause's text can hold the URL; see above.
+        raise ServerError(
+            f"user-info service unreachable: {type(e).__name__}"
+        ) from None
 
     principal_id = userinfo.get("id")
     if principal_id is None:
@@ -123,13 +146,14 @@ def _should_retry_userinfo(exc: BaseException) -> bool:
     stop=stop_after_attempt(4),
     wait=wait_random_exponential(multiplier=1, max=60),
     retry=retry_if_exception(_should_retry_userinfo),
-    before_sleep=before_sleep_log(logger, logging.WARNING),
+    before_sleep=log_before_retry(logger, logging.WARNING),
     reraise=True,
 )
 async def _fetch_userinfo_with_retry(token: str) -> dict:
     """
-    GET the user-info service's ``/users/me`` endpoint with the forwarded
-    bearer token, bounding the response body, and return the parsed JSON dict.
+    GET the user-info service's ``/users/me`` endpoint with the caller's
+    bearer token and the Omniverse call headers, bounding the response body,
+    and return the parsed JSON dict.
     """
     if http_client.session is None:
         raise ServerError("HTTP client is not initialized")
@@ -138,7 +162,12 @@ async def _fetch_userinfo_with_retry(token: str) -> dict:
     base = auth_settings.user_info_service_uri.rstrip("/")
     url = f"{base}{_USERS_ME_PATH}"
 
-    headers = {"Authorization": f"Bearer {token}"}
+    # The user-info service is an Omniverse service, so the call carries the
+    # forwarded headers and W3C trace context. They are recomputed on every
+    # retry attempt, and the caller's own Authorization wins in any case.
+    headers = header_forwarding.omniverse_call_headers(
+        {"Authorization": f"Bearer {token}"}
+    )
 
     timeout = ClientTimeout(total=_REQUEST_TIMEOUT_SECONDS)
     async with http_client.session.get(

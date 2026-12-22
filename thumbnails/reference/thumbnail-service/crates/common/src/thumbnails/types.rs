@@ -48,7 +48,7 @@ pub struct ThumbnailMatchInfo {
     /// an operator nothing they can act on.
     pub metadata_key: String,
     pub thumbnail_resource_identity: String,
-    /// Thumbnail address as stored in the association metadata (ADR 0002 §2).
+    /// Thumbnail address as stored in the association metadata.
     /// `None` for legacy/string-only entries that carry no nested address.
     pub thumbnail_resource_address: Option<String>,
     /// Association target's stored identity (files only; omitted for folders).

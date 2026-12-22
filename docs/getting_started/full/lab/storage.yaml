@@ -1,0 +1,35 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+replicaCount: 1
+image:
+  pullPolicy: Never
+service:
+  annotations:
+    discovery.omniverse.nvidia.com/enabled: "true"
+    discovery.omniverse.nvidia.com/visibility: internal
+extraEnvFrom:
+  - secretRef: {name: lab-client}
+config:
+  storage:
+    s3:
+      endpoints:
+        "http://lab-mock.ucw-lab.svc.cluster.local/scenes":
+          bucket: scenes
+          region: us-east-1
+          endpointUrl: http://lab-mock.ucw-lab.svc.cluster.local
+          addressingStyle: path
+          credentials:
+            accessKey:
+              accessKeyId: "${LAB_ACCESS_ID}"
+              secretAccessKey: "${LAB_SECRET_KEY}"
+          metadataBackend: local
+  metadata:
+    local:
+      postgres:
+        host: lab-store.ucw-lab.svc.cluster.local
+        dbname: postgres
+        credentials:
+          password:
+            user: postgres
+            password: "${LAB_DB_PASSWORD}"

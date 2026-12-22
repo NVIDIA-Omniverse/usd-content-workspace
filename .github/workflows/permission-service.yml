@@ -10,6 +10,8 @@ on:
       - '.github/workflows/rust-check.yml'
       - '.github/workflows/rust-test.yml'
       - '.github/workflows/docker-image.yml'
+      - '.github/health/lib.sh'
+      - '.github/health/permission-service.sh'
       - '.dockerignore'
   push:
     # release/v*: the mirrored release branch in the public repository, whose
@@ -21,6 +23,8 @@ on:
       - '.github/workflows/rust-check.yml'
       - '.github/workflows/rust-test.yml'
       - '.github/workflows/docker-image.yml'
+      - '.github/health/lib.sh'
+      - '.github/health/permission-service.sh'
       - '.dockerignore'
   workflow_dispatch:
 
@@ -40,6 +44,9 @@ jobs:
     with:
       component: permissions/reference/permission-service
       test-args: '--workspace'
+      # permission-db's suite runs against the Postgres service container.
+      category-overrides: |
+        ^permission-db::=integration
 
   image:
     # The snapshot vendors its observability crates under vendor/, so the image
@@ -50,3 +57,4 @@ jobs:
       component: permission-service
       build-context: permissions/reference/permission-service
       dockerfile: permissions/reference/permission-service/docker/Dockerfile
+      health-check: .github/health/permission-service.sh

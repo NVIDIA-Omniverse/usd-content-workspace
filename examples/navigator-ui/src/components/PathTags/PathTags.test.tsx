@@ -13,14 +13,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import { QueryClientProvider } from "@tanstack/react-query";
 import { http, HttpResponse } from "msw";
 import { setupServer } from "msw/node";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { notifications } from "@mantine/notifications";
 import { PathTags } from "@/components/PathTags/PathTags";
+import { contentMetadataQueryKey } from "@/hooks/usePathMetadata";
+import { useAppStore } from "@/state/appStore";
 import { Path, PathType } from "@/state/path";
 import { Connection } from "@/state/slices/connectionSlice";
 import { render, screen, userEvent, waitFor, within } from "@/test-utils";
+import { createTestQueryClient } from "@/test-utils/utils";
 
 vi.mock("@mantine/notifications", () => ({
   notifications: {
@@ -142,10 +146,69 @@ describe("TagForm", () => {
 
     render(<PathTags path={mockPath} connection={mockConnection} />);
 
-    await waitFor(() => {
-      expect(screen.getByPlaceholderText("Key")).toBeVisible();
-      expect(screen.getByPlaceholderText("Value (optional)")).toBeVisible();
+    expect(await screen.findByText("Failed to load tags")).toBeVisible();
+    expect(screen.queryByPlaceholderText("Key")).not.toBeInTheDocument();
+    expect(screen.queryByPlaceholderText("Value (optional)")).not.toBeInTheDocument();
+  });
+
+  it("shows error state when the v1beta metadata query is forbidden", async () => {
+    server.use(
+      http.get("http://test-server/api/v2/services", () =>
+        HttpResponse.json({
+          "schema-version": 2,
+          services: [
+            {
+              name: "storage-service",
+              rest: {
+                url: "http://test-server",
+                endpoints: [{ name: "metadata", versions: { v1beta: { path: "/v1beta" } } }],
+              },
+            },
+          ],
+        })
+      ),
+      http.post("http://test-server/v1beta/metadata/query", () => new HttpResponse(null, { status: 403 }))
+    );
+    const signedInConnection = useAppStore.getState().addConnection(mockConnection.endpoint, {
+      ...mockConnection.info,
+      auth: {
+        accessToken: "access",
+        idToken: "id",
+        refreshToken: "refresh",
+        expiresAt: new Date(Date.now() + 3600_000),
+      },
     });
+
+    render(<PathTags path={mockPath} connection={signedInConnection} />);
+
+    expect(await screen.findByText("Failed to load tags")).toBeVisible();
+    expect(screen.getByText(/403/)).toBeVisible();
+    expect(screen.queryByPlaceholderText("Key")).not.toBeInTheDocument();
+  });
+
+  it("keeps the form and unsaved edits when refreshing tags fails", async () => {
+    const queryClient = createTestQueryClient();
+    render(
+      <QueryClientProvider client={queryClient}>
+        <PathTags path={mockPath} connection={mockConnection} />
+      </QueryClientProvider>
+    );
+
+    await userEvent.type(await screen.findByDisplayValue("test_key"), "_edited");
+
+    server.use(
+      http.post("http://test-server/v1alpha/metadata/*", () =>
+        HttpResponse.json({ error: "Server error" }, { status: 500 })
+      )
+    );
+    await queryClient.invalidateQueries({
+      queryKey: contentMetadataQueryKey(mockConnection.endpoint, mockPath.resourceAddress),
+    });
+
+    expect(await screen.findByText("Failed to refresh tags")).toBeVisible();
+    expect(screen.getByDisplayValue("test_key_edited")).toBeVisible();
+    expect(screen.getByDisplayValue("another_value")).toBeVisible();
+    expect(screen.queryByText("Failed to load tags")).not.toBeInTheDocument();
   });
 
   it("submits changes and shows success notification", async () => {

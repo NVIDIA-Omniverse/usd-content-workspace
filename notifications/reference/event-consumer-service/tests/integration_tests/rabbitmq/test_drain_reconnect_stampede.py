@@ -33,12 +33,12 @@ What this file does and does NOT assert
 ---------------------------------------
 It does NOT re-assert the ``re_routable_shed_threshold()`` arithmetic (the
 midpoint formula and the operator-override clamp) -- that is unit-tested in
-``tests/app/lib/rabbitmq/test_capacity_guard.py``. This file asserts that the
-drain-and-reconnect WAVE exercises that admission correctly PER CLASS against
-REAL pool state on a surviving pod: every verdict is read from a real
-``ChannelPool``'s ``pool_stats_by_pool()`` (counted==actual), never a synthetic
-stats dict, exactly the ``real_pools_and_guard`` idiom from
-``test_ac1_six_hundred_stream_burst.py``.
+``tests/app/lib/rabbitmq/capacity_guard/test_re_routable_shed_threshold.py``.
+This file asserts that the drain-and-reconnect WAVE exercises that admission
+correctly PER CLASS against REAL pool state on a surviving pod: every verdict
+is read from a real ``ChannelPool``'s ``pool_stats_by_pool()``
+(counted==actual), never a synthetic stats dict, exactly the
+``real_pools_and_guard`` idiom from ``test_ac1_six_hundred_stream_burst.py``.
 
 Geometry -- installed, never inherited
 --------------------------------------
@@ -81,7 +81,7 @@ from app.lib.rabbitmq.capacity_guard import (
     re_routable_shed_threshold,
 )
 from app.lib.rabbitmq.stream_memory_cap import memory_safe_stream_cap
-from app.rest import routes
+from app.rest import route_common
 
 # --- Module constants: each a literal with its derivation in a comment ----
 
@@ -263,7 +263,8 @@ class TestShippedGeometryAnchor:
 
     The four packing constants are read from ``model_fields[...].default`` (not a
     resolved ``settings`` instance) because a stray ``.env`` re-seeds the live
-    vars on reload -- the hazard recorded in ``tests/app/config/test_settings.py``.
+    vars on reload -- the hazard recorded in
+    ``tests/app/config/settings/test_consume_settings.py``.
     """
 
     def test_pool_size_matches_the_declared_default(self):
@@ -448,10 +449,10 @@ class TestReconnectClassificationAtEntryPoints:
     - gRPC ``ConsumeNonDurableEvents`` classifies via
       ``_is_proxied(context)``: an X-Via-Proxy-stamped request is re-routable
       (shed here), an unstamped one is the pinned default (admitted here).
-    - REST/SSE ``_check_non_durable_capacity`` is UNCONDITIONALLY re-routable
+    - REST/SSE ``check_non_durable_capacity`` is UNCONDITIONALLY re-routable
       (shed here), never consulting the stamp.
 
-    The real guard is patched into ``app.rest.routes`` so the REST dependency
+    The real guard is patched into ``app.rest.route_common`` so the REST dependency
     decides against the same live pool state, not a stub.
     """
 
@@ -464,7 +465,8 @@ class TestReconnectClassificationAtEntryPoints:
     async def test_an_unproxied_grpc_reconnect_is_classified_pinned_and_admitted(
         self, pod_at_shed
     ):
-        # Reproduces the servicer's entry-point expression (line 144):
+        # Reproduces the servicer's entry-point expression (in
+        # ``ConsumeNonDurableEvents``):
         #   raise_if_at_capacity(re_routable=self._is_proxied(context))
         context = _grpc_context(proxied=False)
         re_routable = EventConsumerServicer._is_proxied(context)
@@ -490,7 +492,7 @@ class TestReconnectClassificationAtEntryPoints:
     ):
         # The REST dependency calls the module-level guard with re_routable=True
         # regardless of any stamp; point that name at the real survivor guard.
-        mocker.patch.object(routes, "capacity_guard", pod_at_shed.guard)
+        mocker.patch.object(route_common, "capacity_guard", pod_at_shed.guard)
 
         with pytest.raises(ChannelNotAvailableError):
-            routes._check_non_durable_capacity()
+            route_common.check_non_durable_capacity()

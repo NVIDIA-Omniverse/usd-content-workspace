@@ -48,10 +48,9 @@ Global___PublishEventRequest: _TypeAlias = PublishEventRequest  # noqa: Y015
 
 @_typing.final
 class BatchPublishEventsRequest(_message.Message):
-    """The request object sent when publishing events.
-    When multiple events are sent they are published
-    into the message broker in parallel for faster
-    performance.
+    """The request object sent when publishing events. The events are published
+    into the message broker one after another, not in parallel; see
+    BatchPublishEvents.
     """
 
     DESCRIPTOR: _descriptor.Descriptor
@@ -59,7 +58,9 @@ class BatchPublishEventsRequest(_message.Message):
     EVENTS_FIELD_NUMBER: _builtins.int
     @_builtins.property
     def events(self) -> _containers.RepeatedCompositeFieldContainer[Global___Event]:
-        """the events that should be published"""
+        """the events that should be published: at least 1 and at most 1000. Any
+        other count is refused with INVALID_ARGUMENT and nothing is published.
+        """
 
     def __init__(
         self,
@@ -89,23 +90,51 @@ class Event(_message.Message):
     Services that use the notification aggregation service will
     typically define their own event types, so this is
     not an enum of known values.
+
+    Required: 1 to 256 characters, each an ASCII letter, digit, ".", "_" or
+    "-", so that the whole value matches "^[a-zA-Z0-9._-]+$" (for example
+    "storage.file.created"). Any other value, an empty one included, is
+    refused with INVALID_ARGUMENT and nothing is published; in
+    BatchPublishEvents, one such event refuses the whole batch.
     """
     @_builtins.property
     def message(self) -> _struct_pb2.Struct:
-        """JSON event message"""
+        """JSON event message.
+
+        Required: an empty Struct, which is also what an unset message reads as,
+        is refused with INVALID_ARGUMENT and nothing is published; in
+        BatchPublishEvents, one such event refuses the whole batch.
+
+        At most 65536 bytes, measured after conversion from Struct (every number
+        is a double, so 1 counts as 1.0) as JSON in Python's json.dumps default
+        form: ", " and ": " separators, and non-ASCII characters escaped as
+        \\uXXXX (six bytes each; twelve, as a surrogate pair, outside the Basic
+        Multilingual Plane), plus JSON's usual escapes for quotes, backslashes,
+        and control characters. Leave headroom rather than sizing to the byte.
+        """
 
     @_builtins.property
     def occurred_at(self) -> _timestamp_pb2.Timestamp:
-        """timestamp for when the event occurred"""
+        """timestamp for when the event occurred. Required: an unset value (any time
+        whose seconds field is 0, i.e. within the first second of the Unix epoch)
+        is refused with INVALID_ARGUMENT.
+        """
 
     @_builtins.property
     def resource(self) -> Global___EventResource:
-        """Optional: used to identify a resource that the event is concerned with.
-        This can be used by consumer clients for filtering of messages, beyond
-        just filtering by event_type.
+        """Optional, except for the storage event types below: used to identify a
+        resource that the event is concerned with. This can be used by consumer
+        clients for filtering of messages, beyond just filtering by event_type.
+
+        Required when event_type is omni.storage.created, omni.storage.deleted,
+        omni.storage.dir_created or omni.storage.dir_deleted: for those, a missing
+        resource or an empty resource_id is refused with INVALID_ARGUMENT and
+        nothing is published; in BatchPublishEvents, one such event refuses the
+        whole batch.
 
         NOTE: if the resource is omitted, then it is the equivalent of
-        passing a resource with resource_id="". Please see the event-consumer-service's
+        passing a resource with resource_id="", which is refused for the four
+        storage event types above. Please see the event-consumer-service's
         proto file for documentation of filtering messages that have a blank resource_id.
         """
 
@@ -164,6 +193,8 @@ class EventResource(_message.Message):
 
     and then they would get the event for astronaut.usd,
     but not for other_file.usd
+
+    At most 2048 characters (Unicode code points).
     """
     def __init__(
         self,

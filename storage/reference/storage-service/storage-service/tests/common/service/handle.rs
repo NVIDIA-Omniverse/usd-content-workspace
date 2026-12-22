@@ -16,7 +16,8 @@
 use std::{
     io::{stderr, BufRead, BufReader, Write},
     mem::ManuallyDrop,
-    process::{Command, Stdio},
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
     sync::mpsc::{self, Sender},
     thread::JoinHandle,
     time::Duration,
@@ -38,6 +39,7 @@ pub struct ServiceHandle {
     grpc_port: u16,
     rest_port: u16,
     metrics_port: u16,
+    stderr_log_path: PathBuf,
     launch_thread: ManuallyDrop<JoinHandle<()>>,
     terminate_tx: Sender<()>,
 }
@@ -90,13 +92,23 @@ impl ServiceHandle {
             // Capture and log subprocess output at debug level
             let child_stdout = child.stdout.take().unwrap();
             let stdout_thread = std::thread::spawn(move || {
-                let mut prometheus_port_tx = Some(prometheus_port_tx);
-
                 let mut own_stderr = stderr();
                 for line in BufReader::new(child_stdout).lines() {
                     let line = line.unwrap();
                     writeln!(own_stderr, "[{pid:08}][STDOUT] {line}").unwrap();
                     writeln!(stdout_file, "{line}").unwrap();
+                }
+            });
+
+            let child_stderr = child.stderr.take().unwrap();
+            let stderr_thread = std::thread::spawn(move || {
+                let mut prometheus_port_tx = Some(prometheus_port_tx);
+
+                let mut own_stderr = stderr();
+                for line in BufReader::new(child_stderr).lines() {
+                    let line = line.unwrap();
+                    writeln!(own_stderr, "[{pid:08}][STDERR] {line}").unwrap();
+                    writeln!(stderr_file, "{line}").unwrap();
 
                     if let Some(tx) = prometheus_port_tx.as_mut() {
                         if let Some(captures) = METRICS_PORT_REGEX.captures(&line) {
@@ -109,21 +121,35 @@ impl ServiceHandle {
                 }
             });
 
-            let child_stderr = child.stderr.take().unwrap();
-            let stderr_thread = std::thread::spawn(move || {
-                let mut own_stderr = stderr();
-                for line in BufReader::new(child_stderr).lines() {
-                    let line = line.unwrap();
-                    writeln!(own_stderr, "[{pid:08}][STDERR] {line}").unwrap();
-                    writeln!(stderr_file, "{line}").unwrap();
-                }
-            });
-
             tx.send(pid).unwrap();
 
             let _ = terminate_rx.recv();
 
             info!(?pid, "Terminating a storage service process");
+
+            #[cfg(unix)]
+            {
+                use std::time::Instant;
+
+                // Let the service flush its tracing writer before closing the output pipes.
+                if unsafe { libc::kill(pid.try_into().unwrap(), libc::SIGTERM) } == 0 {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while matches!(child.try_wait(), Ok(None)) {
+                        if Instant::now() >= deadline {
+                            if child.kill().is_ok() {
+                                tracing::error!(
+                                    ?pid,
+                                    "storage service process has been force-killed after shutdown timed out"
+                                );
+                            }
+
+                            break;
+                        }
+
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            }
 
             let _ = child.kill();
             let _ = child.wait();
@@ -143,8 +169,52 @@ impl ServiceHandle {
             grpc_port: ports.grpc_port,
             rest_port: ports.rest_port,
             metrics_port: prometheus_port_rx.recv().expect("send half has unexpectedly closed"),
+            stderr_log_path: logs_path.join(format!("storage-service.{pid:08}.stderr.log")),
             launch_thread: ManuallyDrop::new(launch_thread),
             terminate_tx,
+        }
+    }
+
+    /// Run a storage service process to completion and return its output.
+    ///
+    /// The process is killed and the call panics if it does not exit within the timeout.
+    pub fn run_until_exit(
+        exe: &'static str,
+        args: impl IntoIterator<Item = impl Into<String>>,
+        env: impl IntoIterator<Item = (impl Into<String>, impl Into<String>)>,
+        timeout: Duration,
+    ) -> Output {
+        let args: Vec<String> = args.into_iter().map(Into::into).collect();
+        let env = get_process_env(env);
+        let (output_tx, output_rx) = mpsc::channel();
+        let (pid_tx, pid_rx) = mpsc::channel();
+
+        // The death signal is bound to the spawning thread, which therefore lives until the process exits.
+        std::thread::spawn(move || {
+            let mut command = Command::new(exe);
+            command.death_signal();
+            command.args(args);
+            command.envs(env);
+            command.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+            let child = command.spawn().unwrap();
+            pid_tx.send(child.id()).unwrap();
+            let _ = output_tx.send(child.wait_with_output());
+        });
+
+        let pid = pid_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("child process did not respond in time");
+        match output_rx.recv_timeout(timeout) {
+            Ok(output) => output.expect("failed to collect the storage service output"),
+            Err(_) => {
+                #[cfg(unix)]
+                unsafe {
+                    libc::kill(pid.try_into().unwrap(), libc::SIGKILL);
+                }
+
+                panic!("storage service process {pid} did not exit in time");
+            },
         }
     }
 
@@ -161,6 +231,10 @@ impl ServiceHandle {
     /// Return the metrics endpoint address.
     pub fn metrics_endpoint(&self) -> String {
         format!("http://127.0.0.1:{}/metrics", self.metrics_port)
+    }
+
+    pub fn stderr_log_path(&self) -> &Path {
+        &self.stderr_log_path
     }
 }
 

@@ -334,7 +334,7 @@ Operation-specific metrics also include:
 |-----------|-------------|--------|
 | `storage_backend` | The storage backend name | Configured per layer |
 | `method` | The operation being performed | `stat`, `read`, `write`, `list`, etc. |
-| `api_version` | The API version | `v1alpha`, `v1beta` |
+| `api_version` | The API version | `v1alpha`, `v1beta`, `v1beta2` |
 | `result` | The operation result | `Ok`, `NotFound`, `PermissionDenied`, etc. |
 
 ## 9. OTLP Export

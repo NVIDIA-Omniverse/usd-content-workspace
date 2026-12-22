@@ -20,11 +20,13 @@ from pytest_bdd import (
     when,
 )
 
+from ..common_memory_steps import get_resource_address
 from ..filefolder.call_list import (
     _calling_list_returns_status_code,
     _calling_list_stat_returns_status_code,
 )
 from ..fileobject.call_stat import _call_stat_common
+from ..utils.address_assertions import assert_plain_and_versioned_addresses
 
 
 @then(parsers.parse("one of the files returned by List is called '{filename}'"))
@@ -192,3 +194,27 @@ def check_list_stat_continuation_token(scenario_state):
     response = scenario_state.last_list_stat_response.value
     continuation_token = response["next_continuation_handle"]
     assert continuation_token is None
+
+
+@then(parsers.parse("the ListStat entry for memorized '{address_name}' reports that address and the etag memorized as '{etag_alias}'"))
+def list_stat_entry_reports_address_and_etag(address_name: str, etag_alias: str, scenario_state):
+    """A v1beta2 ListStat entry carries the same plain address and etag a fileobject v1beta2 Stat reports for the file."""
+    address = get_resource_address(scenario_state, address_name)
+    expected_etag = scenario_state.memorized_responses[etag_alias]
+    list_item = scenario_state.sapi_test_client.filefolder_pb2(scenario_state.version_under_test["filefolder"]).ListItem
+    for entry in scenario_state.last_list_stat_response.value or []:
+        if isinstance(entry, list_item) and entry.resource_address == address:
+            info = entry.resource_info
+            plain, etag = info.resource_address, info.etag
+            versioned = info.versioned_resource_address if info.HasField("versioned_resource_address") else None
+            break
+    else:
+        value = scenario_state.last_list_stat_response.value
+        entries = value.get("entries", []) if isinstance(value, dict) else []
+        matching = [entry for entry in entries if entry.get("resource_address") == address]
+        if not matching:
+            pytest.fail(f"ListStat returned no entry for {address}")
+        plain, etag, versioned = matching[0]["resource_address"], matching[0].get("etag"), matching[0].get("versioned_resource_address")
+    assert plain == address, f"ListStat must report the plain address {address}, got {plain}"
+    assert etag == expected_etag, f"ListStat must report the etag Stat reports ({expected_etag!r}), got {etag!r}"
+    assert_plain_and_versioned_addresses(plain, versioned, "a ListStat entry")

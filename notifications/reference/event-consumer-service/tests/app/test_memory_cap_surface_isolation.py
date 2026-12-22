@@ -72,8 +72,8 @@ working, and the answer is ``b.3c9``, not a wider assertion.
 
 This file is deliberately NOT additions to
 ``tests/app/grpc/test_channel_pool_health_servicer.py`` or
-``tests/app/rest/test_routes.py`` (whose ``TestChannelPoolMetrics`` belongs to
-Epic 2 Task 3 and is fenced off), and it is not
+``tests/app/rest/routes/test_channel_pool_metrics.py`` (whose
+``TestChannelPoolMetrics`` belongs to Epic 2 Task 3 and is fenced off), and it is not
 ``tests/app/test_capacity_surface_consistency.py``, which is the Epic-level
 cross-surface acceptance table -- it was parked for Epic 2 Task 5 when this
 file was written and has since landed, most recently re-cut by Epic 7 Task 2.
@@ -93,13 +93,13 @@ from app.config import settings
 from app.grpc.channel_pool_health_servicer import ChannelPoolHealthServicer
 from app.lib.rabbitmq.capacity_guard import CapacityGuard
 from app.rest.rest_server import rest_server
-from tests.app.rest import test_routes
-from tests.app.rest.test_routes import METRICS_PATH, METRICS_RESPONSE_KEYS
+from tests.app.rest.routes import conftest as routes_conftest
+from tests.app.rest.routes.rest_calls import METRICS_PATH, METRICS_RESPONSE_KEYS
 
 # The endpoint's path and its full response-key set are the autoscaler protocol
 # Epic 2 Task 3 owns. They are imported rather than re-declared so a protocol
 # change lands in one place instead of drifting between two files.
-patch_pool_stats = test_routes.patch_pool_stats
+patch_pool_stats = routes_conftest.patch_pool_stats
 
 NON_DURABLE = RabbitMQConnector.NON_DURABLE_POOL_NAME
 

@@ -31,11 +31,10 @@ A caller integrates with the Thumbnail API through one or both of these workflow
 - **Event-driven generation.** Where an implementation supports it, thumbnails are generated automatically as
   qualifying files land in storage, with no explicit client call required. A caller that only needs previews to
   exist eventually integrates by reading the association API rather than triggering generation itself.
-- **On-demand generation.** A caller names a source resource and, optionally, the specifications it wants,
-  and the API produces the requested thumbnails — either before it answers or after, depending on the
-  implementation (see {ref}`Thumbnail generation <thumbnail-api-thumbnail-generation-thumbnail-generation>`).
-  A caller that needs a thumbnail for a specific source right away integrates by calling the generation API
-  directly.
+- **On-demand generation.** A caller names a source resource and, optionally, the specifications it wants.
+  The deployment either accepts work for later processing or completes generation and association before
+  responding (see {ref}`Thumbnail generation <thumbnail-api-thumbnail-generation-thumbnail-generation>`).
+  A caller queries the association API for the thumbnails that have been produced.
 
 Both workflows converge on the same association model: whether a thumbnail was generated automatically or on
 demand, or registered by a caller that produced it itself, it is discovered the same way — by reading the
@@ -49,9 +48,10 @@ associations recorded on its source.
   registered.
 - **Consistent behavior across transports.** REST and gRPC callers integrate against the same operations,
   validation, and stored results — a workflow is not tied to one transport.
-- **No assumption about completion timing.** A caller may receive thumbnails synchronously or discover them
-  later through the association read API or change notifications; a workflow that assumes one or the other is
-  not portable across implementations.
+- **Completion timing depends on the deployment.** An asynchronous response acknowledges acceptance and
+  does not guarantee later generation success. In synchronous mode, successful outputs are generated and
+  associated before the response. Both modes report per-specification failures in the same response shape;
+  callers obtain available results through the association read API or change notifications where published.
 
 (thumbnail-api-ecosystem-usage-see-next)=
 ## See next

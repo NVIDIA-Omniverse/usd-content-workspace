@@ -6,22 +6,25 @@ use std::sync::atomic::Ordering;
 // Third-party imports
 use axum::{
     body::Body,
-    extract::{self, Path, Query, State},
+    extract::{Path, Query, State},
     response::Response as AxumResponse,
     routing::*,
 };
 use futures::StreamExt;
-use http::HeaderMap;
 use http::StatusCode;
-use storage_core_util::{error_limited, log_if_slow};
+use storage_core_util::{
+    axum::{JsonRequestParts, RequestParts},
+    error_limited, log_if_slow,
+};
 use tracing::instrument;
 
 use crate::api_services::error::{log_http_error, ProblemDetails};
+use crate::traits::MetadataMap;
 use utoipa::OpenApi;
 
 // Local imports
 use super::super::super::REQUEST_ID;
-use super::super::utils::collect_request_body_future;
+use super::super::utils::collect_body_streamed_future;
 use super::types::*;
 use super::utils::*;
 use crate::api_services::fileobject::canonicalize_identity;
@@ -34,7 +37,7 @@ use crate::traits::{
         EnumerateRequest, FetchWriteTypeInfoRequest, Header, ReadFromAddressRequest, ReadRequest, Redirect,
         ResourceIdentity, ResourceInfo, StatRequest, UploadPartRequest, UploadPreference, WriteParameters,
     },
-    Extensions, MetadataMap, Pagination, StreamingOptions,
+    Pagination, StreamingOptions,
 };
 use crate::{ingress::rest::ToRestService, traits::fileobject::v1beta::FileObject as FileObjectTrait};
 
@@ -107,9 +110,9 @@ where
 )]
 #[instrument(name = "rest::stat_by_address", skip_all, fields(request_id = REQUEST_ID.fetch_add(1, Ordering::Relaxed)))]
 async fn stat_by_address<S: FileObjectTrait>(
-    headers: HeaderMap,
     State(state): State<FileObject<S>>,
     Path(resource_address): Path<String>,
+    RequestParts(headers, extensions, _): RequestParts,
 ) -> Result<AxumResponse, ProblemDetails> {
     let _slow = log_if_slow!(guard: "rest::stat_by_address").with_context(resource_address.as_str());
     let request = StatRequest {
@@ -117,7 +120,7 @@ async fn stat_by_address<S: FileObjectTrait>(
     };
     let result = state
         .file_object
-        .stat(tonic::Request::from_parts(MetadataMap::from_headers(headers), Extensions::new(), request).into())
+        .stat(tonic::Request::from_parts(MetadataMap::from_headers(headers), extensions, request).into())
         .await
         .map_err(|e| log_http_error(e.as_ref(), &resource_address))?;
     let Some(resource_info) = result.resource_info else {
@@ -169,10 +172,10 @@ async fn stat_by_address<S: FileObjectTrait>(
 )]
 #[instrument(name = "rest::read_by_address", skip_all, fields(request_id = REQUEST_ID.fetch_add(1, Ordering::Relaxed)))]
 async fn read_by_address<S: FileObjectTrait>(
-    headers: HeaderMap,
     State(state): State<FileObject<S>>,
     Path(resource_address): Path<String>,
     Query(query): Query<ReadByAddressQueryParams>,
+    RequestParts(headers, extensions, _): RequestParts,
 ) -> Result<AxumResponse, ProblemDetails> {
     let _slow = log_if_slow!(guard: "rest::read_by_address").with_context(resource_address.as_str());
     let request = ReadFromAddressRequest {
@@ -181,9 +184,7 @@ async fn read_by_address<S: FileObjectTrait>(
     };
     let mut stream = state
         .file_object
-        .read_from_address(
-            tonic::Request::from_parts(MetadataMap::from_headers(headers), Extensions::new(), request).into(),
-        )
+        .read_from_address(tonic::Request::from_parts(MetadataMap::from_headers(headers), extensions, request).into())
         .await
         .map_err(|e| log_http_error(e.as_ref(), &resource_address))?;
 
@@ -320,11 +321,10 @@ async fn read_by_address<S: FileObjectTrait>(
 )]
 #[instrument(name = "rest::write_by_address", skip_all, fields(request_id = REQUEST_ID.fetch_add(1, Ordering::Relaxed)))]
 async fn write_by_address<S: FileObjectTrait>(
-    headers: HeaderMap,
     State(state): State<FileObject<S>>,
     Path(resource_address): Path<String>,
     Query(query): Query<WriteByAddressQueryParams>,
-    request: extract::Request,
+    RequestParts(headers, extensions, body): RequestParts,
 ) -> Result<AxumResponse, ProblemDetails> {
     let _slow = log_if_slow!(guard: "rest::write_by_address").with_context(resource_address.as_str());
     let params = WriteParameters {
@@ -342,8 +342,8 @@ async fn write_by_address<S: FileObjectTrait>(
     let mut stream = state
         .file_object
         .write(
-            tonic::Request::from_parts(MetadataMap::from_headers(headers), Extensions::new(), params).into(),
-            collect_request_body_future(request, query.data_object_size as usize),
+            tonic::Request::from_parts(MetadataMap::from_headers(headers), extensions, params).into(),
+            collect_body_streamed_future(body.into_data_stream(), Some, query.data_object_size as usize),
         )
         .await
         .map_err(|e| log_http_error(e.as_ref(), &resource_address))?;
@@ -419,10 +419,10 @@ async fn write_by_address<S: FileObjectTrait>(
 )]
 #[instrument(name = "rest::delete_by_address", skip_all, fields(request_id = REQUEST_ID.fetch_add(1, Ordering::Relaxed)))]
 async fn delete_by_address<S: FileObjectTrait>(
-    headers: HeaderMap,
     State(state): State<FileObject<S>>,
     Path(resource_address): Path<String>,
     Query(query): Query<DeleteByAddressQueryParams>,
+    RequestParts(headers, extensions, _): RequestParts,
 ) -> Result<AxumResponse, ProblemDetails> {
     let _slow = log_if_slow!(guard: "rest::delete_by_address").with_context(resource_address.as_str());
     let request = DeleteRequest {
@@ -431,7 +431,7 @@ async fn delete_by_address<S: FileObjectTrait>(
     };
     state
         .file_object
-        .delete(tonic::Request::from_parts(MetadataMap::from_headers(headers), Extensions::new(), request).into())
+        .delete(tonic::Request::from_parts(MetadataMap::from_headers(headers), extensions, request).into())
         .await
         .map_err(|e| log_http_error(e.as_ref(), &resource_address))?;
     empty_response(StatusCode::NO_CONTENT)
@@ -440,9 +440,9 @@ async fn delete_by_address<S: FileObjectTrait>(
 #[utoipa::path(
     post,
     path = "/v1beta/fileobject/by-address/{resource_address}/multipart/abort",
+    request_body(content = AbortMultipartUploadRequestBody, content_type = "application/json"),
     params(
         ("resource_address" = String, Path, description = "The address of the file object to abort multipart upload"),
-        ("payload" = AbortMultipartUploadRequestBody, description = "The request body"),
     ),
     responses(
         (status = 204, description = "Multipart upload aborted successfully")
@@ -451,10 +451,9 @@ async fn delete_by_address<S: FileObjectTrait>(
 )]
 #[instrument(name = "rest::abort_multipart_upload", skip_all, fields(request_id = REQUEST_ID.fetch_add(1, Ordering::Relaxed)))]
 async fn abort_multipart_upload<S: FileObjectTrait>(
-    headers: HeaderMap,
     State(state): State<FileObject<S>>,
     Path(resource_address): Path<String>,
-    extract::Json(payload): extract::Json<AbortMultipartUploadRequestBody>,
+    JsonRequestParts(headers, extensions, payload): JsonRequestParts<AbortMultipartUploadRequestBody>,
 ) -> Result<AxumResponse, ProblemDetails> {
     let _slow = log_if_slow!(guard: "rest::abort_multipart_upload").with_context(resource_address.as_str());
     let request = AbortMultipartUploadRequest {
@@ -464,7 +463,7 @@ async fn abort_multipart_upload<S: FileObjectTrait>(
     state
         .file_object
         .abort_multipart_upload(
-            tonic::Request::from_parts(MetadataMap::from_headers(headers), Extensions::new(), request).into(),
+            tonic::Request::from_parts(MetadataMap::from_headers(headers), extensions, request).into(),
         )
         .await
         .map_err(|e| log_http_error(e.as_ref(), &resource_address))?;
@@ -474,9 +473,9 @@ async fn abort_multipart_upload<S: FileObjectTrait>(
 #[utoipa::path(
     post,
     path = "/v1beta/fileobject/by-address/{resource_address}/multipart/complete",
+    request_body(content = CompleteMultipartUploadRequestBody, content_type = "application/json"),
     params(
         ("resource_address" = String, Path, description = "The address of the file object to complete multipart upload"),
-        ("payload" = CompleteMultipartUploadRequestBody, description = "The request body"),
     ),
     responses(
         (status = 200, description = "Multipart upload completed successfully", body = ResourceInfo)
@@ -485,10 +484,9 @@ async fn abort_multipart_upload<S: FileObjectTrait>(
 )]
 #[instrument(name = "rest::complete_multipart_upload", skip_all, fields(request_id = REQUEST_ID.fetch_add(1, Ordering::Relaxed)))]
 async fn complete_multipart_upload<S: FileObjectTrait>(
-    headers: HeaderMap,
     State(state): State<FileObject<S>>,
     Path(resource_address): Path<String>,
-    extract::Json(payload): extract::Json<CompleteMultipartUploadRequestBody>,
+    JsonRequestParts(headers, extensions, payload): JsonRequestParts<CompleteMultipartUploadRequestBody>,
 ) -> Result<AxumResponse, ProblemDetails> {
     let _slow = log_if_slow!(guard: "rest::complete_multipart_upload").with_context(resource_address.as_str());
     let request = CompleteMultipartUploadRequest {
@@ -513,7 +511,7 @@ async fn complete_multipart_upload<S: FileObjectTrait>(
     let result = state
         .file_object
         .complete_multipart_upload(
-            tonic::Request::from_parts(MetadataMap::from_headers(headers), Extensions::new(), request).into(),
+            tonic::Request::from_parts(MetadataMap::from_headers(headers), extensions, request).into(),
         )
         .await
         .map_err(|e| log_http_error(e.as_ref(), &resource_address))?;
@@ -534,9 +532,9 @@ async fn complete_multipart_upload<S: FileObjectTrait>(
 #[utoipa::path(
     post,
     path = "/v1beta/fileobject/by-address/{resource_address}/multipart/prepare",
+    request_body(content = PrepareMultipartUploadRequestBody, content_type = "application/json"),
     params(
         ("resource_address" = String, Path, description = "The address of the file object to prepare multipart upload"),
-        ("payload" = PrepareMultipartUploadRequestBody, description = "The request body"),
     ),
     responses(
         (status = 200, description = "Multipart upload prepared successfully", body = UploadPartResponse)
@@ -545,10 +543,9 @@ async fn complete_multipart_upload<S: FileObjectTrait>(
 )]
 #[instrument(name = "rest::prepare_multipart_upload", skip_all, fields(request_id = REQUEST_ID.fetch_add(1, Ordering::Relaxed)))]
 async fn prepare_multipart_upload<S: FileObjectTrait>(
-    headers: HeaderMap,
     State(state): State<FileObject<S>>,
     Path(resource_address): Path<String>,
-    extract::Json(payload): extract::Json<PrepareMultipartUploadRequestBody>,
+    JsonRequestParts(headers, extensions, payload): JsonRequestParts<PrepareMultipartUploadRequestBody>,
 ) -> Result<AxumResponse, ProblemDetails> {
     let _slow = log_if_slow!(guard: "rest::prepare_multipart_upload").with_context(resource_address.as_str());
     let request = UploadPartRequest {
@@ -559,7 +556,7 @@ async fn prepare_multipart_upload<S: FileObjectTrait>(
     };
     let result = state
         .file_object
-        .upload_part(tonic::Request::from_parts(MetadataMap::from_headers(headers), Extensions::new(), request).into())
+        .upload_part(tonic::Request::from_parts(MetadataMap::from_headers(headers), extensions, request).into())
         .await
         .map_err(|e| log_http_error(e.as_ref(), &resource_address))?;
 
@@ -569,9 +566,9 @@ async fn prepare_multipart_upload<S: FileObjectTrait>(
 #[utoipa::path(
     post,
     path = "/v1beta/fileobject/by-address/{resource_address}/multipart/complete",
+    request_body(content = CompleteRedirectUploadRequestBody, content_type = "application/json"),
     params(
         ("resource_address" = String, Path, description = "The address of the file object to complete upload"),
-        ("payload" = CompleteRedirectUploadRequestBody, description = "The request body"),
     ),
     responses(
         (status = 200, description = "Upload completed successfully", body = ResourceInfo)
@@ -580,10 +577,9 @@ async fn prepare_multipart_upload<S: FileObjectTrait>(
 )]
 #[instrument(name = "rest::complete_redirect_upload", skip_all, fields(request_id = REQUEST_ID.fetch_add(1, Ordering::Relaxed)))]
 async fn complete_redirect_upload<S: FileObjectTrait>(
-    headers: HeaderMap,
     State(state): State<FileObject<S>>,
     Path(resource_address): Path<String>,
-    extract::Json(payload): extract::Json<CompleteRedirectUploadRequestBody>,
+    JsonRequestParts(headers, extensions, payload): JsonRequestParts<CompleteRedirectUploadRequestBody>,
 ) -> Result<AxumResponse, ProblemDetails> {
     let _slow = log_if_slow!(guard: "rest::complete_redirect_upload").with_context(resource_address.as_str());
     let request = CompleteRedirectUploadRequest {
@@ -600,7 +596,7 @@ async fn complete_redirect_upload<S: FileObjectTrait>(
     let result = state
         .file_object
         .complete_redirect_upload(
-            tonic::Request::from_parts(MetadataMap::from_headers(headers), Extensions::new(), request).into(),
+            tonic::Request::from_parts(MetadataMap::from_headers(headers), extensions, request).into(),
         )
         .await
         .map_err(|e| log_http_error(e.as_ref(), &resource_address))?;
@@ -644,10 +640,10 @@ async fn complete_redirect_upload<S: FileObjectTrait>(
 )]
 #[instrument(name = "rest::read_by_identity", skip_all, fields(request_id = REQUEST_ID.fetch_add(1, Ordering::Relaxed)))]
 async fn read_by_identity<S: FileObjectTrait>(
-    headers: HeaderMap,
     State(state): State<FileObject<S>>,
     Path(resource_identity): Path<String>,
     Query(query): Query<ReadByIdentityQueryParams>,
+    RequestParts(headers, extensions, _): RequestParts,
 ) -> Result<AxumResponse, ProblemDetails> {
     let _slow = log_if_slow!(guard: "rest::read_by_identity").with_context(resource_identity.as_str());
     let request = ReadRequest {
@@ -658,7 +654,7 @@ async fn read_by_identity<S: FileObjectTrait>(
     };
     let mut stream = state
         .file_object
-        .read(tonic::Request::from_parts(MetadataMap::from_headers(headers), Extensions::new(), request).into())
+        .read(tonic::Request::from_parts(MetadataMap::from_headers(headers), extensions, request).into())
         .await
         .map_err(|e| log_http_error(e.as_ref(), &resource_identity))?;
 
@@ -804,9 +800,9 @@ async fn read_by_identity<S: FileObjectTrait>(
 )]
 #[instrument(name = "rest::fetch_write_type_info", skip_all, fields(request_id = REQUEST_ID.fetch_add(1, Ordering::Relaxed)))]
 async fn fetch_write_type_info<S: FileObjectTrait>(
-    headers: HeaderMap,
     State(state): State<FileObject<S>>,
     Path(resource_address): Path<String>,
+    RequestParts(headers, extensions, _): RequestParts,
 ) -> Result<AxumResponse, ProblemDetails> {
     let _slow = log_if_slow!(guard: "rest::fetch_write_type_info").with_context(resource_address.as_str());
     let request = FetchWriteTypeInfoRequest {
@@ -815,7 +811,7 @@ async fn fetch_write_type_info<S: FileObjectTrait>(
     let result = state
         .file_object
         .fetch_write_type_info(
-            tonic::Request::from_parts(MetadataMap::from_headers(headers), Extensions::new(), request).into(),
+            tonic::Request::from_parts(MetadataMap::from_headers(headers), extensions, request).into(),
         )
         .await
         .map_err(|e| log_http_error(e.as_ref(), &resource_address))?;
@@ -838,10 +834,10 @@ async fn fetch_write_type_info<S: FileObjectTrait>(
 )]
 #[instrument(name = "rest::enumerate", skip_all, fields(request_id = REQUEST_ID.fetch_add(1, Ordering::Relaxed)))]
 async fn enumerate<S: FileObjectTrait>(
-    headers: HeaderMap,
     State(state): State<FileObject<S>>,
     Path(resource_address): Path<String>,
     Query(query): Query<EnumerateQueryParams>,
+    RequestParts(headers, extensions, _): RequestParts,
 ) -> Result<AxumResponse, ProblemDetails> {
     let _slow = log_if_slow!(guard: "rest::enumerate").with_context(resource_address.as_str());
     let request = EnumerateRequest {
@@ -850,7 +846,7 @@ async fn enumerate<S: FileObjectTrait>(
     let mut stream = state
         .file_object
         .enumerate(
-            tonic::Request::from_parts(MetadataMap::from_headers(headers), Extensions::new(), request).into(),
+            tonic::Request::from_parts(MetadataMap::from_headers(headers), extensions, request).into(),
             StreamingOptions::Paginated(Pagination {
                 continuation_handle: query.continuation_handle,
                 max_page_size: query.max_page_size,

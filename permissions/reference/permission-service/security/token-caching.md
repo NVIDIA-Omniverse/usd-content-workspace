@@ -1,20 +1,22 @@
 # Token caching — security assumptions
 
 This document records the deliberate design decisions behind how bearer tokens are cached in the in-memory
-token cache owned by `crates/permission-auth`, so reviewers do not re-open settled questions. It covers two
-attack surfaces: passive recovery of bearer tokens from process memory, and eviction abuse of the token cache
-by a flood of bogus bearers. It also records a forward-looking note on replacing the hash primitive with
-BLAKE3.
+token cache owned by `crates/permission-auth`, so reviewers do not re-open settled questions. It covers three
+attack surfaces: passive recovery of bearer tokens from process memory, eviction abuse of the token cache
+by a flood of bogus bearers, and locking out valid tokens by recording identity-provider failures as
+rejections. It also records a forward-looking note on replacing the hash primitive with BLAKE3.
 
 ## Scope
 
-- **Producer:** `crates/permission-auth/src/lib.rs` — `AuthCache` (L756–804), `TokenHasher` (L810–831),
-  `TokenKey` (L743), and the cache helpers `get_cached_valid` (L293), `get_cached_invalid` (L311),
-  `cache_invalid_token` (L340), and `cache_valid_token` (L355). Configuration and the startup clamp live in
-  `crates/permission-auth/src/config.rs` (L129–154, L223–233).
+- **Producer:** `crates/permission-auth/src/lib.rs` — `AuthCache`, `TokenHasher`,
+  `TokenKey`, the cache helpers `get_cached_valid`, `get_cached_invalid`,
+  `cache_invalid_token`, and `cache_valid_token`, and the `userinfo` classification that decides
+  what reaches the negative cache, `fetch_verified_userinfo` and `userinfo_status_error`. Configuration and the startup clamp live in `crates/permission-auth/src/config.rs`.
 - **Consumers:** the REST and gRPC authentication paths of `permission-service`, which call
-  `verify_user_token` for every authenticated request; `crates/permission-auth` is also consumed by other
-  services through the internal Cargo registry.
+  `verify_user_token` for every authenticated request and answer an identity-provider failure with `503` /
+  `UNAVAILABLE` (`crates/permission-service/src/http/middlewares/auth.rs`,
+  `crates/permission-service/src/grpc/interceptors/auth.rs`); `crates/permission-auth` is also consumed
+  by other services as a library.
 - **Upstream dependencies:** the OpenID identity provider (JWKS for JWT signature verification and
   `userinfo` for `JwtWithUserInfo` and `Opaque` token verification).
 
@@ -26,15 +28,17 @@ BLAKE3.
 | Hash primitive | Two independent `std` `RandomState` (SipHash-1-3) instances seeded from the OS RNG per process | Keyed PRF with 128-bit output and no new third-party dependency. |
 | Positive cache | `valid_tokens`, capacity 2048 (`TOKEN_CACHE_SIZE`), TTL 30 min (`TOKEN_TTL`), entry lifetime `min(principal.exp, now + token_ttl)` | Sized for steady-state traffic; never outlives the token. |
 | Negative cache | `invalid_tokens`, capacity 256 (`INVALID_TOKEN_CACHE_SIZE`), TTL 60 s (`INVALID_TOKEN_CACHE_TTL`), clamped to `token_ttl` at startup | Deflects hot retry loops only; a rejected token is reconsidered within a short window. |
+| Negative-cache admission | Only tokens found invalid: failed JWT decoding or validation, violated required claims, a `userinfo` `401`, or, with `JwtWithUserInfo`, no principal id in the token or `userinfo` | A failure of the identity provider says nothing about the token and must not lock it out. |
+| Identity-provider failure | Unreachable IdP, `429`, `5xx`, an unreadable body, or a failed JWKS fetch: `503` / `UNAVAILABLE`, nothing cached | The caller can tell an outage from a rejection and retry; the token is verified again on the next request. |
 | Token length | Tokens longer than `MAX_TOKEN_LENGTH` (default 8192) are rejected before hashing | Bounds per-request hashing cost on the auth path. |
 | Logging | Cache helpers use `tracing::instrument(skip(token, ...))` | Tokens stay out of structured logs. |
 
 ## Trust boundaries
 
-- **Untrusted:** every bearer token presented by a caller. It is length-checked (`lib.rs` L60–64), then either
+- **Untrusted:** every bearer token presented by a caller. It is length-checked (`lib.rs`), then either
   matched against the cache by fingerprint or verified against the IdP (JWKS signature and/or `userinfo`).
 - **Trusted:** the process address space holding the two `RandomState` keys, the IdP responses, and the OS RNG
-  that seeds the hashers.
+  that seeds the hashers. The IdP's verdicts are trusted; its availability is not assumed.
 - **Deployment assumptions:** the service runs as a non-root, distroless container; no other workload can
   execute code inside the process. A passive, read-only snapshot of process memory (core dump, minidump, OOM
   dump, debugger on the node) is the realistic exposure.
@@ -67,6 +71,7 @@ Goals:
   should stay small).
 - Auth hot-path performance must not regress meaningfully.
 - A flood of bogus bearers must not evict verified principals.
+- An outage or rate limit of the IdP must not lock valid tokens out beyond the outage itself.
 
 Non-goals:
 
@@ -88,8 +93,8 @@ be forwarded to the IdP's `userinfo` endpoint. The `tracing::instrument(skip(tok
 kept tokens out of structured logs; storing them at rest in the cache was the last remaining plaintext copy.
 
 **Decision: key the cache on a 128-bit keyed fingerprint, never on the token.** `TokenKey` is `[u64; 2]`
-(`lib.rs` L743). `TokenHasher` owns two independent `RandomState` instances, each seeded from the OS RNG when
-`AuthCache::new` runs (`lib.rs` L815–821). To derive a key, the token bytes go through both hashers and the two
+(`lib.rs`). `TokenHasher` owns two independent `RandomState` instances, each seeded from the OS RNG when
+`AuthCache::new` runs (`lib.rs`). To derive a key, the token bytes go through both hashers and the two
 64-bit outputs are concatenated:
 
 ```rust
@@ -103,11 +108,11 @@ fn hash(&self, token: &str) -> TokenKey {
 }
 ```
 
-(`lib.rs` L823–830.) `RandomState` exposes SipHash-1-3 keyed with two 64-bit secrets sampled from `getrandom`.
+(`lib.rs`.) `RandomState` exposes SipHash-1-3 keyed with two 64-bit secrets sampled from `getrandom`.
 SipHash is a keyed PRF: with the keys held secret, the output reveals nothing useful about the input beyond
 equality with other inputs hashed under the same keys. All four cache call sites (`get_cached_valid`,
 `get_cached_invalid`, `cache_invalid_token`, `cache_valid_token`) route the token through
-`AuthCache::token_key` (`lib.rs` L801–803) before touching moka, so the bearer string never reaches the cache.
+`AuthCache::token_key` (`lib.rs`) before touching moka, so the bearer string never reaches the cache.
 Reversing this decision puts replayable credentials back into every heap dump.
 
 **Decision: use two hashers, not one.** A single `RandomState` produces a 64-bit output. With a 2048-entry
@@ -117,9 +122,9 @@ token A returns user B's cached principal — a hard auth bypass. Two independen
 realistic process.
 
 **Decision: split the positive and negative caches.** The cache is split into two independent moka instances
-(`lib.rs` L756–761): `valid_tokens` for verified principals and a bounded, short-TTL `invalid_tokens` negative
+(`lib.rs`): `valid_tokens` for verified principals and a bounded, short-TTL `invalid_tokens` negative
 cache for rejected tokens — tokens that fail JWT decoding and validation, that the IdP `userinfo` endpoint
-rejects, or whose verified claims violate `jwt_required_claims` (see `security/required-claims.md`). The negative cache exists only to deflect tight retry loops on the same rejected
+rejects with `401`, or whose verified claims violate `jwt_required_claims` (see `security/required-claims.md`). The negative cache exists only to deflect tight retry loops on the same rejected
 bearer over a short window. Mixing it with the positive cache — as the prior `Cache<TokenKey, CachedToken>`
 design did — turned the moka instance into an attacker-writable sink: about `token_cache_size` distinct random
 bearers were enough to evict every legitimate principal. In the split design:
@@ -128,16 +133,32 @@ bearers were enough to evict every legitimate principal. In the split design:
   bogus bearers never reach it.
 - `invalid_tokens` is sized for hot-retry deflection only (default capacity 256, TTL
   `invalid_token_cache_ttl` = 60 s, capped at startup to `min(invalid_token_cache_ttl, token_ttl)` in
-  `config.rs` L223–233). Saturating it under attack only evicts other negative entries; the cost per lookup is
+  `config.rs`). Saturating it under attack only evicts other negative entries; the cost per lookup is
   bounded and entries fall out of the cache within seconds.
 
 Because moka eviction is per instance, an attacker cannot use one cache to push the other below its working
 set.
 
 **Decision: bound the negative-cache entry lifetime.** `cache_invalid_token` stores `now +
-invalid_token_cache_ttl` (`lib.rs` L340–346), so an IdP-side change of mind (a token that was rejected once and
+invalid_token_cache_ttl` (`lib.rs`), so an IdP-side change of mind (a token that was rejected once and
 then re-issued, or an upstream policy flip) is reconsidered within a short, operator-controlled window rather
 than being treated as permanently invalid for the rest of `token_ttl`.
+
+**Decision: negative-cache only a verdict about the token, never a failure of the IdP.** A `userinfo` response
+is classified by `userinfo_status_error` (`lib.rs`), and `fetch_verified_userinfo` (`lib.rs`) calls `cache_invalid_token` only for a `401`, which OpenID Connect and RFC 6750 define as an invalid
+token. The other outcomes are not cached:
+
+- `403` (`insufficient_scope`) means the token is valid but lacks privileges, so it is answered with
+  `403` / `PERMISSION_DENIED` and verified again on the next request.
+- Any other `4xx` and an unfollowed `3xx` are answered with `401` / `UNAUTHENTICATED`. They describe the
+  request or the IdP configuration rather than the token, so a rejected token is reconsidered at once.
+- An unreachable IdP, a timeout, `429`, `5xx`, an unreadable body, and a failed JWKS fetch return
+  `NetworkError`, which both transports answer with `503` / `UNAVAILABLE` and the fixed message
+  `Service Unavailable`. The underlying cause is logged server-side only.
+
+Recording an outage as a rejection would lock every token presented during the outage out for
+`invalid_token_cache_ttl` after the IdP recovers, and answering it with `401` would tell clients to discard
+valid credentials. Reversing this decision brings both back.
 
 **Decision: do not remove the token from memory by another scheme.** Three alternatives were considered:
 
@@ -244,18 +265,34 @@ Reviewers should not re-raise these; each is **accepted**.
   (256 entries) and evict other negative entries, causing extra IdP verifications for repeated rejected
   tokens. Accepted because it never touches `valid_tokens` and entries expire within `invalid_token_cache_ttl`;
   the `token.cache.invalid.size` metric exposes persistent saturation.
+- **IdP outages are not cached, so every uncached request reaches the IdP.** While `userinfo` is unavailable,
+  each request whose token is not in `valid_tokens` calls the IdP again; there is no `userinfo` back-off.
+  Accepted because each call is bounded by the IdP client timeouts (`IDP_CONNECT_TIMEOUT` and
+  `IDP_REQUEST_TIMEOUT`, set by the chart's `config.clientTimeouts.idp.connect` = `5s` and
+  `config.clientTimeouts.idp.request` = `10s`), tokens already in `valid_tokens` keep working, and caching the
+  failure would lock valid tokens out. JWKS fetches are throttled separately by `JWKS_FAILURE_BACKOFF`
+  (`config.jwksFailureBackoff` = `10s`). A finding about IdP load during an outage belongs to the IdP client
+  design, not to the cache.
 
 ## Tests that lock this in
 
-- `test_invalid_token_flood_does_not_evict_valid_principal` — `crates/permission-service/src/tests.rs` L3313.
-- `test_valid_jwt_cache_lifetime_capped_at_token_ttl` — `crates/permission-service/src/tests.rs` L3374.
-- `test_invalid_token_cache_ttl_independent_from_token_ttl` — `crates/permission-service/src/tests.rs` L3430.
-- `test_authentication_invalid_jwt_cache` — `crates/permission-service/src/tests.rs` L3270.
-- `test_authorization_invalid_opaque_token_cache` — `crates/permission-service/src/tests.rs` L3679.
-- `test_opaque_token_violating_required_claims_is_negative_cached` — `crates/permission-service/src/tests.rs`
-  L3572.
+- `test_invalid_token_flood_does_not_evict_valid_principal` — `crates/permission-service/src/tests.rs`.
+- `test_valid_jwt_cache_lifetime_capped_at_token_ttl` — `crates/permission-service/src/tests.rs`.
+- `test_invalid_token_cache_ttl_independent_from_token_ttl` — `crates/permission-service/src/tests.rs`.
+- `test_authentication_invalid_jwt_cache` — `crates/permission-service/src/tests.rs`.
+- `test_authorization_invalid_opaque_token_cache` — `crates/permission-service/src/tests.rs`.
+- `test_opaque_token_violating_required_claims_is_negative_cached` — `crates/permission-service/src/tests.rs`.
+- `test_opaque_token_is_not_negative_cached_while_idp_is_unavailable`,
+  `test_opaque_token_rejected_with_other_idp_status_is_not_negative_cached`,
+  `test_jwtuserinfo_token_rejected_by_userinfo_is_negative_cached`,
+  `test_jwt_token_is_rejected_with_503_while_jwks_is_unavailable`, and
+  `test_grpc_authentication_reports_unavailable_idp` — `crates/permission-service/src/tests.rs`.
+- `test_jwtuserinfo_without_principal_id_is_rejected_and_negative_cached` — `crates/permission-service/src/tests.rs`.
+- `fetch_userinfo_rejects_token_on_identity_provider_rejection`, `fetch_userinfo_reports_forbidden`,
+  `fetch_userinfo_reports_unavailable_identity_provider`, and the other `fetch_userinfo_*` tests —
+  `crates/permission-auth/src/lib.rs`.
 - `invalid_token_cache_ttl_is_clamped_to_token_ttl` and `invalid_token_cache_ttl_is_unchanged_when_within_bound`
-  — `crates/permission-auth/src/config.rs` L335 and L349.
+  — `crates/permission-auth/src/config.rs`.
 
 ## See also
 
@@ -265,6 +302,9 @@ Reviewers should not re-raise these; each is **accepted**.
   configuration knobs and the startup clamp.
 - Operational metric `token.cache.invalid.size` — emits the live entry count of the negative cache; persistent
   saturation indicates an attacker or misbehaving client hammering the auth path.
+- [OpenID Connect Core 1.0, section 5.3.3](https://openid.net/specs/openid-connect-core-1_0.html#UserInfoError)
+  and [RFC 6750, section 3.1](https://www.rfc-editor.org/rfc/rfc6750.html#section-3.1) — `userinfo` error
+  responses: `401` for an invalid token, `403` for insufficient scope.
 - [Rust `std::collections::hash_map::RandomState`](https://doc.rust-lang.org/std/collections/hash_map/struct.RandomState.html)
 - [SipHash: a fast short-input PRF](https://www.aumasson.jp/siphash/siphash.pdf)
 - [BLAKE3 specification](https://github.com/BLAKE3-team/BLAKE3-specs/blob/master/blake3.pdf)

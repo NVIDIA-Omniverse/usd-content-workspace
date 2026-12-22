@@ -105,6 +105,14 @@ Create the name of the service account to use
 {{-   print "[" (join ", " $rules ) "]" -}}
 {{- end -}}
 
+{{- define "envoy-auth-extension.cookieNames" -}}
+{{-   $quotedNames := list -}}
+{{-   range . -}}
+{{-      $quotedNames = append $quotedNames (. | quote) -}}
+{{-   end -}}
+{{-   print "[" (join ", " $quotedNames ) "]" -}}
+{{- end -}}
+
 {{- define "envoy-auth-extension.servicename" -}}
 {{- $name := default (print .Chart.Name "-service") .Values.service.nameOverride }}
 {{- printf "%s" $name | trunc 63 | trimSuffix "-" }}

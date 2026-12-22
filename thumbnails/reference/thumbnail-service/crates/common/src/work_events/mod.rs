@@ -25,8 +25,8 @@
 //! - The **Notification envelope** carries `event.resource.resource_id`, a single
 //!   string that durable queues filter on and dead-letter triage reads. For
 //!   generate it is the source `resource_address`, matching the associated-event
-//!   convention in ADR 0002 §3.
-//! - The **message** carries the ADR 0002 `Resource` shape for the source
+//!   convention for events about that source.
+//! - The **message** carries the `Resource` shape for the source
 //!   (address required, identity required for files) plus the destination and the
 //!   fully resolved specification.
 //!
@@ -50,8 +50,9 @@ use crate::types::ImageProcessingSpec;
 
 pub use dispatch::{
     dispatch_generate_event, dispatch_generate_for_configured_sizes,
-    dispatch_generate_per_specification, GenerateDispatchError, GenerateFanOutFailure,
-    GenerateSource, SpecificationDispatchFailure, SpecificationDispatchOutcome,
+    dispatch_generate_per_specification, dispatch_generate_per_specification_with_executor,
+    GenerateDispatchError, GenerateFanOutFailure, GenerateSource, GenerationExecutor,
+    SpecificationDispatchFailure, SpecificationDispatchOutcome,
 };
 pub use publish::{publish_generate_event, GeneratePublishError};
 pub use retry::is_retryable_tonic_code;
@@ -90,7 +91,7 @@ pub const MAX_DIMENSION: u32 = 8192;
 /// is additive, lowering it is not.
 pub const MAX_CREATE_THUMBNAIL_SPECIFICATIONS: usize = 1000;
 
-/// The source a thumbnail is generated from, in the ADR 0002 `Resource` shape.
+/// The source a thumbnail is generated from, as a `Resource` with address and identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkResource {
     /// Always required and non-empty.
@@ -177,6 +178,9 @@ pub struct GenerateWorkMessage {
     /// keys, mirroring the two headers the same context travels in over HTTP.
     pub traceparent: Option<String>,
     pub tracestate: Option<String>,
+    /// Optional, bounded headers added within schema v1; absent from older senders
+    /// and omitted when empty.
+    pub forwarded_headers: crate::forward::ForwardedHeaders,
 }
 
 /// Why a generate message could not be built from its inputs.
@@ -290,6 +294,7 @@ pub fn build_generate_message(
         // docs on `GenerateWorkMessage`.
         traceparent: None,
         tracestate: None,
+        forwarded_headers: Default::default(),
     })
 }
 
@@ -390,6 +395,15 @@ impl GenerateWorkMessage {
     }
 
     pub fn to_struct(&self) -> Struct {
+        self.to_struct_with_forwarded_headers(crate::forward::to_wire(&self.forwarded_headers))
+    }
+
+    // Publishing supplies the request's cached subset directly. Do not encode
+    // (or warn about) a prepopulated field that the publisher must replace.
+    pub(super) fn to_struct_with_forwarded_headers(
+        &self,
+        forwarded_headers: Option<Value>,
+    ) -> Struct {
         let spec = &self.specification;
         let mut specification = BTreeMap::new();
         specification.insert("width".to_string(), number_value(spec.width));
@@ -450,6 +464,9 @@ impl GenerateWorkMessage {
             fields.insert("tracestate".to_string(), string_value(tracestate.clone()));
         }
 
+        if let Some(value) = forwarded_headers {
+            fields.insert("forwarded_headers".into(), value);
+        }
         Struct { fields }
     }
 
@@ -543,6 +560,7 @@ impl GenerateWorkMessage {
             // delivery and a redelivery loop over a field nothing depends on.
             traceparent: read_string(&message.fields, "traceparent"),
             tracestate: read_string(&message.fields, "tracestate"),
+            forwarded_headers: crate::forward::from_wire(message.fields.get("forwarded_headers")),
         })
     }
 }

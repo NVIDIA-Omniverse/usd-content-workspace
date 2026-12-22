@@ -241,9 +241,8 @@ A configuration for token file authentication could look as follows:
           queueNamespace: "myservicebusqueuens"
           queueName: "myservicebusqueue"
           credentials:
-            credentials:
-              accessTokenFile:
-                path: "/etc/secrets/azure-access-token"
+            accessTokenFile:
+              path: "/etc/secrets/azure-access-token"
 
 Permissions
 ^^^^^^^^^^^
@@ -337,7 +336,7 @@ The AWS S3 event subscriber allows you to consume ``s3:ObjectCreated:*`` and ``s
 
   Custom credentials for the client.
 
-A minimal configuration could look as follows:
+A minimal configuration with AWS IRSA credentials could look as follows:
 
 .. code-block:: yaml
 
@@ -347,11 +346,15 @@ A minimal configuration could look as follows:
         sqs:
           queueUrl: "https://sqs.us-east-1.amazonaws.com/177715257436/MyQueue"
           region: "us-east-1"
+          credentials:
+            webIdentityToken:
+              webIdentityTokenFile: "${AWS_WEB_IDENTITY_TOKEN_FILE}"
+              roleArn: "${AWS_ROLE_ARN}"
 
 Authentication
 ^^^^^^^^^^^^^^
 
-By default, the client will look for AWS IRSA credentials, identified by the presense of the ``AWS_ROLE_ARN`` and ``AWS_WEB_IDENTITY_TOKEN_FILE`` environment variables. If these credentials are missing or your queue requires a different set of credentials, they must be provided under the ``config.storageEvents.<id>.sqs.credentials`` object.
+Configure client credentials under the ``config.storageEvents.<id>.sqs.credentials`` object using one of the authentication methods described below.
 
 Access Key credentials
 """"""""""""""""""""""

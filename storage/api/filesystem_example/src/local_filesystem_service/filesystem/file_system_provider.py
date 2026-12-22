@@ -16,8 +16,10 @@
 """Implementing a provider that serves the local filesystem."""
 
 import base64
+import contextlib
 import glob
 import hashlib
+import hmac
 import json
 import logging
 import ntpath
@@ -72,10 +74,23 @@ from local_filesystem_service.backends.storage_backend_interface import (
     StorageBackendInterface,
     VersionInfo,
     VersionsOrder,
+    folder_destination_error,
 )
+from local_filesystem_service.etag import etag_for_identity
 
 VERSION_SUFFIX_PATTERN = re.compile(r".*;[0-9]+$")
 REDIRECT_UPLOAD_METADATA_TTL_SECONDS = 60 * 60
+# Upload ids and redirect upload tokens name directories under uploads/, so they are restricted to a
+# character set that cannot express a path ("." / ".." / separators / drive letters).
+_UPLOAD_ID_PATTERN = re.compile(r"[a-zA-Z0-9_-]+")
+# At most 10 digits (uint32 needs 10), so int() never meets Python's 4300-digit conversion limit
+_PART_NUMBER_PATTERN = re.compile(r"[0-9]{1,10}")
+# Part numbers are uint32 in the API (MultipartUploadPart.part_number)
+_MAX_PART_NUMBER = 2**32 - 1
+# Response header of a multipart part upload and the completion header the client must hand back for that part.
+# Its value is an opaque receipt (the SHA-256 of the stored part), never a filesystem path: the service locates
+# parts from its own upload session state, so a client cannot point completion at another file.
+UPLOAD_PART_RECEIPT_HEADER = "x-nvidia-storage-part-receipt"
 
 # Limits used by FileSystemProvider.is_pathname_valid. A single name is capped at 255 units on
 # the common local filesystems (bytes on ext4/xfs/APFS, UTF-16 code units on NTFS). Whole paths
@@ -108,6 +123,17 @@ class FolderSimulationMode(Enum):
 
     def __eq__(self, other):
         return self.value == other.value
+
+
+def _as_url_path(relative_path: str) -> str:
+    """Render a relative filesystem path as the path part of a URL.
+
+    os.path.relpath returns OS-native separators, so on Windows a resource
+    address built from one comes back with backslashes -- which is not a valid
+    URL path, and breaks the invariant that the versioned address extends the
+    plain one.
+    """
+    return relative_path.replace(os.sep, "/") if os.sep != "/" else relative_path
 
 
 class FileSystemProvider(StorageBackendInterface):
@@ -152,6 +178,12 @@ class FileSystemProvider(StorageBackendInterface):
         os.makedirs(FileSystemProvider._to_extended_path(self._native_metadata_support_scope_dir), exist_ok=True)
         self._uploads_dir = os.path.join(static_dir, "uploads")
         os.makedirs(FileSystemProvider._to_extended_path(self._uploads_dir), exist_ok=True)
+        # Highest version number an address has ever used, recorded when obliterate removes every version. See
+        # _new_version_path(): without it a recreated object restarts at ";0" and gets back the identity, and so
+        # the ETag, of the object that was obliterated. Flat directory of fixed-length, hash-named records; see
+        # _version_floor_path().
+        self._version_floor_dir = os.path.join(static_dir, "version_floors")
+        os.makedirs(FileSystemProvider._to_extended_path(self._version_floor_dir), exist_ok=True)
         # Lock for thread-safe version creation
         self._version_lock = threading.Lock()
         # Check if we can set permissions and remember that
@@ -284,6 +316,10 @@ class FileSystemProvider(StorageBackendInterface):
             full_path = FileSystemProvider._to_extended_path(os.path.join(self._content_dir, path))
             if self._test_folder_mode == FolderSimulationMode.NATIVE:
                 return os.path.exists(full_path)
+            elif path == "":
+                # The root is the advertised top-level address: it exists (and is enumerable) even while empty,
+                # unlike an empty sub-folder, which the simulated folder modes report as absent.
+                return os.path.isdir(full_path)
             else:
                 if os.path.exists(full_path) and os.path.isdir(full_path):
                     # Special case - we report existence of non-native folders only if the directory is non-empty
@@ -294,7 +330,9 @@ class FileSystemProvider(StorageBackendInterface):
     def _is_versioned_address(self, resource_address: str) -> bool:
         """Check if the resource address has a version suffix (;version_number)."""
         # Parse the URI to extract only the path component
-        parsed_address = urllib.parse.urlparse(resource_address)
+        # urlparse separates a trailing ;version into params for HTTP(S).
+        # urlsplit keeps it in the path, where checkpoint filenames need it.
+        parsed_address = urllib.parse.urlsplit(resource_address)
         path = parsed_address.path
         return VERSION_SUFFIX_PATTERN.match(path) is not None
 
@@ -374,8 +412,57 @@ class FileSystemProvider(StorageBackendInterface):
         parsed = urllib.parse.urlparse(self._base_uri)
         return f"{FileSystemProvider.IDENTITY_SCHEMA}://{parsed.netloc}/{identity}"
 
+    def _canonical_identity_path(self, path: str) -> str:
+        """The path form embedded in an identity: relative to the storage root, with URL separators.
+
+        Identities are handed to clients (resource-identity header, ResourceInfo.resource_identity, Copy/Move
+        and versioning responses), so they must not carry the server's filesystem layout: an absolute path
+        discloses the storage root, and for a relative static dir the process CWD as well. Relative to the
+        storage root the encoding is also byte-identical whichever code path produced it -- the point of
+        canonicalizing at all, since the ETag is a function of the identity and the glob/stat path arrives
+        absolute while the write path arrives static-dir-relative. Separators are normalized to "/" so an
+        identity minted on Windows and one minted on Linux for the same version are the same string.
+
+        The extended-length prefix is stripped first. Paths reach here from callers that already converted
+        them for the Win32 API (stat() hands _stat() an extended path), and os.path.relpath treats
+        "\\\\?\\C:\\store" and "C:\\store" as different mounts -- it raises
+        ValueError("path is on mount '\\\\?\\C:', start on mount 'C:'") rather than returning a relative path.
+        """
+        stripped = FileSystemProvider._strip_extended_prefix(path)
+        static_dir = FileSystemProvider._strip_extended_prefix(self._static_dir)
+        relative = os.path.relpath(os.path.abspath(stripped), os.path.abspath(static_dir))
+        return relative.replace(os.sep, "/")
+
+    def _resolve_identity_path(self, identity_path: str) -> str:
+        """Inverse of _canonical_identity_path: an identity path back to a real path inside the store.
+
+        The identity payload is client-supplied -- it is base64 of JSON that a client can mint itself -- so
+        the resolved path is never trusted: whatever it decodes to must land inside _versions_dir or
+        _content_dir, or it is rejected. Without that check an identity of {"path": "/etc/hostname"} or
+        {"path": "../../../etc/hostname"} reads an arbitrary host file through Read/Stat by identity.
+
+        Two encodings are accepted, in order, and the first one that lands inside the store wins:
+          1. storage-root-relative (what _canonical_identity_path mints today), joined onto the static dir;
+          2. the path exactly as embedded, for identities minted before identities became root-relative.
+             Those carry os.path.normpath() of the server-side path: absolute when the static dir was
+             absolute, process-CWD-relative when it was not. Both still resolve, which is what the
+             identities-are-opaque contract promises -- clients hand back what they were given and cannot
+             know a server-side encoding changed. _check_previous_version() compares resolved paths rather
+             than encoded strings for the same reason.
+        """
+        candidates = []
+        if not os.path.isabs(identity_path) and not os.path.isabs(identity_path.replace("/", os.sep)):
+            candidates.append(os.path.normpath(os.path.join(self._static_dir, *identity_path.split("/"))))
+        candidates.append(os.path.normpath(identity_path.replace("/", os.sep)))
+
+        roots = [self._versions_dir, self._content_dir]
+        for candidate in candidates:
+            if FileSystemProvider._is_sub_path(candidate, roots):
+                return candidate
+        raise ValueError(f"Invalid resource identity, path resolves outside the storage root: {identity_path}")
+
     def create_identity_from_version_path(self, path: str) -> str:
-        identity = FileSystemProvider.string_to_base64(json.dumps({"path": os.path.normpath(path)}))
+        identity = FileSystemProvider.string_to_base64(json.dumps({"path": self._canonical_identity_path(path)}))
         return self._wrap_identity_in_url(identity)
 
     @staticmethod
@@ -416,11 +503,16 @@ class FileSystemProvider(StorageBackendInterface):
             raise ValueError(
                 f"Invalid resource identity, netloc is different from configured base URI '{self._base_uri}': {resource_identity}"
             )
-        full_path = FileSystemProvider._decode_identity_path(identity, resource_identity)
+        full_path = self._resolve_identity_path(FileSystemProvider._decode_identity_path(identity, resource_identity))
+        if FileSystemProvider._is_sub_path(full_path, self._content_dir):
+            # A content-path identity (FileFolder.List, the Stat fallback) already names the plain address: there
+            # is no version suffix to drop, and taking it relative to the versions dir would yield "../content/..."
+            # and strip it down to the storage root.
+            return self._base_uri + _as_url_path(os.path.relpath(full_path, self._content_dir))
         rel_path = os.path.relpath(full_path, self._versions_dir)
         # Drop everything after the last semicolon
         parts = rel_path.split(";")[:-1]
-        return self._base_uri + ";".join(parts)
+        return self._base_uri + _as_url_path(";".join(parts))
 
     def url_from_identity(self, resource_identity: str) -> str:
         """Convert a resource identity to the full URL including version.
@@ -434,7 +526,7 @@ class FileSystemProvider(StorageBackendInterface):
             raise ValueError(
                 f"Invalid resource identity, netloc is different from configured base URI '{self._base_uri}': {resource_identity}"
             )
-        full_path = FileSystemProvider._decode_identity_path(identity, resource_identity)
+        full_path = self._resolve_identity_path(FileSystemProvider._decode_identity_path(identity, resource_identity))
 
         # Determine if path is in versions_dir or content_dir and compute relative path accordingly
         norm_full_path = os.path.normpath(full_path)
@@ -450,20 +542,19 @@ class FileSystemProvider(StorageBackendInterface):
             rel_path = os.path.relpath(full_path, self._versions_dir)
 
         # Keep the version suffix (unlike address_from_identity which strips it)
-        return self._base_uri + rel_path
+        return self._base_uri + _as_url_path(rel_path)
 
     def create_identity_from_path(self, path: str) -> str:
         """Create an identity from a path."""
         if os.path.isdir(path):
             raise ValueError(f"Cannot create Identity for folder: {path}")
-        identity = FileSystemProvider.string_to_base64(json.dumps({"path": os.path.normpath(path)}))
+        identity = FileSystemProvider.string_to_base64(json.dumps({"path": self._canonical_identity_path(path)}))
         return self._wrap_identity_in_url(identity)
 
-    @staticmethod
-    def get_path_from_identity(resource_identity: str) -> str:
+    def get_path_from_identity(self, resource_identity: str) -> str:
         """Convert identity back to a path."""
-        identity, realm = FileSystemProvider._identity_and_netloc_from_identity(resource_identity)
-        return FileSystemProvider._decode_identity_path(identity, resource_identity)
+        identity, _ = FileSystemProvider._identity_and_netloc_from_identity(resource_identity)
+        return self._resolve_identity_path(FileSystemProvider._decode_identity_path(identity, resource_identity))
 
     def get_full_path_from_address(self, resource_address: str) -> str:
         """Convert resource address to full file system path."""
@@ -520,7 +611,22 @@ class FileSystemProvider(StorageBackendInterface):
                         native_metadata=self._load_native_metadata_for_latest_version(resource_address),
                         native_metadata_support_scope=self._load_native_metadata_support_scope_for_latest_version(resource_address),
                     )
-                    entries.append(ListEntry(resource_address=resource_address, metadata=metadata))
+                    # Carry the identity so AddressInfo.etag can be populated: without it every enumerated
+                    # entry reports etag == "", which reads as "this backend exposes no validator" even though
+                    # Stat on the same object returns one, and forces a per-file Stat to use address+etag at all.
+                    # Derived the same way Stat does, so the two agree. An entry whose versions are gone (a
+                    # deleted object still present in the content dir) simply carries no identity, as before.
+                    try:
+                        entry_identity = self.create_identity_from_version_path(self._latest_version_path(resource_address))
+                    except (NoVersionFoundException, FileNotFoundError, ValueError):
+                        entry_identity = None
+                    entries.append(
+                        ListEntry(
+                            resource_address=resource_address,
+                            metadata=metadata,
+                            resource_identity=entry_identity,
+                        )
+                    )
                     current_index += 1
                     items_yielded += 1
                 except (OSError, PermissionError):
@@ -531,23 +637,61 @@ class FileSystemProvider(StorageBackendInterface):
                 yield entries
 
     def _new_version_path(self, resource_address: str) -> str:
+        """Path of the next version for an address. Version numbers are never reused.
+
+        The identity names the version path and the ETag is a function of the identity, so reusing a number
+        would hand a recreated object the ETag of the one it replaced: a client holding that ETag from before an
+        obliterate (unversioned Delete) would pass If-Match against different content -- the ABA case a strong
+        validator must rule out. obliterate() records the highest number it removed, and numbering resumes
+        above it.
+        """
         if self.is_dir(resource_address):
             raise ValueError(f"Cannot create new version for folder path: {resource_address}")
         all_versions, _ = self.enumerate_versions(resource_address)
-        if len(all_versions) == 0:
-            path = self.force_relative_path(resource_address)
-            return os.path.join(self._versions_dir, path + ";0")
         # Parse out the version numbers, convert to int
         max_version = max(
             (
-                int(v.sorting_key)
-                if v.sorting_key is not None
-                else int(FileSystemProvider.get_path_from_identity(v.resource_identity).split(";")[-1])
-            )
-            for v in all_versions
+                (int(v.sorting_key) if v.sorting_key is not None else int(self.get_path_from_identity(v.resource_identity).split(";")[-1]))
+                for v in all_versions
+            ),
+            default=-1,
         )
+        floor = self._read_version_floor(resource_address)
+        if floor is not None:
+            max_version = max(max_version, floor)
         path = self.force_relative_path(resource_address)
         return os.path.join(self._versions_dir, path + ";" + str(max_version + 1))
+
+    def _version_floor_path(self, resource_address: str) -> str:
+        """Path of the version-floor record for an address.
+
+        Records live in one flat directory, named by the SHA-256 of the address's relative path. Mirroring the
+        address hierarchy instead lets one address's record collide with another address: the record for "a"
+        sits where the folder for "a;floor/child" would, so whichever is written first blocks the other for
+        good. A fixed-length hex name has no separators, so no address can produce a path inside or on top of
+        another record. The path is case-folded where the filesystem is case-insensitive, so the addresses that
+        share a version history also share a floor.
+        """
+        relative_path = os.path.normcase(self.force_relative_path(resource_address))
+        key = hashlib.sha256(relative_path.encode("utf-8")).hexdigest()
+        return os.path.join(self._version_floor_dir, key)
+
+    def _read_version_floor(self, resource_address: str) -> Optional[int]:
+        extended = FileSystemProvider._to_extended_path(self._version_floor_path(resource_address))
+        try:
+            with open(extended, "r", encoding="utf-8") as floor_file:
+                return int(floor_file.read().strip())
+        except FileNotFoundError:
+            return None
+
+    def _record_version_floor(self, resource_address: str, version_number: int) -> None:
+        """Remember that version_number was used at this address. Callers hold the write lock."""
+        current = self._read_version_floor(resource_address)
+        if current is not None and current >= version_number:
+            return
+        floor_path = self._version_floor_path(resource_address)
+        with open(FileSystemProvider._to_extended_path(floor_path), "w", encoding="utf-8") as floor_file:
+            floor_file.write(str(version_number))
 
     def _latest_version_path(self, resource_address: str) -> str:
         versioned_paths = self._version_paths_for_resource(resource_address)
@@ -640,8 +784,10 @@ class FileSystemProvider(StorageBackendInterface):
         path = self.force_relative_path(resource_address)
         if self._is_versioned_address(resource_address):
             # For versioned addresses, look in the versions directory
+            # _stat() converts to an extended path itself for the Win32 calls; hand it the plain path so the
+            # identity it mints is canonicalized against the plain static dir (see _canonical_identity_path).
             full_path = os.path.join(self._versions_dir, path)
-            return self._stat(FileSystemProvider._to_extended_path(full_path))
+            return self._stat(full_path)
         else:
             # For regular addresses, get metadata from content directory but
             # return identity from the latest version in versions directory
@@ -688,7 +834,7 @@ class FileSystemProvider(StorageBackendInterface):
         even if the address was deleted.
         """
         try:
-            identity_path = FileSystemProvider.get_path_from_identity(resource_identity)
+            identity_path = self.get_path_from_identity(resource_identity)
             return self._stat(identity_path)
         except (ValueError, json.JSONDecodeError) as e:
             raise ValueError(f"Invalid resource identity: {resource_identity}") from e
@@ -851,7 +997,7 @@ class FileSystemProvider(StorageBackendInterface):
     def read_from_identity(self, resource_identity: str) -> Generator[bytes, None, None]:
         """Read file content from a specific version by its identity."""
         try:
-            identity_path = FileSystemProvider.get_path_from_identity(resource_identity)
+            identity_path = self.get_path_from_identity(resource_identity)
         except (ValueError, json.JSONDecodeError) as e:
             raise ValueError(f"Invalid resource identity: {resource_identity}") from e
 
@@ -890,6 +1036,19 @@ class FileSystemProvider(StorageBackendInterface):
             self._delete_native_metadata_for_version_path(version_path)
             self._delete_native_metadata_support_scope_for_version_path(version_path)
 
+    @contextlib.contextmanager
+    def _write_lock(self):
+        """The one cross-process lock that serializes version creation, deletion and move for this store.
+
+        It is NOT reentrant -- filelock takes a fresh OS lock per instance, so a nested acquire in the same
+        process deadlocks. Every operation that needs more than one step to be atomic therefore takes it once
+        at the top and calls the _locked helpers below, instead of chaining the public methods.
+        """
+        lock_file_path = os.path.join(self._versions_dir, ".write_lock")
+        pathlib.Path(os.path.dirname(lock_file_path)).mkdir(parents=True, exist_ok=True)
+        with FileLock(lock_file_path):
+            yield
+
     def write_version(
         self,
         resource_address: str,
@@ -897,7 +1056,25 @@ class FileSystemProvider(StorageBackendInterface):
         previous_version: Optional[str] = None,
         fail_if_exists: bool = False,
         native_metadata: Optional[Dict[str, Any]] = None,
+        *,
+        if_match_etag: Optional[str] = None,
     ) -> str:
+        with self._write_lock():
+            return self._write_version_locked(
+                resource_address, content, previous_version, fail_if_exists, native_metadata, if_match_etag=if_match_etag
+            )
+
+    def _write_version_locked(
+        self,
+        resource_address: str,
+        content: bytes,
+        previous_version: Optional[str] = None,
+        fail_if_exists: bool = False,
+        native_metadata: Optional[Dict[str, Any]] = None,
+        *,
+        if_match_etag: Optional[str] = None,
+    ) -> str:
+        """write_version() with the write lock already held by the caller. See _write_lock()."""
         self._ensure_writable("Write")
         # First write the latest file
         if self.is_dir(resource_address):
@@ -917,47 +1094,39 @@ class FileSystemProvider(StorageBackendInterface):
             os.write(temp_fd, content)
             os.close(temp_fd)
 
-            # Use cross-process file locking to ensure only one process at a time
-            # can determine the next version number and create the version file.
-            # This prevents ghost writes when multiple pytest-xdist workers write concurrently.
-            # Using filelock for cross-platform compatibility (Unix and Windows).
-            lock_file_path = os.path.join(self._versions_dir, ".write_lock")
-            pathlib.Path(os.path.dirname(lock_file_path)).mkdir(parents=True, exist_ok=True)
+            self._check_preconditions(resource_address, previous_version, if_match_etag)
+            # fail_if_exists is checked under the write lock so concurrent writes
+            # serialize through the same critical section. The "latest" file under
+            # _content_dir is the canonical "exists" indicator at this address.
+            if fail_if_exists and os.path.exists(extended_latest_version_path):
+                raise FileExistsError(f"Resource already exists at {resource_address}")
+            if os.path.exists(extended_latest_version_path):
+                FileSystemProvider.check_read_permission(extended_latest_version_path)
 
-            with FileLock(lock_file_path):
-                self._check_previous_version(resource_address, previous_version)
-                # fail_if_exists is checked under the write lock so concurrent writes
-                # serialize through the same critical section. The "latest" file under
-                # _content_dir is the canonical "exists" indicator at this address.
-                if fail_if_exists and os.path.exists(extended_latest_version_path):
-                    raise FileExistsError(f"Resource already exists at {resource_address}")
-                if os.path.exists(extended_latest_version_path):
-                    FileSystemProvider.check_read_permission(extended_latest_version_path)
+            # Get the next version path within the critical section
+            version_path = self._new_version_path(resource_address)
+            extended_version_path = FileSystemProvider._to_extended_path(version_path)
+            pathlib.Path(FileSystemProvider._to_extended_path(os.path.dirname(version_path))).mkdir(parents=True, exist_ok=True)
+            try:
+                shutil.copy(temp_path, extended_version_path)
+                self._save_native_metadata_for_version_path(version_path, native_metadata)
+                self._save_native_metadata_support_scope_for_version_path(version_path, resource_address)
 
-                # Get the next version path within the critical section
-                version_path = self._new_version_path(resource_address)
-                extended_version_path = FileSystemProvider._to_extended_path(version_path)
-                pathlib.Path(FileSystemProvider._to_extended_path(os.path.dirname(version_path))).mkdir(parents=True, exist_ok=True)
-                try:
-                    shutil.copy(temp_path, extended_version_path)
-                    self._save_native_metadata_for_version_path(version_path, native_metadata)
-                    self._save_native_metadata_support_scope_for_version_path(version_path, resource_address)
+                # Update the "latest" file after the version and sidecar have
+                # been written, so a sidecar failure does not advance the address.
+                os.replace(temp_path, extended_latest_version_path)
+            except Exception:
+                if os.path.exists(extended_version_path):
+                    os.remove(extended_version_path)
+                self._delete_native_metadata_for_version_path(version_path)
+                self._delete_native_metadata_support_scope_for_version_path(version_path)
+                raise
 
-                    # Update the "latest" file after the version and sidecar have
-                    # been written, so a sidecar failure does not advance the address.
-                    os.replace(temp_path, extended_latest_version_path)
-                except Exception:
-                    if os.path.exists(extended_version_path):
-                        os.remove(extended_version_path)
-                    self._delete_native_metadata_for_version_path(version_path)
-                    self._delete_native_metadata_support_scope_for_version_path(version_path)
-                    raise
-
-                # Unversioned storage keeps no history: once the new version is committed,
-                # drop every prior version for this address so a read of a superseded
-                # identity fails with NOT_FOUND instead of returning stale content.
-                if not self._is_versioning_enabled():
-                    self._remove_other_versions(resource_address, version_path)
+            # Unversioned storage keeps no history: once the new version is committed,
+            # drop every prior version for this address so a read of a superseded
+            # identity fails with NOT_FOUND instead of returning stale content.
+            if not self._is_versioning_enabled():
+                self._remove_other_versions(resource_address, version_path)
         finally:
             # Clean up temp file
             if os.path.exists(temp_path):
@@ -966,17 +1135,112 @@ class FileSystemProvider(StorageBackendInterface):
         # Return the resource identity, not the relative path
         return self.create_identity_from_version_path(version_path)
 
+    def _check_preconditions(self, resource_address: str, previous_version: Optional[str], if_match_etag: Optional[str]) -> None:
+        """Validate whichever precondition the caller supplied while the caller holds the write lock.
+
+        previous_version (deprecated, identity-typed) and if_match_etag (address+etag) are two independent
+        preconditions, never translated into one another; a request may carry at most one of them.
+        """
+        if previous_version is not None and if_match_etag is not None:
+            raise ValueError("previous_version and if_match_etag are mutually exclusive")
+        self._check_previous_version(resource_address, previous_version)
+        self._check_if_match_etag(resource_address, if_match_etag)
+
+    def _require_live_object(self, resource_address: str, expected: str) -> None:
+        """Fail a precondition on a plain address that currently holds nothing.
+
+        A retained historical version must not satisfy a precondition on an address that currently holds
+        nothing. Versioned Delete removes only the content file, so without this a conditional operation that
+        lost a race against a concurrent Delete would still find "its" version in the versions dir and succeed:
+        a second conditional delete would report success as a silent no-op, and a conditional copy or move
+        would recreate a destination that was deleted in between.
+        """
+        if not self._is_versioned_address(resource_address):
+            content_path = os.path.join(self._content_dir, self.force_relative_path(resource_address))
+            if not os.path.isfile(FileSystemProvider._to_extended_path(content_path)):
+                raise EtagMismatchError(resource_address, expected, "<no object exists>")
+
+    def _check_if_match_etag(self, resource_address: str, if_match_etag: Optional[str]) -> None:
+        """Validate an address+etag precondition while the caller holds the write lock.
+
+        The ETag is an opaque validator compared by equality: the precondition holds when the ETag of the object
+        currently at resource_address equals if_match_etag. No identity is involved on the caller's side.
+        """
+        if if_match_etag is None:
+            return
+        self._require_live_object(resource_address, if_match_etag)
+        try:
+            current_etag = etag_for_identity(self.create_identity_from_version_path(self._latest_version_path(resource_address)))
+        except NoVersionFoundException:
+            raise EtagMismatchError(resource_address, if_match_etag, "<no version exists>")
+        if current_etag != if_match_etag:
+            raise EtagMismatchError(resource_address, if_match_etag, current_etag)
+
     def _check_previous_version(self, resource_address: str, previous_version: Optional[str]) -> None:
-        """Validate an expected latest identity while the caller holds the write lock."""
+        """Validate an expected latest identity while the caller holds the write lock.
+
+        The comparison is on the version the identity names, not on the identity string: an identity minted
+        before identities became storage-root-relative encodes the same version under a different string, and
+        comparing strings would answer FAILED_PRECONDITION for an object nobody touched. _resolve_identity_path
+        accepts both encodings; this keeps the precondition consistent with it.
+        """
         if previous_version is None:
             return
+        self._require_live_object(resource_address, previous_version)
         try:
             current_path = self._latest_version_path(resource_address)
             current_identity = self.create_identity_from_version_path(current_path)
         except NoVersionFoundException:
             raise EtagMismatchError(resource_address, previous_version, "<no version exists>")
-        if current_identity != previous_version:
-            raise EtagMismatchError(resource_address, previous_version, current_identity)
+        if current_identity == previous_version:
+            return
+        previous_path = self._identity_path_or_none(previous_version)
+        if previous_path is not None and FileSystemProvider.paths_eq(previous_path, current_path):
+            return
+        raise EtagMismatchError(resource_address, previous_version, current_identity)
+
+    def _identity_path_or_none(self, resource_identity: str) -> Optional[str]:
+        """Resolve an identity to its version path, or None when it is not a resolvable identity at all."""
+        try:
+            return self.get_path_from_identity(resource_identity)
+        except ValueError:
+            return None
+
+    def is_version_latest(self, resource_address: str, version_identity: str) -> bool:
+        """Whether version_identity names the latest version at resource_address.
+
+        Compares the versions the identities name, not the encoded strings, for the same reason as
+        _check_previous_version(): an identity minted before identities became storage-root-relative names the
+        same version under a different string. The handler pre-checks call this, so they agree with the
+        commit-time check instead of answering FAILED_PRECONDITION/412 for an object nobody touched.
+
+        Raises:
+            FileNotFoundError: If no object exists at the resource address.
+        """
+        current_identity = self.stat(resource_address).resource_identity
+        if current_identity == version_identity:
+            return True
+        current_path = self._identity_path_or_none(current_identity)
+        previous_path = self._identity_path_or_none(version_identity)
+        return current_path is not None and previous_path is not None and FileSystemProvider.paths_eq(previous_path, current_path)
+
+    def current_version_identity(self, resource_identity: str) -> str:
+        """The identity of the version a resource identity currently denotes.
+
+        FileFolder.List (list_stat) and the Stat fallback mint identities on the content file rather than on a
+        version. Such an identity means "whatever the address holds now", so the address+etag that replaces it
+        must be derived from the address's current version: hashing the content-path identity would produce an
+        ETag that no conditional operation ever matches. Version identities, and identities that do not
+        resolve, are returned unchanged.
+        """
+        path = self._identity_path_or_none(resource_identity)
+        if path is None or not FileSystemProvider._is_sub_path(path, self._content_dir):
+            return resource_identity
+        address = self._base_uri + _as_url_path(os.path.relpath(path, self._content_dir))
+        try:
+            return self.create_identity_from_version_path(self._latest_version_path(address))
+        except (NoVersionFoundException, FileNotFoundError, ValueError):
+            return resource_identity
 
     @staticmethod
     def _can_user_read(path):
@@ -1047,12 +1311,18 @@ class FileSystemProvider(StorageBackendInterface):
         source_resource_address: str,
         destination_resource_address: str,
         fail_if_exists: bool = False,
+        destination_previous_version: Optional[str] = None,
+        *,
+        destination_if_match_etag: Optional[str] = None,
     ) -> str:
         """Copy a resource to a new address.
 
         Creates a new version at the destination address. When fail_if_exists
         is True and a resource already exists at the destination, raises
-        FileExistsError without writing.
+        FileExistsError without writing. destination_previous_version / destination_if_match_etag are
+        re-checked inside the write lock, so the destination precondition is enforced at commit rather than only
+        pre-checked by the handler. A folder at the destination is refused under the same lock, before anything is
+        written (see _refuse_folder_destination()).
         """
         if self.is_dir(source_resource_address):
             raise ValueError("Cannot copy folder addresses")
@@ -1067,7 +1337,25 @@ class FileSystemProvider(StorageBackendInterface):
             content = f.read()
 
         # Write to destination, creating a new version
-        return self.write_version(destination_resource_address, content, fail_if_exists=fail_if_exists)
+        with self._write_lock():
+            self._refuse_folder_destination(destination_resource_address, fail_if_exists)
+            return self._write_version_locked(
+                destination_resource_address,
+                content,
+                previous_version=destination_previous_version,
+                fail_if_exists=fail_if_exists,
+                if_match_etag=destination_if_match_etag,
+            )
+
+    def _refuse_folder_destination(self, destination_resource_address: str, fail_if_exists: bool) -> None:
+        """Refuse a Copy or Move onto an existing folder, with the write lock held and before anything is written.
+
+        A file cannot replace a folder: that is a state conflict (IsADirectoryError, FAILED_PRECONDITION), not a
+        malformed request. Under fail_if_exists something is there, so it is FileExistsError (ALREADY_EXISTS).
+        """
+        error = folder_destination_error(self, destination_resource_address, fail_if_exists)
+        if error is not None:
+            raise error
 
     def copy_and_create_version(self, source_path: str, resource_address: str) -> str:
         """Internal helper: Copy from a filesystem path to a resource address."""
@@ -1078,14 +1366,7 @@ class FileSystemProvider(StorageBackendInterface):
         extended_source_path = FileSystemProvider._to_extended_path(source_path)
         pathlib.Path(FileSystemProvider._to_extended_path(os.path.dirname(latest_version_path))).mkdir(parents=True, exist_ok=True)
 
-        # Use cross-process file locking to ensure only one process at a time
-        # can determine the next version number and create the version file.
-        # This prevents ghost writes when multiple pytest-xdist workers write concurrently.
-        # Using filelock for cross-platform compatibility (Unix and Windows).
-        lock_file_path = os.path.join(self._versions_dir, ".write_lock")
-        pathlib.Path(os.path.dirname(lock_file_path)).mkdir(parents=True, exist_ok=True)
-
-        with FileLock(lock_file_path):
+        with self._write_lock():
             shutil.copy(extended_source_path, extended_latest_version_path)
 
             # Get the next version path within the critical section
@@ -1096,37 +1377,82 @@ class FileSystemProvider(StorageBackendInterface):
 
         return version_path
 
-    def remove_by_address(self, resource_address: str) -> None:
+    def remove_by_address(
+        self, resource_address: str, previous_version: Optional[str] = None, *, if_match_etag: Optional[str] = None
+    ) -> None:
+        with self._write_lock():
+            self._remove_by_address_locked(resource_address, previous_version, if_match_etag=if_match_etag)
+
+    def _remove_by_address_locked(
+        self, resource_address: str, previous_version: Optional[str] = None, *, if_match_etag: Optional[str] = None
+    ) -> None:
+        """remove_by_address() with the write lock already held by the caller. See _write_lock()."""
         self._ensure_writable("Delete")
         # Only delete the current version, old versions still stay
         path = self.force_relative_path(resource_address)
+        self._check_preconditions(resource_address, previous_version, if_match_etag)
         FileSystemProvider.remove_file_if_exists(
             FileSystemProvider._to_extended_path(os.path.join(self._content_dir, path)), self._content_dir
         )
 
-    def obliterate(self, resource_address: str) -> None:
+    def obliterate(self, resource_address: str, previous_version: Optional[str] = None, *, if_match_etag: Optional[str] = None) -> None:
         self._ensure_writable("Delete")
-        versions, _ = self.enumerate_versions(resource_address)
-        for version in versions:
-            version_path = FileSystemProvider.get_path_from_identity(version.resource_identity)
-            FileSystemProvider.remove_file_if_exists(FileSystemProvider._to_extended_path(version_path), self._versions_dir)
-            self._delete_native_metadata_for_version_path(version_path)
         path = self.force_relative_path(resource_address)
-        FileSystemProvider.remove_file_if_exists(
-            FileSystemProvider._to_extended_path(os.path.join(self._content_dir, path)), self._content_dir
-        )
+        with self._deletion_critical_section(resource_address, previous_version, if_match_etag):
+            versions, _ = self.enumerate_versions(resource_address)
+            if versions:
+                # Removing every version must not let the numbering restart; see _new_version_path().
+                self._record_version_floor(resource_address, max(int(v.sorting_key) for v in versions))
+            for version in versions:
+                version_path = self.get_path_from_identity(version.resource_identity)
+                FileSystemProvider.remove_file_if_exists(FileSystemProvider._to_extended_path(version_path), self._versions_dir)
+                self._delete_native_metadata_for_version_path(version_path)
+            FileSystemProvider.remove_file_if_exists(
+                FileSystemProvider._to_extended_path(os.path.join(self._content_dir, path)), self._content_dir
+            )
+
+    @contextlib.contextmanager
+    def _deletion_critical_section(self, resource_address: str, previous_version: Optional[str], if_match_etag: Optional[str] = None):
+        """Hold the write lock across a delete, re-checking the precondition inside it.
+
+        A handler that only pre-checks the etag and then calls the backend lets a write landing in between be
+        deleted even though the caller's token no longer matches what is there. Write avoids that by passing
+        the precondition down to the commit; delete does the same by re-checking under the very lock that
+        serializes version creation. Without a token the lock is still taken, so a delete never races a
+        half-finished write.
+        """
+        with self._write_lock():
+            self._check_preconditions(resource_address, previous_version, if_match_etag)
+            yield
 
     def move(
         self,
         source_resource_address: str,
         destination_resource_address: str,
         fail_if_exists: bool = False,
+        destination_previous_version: Optional[str] = None,
+        source_previous_version: Optional[str] = None,
+        *,
+        destination_if_match_etag: Optional[str] = None,
+        source_if_match_etag: Optional[str] = None,
     ) -> str:
         """Move/rename a resource to a new address.
 
         Creates a new version at the destination and removes the source. When
         fail_if_exists is True and a resource already exists at the destination,
         raises FileExistsError without writing or removing the source.
+
+        Both preconditions are enforced inside the write lock, not merely pre-checked by the handler. The
+        source one matters most: a handler that only pre-checks the source etag and then calls move() lets a
+        write landing in between be copied to the destination and then deleted while the caller gets OK —
+        exactly the lost update if_match_source_etag exists to prevent. The whole move therefore runs under a
+        single acquisition of the lock that serializes version creation, so the version checked is the version
+        moved and the version removed.
+
+        Raises:
+            EtagMismatchError: If source_previous_version or destination_previous_version is no longer the
+                latest version at its address, or source_if_match_etag / destination_if_match_etag no longer
+                matches the ETag there.
         """
         if self.is_dir(source_resource_address):
             raise ValueError("Cannot move folder addresses")
@@ -1139,17 +1465,34 @@ class FileSystemProvider(StorageBackendInterface):
             # even if it's the same one we'd "move" onto.
             if fail_if_exists:
                 raise FileExistsError(f"Resource already exists at {destination_resource_address}")
-            # Just return the current identity without doing anything
-            return self.create_identity_from_resource_address(source_resource_address)
+            # Still a conditional operation: the preconditions must hold before reporting success.
+            with self._write_lock():
+                self._check_preconditions(source_resource_address, source_previous_version, source_if_match_etag)
+                self._check_preconditions(destination_resource_address, destination_previous_version, destination_if_match_etag)
+                return self.create_identity_from_resource_address(source_resource_address)
 
-        # Get the source path
-        source_path = self.get_full_path_from_address(source_resource_address)
+        with self._write_lock():
+            # Re-check the source under the write lock and read its bytes while still holding it, so no write
+            # can land between the check and the copy.
+            self._check_preconditions(source_resource_address, source_previous_version, source_if_match_etag)
+            self._refuse_folder_destination(destination_resource_address, fail_if_exists)
+            source_path = self.get_full_path_from_address(source_resource_address)
+            with FileSystemProvider.safe_open(source_path, "rb") as source_file:
+                content = source_file.read()
 
-        # Copy to destination — propagates FileExistsError before source removal.
-        result_identity = self.copy(source_resource_address, destination_resource_address, fail_if_exists=fail_if_exists)
+            # Write the destination — propagates FileExistsError (and an EtagMismatchError from the
+            # destination precondition) before source removal.
+            result_identity = self._write_version_locked(
+                destination_resource_address,
+                content,
+                previous_version=destination_previous_version,
+                fail_if_exists=fail_if_exists,
+                if_match_etag=destination_if_match_etag,
+            )
 
-        # Remove source
-        self.remove_by_address(source_resource_address)
+            # Remove the source, re-asserting the same precondition at the point the bytes actually go away. The
+            # destination write above advanced nothing at the source, so the source etag still applies here.
+            self._remove_by_address_locked(source_resource_address, source_previous_version, if_match_etag=source_if_match_etag)
 
         return result_identity
 
@@ -1177,11 +1520,19 @@ class FileSystemProvider(StorageBackendInterface):
     def remove_empty_folder(self, resource_address: str) -> bool:
         self._ensure_writable("DeleteFolder")
         path = self.force_relative_path(resource_address)
+        if path == "":
+            # The root is the content directory itself. Removing it would leave the store
+            # unable to list or write anything, so deleting an empty root is a no-op.
+            # A populated root is still "not empty", except in hybrid mode, which never checks contents.
+            if self._test_folder_mode != FolderSimulationMode.PLACEHOLDER_FILE and os.listdir(
+                FileSystemProvider._to_extended_path(self._content_dir)
+            ):
+                return False
+            return True
         folder_path = os.path.join(self._content_dir, path)
         extended_folder_path = FileSystemProvider._to_extended_path(folder_path)
         if not os.path.isdir(extended_folder_path):
             return False
-        content = os.listdir(extended_folder_path)
         if self._test_folder_mode == FolderSimulationMode.PLACEHOLDER_FILE:
             FileSystemProvider.remove_file_if_exists(
                 FileSystemProvider._to_extended_path(os.path.join(folder_path, ".folder")), self._content_dir
@@ -1317,7 +1668,9 @@ class FileSystemProvider(StorageBackendInterface):
         return any(os.path.commonpath([abs_path, base]) == base for base in abs_base_paths)
 
     def force_relative_path(self, resource_address: str) -> str:
-        parsed_address = urllib.parse.urlparse(resource_address)
+        # urlparse separates a trailing ;version into params for HTTP(S).
+        # urlsplit keeps it in the path, where checkpoint filenames need it.
+        parsed_address = urllib.parse.urlsplit(resource_address)
         base_address = urllib.parse.urlparse(self._base_uri)
         if parsed_address.scheme != base_address.scheme:
             raise ValueError(f"Unsupported scheme: {parsed_address.scheme}, service is configured for '{base_address.scheme}' scheme")
@@ -1475,7 +1828,7 @@ class FileSystemProvider(StorageBackendInterface):
     def _metadata_namespace_dir(self, namespace: Optional[str]) -> str:
         resolved = self._resolve_namespace(namespace)
         encoded = FileSystemProvider.string_to_base64(resolved)
-        # Mirror the chunking used in ``_metadata_path_for_resource`` so a
+        # Mirror the chunking used in ``_metadata_path_for_key`` so a
         # 256-character namespace (which base64-encodes to ~344 chars) cannot
         # blow past typical filesystem component limits.
         chunk_size = 63
@@ -1485,25 +1838,47 @@ class FileSystemProvider(StorageBackendInterface):
             return os.path.join(self._metadata_dir, *chunks)
         return os.path.join(self._metadata_dir, encoded)
 
+    # The path separator older builds used in the metadata key of a resource identity: os.sep, so "\\" on Windows.
+    # A class attribute so tests can emulate Windows (ntpath.sep) on any platform.
+    _LEGACY_IDENTITY_METADATA_SEP = os.sep
+
+    def _metadata_relative_key(self, metadata_uri: str) -> str:
+        """The "/"-separated relative path a metadata_uri is keyed by (before base64 encoding)."""
+        if self.is_address_valid(metadata_uri):
+            # Optimization possible - this is a valid resource_address, we can shorten the id
+            return self.force_relative_path(metadata_uri)
+        # This will raise if this is not an identity, but that should have been checked beforehand
+        full_path = self.get_path_from_identity(metadata_uri)
+        if FileSystemProvider._is_sub_path(full_path, self._versions_dir):
+            # "/"-separated like force_relative_path(), so an identity and the versioned address of the same
+            # version share one metadata file on Windows too, as they do on POSIX.
+            return os.path.relpath(full_path, self._versions_dir).replace(os.sep, "/")
+        raise ValueError("Identity does not reference versions directory, invalid argument")
+
     def _metadata_path_for_resource(self, metadata_uri: str, namespace: Optional[str] = None) -> str:
-        """Get the metadata file path for a metadata_uri.
+        """Get the metadata file path for a metadata_uri."""
+        return self._metadata_path_for_key(self._metadata_relative_key(metadata_uri), namespace)
+
+    def _legacy_metadata_path_for_resource(self, metadata_uri: str, namespace: Optional[str] = None) -> Optional[str]:
+        """The metadata file older builds used for a metadata_uri, where it differs from _metadata_path_for_resource().
+
+        Before metadata keys were "/"-separated, a resource identity of a nested path was keyed with os.sep, so on
+        Windows "folder\\file;0" instead of "folder/file;0". Reads merge that file in, and the next write moves its
+        contents to the current key (see _load_metadata()). None where the two keys coincide (always on POSIX).
+        """
+        relative_key = self._metadata_relative_key(metadata_uri)
+        legacy_key = relative_key.replace("/", self._LEGACY_IDENTITY_METADATA_SEP)
+        if legacy_key == relative_key:
+            return None
+        return self._metadata_path_for_key(legacy_key, namespace)
+
+    def _metadata_path_for_key(self, relative_key: str, namespace: Optional[str] = None) -> str:
+        """The metadata file path of a relative key in a namespace.
 
         To handle very long paths, the encoded filename is split into chunks
         of 64 characters, creating a reproducible directory structure.
         """
-        if self.is_address_valid(metadata_uri):
-            # Optimization possible - this is a valid resource_address, we can shorten the id
-            relative_path = self.force_relative_path(metadata_uri)
-            encoded = self.string_to_base64(relative_path)
-        else:
-            # This will raise if this is not an identity, but that should have been checked beforehand
-            full_path = FileSystemProvider.get_path_from_identity(metadata_uri)
-            if FileSystemProvider._is_sub_path(full_path, self._versions_dir):
-                rel_path = os.path.relpath(full_path, self._versions_dir)
-                encoded = self.string_to_base64(rel_path)
-            else:
-                raise ValueError("Identity does not reference versions directory, invalid argument")
-
+        encoded = self.string_to_base64(relative_key)
         namespace_dir = self._metadata_namespace_dir(namespace)
 
         # Split long encoded strings into directory structure to avoid filesystem limits
@@ -1651,16 +2026,29 @@ class FileSystemProvider(StorageBackendInterface):
         if os.path.exists(extended_support_scope_path):
             os.remove(extended_support_scope_path)
 
-    def _upload_session_native_metadata_path(self, upload_id: str) -> str:
-        if not re.match(r"^[a-zA-Z0-9_-]+$", upload_id):
+    def _upload_session_path(self, upload_id: str) -> str:
+        """Return the directory of a multipart upload session, after validating the client-supplied upload id.
+
+        Raises:
+            ValueError: If upload_id could name anything but a session directory directly under uploads/.
+        """
+        if (
+            not isinstance(upload_id, str)
+            or not _UPLOAD_ID_PATTERN.fullmatch(upload_id)
+            # Case-folded: on case-insensitive filesystems (Windows, macOS) any spelling names the reserved directory
+            or upload_id.casefold() == os.path.basename(self._redirect_upload_native_metadata_root()).casefold()
+        ):
             raise ValueError("Invalid upload_id - must be alphanum with _ and - only!")
-        return os.path.join(self._uploads_dir, upload_id, "native_metadata.json")
+        return os.path.join(self._uploads_dir, upload_id)
+
+    def _upload_session_native_metadata_path(self, upload_id: str) -> str:
+        return os.path.join(self._upload_session_path(upload_id), "native_metadata.json")
 
     def _redirect_upload_native_metadata_root(self) -> str:
         return os.path.join(self._uploads_dir, "redirect_native_metadata")
 
     def _redirect_upload_native_metadata_path(self, upload_token: str) -> str:
-        if not re.match(r"^[a-zA-Z0-9_-]+$", upload_token):
+        if not _UPLOAD_ID_PATTERN.fullmatch(upload_token):
             raise ValueError("Invalid redirect upload token - must be alphanum with _ and - only!")
         return os.path.join(self._redirect_upload_native_metadata_root(), upload_token, "native_metadata.json")
 
@@ -1691,12 +2079,27 @@ class FileSystemProvider(StorageBackendInterface):
                 logging.warning(f"Failed to prune redirect upload native metadata '{entry.path}': {e}")
 
     def _load_metadata(self, metadata_uri: str, namespace: Optional[str] = None) -> Dict[str, Dict]:
-        """Load metadata for a given metadata_uri."""
-        metadata_path = self._metadata_path_for_resource(metadata_uri, namespace)
+        """Load metadata for a given metadata_uri.
+
+        Also reads the legacy key of older builds (see _legacy_metadata_path_for_resource()), so per-version
+        metadata written on Windows before the keys became "/"-separated is still found. Both files can exist (an
+        identity's metadata under the legacy key, its versioned address's under the current one): the entries are
+        merged, and where both hold a key the current file wins. _save_metadata() writes this merged view to the
+        current key and only then removes the legacy file, which migrates it without losing an entry.
+        """
+        legacy_path = self._legacy_metadata_path_for_resource(metadata_uri, namespace)
+        merged: Dict[str, Dict] = {}
+        for path in (legacy_path, self._metadata_path_for_resource(metadata_uri, namespace)):
+            if path is not None:
+                merged.update(self._read_metadata_file(path))
+        return merged
+
+    @staticmethod
+    def _read_metadata_file(metadata_path: str) -> Dict[str, Dict]:
+        """The entries of one metadata file, or {} when it is missing or unreadable."""
         extended_metadata_path = FileSystemProvider._to_extended_path(metadata_path)
         if not os.path.exists(extended_metadata_path):
             return {}
-
         try:
             with open(extended_metadata_path, "r", encoding="utf-8") as f:
                 return json.load(f)
@@ -1705,13 +2108,21 @@ class FileSystemProvider(StorageBackendInterface):
             return {}
 
     def _save_metadata(self, metadata_uri: str, metadata: Dict[str, Dict], namespace: Optional[str] = None) -> None:
-        """Save metadata for a metadata_uri."""
+        """Save metadata for a metadata_uri: the full set of entries, as _load_metadata() returned it and the
+        caller changed it, legacy entries included, so the legacy file can be removed afterwards."""
         metadata_path = self._metadata_path_for_resource(metadata_uri, namespace)
         extended_metadata_path = FileSystemProvider._to_extended_path(metadata_path)
         os.makedirs(FileSystemProvider._to_extended_path(os.path.dirname(metadata_path)), exist_ok=True)
 
         with open(extended_metadata_path, "w", encoding="utf-8") as f:
             json.dump(metadata, f, indent=2, ensure_ascii=False)
+        # The current key now holds the merged entries _load_metadata() read from both files: drop the legacy file.
+        self._remove_legacy_metadata(metadata_uri, namespace)
+
+    def _remove_legacy_metadata(self, metadata_uri: str, namespace: Optional[str] = None) -> None:
+        legacy_path = self._legacy_metadata_path_for_resource(metadata_uri, namespace)
+        if legacy_path is not None and os.path.exists(FileSystemProvider._to_extended_path(legacy_path)):
+            os.remove(FileSystemProvider._to_extended_path(legacy_path))
 
     def _generate_etag(self, value: str) -> str:
         """Generate an ETag for a metadata value."""
@@ -1809,18 +2220,24 @@ class FileSystemProvider(StorageBackendInterface):
             extended_metadata_path = FileSystemProvider._to_extended_path(metadata_path)
             if os.path.exists(extended_metadata_path):
                 os.remove(extended_metadata_path)
+            # Else the read fallback would bring the deleted entries back from the legacy key.
+            self._remove_legacy_metadata(metadata_uri, namespace)
 
     def encode_upload_id(
         self,
         upload_id: str,
         previous_version: str | None = None,
         fail_if_exists: bool = False,
+        *,
+        if_match_etag: str | None = None,
     ) -> str:
         """Encode an upload identifier."""
 
         payload: dict = {"upload_id": upload_id}
         if previous_version:
             payload["previous_version"] = previous_version
+        if if_match_etag is not None:
+            payload["if_match_etag"] = if_match_etag
         if fail_if_exists:
             payload["fail_if_exists"] = True
         return json.dumps(payload)
@@ -1837,8 +2254,7 @@ class FileSystemProvider(StorageBackendInterface):
             if not isinstance(decoded, dict):
                 raise ValueError("Upload identifier must be a JSON dictionary.")
 
-            if not re.match(r"^[a-zA-Z0-9_-]+$", decoded["upload_id"]):
-                raise ValueError("Invalid upload_id - must be alphanum with _ and - only!")
+            self._upload_session_path(decoded["upload_id"])  # validates the id
             return (
                 decoded["upload_id"],
                 decoded.get("previous_version", None),
@@ -1846,6 +2262,14 @@ class FileSystemProvider(StorageBackendInterface):
             )
         except (KeyError, ValueError) as error:
             raise ValueError("Upload identifier is invalid.") from error
+
+    def decode_upload_if_match_etag(self, value: str) -> str | None:
+        """Return the if_match_etag encoded into an upload identifier, or None. See encode_upload_id()."""
+        self.decode_upload_id(value)  # same validation as the other fields
+        if_match_etag = json.loads(value).get("if_match_etag")
+        if if_match_etag is not None and not isinstance(if_match_etag, str):
+            raise ValueError("Upload identifier is invalid.")
+        return if_match_etag
 
     @staticmethod
     def paths_eq(path1, path2) -> bool:
@@ -2070,6 +2494,7 @@ class FileSystemProvider(StorageBackendInterface):
                 raise HTTPException(412, "Write is not allowed: the storage is read-only.")
             native_metadata = {}
             previous_version = None
+            if_match_etag = None
             fail_if_exists = False
             header_upload_token = request.headers.get(REDIRECT_NATIVE_METADATA_HEADER)
             if path_upload_token is not None and header_upload_token not in (None, path_upload_token):
@@ -2096,6 +2521,7 @@ class FileSystemProvider(StorageBackendInterface):
                     raise HTTPException(400, "Redirect upload token is bound to a different resource address")
                 native_metadata = upload_state.native_metadata
                 previous_version = upload_state.previous_version
+                if_match_etag = upload_state.if_match_etag
                 fail_if_exists = upload_state.fail_if_exists
 
             if native_metadata:
@@ -2112,12 +2538,13 @@ class FileSystemProvider(StorageBackendInterface):
                     previous_version=previous_version,
                     fail_if_exists=fail_if_exists,
                     native_metadata=native_metadata,
+                    if_match_etag=if_match_etag,
                 )
             except EtagMismatchError as e:
                 raise HTTPException(412, str(e)) from e
             except FileExistsError as e:
                 raise HTTPException(409, str(e)) from e
-            version_path = FileSystemProvider.get_path_from_identity(resource_identity)
+            version_path = self.get_path_from_identity(resource_identity)
             relative_version_path = os.path.relpath(version_path, backend._versions_dir)
             return JSONResponse(headers={"x-nvidia-storage-upload-location": relative_version_path}, content={})
 
@@ -2137,23 +2564,33 @@ class FileSystemProvider(StorageBackendInterface):
 
         @app.post("/upload_part/{upload_id}/{part_number}/{resource_address:path}")
         async def upload_file_part(request: Request, upload_id: str, part_number: str, resource_address: str = Path(...)):
-            """Upload a single part of a multipart upload."""
-            if not part_number.isdigit() or int(part_number) < 0:
+            """Upload a single part of a multipart upload.
+
+            The part is stored at a location derived only from the upload session (upload_id, part_number);
+            resource_address is part of the URL for readability and is not used to build any path.
+            """
+            if backend._read_only:
+                raise HTTPException(412, "Write is not allowed: the storage is read-only.")
+            if not _PART_NUMBER_PATTERN.fullmatch(part_number) or int(part_number) > _MAX_PART_NUMBER:
                 raise HTTPException(400, "Invalid part_number")
             if "demo-multipart-upload" not in request.headers:
                 raise HTTPException(400, "Client did not supply headers returned by multipart prepare part")
-
-            upload_id_path = os.path.join(backend._uploads_dir, upload_id)
-            path = os.path.join(upload_id_path, part_number, resource_address)
-
-            if not FileSystemProvider.safe_exists(upload_id_path):
-                # Pretend we're a third party server which doesn't know the upload has been aborted
-                return JSONResponse(content={"filename": resource_address, "location": path}, headers={"local-file": path})
-
-            FileSystemProvider.safe_makedirs(FileSystemProvider.safe_dirname(path), exist_ok=True)
-            with FileSystemProvider.safe_open(path, "wb") as f:
-                f.write(await request.body())
-            return JSONResponse(content={"filename": resource_address, "location": path}, headers={"local-file": path})
+            # Answer late or bogus parts before reading the body; store_upload_part checks again for a session
+            # that is completed or aborted while the body streams in.
+            try:
+                backend._upload_session_path(upload_id)
+            except ValueError as e:
+                raise HTTPException(400, str(e)) from e
+            if not backend.upload_session_exists(upload_id):
+                raise HTTPException(404, f"Upload session {upload_id} not found")
+            try:
+                receipt = backend.store_upload_part(upload_id, int(part_number), await request.body())
+            except ValueError as e:
+                raise HTTPException(400, str(e)) from e
+            except FileNotFoundError as e:
+                # Like a third party store answering for an unknown, completed or aborted upload (S3: NoSuchUpload)
+                raise HTTPException(404, str(e)) from e
+            return JSONResponse(content={}, headers={UPLOAD_PART_RECEIPT_HEADER: receipt})
 
     # =============================================================================
     # Redirect URL Construction for Identity-based Reads
@@ -2176,10 +2613,13 @@ class FileSystemProvider(StorageBackendInterface):
         if not upload_location:
             raise ValueError("Missing x-nvidia-storage-upload-location header")
 
+        version_path = os.path.join(self._versions_dir, upload_location)
+        # The header comes back from the client: only accept a location inside the versions area.
+        if os.path.isabs(upload_location) or not FileSystemProvider._is_sub_path(version_path, self._versions_dir):
+            raise ValueError(f"Invalid value for x-nvidia-storage-upload-location: {upload_location}")
         if not self._version_path_exists(upload_location):
             raise FileNotFoundError(f"Invalid value for x-nvidia-storage-upload-location: {upload_location}")
 
-        version_path = os.path.join(self._versions_dir, upload_location)
         info = self._stat(version_path)
 
         return RedirectUploadResult(
@@ -2194,11 +2634,13 @@ class FileSystemProvider(StorageBackendInterface):
         resource_address: Optional[str] = None,
         previous_version: Optional[str] = None,
         fail_if_exists: bool = False,
+        if_match_etag: Optional[str] = None,
     ) -> Optional[str]:
         """Create one-time redirect state and return its bearer token."""
-        if not native_metadata and previous_version is None and not fail_if_exists:
+        conditional = previous_version is not None or if_match_etag is not None or fail_if_exists
+        if not native_metadata and not conditional:
             return None
-        if (previous_version is not None or fail_if_exists) and resource_address is None:
+        if conditional and resource_address is None:
             raise ValueError("conditional redirect uploads must bind a resource address")
 
         self._prune_redirect_upload_native_metadata()
@@ -2214,6 +2656,7 @@ class FileSystemProvider(StorageBackendInterface):
                 {
                     "resource_address": resource_address,
                     "previous_version": previous_version,
+                    "if_match_etag": if_match_etag,
                     "fail_if_exists": fail_if_exists,
                 },
                 state_file,
@@ -2243,14 +2686,17 @@ class FileSystemProvider(StorageBackendInterface):
                 state = json.load(state_file)
             resource_address = state.get("resource_address")
             previous_version = state.get("previous_version")
+            if_match_etag = state.get("if_match_etag")
             fail_if_exists = state.get("fail_if_exists", False)
             if resource_address is not None and not isinstance(resource_address, str):
                 raise ValueError("redirect upload resource address is invalid")
             if previous_version is not None and not isinstance(previous_version, str):
                 raise ValueError("redirect upload previous version is invalid")
+            if if_match_etag is not None and not isinstance(if_match_etag, str):
+                raise ValueError("redirect upload if_match_etag is invalid")
             if not isinstance(fail_if_exists, bool):
                 raise ValueError("redirect upload fail_if_exists is invalid")
-            return RedirectUploadState(resource_address, native_metadata, previous_version, fail_if_exists)
+            return RedirectUploadState(resource_address, native_metadata, previous_version, fail_if_exists, if_match_etag)
         except (OSError, json.JSONDecodeError, AttributeError) as e:
             raise ValueError("redirect upload state is invalid") from e
         finally:
@@ -2273,24 +2719,96 @@ class FileSystemProvider(StorageBackendInterface):
 
     def create_upload_session(self, upload_id: str, native_metadata: Optional[Dict[str, Any]] = None) -> None:
         """Create a new multipart upload session."""
-        upload_id_path = os.path.join(self._uploads_dir, upload_id)
+        upload_id_path = self._upload_session_path(upload_id)
         self.safe_makedirs(upload_id_path, exist_ok=True)
         self._save_native_metadata_file(self._upload_session_native_metadata_path(upload_id), native_metadata)
 
-    def get_upload_part_path(self, upload_id: str, part_number: int, resource_address: str) -> str:
-        """Get the filesystem path where an upload part should be stored."""
-        relative_path = self.force_relative_path(resource_address)
-        return os.path.join(self._uploads_dir, upload_id, str(part_number), relative_path)
+    def get_upload_part_path(self, upload_id: str, part_number: int, resource_address: Optional[str] = None) -> str:
+        """Get the filesystem path where an upload part is stored: uploads/<upload_id>/part-<part_number>.
+
+        The path is derived from the upload session only. resource_address is accepted for interface
+        compatibility and ignored, so no client-supplied address can steer where a part is written or read.
+
+        Raises:
+            ValueError: If upload_id or part_number is invalid, or the path would leave the session directory.
+        """
+        if isinstance(part_number, bool) or not isinstance(part_number, int) or not 0 <= part_number <= _MAX_PART_NUMBER:
+            raise ValueError(f"Invalid part_number: {part_number}")
+        session_path = self._upload_session_path(upload_id)
+        part_path = os.path.join(session_path, f"part-{part_number}")
+        # Resolves symlinks: a session directory that links elsewhere must not redirect part I/O.
+        if not FileSystemProvider._is_sub_path(part_path, self._uploads_dir):
+            raise ValueError(f"Upload part path is outside of the upload area: upload_id {upload_id}")
+        return part_path
+
+    @staticmethod
+    def _upload_part_receipt(data: bytes) -> str:
+        return hashlib.sha256(data).hexdigest()
+
+    def store_upload_part(self, upload_id: str, part_number: int, data: bytes) -> str:
+        """Store one part of an existing multipart upload session and return its receipt.
+
+        Returns:
+            The opaque receipt the client must hand back in the UPLOAD_PART_RECEIPT_HEADER completion header.
+
+        Raises:
+            ValueError: If upload_id or part_number is invalid.
+            FileNotFoundError: If no session with this upload_id exists (never started, completed or aborted).
+        """
+        self._ensure_writable("Upload part")
+        part_path = self.get_upload_part_path(upload_id, part_number)
+        if not self.safe_isdir(self._upload_session_path(upload_id)):
+            raise FileNotFoundError(f"No active multipart upload for upload id {upload_id}")
+        # Write to a temporary sibling and rename, so a concurrent completion never reads a half-written part.
+        # The session directory is never (re)created here: if it was removed meanwhile, open() fails.
+        temp_path = f"{part_path}.{uuid.uuid4().hex}.tmp"
+        try:
+            with self.safe_open(temp_path, "wb") as part_file:
+                part_file.write(data)
+            os.replace(FileSystemProvider._to_extended_path(temp_path), FileSystemProvider._to_extended_path(part_path))
+        except FileNotFoundError as e:
+            raise FileNotFoundError(f"No active multipart upload for upload id {upload_id}") from e
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(FileSystemProvider._to_extended_path(temp_path))
+        return self._upload_part_receipt(data)
+
+    def read_upload_part(self, upload_id: str, part_number: int, completion_headers: Dict[str, str]) -> bytes:
+        """Return the bytes of a stored part, after checking the client's completion headers against it.
+
+        The part is located from the server-side session only; completion_headers (client input) are used just to
+        verify that the client completes the part it uploaded.
+
+        Raises:
+            ValueError: If the receipt header is missing or does not match the stored part, or the ids are invalid.
+            FileNotFoundError: If the part was never uploaded to this session.
+        """
+        headers = {name.lower(): value for name, value in completion_headers.items()}
+        receipt = headers.get(UPLOAD_PART_RECEIPT_HEADER)
+        if not receipt:
+            raise ValueError(f"part {part_number} is missing the required header {UPLOAD_PART_RECEIPT_HEADER}")
+        part_path = self.get_upload_part_path(upload_id, part_number)
+        if not self.safe_isfile(part_path):
+            raise FileNotFoundError(f"part {part_number} was not uploaded to upload id {upload_id}")
+        with self.safe_open(part_path, "rb") as part_file:
+            data = part_file.read()
+        # Compare bytes: compare_digest() rejects non-ASCII str with TypeError, and the receipt is client input.
+        if not hmac.compare_digest(self._upload_part_receipt(data).encode("ascii"), receipt.encode("utf-8", "surrogatepass")):
+            raise ValueError(f"part {part_number} does not match the {UPLOAD_PART_RECEIPT_HEADER} returned by its upload")
+        return data
 
     def cleanup_upload_session(self, upload_id: str) -> None:
         """Clean up resources for a completed or aborted upload session."""
-        upload_id_path = os.path.join(self._uploads_dir, upload_id)
+        upload_id_path = self._upload_session_path(upload_id)
         self.remove_file_if_exists(upload_id_path, self._uploads_dir)
 
     def upload_session_exists(self, upload_id: str) -> bool:
         """Check if an upload session exists."""
-        upload_id_path = os.path.join(self._uploads_dir, upload_id)
-        return self.safe_exists(upload_id_path)
+        try:
+            upload_id_path = self._upload_session_path(upload_id)
+        except ValueError:
+            return False
+        return self.safe_isdir(upload_id_path)
 
     def get_upload_session_native_metadata(self, upload_id: str) -> Dict[str, Any]:
         """Return native metadata bound to a multipart upload session."""
@@ -2308,7 +2826,7 @@ class FileSystemProvider(StorageBackendInterface):
             "redirect_target_url": url,
             "method": "POST",
             "additional_headers": [("demo-multipart-upload", "1")],
-            "completion_header_names": ["local-file"],
+            "completion_header_names": [UPLOAD_PART_RECEIPT_HEADER],
         }
 
     # =============================================================================

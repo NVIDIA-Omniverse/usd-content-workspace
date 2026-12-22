@@ -1,17 +1,12 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use axum::{
-    body::Body,
-    extract::{self, State},
-    response::Response as AxumResponse,
-    routing::*,
-};
-use http::{HeaderMap, StatusCode};
+use axum::{body::Body, extract::State, response::Response as AxumResponse, routing::*};
+use http::StatusCode;
 use serde::{Deserialize, Serialize};
 use storage_core::ingress::{OpenAPI, ToGrpcService, ToRestService};
-use storage_core::traits::{async_trait, Extensions, MetadataMap};
-use storage_core_util::error_limited;
+use storage_core::traits::{async_trait, MetadataMap};
+use storage_core_util::{axum::JsonRequestParts, error_limited};
 use tonic::Status;
 use utoipa::{OpenApi, ToSchema};
 
@@ -95,14 +90,13 @@ where
 /// The say_hello function is the actual handler for the say_hello endpoint.
 /// It marshalls the request and response into the appropriate formats for the Greeter Service.
 async fn say_hello<S: GreeterTrait>(
-    headers: HeaderMap,
     State(state): State<Greeter<S>>,
-    extract::Json(payload): extract::Json<HelloBody>,
+    JsonRequestParts(headers, extensions, payload): JsonRequestParts<HelloBody>,
 ) -> Result<AxumResponse, StatusCode> {
     let request = HelloRequest { name: payload.name };
     let result = state
         .greeter
-        .say_hello(tonic::Request::from_parts(MetadataMap::from_headers(headers), Extensions::new(), request).into())
+        .say_hello(tonic::Request::from_parts(MetadataMap::from_headers(headers), extensions, request).into())
         .await;
 
     match result {

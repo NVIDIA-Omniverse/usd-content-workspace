@@ -188,3 +188,78 @@ pub mod v1beta {
         }
     }
 }
+
+pub mod v1beta2 {
+    use crate::common::clients::metadata::types::v1beta2::*;
+    use async_stream::try_stream;
+    use futures::{stream::BoxStream, TryStreamExt};
+    use storage_service_protos::nvidia::omniverse::metadata::v1beta2::metadata_service_client::MetadataServiceClient;
+    use tonic::{transport::Channel, Status};
+
+    use crate::common::clients::utils::grpc::request_with_headers;
+
+    #[derive(Debug, Clone)]
+    pub struct Client {
+        client: MetadataServiceClient<Channel>,
+    }
+
+    impl Client {
+        pub fn new(channel: Channel) -> Self {
+            Self {
+                client: MetadataServiceClient::new(channel),
+            }
+        }
+
+        pub fn get_metadata_batch(
+            &self,
+            request: GetMetadataBatchRequest,
+        ) -> BoxStream<'static, Result<GetMetadataBatchResponse, Status>> {
+            let mut client = self.client.clone();
+            Box::pin(try_stream! {
+                let mut responses = client.get_metadata_batch(request_with_headers(request)).await?.into_inner();
+                while let Some(response) = responses.try_next().await? {
+                    yield response;
+                }
+            })
+        }
+
+        pub fn query_metadata(
+            &self,
+            request: QueryMetadataRequest,
+        ) -> BoxStream<'static, Result<QueryMetadataResponse, Status>> {
+            let mut client = self.client.clone();
+            Box::pin(try_stream! {
+                let mut responses = client.query_metadata(request_with_headers(request)).await?.into_inner();
+                while let Some(response) = responses.try_next().await? {
+                    yield response;
+                }
+            })
+        }
+
+        pub fn update_metadata_batch(
+            &self,
+            request: UpdateMetadataBatchRequest,
+        ) -> BoxStream<'static, Result<UpdateMetadataBatchResponse, Status>> {
+            let mut client = self.client.clone();
+            Box::pin(try_stream! {
+                let mut responses = client.update_metadata_batch(request_with_headers(request)).await?.into_inner();
+                while let Some(response) = responses.try_next().await? {
+                    yield response;
+                }
+            })
+        }
+
+        pub fn delete_metadata_batch(
+            &self,
+            request: DeleteMetadataBatchRequest,
+        ) -> BoxStream<'static, Result<DeleteMetadataBatchResponse, Status>> {
+            let mut client = self.client.clone();
+            Box::pin(try_stream! {
+                let mut responses = client.delete_metadata_batch(request_with_headers(request)).await?.into_inner();
+                while let Some(response) = responses.try_next().await? {
+                    yield response;
+                }
+            })
+        }
+    }
+}

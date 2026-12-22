@@ -24,7 +24,7 @@ class TokenDecoder(Protocol):
 # The identity backend is selected by the first-class principal_source enum.
 # token_verification_type is no longer the dispatch key; it is retained only as
 # the OIDC config datum distinguishing the jwt validating decoder from the
-# opaque introspection decoder (SR-1.5).
+# opaque introspection decoder.
 _DECODER_MODULES = {
     PrincipalSource.JWT: jwt_decoder,
     PrincipalSource.OPAQUE: opaque_token_decoder,

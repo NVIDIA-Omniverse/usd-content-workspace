@@ -17,11 +17,11 @@ Kubernetes discovery is enabled by default. A deployment can instead use static 
 (auto-discovery-service-index-architecture)=
 ## Architecture
 
-In Kubernetes mode, Service and Contour HTTPProxy changes trigger reconciliation, and a periodic interval provides a fallback trigger. Each reconciliation lists the current resources, filters to opted-in Services, calls `CapabilitiesService.ListServices` on each target, resolves addresses, and replaces the internal and external catalog snapshots when they change.
+In Kubernetes mode, Service and Contour HTTPProxy changes trigger reconciliation, and a periodic interval provides a fallback trigger. Each reconciliation lists the current resources, filters to opted-in Services, queries each target's Capabilities API (gRPC `CapabilitiesService.ListServices`, or REST `GET /v1beta/services` when the target has no gRPC port), resolves addresses, and replaces the internal and external catalog snapshots when they change.
 
 The internal HTTP listener serves entries using cluster DNS addresses. The external listener serves only entries for which an explicit external address or suitable HTTPProxy route can be resolved. Both listeners expose the same service-specific HTTP paths, but they read different catalog snapshots.
 
-In static mode, configured gRPC targets are queried directly at the reconciliation interval. Static entries are published to both catalog views, and no Kubernetes API access is attempted.
+In static mode, configured targets are queried directly at the reconciliation interval, through gRPC or, for REST-only entries, the REST Capabilities API. Static entries are published to both catalog views, and no Kubernetes API access is attempted.
 
 (auto-discovery-service-index-contents)=
 ## Contents

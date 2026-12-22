@@ -16,82 +16,20 @@
 use crate::{
     Meta, MetadataConfig, MetadataStorage, PageResult, Policy, PolicyDbBatch, PolicyQueryBatch,
     PolicyStorage, PolicyUpsertResult, ResourceTypeMeta, ServiceMeta, StorageErr, StorageErrKind,
+    MIN_POLICY_ORDER,
 };
 use async_trait::async_trait;
-use permission_core::{process_policy, Action, Group, PolicyId, Principal, Resource};
-use serde::Deserialize;
-use std::path::PathBuf;
-use std::sync::Arc;
+use permission_core::{process_policy, Action, Group, PolicyErr, PolicyId, Principal, Resource};
+use serde::{Deserialize, Deserializer};
+use std::borrow::Cow;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use tokio::fs;
 use tokio::sync::RwLock;
 use tracing::info;
 
 const SYSTEM_CREATED_BY: &str = "SYSTEM";
-
-/// Watches a file for modifications and caches its raw content.
-/// Reloads the file only when the modification time changes.
-pub struct WatchedFile {
-    pub file_path: PathBuf,
-    content: Arc<RwLock<String>>,
-    last_modified: Arc<RwLock<Option<std::time::SystemTime>>>,
-}
-
-impl WatchedFile {
-    pub fn new(file_path: PathBuf) -> Self {
-        Self {
-            file_path,
-            content: Arc::new(RwLock::new(String::new())),
-            last_modified: Arc::new(RwLock::new(None)),
-        }
-    }
-
-    /// Reloads the file content if the file has been modified since the last read.
-    /// Returns `true` if the file was reloaded, `false` if it was unchanged.
-    pub async fn load(&self) -> Result<bool, StorageErr> {
-        let file_meta = fs::metadata(&self.file_path)
-            .await
-            .map_err(|e| StorageErr {
-                msg: format!(
-                    "Failed to read file metadata for {:?}: {}",
-                    self.file_path, e
-                ),
-                kind: StorageErrKind::Internal,
-            })?;
-
-        let modified = file_meta.modified().map_err(|e| StorageErr {
-            msg: format!(
-                "Failed to get modification time for {:?}: {}",
-                self.file_path, e
-            ),
-            kind: StorageErrKind::Internal,
-        })?;
-
-        let should_reload = {
-            let last = self.last_modified.read().await;
-            last.is_none() || last.unwrap() < modified
-        };
-
-        if should_reload {
-            let content = fs::read_to_string(&self.file_path)
-                .await
-                .map_err(|e| StorageErr {
-                    msg: format!("Failed to read file {:?}: {}", self.file_path, e),
-                    kind: StorageErrKind::Internal,
-                })?;
-
-            *self.content.write().await = content;
-            *self.last_modified.write().await = Some(modified);
-            info!("File reloaded: {:?}", self.file_path);
-            Ok(true)
-        } else {
-            Ok(false)
-        }
-    }
-
-    pub async fn content(&self) -> tokio::sync::RwLockReadGuard<'_, String> {
-        self.content.read().await
-    }
-}
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct PolicyConfig {
@@ -101,7 +39,7 @@ pub struct PolicyConfig {
 #[derive(Clone, Debug, Deserialize)]
 pub struct PolicyEntry {
     pub policy: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_policy_order")]
     pub order: Option<i32>,
     /// Optional free-form administrator note. Preserved verbatim and surfaced
     /// alongside the policy; never participates in Cedar evaluation.
@@ -109,12 +47,41 @@ pub struct PolicyEntry {
     pub comment: Option<String>,
 }
 
-fn matches_filter<T: PartialEq>(policy_field: &Option<T>, filter: Option<&T>) -> bool {
+fn deserialize_policy_order<'de, D>(deserializer: D) -> Result<Option<i32>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let order = Option::<i32>::deserialize(deserializer)?;
+    match order {
+        Some(order) if order < MIN_POLICY_ORDER => Err(serde::de::Error::custom(format!(
+            "policy order must be at least {MIN_POLICY_ORDER}, got {order}"
+        ))),
+        _ => Ok(order),
+    }
+}
+
+fn matches_filter<T>(
+    policy_field: &Option<T>,
+    filter: Option<&T>,
+    same: impl Fn(&T, &T) -> bool,
+) -> bool {
     match (policy_field, filter) {
         (None, _) => true,
         (Some(_), None) => false,
-        (Some(val), Some(filter)) => val == filter,
+        (Some(val), Some(filter)) => same(val, filter),
     }
+}
+
+/// Mirrors the SQL `principal = $1` predicate: principals are matched by id
+/// only, ignoring the request's `info` claims.
+fn same_principal(a: &Principal, b: &Principal) -> bool {
+    a.id == b.id
+}
+
+/// Mirrors the SQL `resource = $1` predicate: resources are matched by type
+/// and id only, ignoring the request's `data` attributes.
+fn same_resource(a: &Resource, b: &Resource) -> bool {
+    a.kind == b.kind && a.id == b.id
 }
 
 /// Mirrors the SQL `principal_group IS NULL OR principal_group = ANY($groups)`
@@ -135,36 +102,40 @@ fn matches_group_membership(policy_group: &Option<Group>, groups: &[String]) -> 
 fn matches_hierarchy(policy_prefix: &Option<Resource>, prefixes: &[Resource]) -> bool {
     match policy_prefix {
         None => true,
-        Some(prefix) => prefixes.iter().any(|p| p == prefix),
+        Some(prefix) => prefixes.iter().any(|p| same_resource(p, prefix)),
     }
 }
 
+/// Rewrites the Cedar text of a policy read from the config file before its
+/// scopes are inferred, for example to apply URL remapping.
+pub type PolicyTextRewriter = Arc<dyn Fn(&str) -> Result<String, PolicyErr> + Send + Sync>;
+
+/// Read-only policy storage backed by a YAML policy file. `initialize` reads
+/// the file once; later changes to the file apply only to a new storage.
 pub struct ConfigFilePolicyStorage {
-    file: WatchedFile,
-    policies: RwLock<Vec<Policy>>,
+    file_path: PathBuf,
+    policies: OnceLock<Vec<Policy>>,
+    rewriter: Option<PolicyTextRewriter>,
 }
 
 impl ConfigFilePolicyStorage {
     pub fn new(file_path: PathBuf) -> Self {
         Self {
-            file: WatchedFile::new(file_path),
-            policies: RwLock::new(Vec::new()),
+            file_path,
+            policies: OnceLock::new(),
+            rewriter: None,
         }
     }
 
-    async fn load(&self) -> Result<(), StorageErr> {
-        let changed = self.file.load().await?;
-        if !changed {
-            return Ok(());
-        }
+    /// Applies `rewriter` to every policy when `initialize` loads the file.
+    pub fn with_policy_rewriter(mut self, rewriter: PolicyTextRewriter) -> Self {
+        self.rewriter = Some(rewriter);
+        self
+    }
 
-        let content = self.file.content().await;
-
-        let config: PolicyConfig = serde_norway::from_str(&content).map_err(|e| StorageErr {
-            msg: format!(
-                "Failed to parse policy file {:?}: {}",
-                self.file.file_path, e
-            ),
+    fn parse(&self, content: &str) -> Result<Vec<Policy>, StorageErr> {
+        let config: PolicyConfig = serde_norway::from_str(content).map_err(|e| StorageErr {
+            msg: format!("Failed to parse policy file {:?}: {}", self.file_path, e),
             kind: StorageErrKind::Internal,
         })?;
 
@@ -173,17 +144,29 @@ impl ConfigFilePolicyStorage {
             .into_iter()
             .enumerate()
             .map(|(idx, entry)| {
-                let processed = process_policy(&entry.policy, false).map_err(|e| StorageErr {
+                let policy_text = match &self.rewriter {
+                    Some(rewrite) => {
+                        Cow::Owned(rewrite(&entry.policy).map_err(|e| StorageErr {
+                            msg: format!(
+                                "Failed to rewrite policy entry {:?} from file {:?}: {}",
+                                entry, self.file_path, e
+                            ),
+                            kind: StorageErrKind::Internal,
+                        })?)
+                    }
+                    None => Cow::Borrowed(entry.policy.as_str()),
+                };
+                let processed = process_policy(&policy_text, false).map_err(|e| StorageErr {
                     msg: format!(
                         "Failed to process policy entry {:?} from file {:?}: {}",
-                        entry, self.file.file_path, e
+                        entry, self.file_path, e
                     ),
                     kind: StorageErrKind::Internal,
                 })?;
                 Ok(Policy {
                     id: (idx + 1) as PolicyId,
                     order: entry.order.unwrap_or(0),
-                    text: entry.policy,
+                    text: processed.text,
                     policy_hash: processed.canonical_hash,
                     action: processed.scopes.action,
                     principal: processed.scopes.principal,
@@ -198,8 +181,12 @@ impl ConfigFilePolicyStorage {
             .collect::<Result<Vec<_>, StorageErr>>()?;
 
         policies.sort_by(|a, b| a.order.cmp(&b.order).then(a.id.cmp(&b.id)));
-        *self.policies.write().await = policies;
-        Ok(())
+        Ok(policies)
+    }
+
+    /// Policies read by `initialize`; empty before it ran.
+    fn loaded_policies(&self) -> &[Policy] {
+        self.policies.get().map_or(&[], Vec::as_slice)
     }
 
     fn error_not_supported(operation: &str) -> StorageErr {
@@ -213,11 +200,23 @@ impl ConfigFilePolicyStorage {
 #[async_trait]
 impl PolicyStorage for ConfigFilePolicyStorage {
     async fn initialize(&self) -> Result<(), StorageErr> {
-        self.load().await
+        if self.policies.get().is_some() {
+            return Err(already_loaded_error("Policy", &self.file_path));
+        }
+        let content = read_config_file(&self.file_path).await?;
+        self.policies
+            .set(self.parse(&content)?)
+            .map_err(|_| already_loaded_error("Policy", &self.file_path))?;
+        info!("Policy file loaded: {:?}", self.file_path);
+        Ok(())
     }
 
     async fn destroy(&self) -> Result<(), StorageErr> {
         Ok(())
+    }
+
+    fn supports_writes(&self) -> bool {
+        false
     }
 
     async fn set_system_policies(
@@ -236,6 +235,7 @@ impl PolicyStorage for ConfigFilePolicyStorage {
         _resource: Option<&Resource>,
         _resource_prefix: Option<&Resource>,
         _order: i32,
+        _expected_order: Option<i32>,
         _created_by: &str,
         _comment: Option<&str>,
     ) -> Result<PolicyUpsertResult, StorageErr> {
@@ -245,6 +245,7 @@ impl PolicyStorage for ConfigFilePolicyStorage {
     async fn add_policy_batch(
         &self,
         _batches: Vec<PolicyDbBatch>,
+        _expected_orders: &[Option<i32>],
     ) -> Result<Vec<PolicyUpsertResult>, StorageErr> {
         Err(Self::error_not_supported("add_policy_batch"))
     }
@@ -273,16 +274,15 @@ impl PolicyStorage for ConfigFilePolicyStorage {
         resource: Option<&Resource>,
         resource_prefixes: &[Resource],
     ) -> Result<Vec<Policy>, StorageErr> {
-        self.load().await?;
-        let policies = self.policies.read().await;
+        let policies = self.loaded_policies();
 
         let mut filtered: Vec<Policy> = policies
             .iter()
             .filter(|p| {
-                matches_filter(&p.principal, principal)
+                matches_filter(&p.principal, principal, same_principal)
                     && matches_group_membership(&p.group, groups)
-                    && matches_filter(&p.action, action)
-                    && matches_filter(&p.resource, resource)
+                    && matches_filter(&p.action, action, |a, b| a == b)
+                    && matches_filter(&p.resource, resource, same_resource)
                     && matches_hierarchy(&p.resource_prefix, resource_prefixes)
             })
             .cloned()
@@ -303,24 +303,23 @@ impl PolicyStorage for ConfigFilePolicyStorage {
             return Ok(vec![]);
         }
 
-        self.load().await?;
-        let policies = self.policies.read().await;
+        let policies = self.loaded_policies();
 
         let actions: Vec<&Action> = batches.iter().map(|b| &b.action).collect();
-        let resources: Vec<Option<&Resource>> =
-            batches.iter().map(|b| b.resource.as_ref()).collect();
+        let resources: Vec<&Resource> =
+            batches.iter().filter_map(|b| b.resource.as_ref()).collect();
 
         let mut filtered: Vec<Policy> = policies
             .iter()
             .filter(|p| {
-                matches_filter(&p.principal, principal)
+                matches_filter(&p.principal, principal, same_principal)
                     && matches_group_membership(&p.group, groups)
                     && (p.action.is_none()
                         || p.action.as_ref().is_some_and(|a| actions.contains(&a)))
                     && (p.resource.is_none()
                         || p.resource
                             .as_ref()
-                            .is_some_and(|r| resources.contains(&Some(r))))
+                            .is_some_and(|r| resources.iter().any(|q| same_resource(r, q))))
                     && matches_hierarchy(&p.resource_prefix, resource_prefixes)
             })
             .cloned()
@@ -338,32 +337,35 @@ impl PolicyStorage for ConfigFilePolicyStorage {
         resource: Option<&Resource>,
         resource_prefixes: &[Resource],
         order: Option<i32>,
+        created_by: Option<&str>,
         page: i64,
         limit: i64,
     ) -> Result<PageResult<Policy>, StorageErr> {
         if page < 1 {
             return Err(StorageErr {
-                msg: "`page` must be greater than 1.".to_string(),
+                msg: "`page` must be at least 1.".to_string(),
                 kind: StorageErrKind::InvalidPagination,
             });
         }
 
         if limit <= 0 || limit > 50 {
             return Err(StorageErr {
-                msg: "`limit` must be in range between 0 and 50.".to_string(),
+                msg: "`limit` must be between 1 and 50.".to_string(),
                 kind: StorageErrKind::InvalidPagination,
             });
         }
 
-        self.load().await?;
-        let policies = self.policies.read().await;
+        let policies = self.loaded_policies();
 
         let filtered: Vec<Policy> = policies
             .iter()
             .filter(|p| {
                 let principal_match = match principal {
                     Some(pr) if pr.id.is_empty() => p.principal.is_none(),
-                    Some(pr) => p.principal.as_ref() == Some(pr),
+                    Some(pr) => p
+                        .principal
+                        .as_ref()
+                        .is_some_and(|stored| same_principal(stored, pr)),
                     None => true,
                 };
 
@@ -397,19 +399,29 @@ impl PolicyStorage for ConfigFilePolicyStorage {
                         p.resource.is_none() && p.resource_prefix.is_none()
                     }
                     Some(r) if !resource_prefixes.is_empty() => {
-                        p.resource.as_ref() == Some(r)
+                        p.resource.as_ref().is_some_and(|pr| same_resource(pr, r))
                             || matches_hierarchy(&p.resource_prefix, resource_prefixes)
                                 && p.resource_prefix.is_some()
                     }
                     Some(r) => {
-                        p.resource.as_ref() == Some(r) || p.resource_prefix.as_ref() == Some(r)
+                        p.resource.as_ref().is_some_and(|pr| same_resource(pr, r))
+                            || p.resource_prefix
+                                .as_ref()
+                                .is_some_and(|pr| same_resource(pr, r))
                     }
                     None => true,
                 };
 
                 let order_match = order.is_none_or(|o| p.order == o);
 
-                principal_match && group_match && action_match && resource_match && order_match
+                let created_by_match = created_by.is_none_or(|c| p.created_by == c);
+
+                principal_match
+                    && group_match
+                    && action_match
+                    && resource_match
+                    && order_match
+                    && created_by_match
             })
             .cloned()
             .collect();
@@ -432,8 +444,7 @@ impl PolicyStorage for ConfigFilePolicyStorage {
     }
 
     async fn get_policy_by_id(&self, policy_id: &PolicyId) -> Result<Policy, StorageErr> {
-        self.load().await?;
-        let policies = self.policies.read().await;
+        let policies = self.loaded_policies();
 
         policies
             .iter()
@@ -445,60 +456,70 @@ impl PolicyStorage for ConfigFilePolicyStorage {
             })
     }
 
-    async fn remove_policy(&self, _policy_id: &PolicyId) -> Result<(), StorageErr> {
+    async fn get_policies_by_hashes(&self, hashes: &[String]) -> Result<Vec<Policy>, StorageErr> {
+        let policies = self.loaded_policies();
+
+        Ok(policies
+            .iter()
+            .filter(|p| hashes.contains(&p.policy_hash))
+            .cloned()
+            .collect())
+    }
+
+    async fn remove_policy(
+        &self,
+        _policy_id: &PolicyId,
+        _expected_order: i32,
+    ) -> Result<(), StorageErr> {
         Err(Self::error_not_supported("remove_policy"))
     }
 }
 
+fn already_loaded_error(file_kind: &str, file_path: &Path) -> StorageErr {
+    StorageErr {
+        msg: format!("{} file {:?} is already loaded", file_kind, file_path),
+        kind: StorageErrKind::Internal,
+    }
+}
+
+async fn read_config_file(file_path: &Path) -> Result<String, StorageErr> {
+    fs::read_to_string(file_path).await.map_err(|e| StorageErr {
+        msg: format!("Failed to read file {:?}: {}", file_path, e),
+        kind: StorageErrKind::Internal,
+    })
+}
+
+/// Read-only metadata storage backed by a YAML metadata file. `initialize`
+/// reads the file once; later changes to the file apply only to a new storage.
 pub struct ConfigFileMetadataStorage {
-    file: WatchedFile,
+    file_path: PathBuf,
     metadata: RwLock<MetadataConfig>,
-    /// Metadata injected via `set_system_metadata`. Re-applied on top of the
-    /// file-derived configuration whenever the file is reloaded so the
-    /// bootstrap-time entries (e.g. the permission-service's own intrinsic
-    /// actions and resources) survive operator edits to the metadata file.
-    system_metadata: RwLock<MetadataConfig>,
+    loaded: AtomicBool,
     default_id_claim: String,
 }
 
 impl ConfigFileMetadataStorage {
     pub fn new(file_path: PathBuf, default_id_claim: String) -> Self {
         Self {
-            file: WatchedFile::new(file_path),
+            file_path,
             metadata: RwLock::new(MetadataConfig { services: vec![] }),
-            system_metadata: RwLock::new(MetadataConfig { services: vec![] }),
+            loaded: AtomicBool::new(false),
             default_id_claim,
         }
     }
 
-    async fn load(&self) -> Result<(), StorageErr> {
-        let changed = self.file.load().await?;
-        if !changed {
-            return Ok(());
-        }
+    fn parse(&self, content: &str) -> Result<MetadataConfig, StorageErr> {
+        let config: MetadataConfig = serde_norway::from_str(content).map_err(|e| StorageErr {
+            msg: format!("Failed to parse metadata file {:?}: {}", self.file_path, e),
+            kind: StorageErrKind::Internal,
+        })?;
 
-        let content = self.file.content().await;
+        config.validate().map_err(|msg| StorageErr {
+            msg: format!("Invalid metadata file {:?}: {}", self.file_path, msg),
+            kind: StorageErrKind::Internal,
+        })?;
 
-        let mut config: MetadataConfig =
-            serde_norway::from_str(&content).map_err(|e| StorageErr {
-                msg: format!(
-                    "Failed to parse metadata file {:?}: {}",
-                    self.file.file_path, e
-                ),
-                kind: StorageErrKind::Internal,
-            })?;
-
-        config.merge(&*self.system_metadata.read().await);
-
-        config
-            .validate_unique_resource_types()
-            .map_err(|msg| StorageErr {
-                msg: format!("Invalid metadata file {:?}: {}", self.file.file_path, msg),
-                kind: StorageErrKind::Internal,
-            })?;
-
-        *self.metadata.write().await = config;
-        Ok(())
+        Ok(config)
     }
 
     fn error_not_supported(operation: &str) -> StorageErr {
@@ -520,7 +541,18 @@ impl ConfigFileMetadataStorage {
 #[async_trait]
 impl MetadataStorage for ConfigFileMetadataStorage {
     async fn initialize(&self) -> Result<(), StorageErr> {
-        self.load().await
+        if self.loaded.load(Ordering::Acquire) {
+            return Err(already_loaded_error("Metadata", &self.file_path));
+        }
+        let content = read_config_file(&self.file_path).await?;
+        let parsed = self.parse(&content)?;
+        let mut metadata = self.metadata.write().await;
+        if self.loaded.swap(true, Ordering::AcqRel) {
+            return Err(already_loaded_error("Metadata", &self.file_path));
+        }
+        *metadata = parsed;
+        info!("Metadata file loaded: {:?}", self.file_path);
+        Ok(())
     }
 
     async fn destroy(&self) -> Result<(), StorageErr> {
@@ -530,15 +562,12 @@ impl MetadataStorage for ConfigFileMetadataStorage {
     async fn set_system_metadata(&self, metadata: MetadataConfig) -> Result<(), StorageErr> {
         let mut merged = self.metadata.read().await.clone();
         merged.merge(&metadata);
-        merged
-            .validate_unique_resource_types()
-            .map_err(|msg| StorageErr {
-                msg: format!("Invalid system metadata: {}", msg),
-                kind: StorageErrKind::Internal,
-            })?;
+        merged.validate().map_err(|msg| StorageErr {
+            msg: format!("Invalid system metadata: {}", msg),
+            kind: StorageErrKind::Internal,
+        })?;
 
         *self.metadata.write().await = merged;
-        *self.system_metadata.write().await = metadata;
         Ok(())
     }
 
@@ -547,7 +576,6 @@ impl MetadataStorage for ConfigFileMetadataStorage {
         action: &Action,
         resource: Option<&Resource>,
     ) -> Result<Meta, StorageErr> {
-        self.load().await?;
         let config = self.metadata.read().await;
 
         let entry = config.find_service(&action.service);
@@ -583,7 +611,6 @@ impl MetadataStorage for ConfigFileMetadataStorage {
     }
 
     async fn get_services(&self) -> Result<Vec<ServiceMeta>, StorageErr> {
-        self.load().await?;
         let config = self.metadata.read().await;
         Ok(config
             .services
@@ -596,7 +623,6 @@ impl MetadataStorage for ConfigFileMetadataStorage {
     }
 
     async fn get_service_meta(&self, service: &str) -> Result<ServiceMeta, StorageErr> {
-        self.load().await?;
         let config = self.metadata.read().await;
 
         Ok(config
@@ -620,7 +646,6 @@ impl MetadataStorage for ConfigFileMetadataStorage {
     }
 
     async fn get_service_actions(&self, service: &str) -> Result<Vec<Action>, StorageErr> {
-        self.load().await?;
         let config = self.metadata.read().await;
 
         Ok(config
@@ -661,7 +686,6 @@ impl MetadataStorage for ConfigFileMetadataStorage {
         &self,
         service: &str,
     ) -> Result<Vec<ResourceTypeMeta>, StorageErr> {
-        self.load().await?;
         let config = self.metadata.read().await;
 
         Ok(config
@@ -685,7 +709,6 @@ impl MetadataStorage for ConfigFileMetadataStorage {
         service: &str,
         kind: &str,
     ) -> Result<ResourceTypeMeta, StorageErr> {
-        self.load().await?;
         let config = self.metadata.read().await;
 
         Ok(config
@@ -704,7 +727,6 @@ impl MetadataStorage for ConfigFileMetadataStorage {
         &self,
         kind: &str,
     ) -> Result<Option<ResourceTypeMeta>, StorageErr> {
-        self.load().await?;
         let config = self.metadata.read().await;
 
         Ok(config.services.iter().find_map(|service| {

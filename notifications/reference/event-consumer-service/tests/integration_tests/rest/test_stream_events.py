@@ -228,7 +228,8 @@ class TestGetStreamEvents:
         # than failing as an incomplete filter update. A request that DOES
         # carry `previous_filter_groups` is a deliberate update and keeps
         # both lists -- pinned in
-        # `tests/app/rest/test_routes.py::TestLastEventIdFilterUpdate`.
+        # `tests/app/rest/routes/test_request_validation.py`
+        # (`TestLastEventIdFilterUpdate`).
         header_token_value = "token_from_header"
 
         request_headers = dict(metadata)

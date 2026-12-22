@@ -8,31 +8,31 @@ Each component directory is a snapshot of its source project. The table lists, f
 | Component | Declared version | Source tag | Source commit |
 | --- | --- | --- | --- |
 | common/observability | `0.14.0` | untagged | `ec17cdeadc88326776c88b30a18b8257df231984` |
-| common/url-normalizer | `0.1.0` | not recorded | not recorded |
-| discovery/api | — | untagged | `a5f1df256d29a4b5aab43b99050f0390ffca06f4` |
-| discovery/reference/discovery-service/chart | `2.4.1-rc.5` | `2.4.1-rc.5` | `aa91f16da8b0a44fe4b105ccd58e5d1ada056402` |
-| discovery/reference/discovery-service/operator | `1.2.0` | `1.2.0-rc.6` | `c16c080c801225672aced01365aab1529cf32a9d` |
-| examples/navigator-cli | `0.1.1` | untagged | `2caba896e62bf79afda7f792d63938ef555fcb4b` |
-| examples/navigator-ui | `1.0.4` | untagged | `83269087eafe52d338cb160cd39aef3e29c22e4a` |
-| metadata/api | `0.3.0` | untagged | `41e6e343a9aedcc523f763eae8845fb2f1a6ef6a` |
-| notifications/api | — | untagged | `38b13644bf4e132b3739c425dc07f96e5e2a7097` |
-| notifications/reference/common | `7.0.0` | `7.0.0` | `482e717334ea338736deb890bd1106852b848cc9` |
-| notifications/reference/event-aggregation-service | `1.7.0` | untagged | `47c7f62bda188c5b0b11566d5d5f67755292a31f` |
-| notifications/reference/event-consumer-service | `1.12.0` | untagged | `b2764a5bd2ffe02e264a35031dd2b2746f11cbe9` |
-| permissions/reference/envoy-auth-extension | `2.4.1` | untagged | `5d47450ae913396834ad802cb5c7535ae9a6d761` |
-| permissions/reference/permission-service | `0.0.54` | untagged | `5505cfa52d4c27029e58e5586dbad31653c89b19` |
-| permissions/reference/permission-ui | `0.0.23` | untagged | `a0d11d585b8a3988b1b7350c8dc2acf64a1b1d82` |
+| common/url-normalizer | `0.1.0` | untagged | `999bdd3fdfd3ae33bfeb342a20c229b5de27f6ee` |
+| discovery/api | — | untagged | `649f6f9e3be72587a86e60f6032645da4e5078ae` |
+| discovery/reference/discovery-service/chart | `2.4.1-rc.6` | untagged | `7dc4cc2ca21472aff501db7bbb8a584e11a081d9` |
+| discovery/reference/discovery-service/operator | `1.3.1` | `1.3.1-rc.2` | `2a7aa9ff903c6af25360606ab4f38b226fb297b6` |
+| examples/navigator-cli | `0.1.1` | untagged | `868a896dff082142e673356308c5112f4d806c6d` |
+| examples/navigator-ui | `1.0.6` | `1.0.6` | `7a95328fb6caa074ede3c95eb431d9872071883f` |
+| metadata/api | `0.7.0` | `metadata-protos-0.7.0` | `33a44f20979bb3b29a0e4b0442af9ac913312759` |
+| notifications/api | — | untagged | `a19417d9c64a6fd682946c84aa13b7f5e27f914e` |
+| notifications/reference/common | `8.3.1` | `8.3.1` | `e724fe928e012dbd5024a0fd0d6b5fff5091f34e` |
+| notifications/reference/event-aggregation-service | `1.8.0` | untagged | `13bf1dc88879d349d0bb5b10d9a66349d8d19369` |
+| notifications/reference/event-consumer-service | `1.13.0` | untagged | `b7e554b0fb00b18d64b6b6d6420a04ecb3bb3abd` |
+| permissions/reference/envoy-auth-extension | `2.4.3` | `2.4.3-rc.2` | `bc9c04a4925bc15d4f2bd8875d7dd04ef414f150` |
+| permissions/reference/permission-service | `0.0.56` | `0.0.56-rc.1` | `66d3c37769683e6d3e608505de6d8404b064b40b` |
+| permissions/reference/permission-ui | `0.0.24` | `0.0.24` | `e912a036ba061e32fef9367bd443faba24a606c1` |
 | permissions/reference/storage-permission-ui | `0.0.24` | untagged | `f5871f45848993ecf13615e2ca5d8233a470c0e7` |
-| storage/api | `1.0.0-beta.6` | untagged | `0d287bd15e1eeb1f7fea5e4597b0e23006392d02` |
-| storage/reference/externals/azure-sdk | — | untagged | `6fa4bd47fe5000881982b75d07416419200ddb5d` |
-| storage/reference/storage-core | `0.11.0-alpha.1` | untagged | `1a7de88f57a53bd8abc447322a428e97295372ad` |
-| storage/reference/storage-service | `1.2.3` | untagged | `0ce69bc8a8666e628dbb22d4f1b4d756911b99d7` |
-| thumbnails/reference/thumbnail-service | `0.1.0` | untagged | `f73b1c42b66d70ba8b660189408d6cd195a16bb2` |
-| user-identity/reference/microsoft-graph-userinfo-service | `0.0.9` | untagged | `67500ad5db1be8a5a4aca5efb0eeef7078b85307` |
+| storage/api | `1.0.0-beta.11` | untagged | `5ae0b000f702bf0e8e34c44b308346d361d30c52` |
+| storage/reference/externals/azure-sdk | — | untagged | `594f26bb8d84f2ed9068b737d47fd2bb0e93f9fa` |
+| storage/reference/storage-core | `0.11.0-alpha.12` | `storage-core-0.11.0-alpha.12` | `311b64f539c9d5b2580dc162227d9176c8acb11a` |
+| storage/reference/storage-service | `1.2.6` | `1.2.7-rc.1` | `122bbcc2b0196c526c0c46ef4fc71ea550887435` |
+| thumbnails/reference/thumbnail-service | `0.2.0` | `0.2.0` | `ca357b2a01c7879e97051af023fbecff3cd090a6` |
+| user-identity/reference/microsoft-graph-userinfo-service | `0.0.10` | `0.0.10` | `a89da95c22f87adc963b594abc473d18ade84f23` |
 
 Each component's file list and SHA-256 checksums are in SOURCE_MANIFEST.json. Original licenses and notices remain with their components.
 
-`common/url-normalizer` and `storage/reference/externals/azure-sdk` (a fork of the Azure SDK for Rust) let the Storage Service build by path in this layout; they were added by hand and no release snapshot has replaced them yet. The discovery chart is still the initial import.
+`common/url-normalizer` and `storage/reference/externals/azure-sdk` (a fork of the Azure SDK for Rust) let the Storage Service build by path in this layout. `discovery/reference/discovery-service/chart` is the legacy discovery catalog chart. Storage Core tags each of its crates; its row shows the tag of the `storage-core` crate, which marks the same commit as the other crate tags of that release.
 
 ## Layout adaptations
 
@@ -41,17 +41,25 @@ Component snapshots resolve their first-party dependencies by path within this r
 Files edited in this repository after their snapshot, with the original and current checksums in SOURCE_MANIFEST.json:
 
 - `common/observability`: `crates/axum-observability/Cargo.toml`, `crates/otel-asserts/Cargo.toml`, `crates/otel-tools/Cargo.toml`, `crates/tonic-observability/Cargo.toml`
-- `common/url-normalizer`: `Cargo.toml`, `LICENSE`, `examples/basic_usage.rs`, `src/lib.rs`, `src/main.rs`
-- `discovery/reference/discovery-service/chart`: `README.md`
-- `examples/navigator-ui`: `docs/app/docs/index.md`
-- `metadata/api`: `openapi/metadata/v1beta/metadata-api.yaml`
-- `notifications/reference/common`: `CHANGELOG.md`
-- `notifications/reference/event-aggregation-service`: `AGENTS.md`, `CHANGELOG.md`, `README.md`
-- `notifications/reference/event-consumer-service`: `AGENTS.md`, `CHANGELOG.md`, `README.md`, `helm/README.md`
-- `permissions/reference/envoy-auth-extension`: `attributions-2026-10-13.md`, `vendor/otel-tools/Cargo.toml`, `vendor/otel-tools/README.md`, `vendor/permission-auth/Cargo.toml`, `vendor/permission-auth/README.md`, `vendor/permission-core/Cargo.toml`, `vendor/permission-core/README.md`, `vendor/tonic-observability/Cargo.toml`, `vendor/tonic-observability/README.md`
-- `permissions/reference/permission-service`: `docs/service/docs/index.md`
-- `storage/api`: `AGENTS.md`, `PROMPTS.md`, `README.md`, `conformance_tests/README.md`, `docs/changes.rst`, `docs/index.rst`, `filesystem_example/src/local_filesystem_service/__main__.py`, `filesystem_example/src/local_filesystem_service/grpc_service/__init__.py`, `filesystem_example/src/local_filesystem_service/grpc_service/__main__.py`, `filesystem_example/src/local_filesystem_service/rest_service/__main__.py`, `openapi/capabilities/v1alpha/capabilities-api.yaml`, `openapi/capabilities/v1beta/capabilities-api.yaml`, `openapi/filefolder/v1alpha/filefolder-api.yaml`, `openapi/filefolder/v1beta/filefolder-api.yaml`, `openapi/fileobject/v1alpha/fileobject-api.yaml`, `openapi/fileobject/v1beta/fileobject-api.yaml`, `openapi/metadata/v1alpha/metadata-api.yaml`, `openapi/versioning/v1alpha/versioning-api.yaml`, `openapi/versioning/v1beta/versioning-api.yaml`, `skills/storage-api-contract-map/SKILL.md`, `templates/production_impl/README.md`, `templates/python_backend/README.md`, `templates/python_backend/__init__.py`, `templates/python_backend/my_storage_provider.py`
-- `storage/reference/storage-core`: `Cargo.toml`
-- `storage/reference/storage-service`: `Dockerfile`, `docs/deployment.rst`, `docs/index.rst`, `helm/Chart.yaml`
-- `thumbnails/reference/thumbnail-service`: `Dockerfile.conformance-test`, `docker/Dockerfile`, `vendor/axum-observability/Cargo.toml`, `vendor/axum-observability/README.md`, `vendor/otel-tools/Cargo.toml`, `vendor/otel-tools/README.md`, `vendor/permission-auth/Cargo.toml`, `vendor/permission-auth/README.md`, `vendor/tonic-observability/Cargo.toml`, `vendor/tonic-observability/README.md`
-- `user-identity/reference/microsoft-graph-userinfo-service`: `docs/api/docs/index.md`, `docs/api/docs/use-cases.md`
+
+## Public export adjustments
+
+Internal issue identifiers were removed from the following files. The manifest records the exported checksums.
+
+- `discovery/reference/discovery-service/chart/CHANGELOG.md`
+- `metadata/api/CHANGELOG.md`
+- `notifications/reference/common/CHANGELOG.md`
+- `notifications/reference/event-aggregation-service/CHANGELOG.md`
+- `notifications/reference/event-consumer-service/CHANGELOG.md`
+- `notifications/reference/event-consumer-service/tests/integration_tests/rabbitmq/test_update_durable_queue_bindings.py`
+- `permissions/reference/envoy-auth-extension/CHANGELOG.md`
+- `storage/api/CHANGELOG.md`
+- `storage/reference/storage-core/storage-core-builder/CHANGELOG.md`
+- `storage/reference/storage-core/storage-core-integration-tests/CHANGELOG.md`
+- `storage/reference/storage-core/storage-core-protos/CHANGELOG.md`
+- `storage/reference/storage-core/storage-core-test/CHANGELOG.md`
+- `storage/reference/storage-core/storage-core-types/CHANGELOG.md`
+- `storage/reference/storage-core/storage-core-util/CHANGELOG.md`
+- `storage/reference/storage-core/storage-core/CHANGELOG.md`
+- `storage/reference/storage-service/CHANGELOG.md`
+- `thumbnails/reference/thumbnail-service/crates/common/src/storage/association.rs`

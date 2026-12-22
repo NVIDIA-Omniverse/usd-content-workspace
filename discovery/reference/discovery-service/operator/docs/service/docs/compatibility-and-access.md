@@ -29,7 +29,7 @@ The generated HTTPProxy includes:
 - A public auth-config route for API versions `v1`, `v1alpha`, `v2`, and `v2beta`.
 - Optional additional exact, prefix, or regular-expression routes to another in-cluster Service.
 - An optional root path routed to the service for application-level redirection.
-- A catch-all prefix route to the selected discovery listener.
+- A catch-all prefix route to the selected discovery listener. When the root redirect keeps the request path, routes for `/api` and paths under `/api/` keep external authorization and the catch-all route disables it, so every other path reaches the redirect.
 - Optional Contour external authorization on routes that do not explicitly disable it.
 - Optional TLS and cert-manager Certificate creation.
 
@@ -46,10 +46,13 @@ Each additional route must set exactly one match form: `exact`, `prefix`, or `re
 | Provider metadata | `openId.openIdConfigurationUri` | Empty | OpenID Provider configuration URL; required when enabled. |
 | Client registrations | `openId.clientRegistrations` | `[]` | Named client IDs and scopes; at least one is required when enabled. |
 | HTTPProxy creation | `httpProxy.enabled` | `false` | Creates Contour ingress resources. |
-| Ingress endpoints | `httpProxy.endpoints` | `[]` | Named FQDN and service-port pairs. |
+| Ingress endpoints | `httpProxy.endpoints` | `[]` | Named FQDN and service-port pairs; each renders its own HTTPProxy and may add `additionalRoutes`. |
 | Legacy FQDN | `httpProxy.fqdn` | `nodomain.none` | Single endpoint used only when `endpoints` is empty. |
 | Route prefix | `httpProxy.path` | `/` | Prefix for the discovery catch-all route. |
 | Root redirect | `httpProxy.rootRedirect.enabled` | `false` | Enables application-level redirect for an exact root path. |
+| Root redirect keeps path | `httpProxy.rootRedirect.preservePath` | `false` | Also redirects every GET or HEAD path outside `/api`, appending the request path and query to the target URL so deep links reach the target. `httpProxy.rootRedirect.target.path` must then contain no `?` or `#`; the chart fails to render otherwise. |
+| Root service | `httpProxy.rootService.enabled` | `false` | Proxies the root path to another Service (default `storage-navigator:8080`); mutually exclusive with `rootRedirect`. `/api` stays with discovery. |
+| Root service auth | `httpProxy.rootService.auth.enabled` | `false` | Enforces the authorization extension on the root route. |
 | TLS | `httpProxy.tls.enabled` | `false` | Enables TLS on generated HTTPProxies. |
 | Certificate creation | `httpProxy.tls.certManager.enabled` | `false` | Creates a cert-manager Certificate for ingress FQDNs. |
 | CORS policy | `httpProxy.corsPolicy` | GET with wildcard origins/headers | Contour CORS policy rendered verbatim. |

@@ -19,7 +19,18 @@ pub mod service;
 
 /// Generated protobuf and gRPC types for the UserInfo API.
 pub mod proto {
-    tonic::include_proto!("nvidia.omniverse.userinfo.v1alpha");
+    pub mod v1beta {
+        tonic::include_proto!("nvidia.omniverse.userinfo.v1beta");
+    }
+
+    pub mod v1alpha {
+        tonic::include_proto!("nvidia.omniverse.userinfo.v1alpha");
+    }
+
+    pub const USER_INFO_SERVICE_NAMES: [&str; 2] = [
+        v1beta::user_info_service_server::SERVICE_NAME,
+        v1alpha::user_info_service_server::SERVICE_NAME,
+    ];
 
     pub const FILE_DESCRIPTOR_SET: &[u8] =
         tonic::include_file_descriptor_set!("userinfo_descriptor");

@@ -10,11 +10,12 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "S
 |---|---|---|---|
 | `AssociateThumbnail` | `AssociateThumbnailRequest` | `AssociateThumbnailResponse` | Record that an existing thumbnail belongs to a target resource |
 | `DisassociateThumbnail` | `DisassociateThumbnailRequest` | `DisassociateThumbnailResponse` | Remove one thumbnail's association with a target resource |
-| `CreateThumbnails` | `CreateThumbnailsRequest` | `CreateThumbnailsResponse` | Trigger thumbnail generation for a source file |
+| `CreateThumbnails` | `CreateThumbnailsRequest` | `CreateThumbnailsResponse` | Request thumbnail generation for a source file |
 | `GetThumbnails` | `GetThumbnailsRequest` | `GetThumbnailsResponse` | Read the thumbnails associated with a target resource |
 
-The schema below is the Thumbnail API's gRPC definition. The reference implementation's `.proto` in the
-`thumbnail-service` repository follows it and may lag it.
+The schema below defines the `nvidia.omniverse.thumbnail.v1alpha` API. An implementation MAY complete
+generation synchronously or accept work for asynchronous processing; callers read generated thumbnails
+through `GetThumbnails`. Completion timing is a deployment property, not a request field.
 
 ```protobuf
 syntax = "proto3";
@@ -35,7 +36,7 @@ service ThumbnailService {
   // An in-band failure also carries failure_kind, saying whether retrying the same request could succeed. Callers that decide acknowledgements should key on it rather than on error_message, which is prose. An absent or UNSPECIFIED failure_kind means unclassified and should be treated as retryable.
   rpc AssociateThumbnail(AssociateThumbnailRequest) returns (AssociateThumbnailResponse);
 
-  // Remove a single specific thumbnail from its association with a target resource. The caller supplies both the thumbnail resource and the association target; only the entry whose stored thumbnail.resource_address matches the supplied thumbnail is removed. If no matching entry is found (already removed or never associated), the call succeeds with empty arrays (idempotent). Matches the HTTP DELETE /v1alpha/associations endpoint, including FILE and FOLDER target types.
+  // Remove a single specific thumbnail from its association with a target resource. The caller supplies both the thumbnail resource and the association target; the service attempts to remove every entry whose stored thumbnail.resource_address matches the supplied thumbnail, and the response reports the thumbnail once. A failed removal can leave a matching entry and is reported in failed as described below. If no matching entry is found (already removed or never associated), the call succeeds with empty arrays (idempotent). Matches the HTTP DELETE /v1alpha/associations endpoint, including FILE and FOLDER target types.
   //
   // Failure model (differs from HTTP by gRPC convention):
   //   - Removal failure returns OK with an empty `succeeded` and a non-empty `failed`. (HTTP returns 502 with the same body.)
@@ -69,22 +70,23 @@ service ThumbnailService {
   //   - Do not compare failed.length with specifications.length: empty input fans out over
   //     the configured defaults, so failures can describe specifications the caller never sent.
   //
-  // Error codes. The request itself is refused before any backend call:
+  // Error codes:
   //   - INVALID_ARGUMENT: empty resource_address, a specification kind or encoding the
   //     implementation does not support, more than 1000 specifications, dimensions outside
-  //     [1, 8192], or quality outside [1, 100] for a lossy encoding.
-  //   - NOT_FOUND: resource_address does not exist.
-  //   - UNAUTHENTICATED: missing, invalid, or expired token.
-  //   - PERMISSION_DENIED: the caller is not authorized to read the source.
+  //     [1, 8192], or JPEG/WebP quality outside [1, 100]. These validation errors
+  //     are detected before the source is looked up or work is accepted.
+  //   - NOT_FOUND: the initial source lookup found no resource_address.
+  //   - UNAUTHENTICATED: missing token, or the initial source lookup rejected it.
+  //   - PERMISSION_DENIED: the initial source lookup denied access to the source.
   // When no specification could be handled, the call fails instead of returning OK with a
   // fully populated `failed`:
-  //   - Asynchronous completion — INTERNAL: the source lookup failed for another reason, or
-  //     nothing could be handed to the system that performs generation. A hand-off that timed
-  //     out MAY nevertheless have been received; read the associations before retrying.
-  //   - Synchronous completion — FAILED_PRECONDITION: the source cannot be processed
-  //     (undecodable, unsupported format, or over the implementation's decode bounds), with
-  //     the message naming the cause; UNAVAILABLE: a transient storage or association
-  //     failure, or load shedding at the implementation's in-flight bound — retry.
+  //   - INTERNAL (both modes): the initial source lookup failed for another reason, or
+  //     every specification failed acceptance (asynchronous completion) or
+  //     generation/association (synchronous completion).
+  // A timeout does not prove that no Storage write occurred. GetThumbnails can return
+  // associated outputs, but cannot recover an uploaded blob whose association failed.
+  // After successful source lookup, synchronous execution failures use per-specification
+  // reporting and the total-failure rule, including later authentication or access failures.
   rpc CreateThumbnails(CreateThumbnailsRequest) returns (CreateThumbnailsResponse);
 
   // Read the thumbnails associated with a target resource. The gRPC counterpart of
@@ -411,7 +413,7 @@ enum VideoEncodingFormat {
   VIDEO_ENCODING_FORMAT_AV1 = 6;
 }
 
-// CreateThumbnailsRequest triggers asynchronous thumbnail generation for a source file.
+// CreateThumbnailsRequest triggers thumbnail generation for a source file.
 // The implementation resolves resource_identity itself; callers do not supply it.
 message CreateThumbnailsRequest {
   // The resource_address of the source file to generate thumbnails for (required, non-empty).
@@ -423,41 +425,22 @@ message CreateThumbnailsRequest {
   repeated ThumbnailSpecification specifications = 2;
 }
 
-// CreateThumbnailSuccess describes one specification that was handled, and the thumbnail it refers to.
-message CreateThumbnailSuccess {
-  // The fully resolved specification that was, or will be, produced.
-  ThumbnailSpecification specification = 1;
-
-  // Where the thumbnail is. resource_address is always set: under synchronous completion it is
-  // the address the thumbnail was written to; under asynchronous completion it is the address
-  // it will be written to. resource_identity is set only once the thumbnail exists, so it is
-  // present under synchronous completion and absent under asynchronous completion.
-  Resource thumbnail = 2;
-}
-
 // CreateThumbnailFailure describes one specification that was not handled.
 message CreateThumbnailFailure {
-  // The fully resolved specification that was attempted.
+  // The fully resolved specification for this failure, including one not attempted
+  // after a preceding synchronous output timeout.
   ThumbnailSpecification specification = 1;
 
-  // Human-readable description of why it failed. Under asynchronous completion: why the
-  // specification could not be accepted. Under synchronous completion: why the thumbnail
-  // could not be produced.
+  // Human-readable description of why the specification failed.
   string error_message = 2;
 }
 
-// CreateThumbnailsResponse reports, per specification, what was handled and what was not.
+// CreateThumbnailsResponse reports unsuccessful thumbnail specifications.
 message CreateThumbnailsResponse {
-  // Specifications that were handled, with where each thumbnail is (see CreateThumbnailSuccess).
-  // Under synchronous completion every entry names an existing, associated thumbnail. Under
-  // asynchronous completion an implementation SHOULD populate this with the destination address
-  // of each accepted specification and MAY leave it empty.
-  repeated CreateThumbnailSuccess succeeded = 2;
-
   // Specifications that were not handled, with the reason. Empty on full success.
   // Do not compare this length to request specifications: absent or empty input fans out
   // over the implementation's configured defaults, so failures can describe specifications
-  // the caller never sent. When nothing could be handled the call fails with a status
+  // the caller never sent. When every specification fails the call fails with a status
   // instead of returning this message — see the CreateThumbnails RPC comment.
   repeated CreateThumbnailFailure failed = 1;
 }
@@ -570,12 +553,10 @@ The following conditions return standard gRPC errors:
 
 | Condition                                                                                  | Error code                     |
 |--------------------------------------------------------------------------------------------|--------------------------------|
-| Missing `authorization` metadata, or the token was rejected (any `ThumbnailService` RPC)   | `GRPC_STATUS_UNAUTHENTICATED`  |
-| The token was accepted but the caller is not authorized for the source (`CreateThumbnails`, `GetThumbnails`) | `GRPC_STATUS_PERMISSION_DENIED` |
+| Any RPC lacks a usable bearer token, or Storage rejects the caller's token during the initial `CreateThumbnails` source lookup, the `GetThumbnails` target lookup, or a direct `AssociateThumbnail` or `DisassociateThumbnail` call | `GRPC_STATUS_UNAUTHENTICATED` |
+| Storage denied access during the initial `CreateThumbnails` source lookup or the `GetThumbnails` target lookup | `GRPC_STATUS_PERMISSION_DENIED` |
 | `CreateThumbnails`: `resource_address` does not exist                                       | `GRPC_STATUS_NOT_FOUND`        |
-| `CreateThumbnails`, asynchronous completion: the source could not be looked up for another reason, or nothing could be handed to the system that performs generation | `GRPC_STATUS_INTERNAL`         |
-| `CreateThumbnails`, synchronous completion: the source cannot be processed (undecodable, unsupported format, or over the implementation's decode bounds) | `GRPC_STATUS_FAILED_PRECONDITION` |
-| `CreateThumbnails`, synchronous completion: a transient storage or association failure, or load shedding at the in-flight bound — retry | `GRPC_STATUS_UNAVAILABLE`      |
+| `CreateThumbnails`: initial source lookup failed for another reason, or every specification failed acceptance (asynchronous) or generation/association (synchronous) | `GRPC_STATUS_INTERNAL`         |
 | `DisassociateThumbnail`: the association store could not be read                             | `GRPC_STATUS_UNAVAILABLE`      |
 | `GetThumbnails`: the association store could not be read                                    | `GRPC_STATUS_UNAVAILABLE`      |
 
@@ -588,8 +569,8 @@ The following conditions are reported **in-band**, with an `OK` status, because 
 | RPC                       | Condition                                          | Response                                                                                          |
 |---------------------------|----------------------------------------------------|---------------------------------------------------------------------------------------------------|
 | `AssociateThumbnail`      | Recording the association failed after validation  | `success = false`, `error_message`, and `failure_kind` — `RETRYABLE` when the same request may succeed later, `PERMANENT` when it cannot. An absent or `UNSPECIFIED` `failure_kind` MUST be treated as `RETRYABLE`. |
-| `CreateThumbnails`        | Some or all specifications handled                 | `succeeded` lists each handled specification with the thumbnail's address (and identity once it exists); `failed` lists the rest, each in its resolved form with the reason |
-| `DisassociateThumbnail`   | The entry was found but could not be removed       | one entry in `failed` with its `error_message`; `succeeded` empty                                 |
+| `CreateThumbnails`        | At least one specification is accepted for later processing (async) or its thumbnail is generated and associated before the response (sync) | `failed` lists the unsuccessful specifications and their reasons. An empty list means every specification met the condition for its mode. Use `GetThumbnails` to read associated thumbnails. |
+| `DisassociateThumbnail`   | At least one matching entry could not be removed       | one entry in `failed` with its `error_message`; `succeeded` empty                                 |
 | `DisassociateThumbnail`   | The thumbnail is not associated with the target    | `succeeded` and `failed` both empty                                                               |
 | `GetThumbnails`           | No association matches                             | `thumbnails` empty                                                                                |
 

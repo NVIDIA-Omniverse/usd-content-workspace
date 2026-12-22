@@ -5,6 +5,563 @@ All notable changes to `notification-common` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [8.3.1]
+
+A PATCH security release. No library code, public API, or runtime behavior change.
+
+### Changed
+
+- **`dnspython>=2.9.2`** (new floor on a transitive dependency, reached through
+  FastAPI and Pydantic via `email-validator`), past CVE-2026-128089. Services that
+  depend on `notification-common` resolve 2.9.2 or later.
+- `uv.lock` relocked accordingly; only `dnspython` moves (2.8.0 -> 2.9.2).
+
+## [8.3.0]
+
+A MINOR release that makes every artifact built from this library, and every API archive built
+with its `build_archive` script, carry Apache-2.0 license text only. `build_archive` now packages
+your `LICENSE`, ships the developer guide as its Markdown sources instead of the rendered site, and
+refuses to build when the license is missing or when the license, `oss/` or the guide's sources are
+not compliant: proprietary license text, an `oss/` file that would land on the archive's `LICENSE`
+or `CHANGELOG.md`, a file that is not UTF-8 text, a referenced PNG whose text metadata the script
+cannot scan, a guide page in `.rst` or `.ipynb`, or a guide file with a repo_docs `#only` block.
+**Before you bump, if your service runs `build_archive`:** make sure the project root has a `LICENSE`
+or `LICENSE.txt`; that neither it, nor any file under `oss/`, nor any guide page under
+`notification_protos/docs/docs/` or file a page references, contains proprietary NVIDIA license
+text or is anything but UTF-8 text (no PDF, `.docx` or `.ico`; a referenced `.png`, `.jpg`,
+`.jpeg`, `.gif`, `.webp` or `.bmp` image may be binary, but a PNG must be well formed and carry no
+compressed text chunks); that no file under `notification_protos/docs/docs/` is a `.rst` or
+`.ipynb` page; that no guide page or text file a page references has an `#only` or `#endonly` line;
+and that there is no `oss/LICENSE` or `oss/CHANGELOG.md` in any letter case. Since the archive no
+longer carries the rendered guide, link the published online guide from your service's
+`CHANGELOG.md`, which the archive ships, if it does not already. Proprietary license text is any of
+the phrases "NVIDIA Software License Agreement", "Product-Specific Terms" and
+"LicenseRef-NvidiaProprietary", in any case, wrapped across lines or not, whichever common hyphen
+or dash a copy uses, and with zero-width characters or soft hyphens inside it;
+`notification_common.scripts.license_markers.PROPRIETARY_LICENSE_MARKERS` holds the authoritative
+list. Otherwise `build_archive` writes no archive and exits 1. Anything that reads the archive's
+license as `LICENSE.txt` must read `LICENSE` instead.
+
+### Added
+
+- **`notification_common.scripts.license_markers`**, the check `build_archive` uses:
+  `PROPRIETARY_LICENSE_MARKERS`, the phrases that mark proprietary NVIDIA license text;
+  `find_proprietary_markers(path)`, which returns the phrases a file contains;
+  `is_utf8_text(path)`, which tells whether a file is UTF-8 text that the scan can read;
+  `is_png(path)`, which tells whether a file's bytes are a PNG; and
+  `find_compressed_png_text(path)`, which returns what hides a PNG's text metadata from the scan
+  (a `zTXt` chunk, a compressed `iTXt` chunk, or a file that is not a well-formed PNG).
+
+### Changed
+
+- **`build_archive` writes the license as `LICENSE`, requires one, and refuses files it cannot ship.**
+  It takes the license from `LICENSE`, or from `LICENSE.txt` when there is no `LICENSE`, and always
+  writes it to the archive as `LICENSE`. With neither file, it fails instead of warning and building
+  an archive with no license. It also fails, before writing any archive, when:
+  - the license, any file under `oss/`, a guide page or a file a page references is not UTF-8 text,
+    such as a PDF or a `.docx`, because the script cannot scan it for proprietary text. A referenced
+    raster image (`.png`, `.jpg`, `.jpeg`, `.gif`, `.webp` or `.bmp`) is exempt from this rule only;
+    an `.ico` is not;
+  - a referenced image that is a PNG, by its content or by its `.png` name, carries compressed text
+    metadata (a `zTXt` chunk or a compressed `iTXt` chunk), which the script cannot scan, or is not
+    a well-formed PNG, such as a truncated file, one with bytes after its end, or a non-PNG file
+    named `.png`;
+  - the license, any file under `oss/`, a guide page or a file a page references contains a phrase
+    in `PROPRIETARY_LICENSE_MARKERS`. Matching ignores case, whitespace, the common zero-width
+    characters, soft hyphens, and the common hyphens and dashes, such as non-breaking hyphens, en
+    and em dashes and minus signs, so a phrase wrapped across lines or copied out of a PDF or a word
+    processor still matches;
+  - an `oss/` file would land on the archive's own `LICENSE` or `CHANGELOG.md`, compared ignoring
+    letter case, so `oss/license` collides too.
+
+  The error names each offending file, and the phrases found in it. A refusal prints
+  `Error creating archive: <reason>` to stderr and exits 1. Only the license, `oss/` and the guide's
+  sources are checked, so your `CHANGELOG.md` may still name the proprietary license. An `oss/` copy
+  of your root license is no longer needed for the archive to carry one. See **`build_archive`** in
+  the README.
+- **The API archive's `docs/` carries the developer guide's sources, not the rendered site.**
+  `build_archive` no longer runs `notification_protos/docs/repo.sh docs`, so the archive build needs
+  no docs tooling; build the rendered guide only where you publish it online. The archive's `docs/`
+  holds every `*.md` under `notification_protos/docs/docs/` except files named `README.md`, both
+  matched in any letter case, plus the non-Markdown files there that a page references by path, at
+  their paths below that directory; nothing else under `notification_protos/docs/` ships.
+  `build_archive` fails, before writing any archive, when any file under
+  `notification_protos/docs/docs/` is a `.rst` or `.ipynb` page, in any letter case and whether or
+  not a page references it, because the archive ships Markdown pages only and such a page would be
+  missing from it; when there is no Markdown page; and
+  when a page, or a UTF-8 text file a page references, has a repo_docs `#only` or `#endonly` line,
+  because the online guide strips such a block but the archive ships the guide's files as written.
+  The errors name each file, and each `<file>:<line>`.
+
+### Fixed
+
+- **The sdist on the internal PyPI carries only what the package needs.** It now holds the
+  `notification_common` and `nvidia` packages plus `LICENSE`, `README.md`, `CHANGELOG.md` and
+  `pyproject.toml`. In 8.2.0 and earlier it also carried the repository's internal files (agent and
+  CI configuration, internal docs, tests and their fixtures, the lockfile) and a reference copy of
+  the proprietary Omniverse product terms, which is now deleted from the repository. The wheel is
+  unchanged.
+- **`build_archive` packs the Apache license.** It looked only for `LICENSE.txt`, so in a project
+  whose license is `LICENSE` it warned and built an archive with no license. In 8.2.0 and earlier it
+  also copied any proprietary terms file under `oss/` into the archive.
+- **The API archive no longer ships proprietary docs-theme files.** In 8.2.0 and earlier its `docs/`
+  held the rendered guide, which carried theme files marked `LicenseRef-NvidiaProprietary` and
+  bundled Bootstrap, Font Awesome and lunr with no third-party notices.
+
+### Removed
+
+- **`build_docs` and `get_docs_project_and_version`**, from
+  `notification_common.scripts.build_archive`. `build_archive` no longer builds the docs or reads
+  `notification_protos/docs/repo.toml`.
+
+## [8.2.0]
+
+A MINOR release that brings API access records in line with the platform's access-log
+specification. **Before you bump:** map your chart's `observability.logging.access.operations.include`
+and `.exclude` keys to the new `OMNI_EVENTS_ACCESS_LOG_INCLUDE_OPERATIONS` and
+`OMNI_EVENTS_ACCESS_LOG_EXCLUDE_OPERATIONS` variables, and list every operation your service reports
+in `AccessLogHooks.published_operations`. While access logs are on, a service refuses to start when
+either list names an operation its hooks do not publish, so a service that publishes nothing
+refuses any list. **REST error records now carry `response.detail.message`**, so check any
+dashboard or query that reads them, and keep personal data out of `HTTPException` details, which
+those records carry verbatim. **A mapped header longer than 1024 characters as written is now left
+out of its records**, so a deployment that maps a large header sees that field disappear.
+
+### Added
+
+- **An operation filter for access records.** `OMNI_EVENTS_ACCESS_LOG_INCLUDE_OPERATIONS` logs only
+  the operations it names, and `OMNI_EVENTS_ACCESS_LOG_EXCLUDE_OPERATIONS` logs every operation
+  except those it names (settings `access_log_include_operations` and
+  `access_log_exclude_operations`, both empty by default, which logs every call). Each is a
+  comma-separated list of operation names, never JSON; whitespace around an entry is ignored and
+  empty entries are dropped. Matching is exact and case-sensitive. A call is logged with all of its
+  records or with none, a refusal before its handler included, and a call with no operation (an
+  unknown route or method) is always logged. See **Operation filter** in the README.
+- **`start_servers` checks the filter at startup while access logs are on.** Once logging is
+  configured and before anything connects, it refuses to start, logging one ERROR
+  `Refusing to start: <message>` and raising `ValueError`, when both lists are set or when a list
+  names an operation that no server's `AccessLogHooks.published_operations` lists. Loading the
+  settings never checks the lists, so they cannot stop the autoscaler, and while access logs are off
+  they are neither checked nor applied. `check_operation_filter(*hooks)`, from
+  `notification_common.access_log`, runs the same check for a service's own tests.
+- **`AccessLogHooks.published_operations`**, the service's complete set of reported operation names.
+  Each name must be non-empty, with no comma and no surrounding whitespace. When the set is not
+  empty, every `operation_names` value and every `params_extractors` and `item_limits` key must be in
+  it, or creating the hooks raises `ValueError`. Empty, the default, keeps existing hooks working.
+- **`set_response_detail(detail)`**, from `notification_common.access_log`, for a handler to add its
+  own keys to `response.detail` of a successful request/response call: a mapping on every record of
+  the call, or a sequence of mappings that gives each item record of an unwound call its own outcome,
+  such as one event's publish result in a batch. An empty sequence is no detail and logs no
+  WARNING, so an empty batch needs no special case. A failed call's records keep the call's error
+  `response`. See **Adding to a call's records** in the README.
+- **`written_length(value)`**, from `notification_common.access_log`, returns the length a `str`
+  takes in a written access record: its JSON string without the quotes, measured with the record
+  writer's own settings, so a non-ASCII character counts 6 or 12 and a newline 2. It raises
+  `TypeError` for anything but a `str`. Use it, rather than your own `json.dumps`, to bound what a
+  params extractor or `set_response_detail` adds, so the bound keeps counting what is written if
+  the writer's settings change.
+- **`record_request_message(params)`**, from `notification_common.access_log`, for a gRPC client- or
+  bidirectional-streaming handler to write a request-message record for a message it received:
+  `request.index`, the message's position in the inbound stream, and `request.params`, with no
+  `response`. The library still writes no message record unasked.
+
+### Changed
+
+- **REST error records carry `response.detail.message`.** A combined record with a status of `400`
+  or more, and a call-level record, now carry the request's message, as gRPC records do:
+  - for an exception the error-handling middleware converts, the same message the gRPC record of
+    that exception carries: a library domain error's client message, `Internal Server Error` for
+    any other `500`, and the exception's class, never its text, for a non-domain `ValueError` or
+    `PermissionError`;
+  - the `str` `detail` of an `HTTPException` that a handler or dependency raises, verbatim. It is
+    recorded through a wrapper over FastAPI's default `HTTPException` handler, with an unchanged
+    response; a service that registers its own handler keeps it and records no such message;
+  - the authentication middleware's `401` text, including for a request to an unknown route.
+
+  A `404` or `405` for an unknown route still carries no message.
+- **`ACCESS_LOG_EXCLUDED_METHODS` gains `/grpc.health.v1.Health/List` and loses the `v2alpha`
+  `CapabilitiesService/ListServices` entry**, which the new `ACCESS_LOG_EXCLUDED_METHOD_PREFIXES`
+  covers, and **`ACCESS_LOG_EXCLUDED_PATHS` gains `/v1beta/services`**, the REST discovery probe.
+  Code that reads these tuples sees the change. `EXCLUDE_METHODS`, the authentication exemption, is
+  unchanged.
+
+### Fixed
+
+- **A mapped header can no longer make an access record too long to collect.** The header map
+  (`OMNI_EVENTS_ACCESS_LOG_HEADERS`) copied a request header's value onto every record of the call
+  at any length, and header values are set by the client, so one long header could push a record
+  past the 16 KiB line length at which the container runtime splits a stdout line, which some log
+  collectors fail to rejoin. A value longer than 1024 characters as written
+  (`ACCESS_LOG_MAX_HEADER_FIELD_LENGTH`; JSON escapes count in full, so a non-ASCII character counts
+  6 or 12) now omits its field and is never truncated; the call's other mapped headers are copied
+  as before. The first omission for each header logs one WARNING per process that names the
+  header and the value's written length, never the value. This was present in 8.1.0.
+- **Discovery probes no longer write unknown-method access records.** The discovery operator probes
+  the `v2beta` `CapabilitiesService/ListServices` before the `v2alpha` one the library serves, and
+  each probe wrote an `UNIMPLEMENTED` record. Every method of the
+  `nvidia.omniverse.discovery.capabilities` package is now excluded, in every version, served or
+  not, through `ACCESS_LOG_EXCLUDED_METHOD_PREFIXES`.
+
+## [8.1.0]
+
+A MINOR release. **Before you bump: the shared `lint` command now enforces file-length limits**,
+so a service with oversize Python files fails `uv run lint` until it splits them or lists them in
+a baseline (see **Changed**). **Events are now published non-persistent: messages waiting in classic
+queues do not survive a broker restart, while quorum queues are unaffected.** Several settings
+refuse an out-of-range value at startup instead of misbehaving later.
+
+### Changed
+
+- **`lint` enforces file-length limits.** The shared `lint` command
+  (`notification_common.scripts.app_scripts:lint`) now fails when a Python file is over 600 lines,
+  or over 1,000 lines in a `tests/` or `conformance_tests/` directory. Generated protobuf code
+  (`*_pb2*.py`/`.pyi`) is exempt. **A service with oversize files fails `uv run lint` after it
+  bumps its notification-common pin until it splits them or lists them in a
+  `[tool.notification-common.file-length.baseline]` table in its `pyproject.toml`**;
+  `uv run python -m notification_common.scripts.file_length --print-baseline` prints that table.
+  A listed file must stay at exactly its recorded length: lint fails when it grows, and asks for
+  its entry to be lowered or removed when it shrinks. See the README's `lint` section.
+- **Events are published non-persistent, so messages waiting in a classic queue, durable or not,
+  including a classic dead-letter queue, do not survive a broker restart. Quorum queues are
+  unaffected.** `Publisher` publishes every event with delivery mode 1 (`NOT_PERSISTENT`) instead
+  of 2. A quorum queue stores every message whatever its delivery mode, so events in quorum
+  queues, and dead-lettered copies in a quorum dead-letter queue, still survive a restart. A queue
+  bound to the `events` exchange, or a dead-letter queue fed from one, that must keep events
+  across a restart must be a quorum queue. A publish into a durable classic queue no longer waits
+  for a disk write before the broker confirms it. See **Publishing events** in the README.
+- **A failed publish's `reason` no longer carries object reprs or the broker's address.** Where the
+  exception's text would hold one, the reason is `Failed to publish event: ` followed by a fixed
+  phrase, such as `the broker did not accept the event` for a broker nack (it used to show a raw
+  `<Basic.Nack object at 0x...>`) or `the channel was closed`. The reason may reach your own API
+  clients, so check anything that matches on its text. The full list is under **Publish results**
+  in the README's **Publishing events** section.
+- **An undecodable gRPC request on a unary-unary or server-streaming call is counted as a client
+  fault.** It is counted with status `2` (`UNKNOWN`), the status the client receives, and
+  `rpc.grpc.server_error="false"`, so panels and alerts keyed on `rpc.grpc.server_error="true"`
+  count fewer errors.
+
+### Fixed
+
+- **Settings refuse an out-of-range value when the settings load, naming the setting.** Each used
+  to be accepted and then misbehave or fail later. A deployment that sets one of these through its
+  environment, rather than through a chart that refuses it, now stops at startup with a validation
+  error until the value is fixed. The defaults are unchanged and all within range.
+  - `grpc_keepalive_time_ms` and `grpc_keepalive_timeout_ms` must be integers from `1` to
+    `2147483647`. gRPC raised a smaller keepalive time to a ping every millisecond and ran a timeout
+    below `1` as `0`, which closes every connection whose ping is not answered at once, and a
+    value above `2147483647` failed creating the gRPC server with an `OverflowError` that named no
+    setting.
+  - `rabbitmq_channel_prefetch_count` and `rabbitmq_durable_channel_prefetch_count` must be from `0`
+    to `65535`, the range of AMQP's prefetch count (`0` still means unlimited). Outside it, every
+    channel a pool opened failed.
+  - `scaler_metrics_timeout_seconds` must be a finite number above `0`. The autoscaler's HTTP
+    client ran `0` or less as no timeout, so one pod that never answered stalled every scaling
+    decision, and an infinite timeout failed every scrape.
+  - `scaler_poll_interval_hot_seconds` and `scaler_poll_interval_cold_seconds` must be finite
+    numbers above `0`. `0` or less made the autoscaler loop spin.
+  - `shutdown_settle_delay_seconds` and `shutdown_drain_window_seconds` must be finite (they were
+    already `>= 0`), and `shutdown_drain_poll_interval_seconds` must be finite (it was already
+    `> 0`). An infinite value made shutdown wait until the pod was killed.
+
+### Removed
+
+- **`opentelemetry-instrumentation-fastapi`, `-requests` and `-system-metrics` are no longer
+  dependencies.** The library never imported them. Their exclusive transitive dependencies leave
+  your install with them, seven packages in all: `asgiref`, `opentelemetry-instrumentation-asgi`,
+  `opentelemetry-instrumentation-fastapi`, `opentelemetry-instrumentation-requests`,
+  `opentelemetry-instrumentation-system-metrics`, `opentelemetry-util-http` and `psutil`.
+  - A service that imports any of them must now declare it as its own dependency.
+  - A deployment that enables the OpenTelemetry SDK's opt-in `process` resource detector loses
+    `process.owner` unless it installs `psutil` itself.
+  - A service that runs `generate_attributions --check` must regenerate `ATTRIBUTIONS.md` after it
+    re-locks.
+
+### Packaging
+
+- `aiormq>=6.8,<7` is now a declared dependency. The library imports it directly; the range is the
+  one aio-pika already requires, so resolution does not change.
+
+## [8.0.0]
+
+A MAJOR release that reworks the library's observability: stdout-only logs with a JSON option, REST
+tracing and metrics that join the caller's trace, API access logs, header forwarding on calls to
+other Omniverse services, and telemetry that keeps event payloads, credentials and the text of
+unexpected exceptions out. Several changes break consuming services, their deployments or their
+dashboards, so read **Breaking** before upgrading.
+
+### Breaking
+
+- **`str()` and `repr()` of an `OmniEvent` no longer return the wire JSON.** Both give
+  `OmniEvent(event_type='…')`, and so does the event inside a `PublishingResult`'s `repr()`. Code
+  that publishes or stores `str(event)` must call `event.encoded_for_publish()`, which returns the
+  same JSON encoded as UTF-8 bytes (`.decode()` it where text is needed).
+- **OTLP log export and the `otlp_logs_endpoint` setting are removed.** Logs go to stdout only,
+  where they used to go to stderr, whatever the tracing and metrics settings, so collect them from
+  the container's stdout. Code that reads `common_settings.otlp_logs_endpoint` fails. A leftover
+  `OMNI_EVENTS_OTLP_LOGS_ENDPOINT` is ignored, and charts should drop it.
+- **`create_tracing_middleware` is removed.** A service that imports it from
+  `notification_common.rest.middleware.tracing_middleware` fails at import. Delete the import and
+  the line that registers the middleware: `NotificationRestServer` already traces every REST
+  request itself, and registering the factory as well produced a second span. Pass the paths you
+  gave its `excluded_paths` argument to `create_app(tracing_excluded_paths=[...])`, which also
+  keeps them out of the REST metrics. See **Upgrading from `create_tracing_middleware`** in the
+  README's Tracing section.
+- **The REST middleware order changed.** Tracing used to run inside CORS, error handling and
+  authentication. `NotificationRestServer.build_middleware_stack` now wraps the whole Starlette
+  stack in, outermost first, tracing, the access log and, when headers are listed for forwarding,
+  header capture. Middleware a service adds after `create_app` therefore runs inside the request's
+  span, its REST metrics and its access record, and a request that such middleware answers itself
+  is recorded as refused before its handler. A layer that must run outside the library's layers
+  overrides `build_middleware_stack` and wraps `super().build_middleware_stack()`; see **Recording
+  a rejection** in the README.
+- **With tracing on, propagation is W3C trace context only.** The library sets OpenTelemetry's
+  global propagator to `traceparent`/`tracestate` alone, so `OTEL_PROPAGATORS` is ignored,
+  `baggage` on inbound requests and consumed messages is no longer extracted, and published
+  RabbitMQ messages no longer carry baggage. When `OTEL_PROPAGATORS` is set to anything other than
+  `tracecontext` alone, the service logs one WARNING at startup saying that it is ignored.
+- **REST spans follow the OpenTelemetry HTTP server conventions.** Update trace queries and
+  dashboards keyed on the old shape. A span is now of kind SERVER, named `{METHOD} {route
+  template}` (it was `HTTP {METHOD} {path}`); `http.method` and `http.status_code` become
+  `http.request.method` and `http.response.status_code`; `http.route` is the route template, not
+  the raw path; and `error.type` marks a `5xx` or an exception.
+- **gRPC metrics label a failed call with the status the client receives.** A call whose handler
+  raised an exception that `ExceptionInterceptor` turns into a status (a `GrpcException`, a library
+  domain error or a `ValueError`, for example) was labeled `rpc.grpc.status_code` `UNKNOWN` with
+  `rpc.grpc.server_error="true"`, whatever the client received. It now carries the client's code,
+  and `rpc.grpc.server_error` is `"true"` only for server-side codes, so panels and alerts keyed
+  on `UNKNOWN` or on `rpc.grpc.server_error="true"` count fewer errors. A call the client cancels
+  once its handler has started is now counted on every call kind, as `CANCELLED`.
+- **The autoscaler now loads the common settings.** It logs through the library's logging setup,
+  so an invalid `OMNI_EVENTS_*` value in the autoscaler Deployment's environment stops it at
+  startup: for example an `OMNI_EVENTS_TRACE_SAMPLING_RATIO` outside `0` to `1`, an
+  `OMNI_EVENTS_FORWARD_HEADERS` entry that is not a header name, or an
+  `OMNI_EVENTS_ACCESS_LOG_HEADERS` that is not a JSON object. Check the autoscaler's environment
+  before upgrading.
+
+### Added
+
+- **JSON logs.** `OMNI_EVENTS_STRUCTURED_LOGGING=true` writes each record as one JSON line with
+  `timestamp`, `level`, `logger`, `message` and `service.name`, plus `exception` and `stack` when
+  the record has them. With tracing on, a JSON line logged inside a span carries `trace_id` and
+  `span_id`, as text lines already did. The autoscaler now logs through the same setup, without
+  trace fields, so a chart that turns JSON logs on must set the variable on the autoscaler
+  Deployment too. The `aio_pika` and `aiormq` loggers are held at WARNING and formatted like every
+  other record. See **Logging** in the README.
+- **REST tracing and metrics.** `NotificationRestServer` traces every REST request, from CORS
+  through the end of a streamed or server-sent-event body, continuing the caller's W3C trace. New
+  histograms: `http.server.request.duration`, `http.server.stream.duration` for server-sent-event
+  responses, and `rpc.server.stream.duration` for client-, server- and bidirectional-streaming
+  gRPC calls, which `rpc.server.duration` never measured.
+  `notification_common.observability.stream_duration.create_stream_duration_histogram` builds a
+  service's own stream histogram with the same buckets. A unary-unary or server-streaming call
+  whose request fails to decode is now counted, as `UNKNOWN`. See **Tracing** and **Metrics** in
+  the README.
+- **`OMNI_EVENTS_SERVICE_NAME` and `OMNI_EVENTS_TRACE_SAMPLING_RATIO`.** The first replaces the
+  project name as the reported `service.name`, on the OpenTelemetry resource and in JSON logs;
+  permission checks keep the project name. The second head-samples new traces at a ratio from `0`
+  to `1`, and a request that carries its caller's sampling decision follows it; a value outside
+  that range stops startup. See **Telemetry settings** in the README.
+- **API access logs.** `OMNI_EVENTS_ACCESS_LOG_ENABLED=true` writes JSON access records,
+  `{"type": "access", "access": {...}}`, to stdout for every business REST request and gRPC call,
+  including calls refused before their handler and the opening and closing of streams, whatever
+  the log level. uvicorn's own access line is off while they are on.
+  `OMNI_EVENTS_ACCESS_LOG_HEADERS` maps record fields to request headers; credential headers are
+  dropped. A service tunes its records with an `AccessLogHooks` from
+  `notification_common.access_log`, returned from `access_log_hooks()` on both its gRPC and REST
+  server classes: rename operations, extract or redact params, unwind a batch into one record per
+  item, and exclude further paths and methods. An `excluded_paths` entry must equal the request's
+  full path exactly, with no prefix or suffix matching, so list a path under every API version
+  that serves it. `record_rejection(scope, status, *, message=None)` lets a service's own REST
+  layer record a request it refuses; once it is called, or a response starts before the handler,
+  the library releases its copy of the request body and copies no more. `record_rejection` is
+  re-exported lazily, so importing `notification_common.access_log` loads no REST module. See
+  **Access logs** in the README.
+- **Header forwarding.** `OMNI_EVENTS_FORWARD_HEADERS`, a comma-separated list of header names,
+  copies those inbound headers onto calls to other Omniverse services: the library's permission
+  and user-info calls, and a service's own calls whose headers come from
+  `notification_common.header_forwarding.omniverse_call_headers(headers)`. The helper merges the
+  call's own headers case-insensitively, the call's winning, so its `Authorization` is never
+  replaced. With tracing on, those calls also carry W3C trace context, with or without a list.
+  Credential headers, `traceparent` and `tracestate` are never forwarded.
+  `snapshot_forwarded_headers()` and `use_forwarded_headers()` carry the headers into another
+  task. See **Header forwarding** in the README.
+- **`notification_common.observability.safe_exceptions`.** `describe_exception`, `log_exception`
+  and `record_exception` render an exception in a service's own logs and spans the way the library
+  now does (see below).
+
+### Changed
+
+- **Telemetry no longer carries event payloads or credentials, and the records of request and
+  authentication failures no longer carry the exception's text.** Responses to clients are
+  unchanged.
+  - A publish span's `event_published` event carries only `event_type` and
+    `messaging.message.body.size`, and the publisher's log lines no longer render the event.
+  - The library's exception sinks (`ExceptionInterceptor`, the REST error middleware, span
+    exception events, the authentication decoders' failure and retry logs, uvicorn's `Exception in
+    ASGI application` record, and exceptions no code handled on the event loop) write the
+    exception's class and a safe description in place of its text, and keep every traceback
+    frame. Only library domain errors (`NotificationBaseException` and `PermissionClientError`)
+    keep their message.
+  - A gRPC handler's `context.abort` is logged at DEBUG with the method and status code, no longer
+    at ERROR with a traceback.
+  - The gRPC access record's `detail.message` for a pydantic `ValidationError`, or a `ValueError`
+    or `PermissionError` that is not a library domain error, is the exception's description, not
+    the text the client receives. Its status still matches the client's.
+  - `PermissionResponseError` no longer quotes the permission service's response. Its message is
+    `Invalid permission service response:` followed by the validation locations and messages or
+    the exception's class, with no chained cause.
+  - The user-info decoder's errors no longer chain the aiohttp exception, whose text holds the
+    request URL.
+  - The permission request models leave the token, `Resource.id` and `data`, `Principal.sub` and
+    `info`, the context maps and `AuthorizationResponse.reason` out of `repr()` and `str()`.
+    Serialization is unchanged.
+- **Publishes no longer request mandatory routing.** An event that no queue's binding matches is
+  dropped by the broker instead of being returned to the publisher, where nothing read it. Publish
+  results are unchanged: a `SuccessfulPublishingResult` means the `events` exchange accepted the
+  event.
+- **`OMNI_EVENTS_TELEMETRY_ENABLED` is deprecated.** It still supplies whichever of
+  `OMNI_EVENTS_TRACING_ENABLED` and `OMNI_EVENTS_METRICS_ENABLED` is unset; set those two instead.
+  It will be removed in a later release.
+- **The startup `ImportError` for a uvicorn without `Server.capture_signals()`** now says what the
+  override protects (the graceful-shutdown drain) and names a known-good uvicorn version, 0.42.0.
+
+## [7.2.2]
+
+A PATCH release for the Artifactory migration. No library code, public API,
+dependency versions, or runtime behavior change.
+
+### Packaging
+
+- **Internal dependency resolution and CI publishing now use Artifactory.**
+  The source mirror continues to strip internal index configuration and reject
+  leaked registry references, including both URM and Artifactory hosts.
+
+## [7.2.1]
+
+A PATCH release that fixes console logging with tracing enabled. No public API changes.
+
+### Fixed
+
+- **Console log lines are formatted again when tracing is enabled.** From
+  opentelemetry-instrumentation-logging 0.61b0, `LoggingInstrumentor` sets `otelTraceID` and
+  `otelSpanID` on a log record only when asked to. From 7.1.2, which moved to 0.66b1, every record
+  failed the console log format that names them. Python's logging then wrote a
+  `--- Logging error ---` traceback and a full stack dump in place of the log line. That cost about
+  0.5 ms of CPU per record and slowed request handling severalfold at DEBUG. The library now passes
+  `inject_trace_context=True`. The console formatter also formats a record that arrives without the
+  fields as `trace_id=0 span_id=0` instead of failing. As up to 7.1.1, each exported OTLP log
+  record again carries `otelTraceID`, `otelSpanID`, `otelTraceSampled` and `otelServiceName`
+  attributes.
+
+## [7.2.0]
+
+A MINOR release: `generate_attributions` lists what a service ships, and gains a `--check` mode
+for CI.
+
+### Changed
+
+- **`generate_attributions` lists the packages that ship, not the dev environment.** It listed
+  every package installed in the service's dev environment: the dev tools that never ship, the
+  service itself and notification-common. It also skipped setuptools, which pip-licenses leaves
+  out by default but which ships as a runtime dependency (grpcio-tools needs it). It now lists
+  the runtime closure of the service's `uv.lock`, taken from
+  `uv export --locked --no-dev --no-emit-project` as the service Dockerfiles install it. It adds
+  the runtime closure of each project named in the service's `pyproject.toml`:
+
+  ```toml
+  [tool.notification-common.attributions]
+  extra-projects = ["conformance_tests"]
+  ```
+
+  Environment markers are evaluated for the Linux x86_64 CPython images the services ship as,
+  and first-party packages (notification-common, and the projects themselves) are left out.
+  License names and texts still come from pip-licenses, now run by the interpreter of the
+  service's environment with `--with-system`, so setuptools is included. The generator stops
+  with an error naming each shipped package that is missing from the environment or installed
+  at a version other than the locked one. The file is rewritten only when its content changes.
+
+### Added
+
+- **`generate_attributions --check`.** Exits non-zero when the committed `ATTRIBUTIONS.md` is not
+  what would be generated, printing the packages added and removed and a unified diff, and
+  leaves the file as it is. Services run it in CI.
+- **`packaging>=24.0` is a declared dependency.** The generator imports it to evaluate markers.
+  It was already installed through opentelemetry-instrumentation.
+
+## [7.1.2]
+
+A PATCH release with dependency security floors. No public API changes.
+
+### Security
+
+- **`certifi>=2026.10.19` (GHSA-6q48-6c7w-9gw2, critical).** Earlier certifi releases bundle emSign
+  root CAs whose intermediate CA keys were compromised; the fixed release removes them.
+- **`multidict>=6.9.1` (GHSA-54p9-h82j-f925)** and **`pydantic-settings>=2.14.2`
+  (GHSA-4xgf-cpjx-pc3j).** The multidict floor reaches consumers through aiohttp and yarl; the
+  pydantic-settings fix stops its nested secrets source from following symlinks out of
+  `secrets_dir`.
+- **OpenTelemetry `opentelemetry-api` / `-sdk` / `-exporter-otlp` >= 1.45.1 and the
+  instrumentation and semantic-conventions packages >= 0.66b1, < 0.67 (GHSA-xcq7-p3pf-p88h).**
+  opentelemetry-api 1.45.0 and earlier parse an unbounded `tracestate` header. The
+  instrumentation packages move with the API because each release pins the matching
+  semantic-conventions version.
+
+### Fixed
+
+- **Logs are exported once when tracing is enabled.** From opentelemetry-instrumentation-logging
+  0.66b1, `LoggingInstrumentor().instrument()` also attaches its own OTLP log handler to the root
+  logger by default, beside the one `_setup_logging` adds, so every record would have been
+  exported twice. The library now passes `enable_log_auto_instrumentation=False`.
+
+## [7.1.1]
+
+A PATCH release with a dependency security floor only. No library code, public API, or behavior changes.
+
+### Security
+
+- **`setuptools>=83.0.0` (GHSA-h35f-9h28-mq5c).** `grpcio-tools` brings
+  `setuptools` into consumers' runtime environments, and setuptools 82 and
+  earlier can bypass a MANIFEST.in exclusion when building an sdist on macOS
+  APFS/HFS+ through a Unicode normalization (NFC/NFD) collision. Container
+  scans of consumers' images flag it. Pinning the floor here propagates the fixed version to consumers once
+  they move to this version.
+
+## [7.1.0]
+
+A MINOR release: `jwtUnverified` is the default principal source again with
+no opt-in. The security finding that motivated the 7.0.0 opt-in (SAST-001) was reviewed and judged incorrect, because these services always
+receive tokens that an upstream component has already verified.
+
+### Changed
+
+- **`jwtUnverified` no longer needs `allow_unverified_jwt`.** `AuthSettings`
+  drops the `allow_unverified_jwt` setting and the startup refusal that
+  required it, so an unconfigured service starts in `jwtUnverified`, as before
+  7.0.0. `OMNI_EVENTS_ALLOW_UNVERIFIED_JWT` is no longer read; deployments
+  that still set it are unaffected. Code that passes `allow_unverified_jwt`
+  to `AuthSettings` directly must drop the argument, since unknown fields
+  raise a `ValidationError`. The `jwt`, `opaque` and `userInfoService`
+  modes and their requirements are unchanged.
+- **`generate_openapi_yaml` no longer sets a placeholder
+  `OMNI_EVENTS_PRINCIPAL_SOURCE`**, and `test_tools.mock_auth_settings` no
+  longer sets `OMNI_EVENTS_ALLOW_UNVERIFIED_JWT`; both existed only to satisfy
+  the removed refusal.
+
+The CORS changes from 7.0.0 (explicit, validated `cors_allow_origins`) are
+unchanged.
+
+## [7.0.3]
+
+A PATCH release with a dependency security floor only. No library code, public API, or behavior changes.
+
+### Security
+
+- **`aiohttp>=3.14.3` (GHSA-cq5v-8q36-5273).** aiohttp 3.14.2 and earlier can read out of bounds in the
+  C HTTP response parser when building the error for a malformed chunked response, so a bad upstream
+  response can crash the client. The library's HTTP clients (shared client, permissions, scaler) all
+  parse responses with aiohttp. Pinning the floor here propagates the fix to consumers that get aiohttp
+  transitively through this package once they move to this version.
+
 ## [7.0.2]
 
 A PATCH release with packaging changes only. No library code, public API, or behavior changes.
@@ -28,7 +585,7 @@ library code, public API, or behavior changes.
 
 ## [7.0.0]
 
-A MAJOR release that closes two insecure defaults (OMPE-105840, SAST-001 and
+A MAJOR release that closes two insecure defaults (SAST-001 and
 SAST-002). Both change what an unconfigured deployment does, so consuming
 services and their deployments must act before moving to this version.
 
@@ -77,8 +634,7 @@ services and their deployments must act before moving to this version.
 
 ### Packaging
 
-- The package metadata names `NVIDIA` as the author instead of an individual
-  (OMPE-105840).
+- The package metadata names `NVIDIA` as the author instead of an individual.
 - Earlier changelog entries no longer name the retired GitHub publish targets.
 
 ## [6.12.9]
@@ -162,11 +718,11 @@ API, or behavior changes.
   Like `CLAUDE.md`, it is excluded from the GitHub publish.
 - **`CLAUDE.md` trimmed.** Its header rule now names the Apache-2.0 SPDX header,
   the obsolete `.cursorrules` file is removed, and the architecture section
-  points at the SDD.
-- **Comment guidance.** `docs/engineering-best-practices.md` gains a Comments
-  section: put machine-checkable facts in types, named constants, assertion
-  messages, and test names; keep comments for what the code cannot say; and fix
-  every comment a behavior change makes false.
+  points at the design doc.
+- **Comment guidance.** The engineering guide gains a Comments section: put
+  machine-checkable facts in types, named constants, assertion messages, and
+  test names; keep comments for what the code cannot say; and fix every comment
+  a behavior change makes false.
 
 ### Version
 
@@ -184,9 +740,9 @@ no library code, public API, or behavior changes.
   preamble with the Apache-2.0 SPDX header; both are excluded from the GitHub
   publish. The published `tools/docker-compose/` files (`docker-compose.yaml`,
   `otel-collector-config.yaml`, `prometheus.yaml`) gain the header they lacked.
-- **Contributor guides.** `docs/doc-writing-guide.md` and
-  `docs/engineering-best-practices.md` told contributors to use the proprietary
-  header; they now name the Apache-2.0 header.
+- **Contributor guides.** The doc-writing guide and the engineering guide told
+  contributors to use the proprietary header; they now name the Apache-2.0
+  header.
 
 ### Version
 
@@ -882,12 +1438,12 @@ public was removed or renamed.
   `DurableChannelPoolConfig`, the `client_limit` property, `get_channel()`,
   `_get_best_available_channel()`, and the `max_client_capacity` computation
   in `pool_stats()` all now document the two-tier contract and which side of
-  it each pool is on. `docs/sdd.md` `## Key components` describes the
+  it each pool is on. The design doc's key-components section describes the
   acquisition tiers, the global-only wiring decision, and the durable
-  hard-off, and `docs/engineering-best-practices.md` gains the caller-facing
-  rule that a pooled channel is not exclusively yours on an overflow-enabled
-  pool — do not close it, do not re-set QoS on it, and account for co-tenants
-  on channel-scoped operations such as a queue delete — with the durable pool
+  hard-off, and the engineering guide gains the caller-facing rule that a
+  pooled channel is not exclusively yours on an overflow-enabled pool — do not
+  close it, do not re-set QoS on it, and account for co-tenants on
+  channel-scoped operations such as a queue delete — with the durable pool
   called out as exempt.
 - No public class, function, or setting was removed or renamed. The new
   acquisition tier lives inside `ChannelPool`'s underscore-prefixed methods,
@@ -982,10 +1538,10 @@ the scale-down cooldown. Nothing public was removed or renamed.
   fresh process as having recently scaled up.
 - **Default `scaler_min_replicas` moves `1` -> `3`.** On upgrade, a deployment
   that does not set `OMNI_EVENTS_SCALER_MIN_REPLICAS` sees its replica floor
-  move from one pod to three. Sized for the 2026-08-11 sapi-bravo incident
-  profile (violently bursty per-client fan-out across many concurrent clients,
-  flapping in a 2-4 replica band): a fleet that has dug below 3 has to re-climb
-  from cold when the next burst lands.
+  move from one pod to three. Sized for the 2026-08-11 incident profile
+  (violently bursty per-client fan-out across many concurrent clients, flapping
+  in a 2-4 replica band): a fleet that has dug below 3 has to re-climb from cold
+  when the next burst lands.
 - **Default `scaler_scale_down_cooldown_seconds` moves `300` -> `1800`.** On
   upgrade, a deployment that does not set
   `OMNI_EVENTS_SCALER_SCALE_DOWN_COOLDOWN_SECONDS` sees its scale-down memory

@@ -1,7 +1,6 @@
 ---
 name: userinfo-service-docs-map
-description: Locate the right Omniverse User Info Service documentation fast. Use when deploying, configuring or debugging the User Info Service — the read-only identity service that answers who a user is, what groups they belong to and which user or group matches a name — covering Microsoft Entra ID integration, directory synchronization and scoping, the static directory overlay, database, authorization, scaling, observability and troubleshooting. Routes to the authoritative docs rather than restating them.
-version: 0.0.8
+description: "Use when deploying, configuring, or debugging the Omniverse User Info Service and you need the authoritative page on Microsoft Entra ID integration, directory synchronization and scoping, the static directory overlay, database, authorization, scaling, observability, or troubleshooting. Routes to the docs rather than restating them. Not for: deciding what a principal may do, which is the permission-service skill."
 ---
 
 # User Info Service — documentation map
@@ -49,6 +48,10 @@ This repository is the **reference implementation** of the published API.
 | How it is built internally | `docs/sdd.md` |
 
 ## Scope
+
+**Owns** — routing a question about this service to the authoritative page in `docs/service/` or `docs/api/`.
+
+**Not for** — deciding whether a principal may do something (that is the `permission-service` skill) or storage-side identity configuration (that is `storage-service`).
 
 Identity **lookup**. Deciding whether a principal may do something is the `permission-service`
 skill — this service answers who they are, not what they may do. Storage-side identity

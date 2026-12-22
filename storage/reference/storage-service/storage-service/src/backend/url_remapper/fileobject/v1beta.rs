@@ -13,6 +13,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// v1alpha and v1beta keep the resource identity surface, deprecated in favour of v1beta2.
+#![allow(deprecated)]
+
 use bytes::Bytes;
 use futures::StreamExt;
 use storage_core::traits::{fileobject::v1beta::*, BoxFuture, BoxStream, Request, Result, StreamingOptions};

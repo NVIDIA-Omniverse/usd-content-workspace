@@ -4,90 +4,62 @@
 NVIDIA usd-content-workspace
 ============================
 
-**usd-content-workspace** is the service foundation of Omniverse Content Services, bringing APIs, reference services, tests, and client examples into one product monorepo. Use it to build content workflows on your existing storage and infrastructure.
+**usd-content-workspace** lets your team access, organize, secure and manage shared USD content on the storage and infrastructure you already operate. Its modular APIs and reference services connect your storage to the people, applications and automated pipelines that use your content.
 
-In this documentation you will find how to choose the services a workflow needs, how to connect to a deployment, deploy a service, or implement a compatible one, and how the components fit with the rest of Omniverse Content Services.
+What you can do
+---------------
 
-* :doc:`Choosing components <getting_started/choosing_components>` - Decide which services your workflow needs and the order to stand them up.
-* :doc:`Connect to a deployment <getting_started/connect>` - Browse content on an existing deployment with the Navigator UI, or embed access with ovstorage.
-* :doc:`Deploy a service <getting_started/deploy>` - Deploy the reference services to Kubernetes with their Helm charts.
-* :doc:`Implement a compatible service <getting_started/implement>` - Build against a contract and check it with the conformance suite.
+* **Work with files on existing storage.** Use the :doc:`Storage Service <getting_started/full/storage>` to list, read, write and manage files and folders in S3 or Azure Blob Storage over REST or gRPC. Access earlier versions when the backend supports versioning.
+* **Control access with users, groups and policies.** Authenticate users and check :doc:`permissions <getting_started/full/permissions>` when they access content. The :doc:`User Info Service <getting_started/full/userinfo>` uses Microsoft Graph to look up users and groups in Microsoft Entra ID. You can also integrate your own directory or policy engine.
+* **Attach metadata to content.** Use the :doc:`Metadata API <getting_started/metadata>` to read and write key/value pairs, such as a scene's review status, across applications.
+* **React to changes.** Publish and subscribe to :doc:`notifications <getting_started/full/notifications>` so a file update can refresh a content browser or start a processing job.
+* **Show previews.** Generate :doc:`thumbnails <getting_started/full/thumbnails>` and associate them with assets so users can find a scene visually before opening it.
+* **Discover available services.** Give clients one :doc:`Discovery URL <getting_started/full/discovery>` to find service endpoints and supported API versions.
+* **Build compatible services.** Use the Protobuf and OpenAPI specifications, reference implementations and available conformance suites to :doc:`adapt services <getting_started/customize>` to your storage, identity and permissions systems.
 
-.. note::
+In this repository
+------------------
 
-   Each component keeps its own version, build workspace, and deployment requirements. There is no combined build, installer, or release; follow the guide for the component and version you select.
-
-Features
---------
-
-* Access, write, and manage content on S3 or Azure Blob Storage through the Storage API's gRPC and REST interfaces.
-* Apply permissions, authorize bearer tokens through Envoy, and resolve users and groups through Microsoft Graph.
-* Attach key/value metadata, and publish and consume content events over RabbitMQ.
-* Discover service endpoints and generate thumbnails for stored content.
-* Implement compatible services from Protobuf and OpenAPI contracts, conformance suites, and the Storage Core Rust framework.
+The `usd-content-workspace repository on GitHub <https://github.com/NVIDIA-Omniverse/usd-content-workspace>`_ groups code by capability. The :doc:`repo layout <overview/components>` shows where to find each API specification, reference implementation and available conformance tests. For example, the Storage Service translates API requests into operations on your bucket or container. You can use it as supplied, extend it or replace it with a compatible implementation.
 
 Components
 ----------
 
-.. list-table::
-   :header-rows: 1
+.. raw:: html
+   :file: images/omniverse-content-services.svg
 
-   * - Area
-     - What it provides
-   * - Storage
-     - Storage API contract, Storage Service (S3 and Azure Blob Storage), Storage Core framework
-   * - Permissions
-     - Permission Service, Envoy auth extension, permission UIs
-   * - User identity
-     - Microsoft Graph User Info Service
-   * - Metadata
-     - Metadata API definitions, implemented by the Storage Service
-   * - Notifications
-     - Event Aggregation and Event Consumer services, shared library
-   * - Discovery
-     - Discovery operator and legacy chart
-   * - Thumbnails
-     - Thumbnail Service and conversion worker
-   * - Examples
-     - Storage Navigator UI
-
-See the :doc:`component map <overview/components>` for every contract, implementation, and conformance link.
+Select a component to open its source. The green outline highlights this workspace. The faded components come from companion repositories. :download:`Download the SVG <images/omniverse-content-services.svg>`.
 
 License
 -------
 
-All NVIDIA-authored code is licensed under the `Apache License 2.0 <https://github.com/NVIDIA-Omniverse/usd-content-workspace/blob/main/LICENSE>`_. Components carry their own LICENSE files, and third-party components remain under their own licenses.
+NVIDIA-authored code is licensed under the `Apache License 2.0 <https://github.com/NVIDIA-Omniverse/usd-content-workspace/blob/main/LICENSE>`_. Third-party components retain their own licenses.
 
 .. toctree::
-   :maxdepth: 2
+   :hidden:
    :caption: Getting Started
+   :maxdepth: 5
+   :titlesonly:
 
-   getting_started/choosing_components
-   getting_started/connect
-   getting_started/deploy
-   getting_started/implement
-
-.. toctree::
-   :maxdepth: 2
-   :caption: Overview
-
-   overview/components
-   overview/content_services
-   overview/source_and_releases
+   Overview <overview/content_services>
+   Capabilities <getting_started/choosing_components>
+   Repo layout <overview/components>
+   Quickstart <getting_started/quickstart>
+   Customize <getting_started/customize>
 
 .. toctree::
-   :maxdepth: 2
+   :hidden:
    :caption: AI Coding Agents
 
    agents
 
 .. toctree::
-   :caption: Links
+   :hidden:
+   :caption: Reference
 
-   GitHub Repository <https://github.com/NVIDIA-Omniverse/usd-content-workspace>
-
-Indices and Tables
-==================
-
-* :ref:`genindex`
-* :ref:`search`
+   Service versions <overview/service_versions>
+   Source and releases <overview/source_and_releases>
+   Known issues <overview/known-issues>
+   Upgrade from 0.x to 1.0 <overview/migration-1.0>
+   Documentation index <README>
+   Dependency licenses <licenses/third-party-dependencies>

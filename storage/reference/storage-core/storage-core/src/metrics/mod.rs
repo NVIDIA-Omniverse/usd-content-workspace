@@ -39,9 +39,12 @@ pub use crate::record_operation;
 /// - `v1alpha::Capabilities`
 /// - `v1alpha::Versioning`
 /// - `v1beta::FileObject`
+/// - `v1beta2::FileObject`
 /// - `v1beta::FileFolder`
+/// - `v1beta2::FileFolder`
 /// - `v1beta::Capabilities`
 /// - `v1beta::Versioning`
+/// - `v1beta2::Versioning`
 /// - `v1alpha::Metadata`
 pub struct OperationMetricsLayer {
     pub storage_backend: String,
@@ -110,26 +113,38 @@ pub struct OperationMetricsState {
     // fileobject metrics
     pub stat_metrics_v1alpha: Arc<MethodMetrics>,
     pub stat_metrics_v1beta: Arc<MethodMetrics>,
+    pub stat_metrics_v1beta2: Arc<MethodMetrics>,
     pub read_metrics_v1alpha: Arc<MethodMetrics>,
     pub read_metrics_v1beta: Arc<MethodMetrics>,
     pub read_from_address_metrics_v1alpha: Arc<MethodMetrics>,
     pub read_from_address_metrics_v1beta: Arc<MethodMetrics>,
+    pub read_metrics_v1beta2: Arc<MethodMetrics>,
     pub write_metrics_v1alpha: Arc<MethodMetrics>,
     pub write_metrics_v1beta: Arc<MethodMetrics>,
+    pub write_metrics_v1beta2: Arc<MethodMetrics>,
     pub delete_metrics_v1alpha: Arc<MethodMetrics>,
     pub delete_metrics_v1beta: Arc<MethodMetrics>,
+    pub delete_metrics_v1beta2: Arc<MethodMetrics>,
     pub abort_multipart_upload_metrics_v1alpha: Arc<MethodMetrics>,
     pub abort_multipart_upload_metrics_v1beta: Arc<MethodMetrics>,
+    pub abort_multipart_upload_metrics_v1beta2: Arc<MethodMetrics>,
     pub complete_multipart_upload_metrics_v1alpha: Arc<MethodMetrics>,
     pub complete_multipart_upload_metrics_v1beta: Arc<MethodMetrics>,
+    pub complete_multipart_upload_metrics_v1beta2: Arc<MethodMetrics>,
     pub upload_part_metrics_v1alpha: Arc<MethodMetrics>,
     pub upload_part_metrics_v1beta: Arc<MethodMetrics>,
+    pub upload_part_metrics_v1beta2: Arc<MethodMetrics>,
     pub complete_redirect_upload_metrics_v1alpha: Arc<MethodMetrics>,
     pub complete_redirect_upload_metrics_v1beta: Arc<MethodMetrics>,
+    pub complete_redirect_upload_metrics_v1beta2: Arc<MethodMetrics>,
     pub fetch_write_type_info_metrics_v1alpha: Arc<MethodMetrics>,
     pub fetch_write_type_info_metrics_v1beta: Arc<MethodMetrics>,
+    pub fetch_write_type_info_metrics_v1beta2: Arc<MethodMetrics>,
     pub enumerate_metrics_v1alpha: Arc<MethodMetrics>,
     pub enumerate_metrics_v1beta: Arc<MethodMetrics>,
+    pub enumerate_metrics_v1beta2: Arc<MethodMetrics>,
+    pub copy_metrics_v1beta2: Arc<MethodMetrics>,
+    pub move_metrics_v1beta2: Arc<MethodMetrics>,
     pub copy_metrics_v1alpha: Arc<MethodMetrics>,
     pub copy_metrics_v1beta: Arc<MethodMetrics>,
     pub move_object_metrics_v1alpha: Arc<MethodMetrics>,
@@ -140,17 +155,24 @@ pub struct OperationMetricsState {
     // versioning metrics
     pub enumerate_versions_metrics_v1alpha: Arc<MethodMetrics>,
     pub enumerate_versions_metrics_v1beta: Arc<MethodMetrics>,
+    pub enumerate_versions_metrics_v1beta2: Arc<MethodMetrics>,
     // filefolder metrics
     pub list_metrics_v1alpha: Arc<MethodMetrics>,
     pub list_metrics_v1beta: Arc<MethodMetrics>,
+    pub list_metrics_v1beta2: Arc<MethodMetrics>,
     pub list_stat_metrics_v1alpha: Arc<MethodMetrics>,
     pub list_stat_metrics_v1beta: Arc<MethodMetrics>,
+    pub list_stat_metrics_v1beta2: Arc<MethodMetrics>,
     pub delete_folder_metrics_v1alpha: Arc<MethodMetrics>,
     pub delete_folder_metrics_v1beta: Arc<MethodMetrics>,
+    pub delete_folder_metrics_v1beta2: Arc<MethodMetrics>,
     pub create_folder_metrics_v1alpha: Arc<MethodMetrics>,
     pub get_folder_mode_metrics_v1alpha: Arc<MethodMetrics>,
+    pub create_folder_metrics_v1beta2: Arc<MethodMetrics>,
+    pub get_folder_mode_metrics_v1beta2: Arc<MethodMetrics>,
     // capabilities metrics
     pub list_routes_metrics_v1alpha: Arc<MethodMetrics>,
+    pub list_routes_metrics_v1beta: Arc<MethodMetrics>,
     pub list_top_level_addresses_metrics_v1alpha: Arc<MethodMetrics>,
     pub list_top_level_addresses_metrics_v1beta: Arc<MethodMetrics>,
     // metadata metrics
@@ -161,12 +183,16 @@ pub struct OperationMetricsState {
     // other metrics
     pub list_item_count_v1alpha: Arc<BoundUIntHistogram>,
     pub list_item_count_v1beta: Arc<BoundUIntHistogram>,
+    pub list_item_count_v1beta2: Arc<BoundUIntHistogram>,
     pub list_stat_item_count_v1alpha: Arc<BoundUIntHistogram>,
     pub list_stat_item_count_v1beta: Arc<BoundUIntHistogram>,
+    pub list_stat_item_count_v1beta2: Arc<BoundUIntHistogram>,
     pub enumerate_item_count_v1alpha: Arc<BoundUIntHistogram>,
     pub enumerate_item_count_v1beta: Arc<BoundUIntHistogram>,
+    pub enumerate_item_count_v1beta2: Arc<BoundUIntHistogram>,
     pub enumerate_versions_item_count_v1alpha: Arc<BoundUIntHistogram>,
     pub enumerate_versions_item_count_v1beta: Arc<BoundUIntHistogram>,
+    pub enumerate_versions_item_count_v1beta2: Arc<BoundUIntHistogram>,
     pub read_redirects_v1alpha: Arc<BoundUIntCounter>,
     pub read_redirects_v1beta: Arc<BoundUIntCounter>,
     pub read_chunk_size_hist_v1alpha: Arc<BoundUIntHistogram>,
@@ -175,18 +201,25 @@ pub struct OperationMetricsState {
     pub read_data_size_hist_v1beta: Arc<BoundUIntHistogram>,
     pub read_from_address_redirects_v1alpha: Arc<BoundUIntCounter>,
     pub read_from_address_redirects_v1beta: Arc<BoundUIntCounter>,
+    pub read_redirects_v1beta2: Arc<BoundUIntCounter>,
     pub read_from_address_chunk_size_hist_v1alpha: Arc<BoundUIntHistogram>,
     pub read_from_address_chunk_size_hist_v1beta: Arc<BoundUIntHistogram>,
+    pub read_chunk_size_hist_v1beta2: Arc<BoundUIntHistogram>,
     pub read_from_address_data_size_hist_v1alpha: Arc<BoundUIntHistogram>,
     pub read_from_address_data_size_hist_v1beta: Arc<BoundUIntHistogram>,
+    pub read_data_size_hist_v1beta2: Arc<BoundUIntHistogram>,
     pub write_data_size_hist_v1alpha: Arc<BoundUIntHistogram>,
     pub write_data_size_hist_v1beta: Arc<BoundUIntHistogram>,
+    pub write_data_size_hist_v1beta2: Arc<BoundUIntHistogram>,
     pub write_upload_method_v1alpha_body: Arc<BoundUIntCounter>,
     pub write_upload_method_v1beta_body: Arc<BoundUIntCounter>,
+    pub write_upload_method_v1beta2_body: Arc<BoundUIntCounter>,
     pub write_upload_method_v1alpha_redirect: Arc<BoundUIntCounter>,
     pub write_upload_method_v1beta_redirect: Arc<BoundUIntCounter>,
+    pub write_upload_method_v1beta2_redirect: Arc<BoundUIntCounter>,
     pub write_upload_method_v1alpha_multipart: Arc<BoundUIntCounter>,
     pub write_upload_method_v1beta_multipart: Arc<BoundUIntCounter>,
+    pub write_upload_method_v1beta2_multipart: Arc<BoundUIntCounter>,
 }
 
 impl OperationMetricsState {
@@ -208,6 +241,13 @@ impl OperationMetricsState {
                 latency_base(),
                 "stat",
                 "v1beta",
+                storage_backend.as_str(),
+            )),
+            stat_metrics_v1beta2: Arc::new(MethodMetrics::new(
+                results_counter_base(),
+                latency_base(),
+                "stat",
+                "v1beta2",
                 storage_backend.as_str(),
             )),
             read_metrics_v1alpha: Arc::new(MethodMetrics::new(
@@ -238,6 +278,13 @@ impl OperationMetricsState {
                 "v1beta",
                 storage_backend.as_str(),
             )),
+            read_metrics_v1beta2: Arc::new(MethodMetrics::new(
+                results_counter_base(),
+                latency_base(),
+                "read",
+                "v1beta2",
+                storage_backend.as_str(),
+            )),
             write_metrics_v1alpha: Arc::new(MethodMetrics::new(
                 results_counter_base(),
                 latency_base(),
@@ -250,6 +297,13 @@ impl OperationMetricsState {
                 latency_base(),
                 "write",
                 "v1beta",
+                storage_backend.as_str(),
+            )),
+            write_metrics_v1beta2: Arc::new(MethodMetrics::new(
+                results_counter_base(),
+                latency_base(),
+                "write",
+                "v1beta2",
                 storage_backend.as_str(),
             )),
             delete_metrics_v1alpha: Arc::new(MethodMetrics::new(
@@ -266,6 +320,13 @@ impl OperationMetricsState {
                 "v1beta",
                 storage_backend.as_str(),
             )),
+            delete_metrics_v1beta2: Arc::new(MethodMetrics::new(
+                results_counter_base(),
+                latency_base(),
+                "delete",
+                "v1beta2",
+                storage_backend.as_str(),
+            )),
             abort_multipart_upload_metrics_v1alpha: Arc::new(MethodMetrics::new(
                 results_counter_base(),
                 latency_base(),
@@ -278,6 +339,13 @@ impl OperationMetricsState {
                 latency_base(),
                 "abort_multipart_upload",
                 "v1beta",
+                storage_backend.as_str(),
+            )),
+            abort_multipart_upload_metrics_v1beta2: Arc::new(MethodMetrics::new(
+                results_counter_base(),
+                latency_base(),
+                "abort_multipart_upload",
+                "v1beta2",
                 storage_backend.as_str(),
             )),
             complete_multipart_upload_metrics_v1alpha: Arc::new(MethodMetrics::new(
@@ -294,6 +362,13 @@ impl OperationMetricsState {
                 "v1beta",
                 storage_backend.as_str(),
             )),
+            complete_multipart_upload_metrics_v1beta2: Arc::new(MethodMetrics::new(
+                results_counter_base(),
+                latency_base(),
+                "complete_multipart_upload",
+                "v1beta2",
+                storage_backend.as_str(),
+            )),
             upload_part_metrics_v1alpha: Arc::new(MethodMetrics::new(
                 results_counter_base(),
                 latency_base(),
@@ -306,6 +381,13 @@ impl OperationMetricsState {
                 latency_base(),
                 "upload_part",
                 "v1beta",
+                storage_backend.as_str(),
+            )),
+            upload_part_metrics_v1beta2: Arc::new(MethodMetrics::new(
+                results_counter_base(),
+                latency_base(),
+                "upload_part",
+                "v1beta2",
                 storage_backend.as_str(),
             )),
             complete_redirect_upload_metrics_v1alpha: Arc::new(MethodMetrics::new(
@@ -322,6 +404,13 @@ impl OperationMetricsState {
                 "v1beta",
                 storage_backend.as_str(),
             )),
+            complete_redirect_upload_metrics_v1beta2: Arc::new(MethodMetrics::new(
+                results_counter_base(),
+                latency_base(),
+                "complete_redirect_upload",
+                "v1beta2",
+                storage_backend.as_str(),
+            )),
             fetch_write_type_info_metrics_v1alpha: Arc::new(MethodMetrics::new(
                 results_counter_base(),
                 latency_base(),
@@ -336,6 +425,13 @@ impl OperationMetricsState {
                 "v1beta",
                 storage_backend.as_str(),
             )),
+            fetch_write_type_info_metrics_v1beta2: Arc::new(MethodMetrics::new(
+                results_counter_base(),
+                latency_base(),
+                "fetch_write_type_info",
+                "v1beta2",
+                storage_backend.as_str(),
+            )),
             enumerate_metrics_v1alpha: Arc::new(MethodMetrics::new(
                 results_counter_base(),
                 latency_base(),
@@ -348,6 +444,27 @@ impl OperationMetricsState {
                 latency_base(),
                 "enumerate",
                 "v1beta",
+                storage_backend.as_str(),
+            )),
+            enumerate_metrics_v1beta2: Arc::new(MethodMetrics::new(
+                results_counter_base(),
+                latency_base(),
+                "enumerate",
+                "v1beta2",
+                storage_backend.as_str(),
+            )),
+            copy_metrics_v1beta2: Arc::new(MethodMetrics::new(
+                results_counter_base(),
+                latency_base(),
+                "copy",
+                "v1beta2",
+                storage_backend.as_str(),
+            )),
+            move_metrics_v1beta2: Arc::new(MethodMetrics::new(
+                results_counter_base(),
+                latency_base(),
+                "move",
+                "v1beta2",
                 storage_backend.as_str(),
             )),
             copy_metrics_v1alpha: Arc::new(MethodMetrics::new(
@@ -413,6 +530,13 @@ impl OperationMetricsState {
                 "v1beta",
                 storage_backend.as_str(),
             )),
+            enumerate_versions_metrics_v1beta2: Arc::new(MethodMetrics::new(
+                results_counter_base(),
+                latency_base(),
+                "enumerate_versions",
+                "v1beta2",
+                storage_backend.as_str(),
+            )),
             list_metrics_v1alpha: Arc::new(MethodMetrics::new(
                 results_counter_base(),
                 latency_base(),
@@ -425,6 +549,13 @@ impl OperationMetricsState {
                 latency_base(),
                 "list",
                 "v1beta",
+                storage_backend.as_str(),
+            )),
+            list_metrics_v1beta2: Arc::new(MethodMetrics::new(
+                results_counter_base(),
+                latency_base(),
+                "list",
+                "v1beta2",
                 storage_backend.as_str(),
             )),
             list_stat_metrics_v1alpha: Arc::new(MethodMetrics::new(
@@ -441,6 +572,13 @@ impl OperationMetricsState {
                 "v1beta",
                 storage_backend.as_str(),
             )),
+            list_stat_metrics_v1beta2: Arc::new(MethodMetrics::new(
+                results_counter_base(),
+                latency_base(),
+                "list_stat",
+                "v1beta2",
+                storage_backend.as_str(),
+            )),
             delete_folder_metrics_v1alpha: Arc::new(MethodMetrics::new(
                 results_counter_base(),
                 latency_base(),
@@ -455,11 +593,25 @@ impl OperationMetricsState {
                 "v1beta",
                 storage_backend.as_str(),
             )),
+            delete_folder_metrics_v1beta2: Arc::new(MethodMetrics::new(
+                results_counter_base(),
+                latency_base(),
+                "delete_folder",
+                "v1beta2",
+                storage_backend.as_str(),
+            )),
             create_folder_metrics_v1alpha: Arc::new(MethodMetrics::new(
                 results_counter_base(),
                 latency_base(),
                 "create_folder",
                 "v1alpha",
+                storage_backend.as_str(),
+            )),
+            create_folder_metrics_v1beta2: Arc::new(MethodMetrics::new(
+                results_counter_base(),
+                latency_base(),
+                "create_folder",
+                "v1beta2",
                 storage_backend.as_str(),
             )),
             get_folder_mode_metrics_v1alpha: Arc::new(MethodMetrics::new(
@@ -469,11 +621,25 @@ impl OperationMetricsState {
                 "v1alpha",
                 storage_backend.as_str(),
             )),
+            get_folder_mode_metrics_v1beta2: Arc::new(MethodMetrics::new(
+                results_counter_base(),
+                latency_base(),
+                "get_folder_mode",
+                "v1beta2",
+                storage_backend.as_str(),
+            )),
             list_routes_metrics_v1alpha: Arc::new(MethodMetrics::new(
                 results_counter_base(),
                 latency_base(),
                 "list_routes",
                 "v1alpha",
+                storage_backend.as_str(),
+            )),
+            list_routes_metrics_v1beta: Arc::new(MethodMetrics::new(
+                results_counter_base(),
+                latency_base(),
+                "list_routes",
+                "v1beta",
                 storage_backend.as_str(),
             )),
             list_top_level_addresses_metrics_v1alpha: Arc::new(MethodMetrics::new(
@@ -532,6 +698,13 @@ impl OperationMetricsState {
                 ("pod_name", pod_name.clone()),
                 ("pkg_version", pkg_version.clone()),
             ])),
+            list_item_count_v1beta2: Arc::new(item_count_base().bind([
+                ("method", "list".to_string()),
+                ("api_version", "v1beta2".to_string()),
+                ("storage_backend", storage_backend.clone()),
+                ("pod_name", pod_name.clone()),
+                ("pkg_version", pkg_version.clone()),
+            ])),
             list_stat_item_count_v1alpha: Arc::new(item_count_base().bind([
                 ("method", "list_stat".to_string()),
                 ("api_version", "v1alpha".to_string()),
@@ -542,6 +715,13 @@ impl OperationMetricsState {
             list_stat_item_count_v1beta: Arc::new(item_count_base().bind([
                 ("method", "list_stat".to_string()),
                 ("api_version", "v1beta".to_string()),
+                ("storage_backend", storage_backend.clone()),
+                ("pod_name", pod_name.clone()),
+                ("pkg_version", pkg_version.clone()),
+            ])),
+            list_stat_item_count_v1beta2: Arc::new(item_count_base().bind([
+                ("method", "list_stat".to_string()),
+                ("api_version", "v1beta2".to_string()),
                 ("storage_backend", storage_backend.clone()),
                 ("pod_name", pod_name.clone()),
                 ("pkg_version", pkg_version.clone()),
@@ -560,6 +740,13 @@ impl OperationMetricsState {
                 ("pod_name", pod_name.clone()),
                 ("pkg_version", pkg_version.clone()),
             ])),
+            enumerate_item_count_v1beta2: Arc::new(item_count_base().bind([
+                ("method", "enumerate".to_string()),
+                ("api_version", "v1beta2".to_string()),
+                ("storage_backend", storage_backend.clone()),
+                ("pod_name", pod_name.clone()),
+                ("pkg_version", pkg_version.clone()),
+            ])),
             enumerate_versions_item_count_v1alpha: Arc::new(item_count_base().bind([
                 ("method", "enumerate_versions".to_string()),
                 ("api_version", "v1alpha".to_string()),
@@ -570,6 +757,13 @@ impl OperationMetricsState {
             enumerate_versions_item_count_v1beta: Arc::new(item_count_base().bind([
                 ("method", "enumerate_versions".to_string()),
                 ("api_version", "v1beta".to_string()),
+                ("storage_backend", storage_backend.clone()),
+                ("pod_name", pod_name.clone()),
+                ("pkg_version", pkg_version.clone()),
+            ])),
+            enumerate_versions_item_count_v1beta2: Arc::new(item_count_base().bind([
+                ("method", "enumerate_versions".to_string()),
+                ("api_version", "v1beta2".to_string()),
                 ("storage_backend", storage_backend.clone()),
                 ("pod_name", pod_name.clone()),
                 ("pkg_version", pkg_version.clone()),
@@ -630,6 +824,13 @@ impl OperationMetricsState {
                 ("pod_name", pod_name.clone()),
                 ("pkg_version", pkg_version.clone()),
             ])),
+            read_redirects_v1beta2: Arc::new(redirects_base().bind([
+                ("method", "read".to_string()),
+                ("api_version", "v1beta2".to_string()),
+                ("storage_backend", storage_backend.clone()),
+                ("pod_name", pod_name.clone()),
+                ("pkg_version", pkg_version.clone()),
+            ])),
             read_from_address_chunk_size_hist_v1alpha: Arc::new(chunk_size_hist_base().bind([
                 ("method", "read_from_address".to_string()),
                 ("api_version", "v1alpha".to_string()),
@@ -640,6 +841,13 @@ impl OperationMetricsState {
             read_from_address_chunk_size_hist_v1beta: Arc::new(chunk_size_hist_base().bind([
                 ("method", "read_from_address".to_string()),
                 ("api_version", "v1beta".to_string()),
+                ("storage_backend", storage_backend.clone()),
+                ("pod_name", pod_name.clone()),
+                ("pkg_version", pkg_version.clone()),
+            ])),
+            read_chunk_size_hist_v1beta2: Arc::new(chunk_size_hist_base().bind([
+                ("method", "read".to_string()),
+                ("api_version", "v1beta2".to_string()),
                 ("storage_backend", storage_backend.clone()),
                 ("pod_name", pod_name.clone()),
                 ("pkg_version", pkg_version.clone()),
@@ -658,6 +866,13 @@ impl OperationMetricsState {
                 ("pod_name", pod_name.clone()),
                 ("pkg_version", pkg_version.clone()),
             ])),
+            read_data_size_hist_v1beta2: Arc::new(data_size_hist_base().bind([
+                ("method", "read".to_string()),
+                ("api_version", "v1beta2".to_string()),
+                ("storage_backend", storage_backend.clone()),
+                ("pod_name", pod_name.clone()),
+                ("pkg_version", pkg_version.clone()),
+            ])),
             write_data_size_hist_v1alpha: Arc::new(data_size_hist_base().bind([
                 ("method", "write".to_string()),
                 ("api_version", "v1alpha".to_string()),
@@ -668,6 +883,13 @@ impl OperationMetricsState {
             write_data_size_hist_v1beta: Arc::new(data_size_hist_base().bind([
                 ("method", "write".to_string()),
                 ("api_version", "v1beta".to_string()),
+                ("storage_backend", storage_backend.clone()),
+                ("pod_name", pod_name.clone()),
+                ("pkg_version", pkg_version.clone()),
+            ])),
+            write_data_size_hist_v1beta2: Arc::new(data_size_hist_base().bind([
+                ("method", "write".to_string()),
+                ("api_version", "v1beta2".to_string()),
                 ("storage_backend", storage_backend.clone()),
                 ("pod_name", pod_name.clone()),
                 ("pkg_version", pkg_version.clone()),
@@ -683,6 +905,14 @@ impl OperationMetricsState {
             write_upload_method_v1beta_body: Arc::new(upload_method_base().bind([
                 ("method", "write".to_string()),
                 ("api_version", "v1beta".to_string()),
+                ("storage_backend", storage_backend.clone()),
+                ("upload_preference", "body".to_string()),
+                ("pod_name", pod_name.clone()),
+                ("pkg_version", pkg_version.clone()),
+            ])),
+            write_upload_method_v1beta2_body: Arc::new(upload_method_base().bind([
+                ("method", "write".to_string()),
+                ("api_version", "v1beta2".to_string()),
                 ("storage_backend", storage_backend.clone()),
                 ("upload_preference", "body".to_string()),
                 ("pod_name", pod_name.clone()),
@@ -704,6 +934,14 @@ impl OperationMetricsState {
                 ("pod_name", pod_name.clone()),
                 ("pkg_version", pkg_version.clone()),
             ])),
+            write_upload_method_v1beta2_redirect: Arc::new(upload_method_base().bind([
+                ("method", "write".to_string()),
+                ("api_version", "v1beta2".to_string()),
+                ("storage_backend", storage_backend.clone()),
+                ("upload_preference", "redirect".to_string()),
+                ("pod_name", pod_name.clone()),
+                ("pkg_version", pkg_version.clone()),
+            ])),
             write_upload_method_v1alpha_multipart: Arc::new(upload_method_base().bind([
                 ("method", "write".to_string()),
                 ("api_version", "v1alpha".to_string()),
@@ -715,6 +953,14 @@ impl OperationMetricsState {
             write_upload_method_v1beta_multipart: Arc::new(upload_method_base().bind([
                 ("method", "write".to_string()),
                 ("api_version", "v1beta".to_string()),
+                ("storage_backend", storage_backend.clone()),
+                ("upload_preference", "multipart".to_string()),
+                ("pod_name", pod_name.clone()),
+                ("pkg_version", pkg_version.clone()),
+            ])),
+            write_upload_method_v1beta2_multipart: Arc::new(upload_method_base().bind([
+                ("method", "write".to_string()),
+                ("api_version", "v1beta2".to_string()),
                 ("storage_backend", storage_backend.clone()),
                 ("upload_preference", "multipart".to_string()),
                 ("pod_name", pod_name.clone()),
@@ -738,9 +984,12 @@ impl OperationMetricsState {
 /// - `v1alpha::Capabilities`
 /// - `v1alpha::Versioning`
 /// - `v1beta::FileObject`
+/// - `v1beta2::FileObject`
 /// - `v1beta::FileFolder`
+/// - `v1beta2::FileFolder`
 /// - `v1beta::Capabilities`
 /// - `v1beta::Versioning`
+/// - `v1beta2::Versioning`
 /// - `v1alpha::Metadata`
 pub struct SdkMetricsLayer {
     pub storage_backend: String,
@@ -809,26 +1058,38 @@ pub struct SdkMetricsState {
     // fileobject metrics
     pub stat_metrics_v1alpha: Arc<MethodMetrics>,
     pub stat_metrics_v1beta: Arc<MethodMetrics>,
+    pub stat_metrics_v1beta2: Arc<MethodMetrics>,
     pub read_metrics_v1alpha: Arc<MethodMetrics>,
     pub read_metrics_v1beta: Arc<MethodMetrics>,
     pub read_from_address_metrics_v1alpha: Arc<MethodMetrics>,
     pub read_from_address_metrics_v1beta: Arc<MethodMetrics>,
+    pub read_metrics_v1beta2: Arc<MethodMetrics>,
     pub write_metrics_v1alpha: Arc<MethodMetrics>,
     pub write_metrics_v1beta: Arc<MethodMetrics>,
+    pub write_metrics_v1beta2: Arc<MethodMetrics>,
     pub delete_metrics_v1alpha: Arc<MethodMetrics>,
     pub delete_metrics_v1beta: Arc<MethodMetrics>,
+    pub delete_metrics_v1beta2: Arc<MethodMetrics>,
     pub abort_multipart_upload_metrics_v1alpha: Arc<MethodMetrics>,
     pub abort_multipart_upload_metrics_v1beta: Arc<MethodMetrics>,
+    pub abort_multipart_upload_metrics_v1beta2: Arc<MethodMetrics>,
     pub complete_multipart_upload_metrics_v1alpha: Arc<MethodMetrics>,
     pub complete_multipart_upload_metrics_v1beta: Arc<MethodMetrics>,
+    pub complete_multipart_upload_metrics_v1beta2: Arc<MethodMetrics>,
     pub upload_part_metrics_v1alpha: Arc<MethodMetrics>,
     pub upload_part_metrics_v1beta: Arc<MethodMetrics>,
+    pub upload_part_metrics_v1beta2: Arc<MethodMetrics>,
     pub complete_redirect_upload_metrics_v1alpha: Arc<MethodMetrics>,
     pub complete_redirect_upload_metrics_v1beta: Arc<MethodMetrics>,
+    pub complete_redirect_upload_metrics_v1beta2: Arc<MethodMetrics>,
     pub fetch_write_type_info_metrics_v1alpha: Arc<MethodMetrics>,
     pub fetch_write_type_info_metrics_v1beta: Arc<MethodMetrics>,
+    pub fetch_write_type_info_metrics_v1beta2: Arc<MethodMetrics>,
     pub enumerate_metrics_v1alpha: Arc<MethodMetrics>,
     pub enumerate_metrics_v1beta: Arc<MethodMetrics>,
+    pub enumerate_metrics_v1beta2: Arc<MethodMetrics>,
+    pub copy_metrics_v1beta2: Arc<MethodMetrics>,
+    pub move_metrics_v1beta2: Arc<MethodMetrics>,
     pub copy_metrics_v1alpha: Arc<MethodMetrics>,
     pub copy_metrics_v1beta: Arc<MethodMetrics>,
     pub move_object_metrics_v1alpha: Arc<MethodMetrics>,
@@ -839,17 +1100,24 @@ pub struct SdkMetricsState {
     // versioning metrics
     pub enumerate_versions_metrics_v1alpha: Arc<MethodMetrics>,
     pub enumerate_versions_metrics_v1beta: Arc<MethodMetrics>,
+    pub enumerate_versions_metrics_v1beta2: Arc<MethodMetrics>,
     // filefolder metrics
     pub list_metrics_v1alpha: Arc<MethodMetrics>,
     pub list_metrics_v1beta: Arc<MethodMetrics>,
+    pub list_metrics_v1beta2: Arc<MethodMetrics>,
     pub list_stat_metrics_v1alpha: Arc<MethodMetrics>,
     pub list_stat_metrics_v1beta: Arc<MethodMetrics>,
+    pub list_stat_metrics_v1beta2: Arc<MethodMetrics>,
     pub delete_folder_metrics_v1alpha: Arc<MethodMetrics>,
     pub delete_folder_metrics_v1beta: Arc<MethodMetrics>,
+    pub delete_folder_metrics_v1beta2: Arc<MethodMetrics>,
     pub create_folder_metrics_v1alpha: Arc<MethodMetrics>,
     pub get_folder_mode_metrics_v1alpha: Arc<MethodMetrics>,
+    pub create_folder_metrics_v1beta2: Arc<MethodMetrics>,
+    pub get_folder_mode_metrics_v1beta2: Arc<MethodMetrics>,
     // capabilities metrics
     pub list_routes_metrics_v1alpha: Arc<MethodMetrics>,
+    pub list_routes_metrics_v1beta: Arc<MethodMetrics>,
     pub list_top_level_addresses_metrics_v1alpha: Arc<MethodMetrics>,
     pub list_top_level_addresses_metrics_v1beta: Arc<MethodMetrics>,
     // metadata metrics
@@ -876,6 +1144,13 @@ impl SdkMetricsState {
                 sdk_latency_base(),
                 "stat",
                 "v1beta",
+                storage_backend.as_str(),
+            )),
+            stat_metrics_v1beta2: Arc::new(MethodMetrics::new(
+                sdk_results_counter_base(),
+                sdk_latency_base(),
+                "stat",
+                "v1beta2",
                 storage_backend.as_str(),
             )),
             read_metrics_v1alpha: Arc::new(MethodMetrics::new(
@@ -906,6 +1181,13 @@ impl SdkMetricsState {
                 "v1beta",
                 storage_backend.as_str(),
             )),
+            read_metrics_v1beta2: Arc::new(MethodMetrics::new(
+                sdk_results_counter_base(),
+                sdk_latency_base(),
+                "read",
+                "v1beta2",
+                storage_backend.as_str(),
+            )),
             write_metrics_v1alpha: Arc::new(MethodMetrics::new(
                 sdk_results_counter_base(),
                 sdk_latency_base(),
@@ -918,6 +1200,13 @@ impl SdkMetricsState {
                 sdk_latency_base(),
                 "write",
                 "v1beta",
+                storage_backend.as_str(),
+            )),
+            write_metrics_v1beta2: Arc::new(MethodMetrics::new(
+                sdk_results_counter_base(),
+                sdk_latency_base(),
+                "write",
+                "v1beta2",
                 storage_backend.as_str(),
             )),
             delete_metrics_v1alpha: Arc::new(MethodMetrics::new(
@@ -934,6 +1223,13 @@ impl SdkMetricsState {
                 "v1beta",
                 storage_backend.as_str(),
             )),
+            delete_metrics_v1beta2: Arc::new(MethodMetrics::new(
+                sdk_results_counter_base(),
+                sdk_latency_base(),
+                "delete",
+                "v1beta2",
+                storage_backend.as_str(),
+            )),
             abort_multipart_upload_metrics_v1alpha: Arc::new(MethodMetrics::new(
                 sdk_results_counter_base(),
                 sdk_latency_base(),
@@ -946,6 +1242,13 @@ impl SdkMetricsState {
                 sdk_latency_base(),
                 "abort_multipart_upload",
                 "v1beta",
+                storage_backend.as_str(),
+            )),
+            abort_multipart_upload_metrics_v1beta2: Arc::new(MethodMetrics::new(
+                sdk_results_counter_base(),
+                sdk_latency_base(),
+                "abort_multipart_upload",
+                "v1beta2",
                 storage_backend.as_str(),
             )),
             complete_multipart_upload_metrics_v1alpha: Arc::new(MethodMetrics::new(
@@ -962,6 +1265,13 @@ impl SdkMetricsState {
                 "v1beta",
                 storage_backend.as_str(),
             )),
+            complete_multipart_upload_metrics_v1beta2: Arc::new(MethodMetrics::new(
+                sdk_results_counter_base(),
+                sdk_latency_base(),
+                "complete_multipart_upload",
+                "v1beta2",
+                storage_backend.as_str(),
+            )),
             upload_part_metrics_v1alpha: Arc::new(MethodMetrics::new(
                 sdk_results_counter_base(),
                 sdk_latency_base(),
@@ -974,6 +1284,13 @@ impl SdkMetricsState {
                 sdk_latency_base(),
                 "upload_part",
                 "v1beta",
+                storage_backend.as_str(),
+            )),
+            upload_part_metrics_v1beta2: Arc::new(MethodMetrics::new(
+                sdk_results_counter_base(),
+                sdk_latency_base(),
+                "upload_part",
+                "v1beta2",
                 storage_backend.as_str(),
             )),
             complete_redirect_upload_metrics_v1alpha: Arc::new(MethodMetrics::new(
@@ -990,6 +1307,13 @@ impl SdkMetricsState {
                 "v1beta",
                 storage_backend.as_str(),
             )),
+            complete_redirect_upload_metrics_v1beta2: Arc::new(MethodMetrics::new(
+                sdk_results_counter_base(),
+                sdk_latency_base(),
+                "complete_redirect_upload",
+                "v1beta2",
+                storage_backend.as_str(),
+            )),
             fetch_write_type_info_metrics_v1alpha: Arc::new(MethodMetrics::new(
                 sdk_results_counter_base(),
                 sdk_latency_base(),
@@ -1004,6 +1328,13 @@ impl SdkMetricsState {
                 "v1beta",
                 storage_backend.as_str(),
             )),
+            fetch_write_type_info_metrics_v1beta2: Arc::new(MethodMetrics::new(
+                sdk_results_counter_base(),
+                sdk_latency_base(),
+                "fetch_write_type_info",
+                "v1beta2",
+                storage_backend.as_str(),
+            )),
             enumerate_metrics_v1alpha: Arc::new(MethodMetrics::new(
                 sdk_results_counter_base(),
                 sdk_latency_base(),
@@ -1016,6 +1347,27 @@ impl SdkMetricsState {
                 sdk_latency_base(),
                 "enumerate",
                 "v1beta",
+                storage_backend.as_str(),
+            )),
+            enumerate_metrics_v1beta2: Arc::new(MethodMetrics::new(
+                sdk_results_counter_base(),
+                sdk_latency_base(),
+                "enumerate",
+                "v1beta2",
+                storage_backend.as_str(),
+            )),
+            copy_metrics_v1beta2: Arc::new(MethodMetrics::new(
+                sdk_results_counter_base(),
+                sdk_latency_base(),
+                "copy",
+                "v1beta2",
+                storage_backend.as_str(),
+            )),
+            move_metrics_v1beta2: Arc::new(MethodMetrics::new(
+                sdk_results_counter_base(),
+                sdk_latency_base(),
+                "move",
+                "v1beta2",
                 storage_backend.as_str(),
             )),
             copy_metrics_v1alpha: Arc::new(MethodMetrics::new(
@@ -1081,6 +1433,13 @@ impl SdkMetricsState {
                 "v1beta",
                 storage_backend.as_str(),
             )),
+            enumerate_versions_metrics_v1beta2: Arc::new(MethodMetrics::new(
+                sdk_results_counter_base(),
+                sdk_latency_base(),
+                "enumerate_versions",
+                "v1beta2",
+                storage_backend.as_str(),
+            )),
             list_metrics_v1alpha: Arc::new(MethodMetrics::new(
                 sdk_results_counter_base(),
                 sdk_latency_base(),
@@ -1093,6 +1452,13 @@ impl SdkMetricsState {
                 sdk_latency_base(),
                 "list",
                 "v1beta",
+                storage_backend.as_str(),
+            )),
+            list_metrics_v1beta2: Arc::new(MethodMetrics::new(
+                sdk_results_counter_base(),
+                sdk_latency_base(),
+                "list",
+                "v1beta2",
                 storage_backend.as_str(),
             )),
             list_stat_metrics_v1alpha: Arc::new(MethodMetrics::new(
@@ -1109,6 +1475,13 @@ impl SdkMetricsState {
                 "v1beta",
                 storage_backend.as_str(),
             )),
+            list_stat_metrics_v1beta2: Arc::new(MethodMetrics::new(
+                sdk_results_counter_base(),
+                sdk_latency_base(),
+                "list_stat",
+                "v1beta2",
+                storage_backend.as_str(),
+            )),
             delete_folder_metrics_v1alpha: Arc::new(MethodMetrics::new(
                 sdk_results_counter_base(),
                 sdk_latency_base(),
@@ -1123,11 +1496,25 @@ impl SdkMetricsState {
                 "v1beta",
                 storage_backend.as_str(),
             )),
+            delete_folder_metrics_v1beta2: Arc::new(MethodMetrics::new(
+                sdk_results_counter_base(),
+                sdk_latency_base(),
+                "delete_folder",
+                "v1beta2",
+                storage_backend.as_str(),
+            )),
             create_folder_metrics_v1alpha: Arc::new(MethodMetrics::new(
                 sdk_results_counter_base(),
                 sdk_latency_base(),
                 "create_folder",
                 "v1alpha",
+                storage_backend.as_str(),
+            )),
+            create_folder_metrics_v1beta2: Arc::new(MethodMetrics::new(
+                sdk_results_counter_base(),
+                sdk_latency_base(),
+                "create_folder",
+                "v1beta2",
                 storage_backend.as_str(),
             )),
             get_folder_mode_metrics_v1alpha: Arc::new(MethodMetrics::new(
@@ -1137,11 +1524,25 @@ impl SdkMetricsState {
                 "v1alpha",
                 storage_backend.as_str(),
             )),
+            get_folder_mode_metrics_v1beta2: Arc::new(MethodMetrics::new(
+                sdk_results_counter_base(),
+                sdk_latency_base(),
+                "get_folder_mode",
+                "v1beta2",
+                storage_backend.as_str(),
+            )),
             list_routes_metrics_v1alpha: Arc::new(MethodMetrics::new(
                 sdk_results_counter_base(),
                 sdk_latency_base(),
                 "list_routes",
                 "v1alpha",
+                storage_backend.as_str(),
+            )),
+            list_routes_metrics_v1beta: Arc::new(MethodMetrics::new(
+                sdk_results_counter_base(),
+                sdk_latency_base(),
+                "list_routes",
+                "v1beta",
                 storage_backend.as_str(),
             )),
             list_top_level_addresses_metrics_v1alpha: Arc::new(MethodMetrics::new(

@@ -40,11 +40,10 @@ grpc
   refuse a request that carries no usable credential before acting on it, MUST report a missing, invalid, or
   expired token as an authentication failure (`401` / `UNAUTHENTICATED`), and MUST report a valid token that is
   not authorized for the resource as a permission failure (`403` / `PERMISSION_DENIED`).
-* Thumbnail generation MAY complete **synchronously** — the response to a generation request is returned once
-  the thumbnails exist and their associations are readable — or **asynchronously** — the response acknowledges
-  that the request was accepted and the thumbnails appear later. A client MUST NOT assume either mode. In both,
-  the client discovers thumbnails through the association read API, and through change notifications where an
-  implementation publishes them.
+* Generation completion depends on the deployment mode. An asynchronous response acknowledges acceptance
+  for later processing; a synchronous response reports completed generation and association attempts. Both
+  modes use the same response fields and statuses. Clients retrieve generated thumbnails through the
+  association read API and through change notifications where an implementation publishes them.
 * Every source resource and every thumbnail is addressed by a storage `resource_address`. Files additionally
   carry an opaque `resource_identity`; folders do not.
 * The Thumbnail API is generic over what a thumbnail is made from and what it is made into. A **specification**
@@ -87,9 +86,9 @@ The specification is organized around three groups of operations:
    supports it, by events from other systems; both are described in
    {ref}`Thumbnail generation <thumbnail-api-thumbnail-generation-thumbnail-generation>`. A client names a source resource by `resource_address`
    and, optionally, the specifications it wants. The implementation resolves defaults for anything omitted and
-   produces one thumbnail per specification. An implementation MAY complete the work before it answers
-   (synchronous completion) or accept the request and finish later (asynchronous completion); the response
-   rules for both modes are defined on the same page.
+   accepts work for later processing or completes it before responding, according to the deployment mode.
+   The response lists specifications that failed acceptance or execution; it does not return generated
+   thumbnail addresses. Completion and failure rules are defined on the same page.
 2. **Managing associations** — an **association** records that a thumbnail belongs to an association target
    (a file or a folder), together with the specification that produced it. An implementation MUST record an
    association for every thumbnail it generates; clients can register thumbnails they produced themselves or

@@ -34,7 +34,9 @@ def metadata_string_value(
         try:
             return metadata_value.decode("utf-8")
         except UnicodeDecodeError:
-            logger.exception(f"Failed to decode value {metadata_value} as UTF-8.")
+            # Never the value: a metadata value can be a credential. The
+            # traceback's UnicodeDecodeError names a byte and a position only.
+            logger.exception("Failed to decode a gRPC metadata value as UTF-8")
             raise
 
     else:

@@ -19,13 +19,20 @@ pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 pub type ArcIdentityResolver = Arc<dyn IdentityResolver>;
 
+/// Outcome of a resource identity resolution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IdentityResolution {
+    /// The resource identity matching the requested etag.
+    Resolved(String),
+    /// The requested etag no longer appears in the resource history, so the resource state it refers to is
+    /// inaccessible for reading via any of the methods.
+    Stale,
+}
+
 /// Resource identity resolver.
 #[async_trait::async_trait]
 pub trait IdentityResolver: std::fmt::Debug + Send + Sync {
     /// Resolve a resource identity from an address and an etag value.
     /// The etag parameter must be passed without quotes!
-    ///
-    /// A result of None indicates that the resource no longer exists - that is, it's inaccessible for reading
-    /// via any of the methods.
-    async fn resolve_identity(&self, address: &str, etag: &str) -> Result<Option<String>, BoxError>;
+    async fn resolve_identity(&self, address: &str, etag: &str) -> Result<IdentityResolution, BoxError>;
 }

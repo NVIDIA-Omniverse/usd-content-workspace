@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+// These tests drive v1alpha and v1beta, which keep the deprecated identity surface.
+#![allow(deprecated)]
 #![allow(clippy::too_many_arguments)]
 
 use std::collections::HashMap;
@@ -1549,14 +1551,7 @@ async fn read_impl(
                         }
 
                         // http get the file
-                        let response = reqwest::Client::new()
-                            .get(&redirect.redirect_target_url)
-                            .headers(headers)
-                            .send()
-                            .await
-                            .unwrap();
-                        let status = response.status();
-                        let body = response.bytes().await.unwrap();
+                        let (status, body) = get_presigned(&redirect.redirect_target_url, headers).await;
                         if !status.is_success() {
                             let body_str = String::from_utf8_lossy(&body);
                             panic!(
@@ -1626,14 +1621,7 @@ async fn read_impl(
                         }
 
                         // http get the file
-                        let response = reqwest::Client::new()
-                            .get(&redirect.redirect_target_url)
-                            .headers(headers)
-                            .send()
-                            .await
-                            .unwrap();
-                        let status = response.status();
-                        let body = response.bytes().await.unwrap();
+                        let (status, body) = get_presigned(&redirect.redirect_target_url, headers).await;
                         if !status.is_success() {
                             let body_str = String::from_utf8_lossy(&body);
                             panic!(
@@ -5005,16 +4993,17 @@ async fn move_fail_if_exists_with_source_previous_version_is_legal_full(
 
 #[rstest]
 #[test_log::test(tokio::test)]
-async fn write_fail_if_exists_at_multipart_completion_rejects_existing_file_full(
+async fn write_fail_if_exists_at_multipart_completion_rejects_file_created_after_start_full(
     storage_fixture: &StorageFixture,
     #[values(Backend::S3, Backend::Azure)] backend: Backend,
     #[values(Interface::Grpc, Interface::Rest)] interface: Interface,
     #[values(Access::PrivateKey)] access: Access,
     #[values(Cache::Disabled)] cache: Cache,
 ) {
-    // fail_if_exists is encoded into the multipart upload_id at start and
-    // re-applied at complete time. Validate the end-to-end behavior on a
-    // multi-part write where the destination already exists.
+    // fail_if_exists is checked when the upload starts and encoded into the
+    // multipart upload_id, which re-applies it at complete time. Validate that
+    // completion still refuses to overwrite a destination created after the
+    // upload started.
     let api_version = ApiVersion::V1Alpha;
     let mut client = storage_fixture
         .file_object_client(backend, cache, interface, api_version)
@@ -5030,11 +5019,10 @@ async fn write_fail_if_exists_at_multipart_completion_rejects_existing_file_full
 
     let file = temp_dir.new_file();
     let original = random_data(1024);
-    write_data_body(&file, &original, None, None, &mut client).await;
 
-    // Issue a multipart write with fail_if_exists=true against the existing
-    // destination. The Body path can short-circuit; multipart must instead
-    // start the upload, upload parts, then fail at complete.
+    // Start a multipart write with fail_if_exists=true while the destination
+    // does not exist yet, create the destination, then upload the parts: the
+    // write must fail at complete.
     // S3 requires each part except the last to be at least 5 MiB, so size
     // the data at 10 MiB / 2 parts.
     let replacement = random_data(10 * (MIB as usize));
@@ -5071,6 +5059,8 @@ async fn write_fail_if_exists_at_multipart_completion_rejects_existing_file_full
         panic!("Response should be MultipartUpload");
     };
     let redirect = prepare.first_part_write_redirect.unwrap();
+
+    write_data_body(&file, &original, None, None, &mut client).await;
 
     let mut all_headers = Vec::new();
     all_headers.push(
@@ -5125,6 +5115,56 @@ async fn write_fail_if_exists_at_multipart_completion_rejects_existing_file_full
         .await;
 
     assert_eq!(complete.unwrap_err().code(), Code::AlreadyExists);
+    validate_file(&file, &original, &mut client).await;
+
+    temp_dir.cleanup().await;
+}
+
+#[rstest]
+#[test_log::test(tokio::test)]
+async fn write_fail_if_exists_rejects_existing_file_before_upload(
+    storage_fixture: &StorageFixture,
+    #[values(Backend::S3, Backend::Azure)] backend: Backend,
+    #[values(Interface::Grpc, Interface::Rest)] interface: Interface,
+    #[values(Access::PrivateKey)] access: Access,
+    #[values(ApiVersion::V1Alpha, ApiVersion::V1Beta)] api_version: ApiVersion,
+    #[values(Cache::Disabled)] cache: Cache,
+    #[values(UploadPreference::Redirect, UploadPreference::Multipart)] upload_preference: UploadPreference,
+) {
+    // Redirect and multipart writes hand the upload to the client, so the
+    // conflict has to be reported by the Write call itself, before any upload
+    // plan is returned.
+    let mut client = storage_fixture
+        .file_object_client(backend, cache, interface, api_version)
+        .await;
+
+    let Some(mut temp_dir) = storage_fixture
+        .temp_directory(backend, access, cache, api_version)
+        .await
+    else {
+        debug!("Skipping test for {:?} {:?}", backend, access);
+        return;
+    };
+
+    let file = temp_dir.new_file();
+    let original = random_data(1024);
+    write_data_body(&file, &original, None, None, &mut client).await;
+
+    let response = client
+        .write(
+            WriteParameters {
+                native_metadata: Default::default(),
+                destination_resource_address: file.clone(),
+                previous_version: None,
+                fail_if_exists: Some(true),
+                data_object_size: 10 * MIB,
+                upload_preference: Some(upload_preference.into()),
+            },
+            None,
+        )
+        .await;
+
+    assert_eq!(response.unwrap_err().code(), Code::AlreadyExists);
     validate_file(&file, &original, &mut client).await;
 
     temp_dir.cleanup().await;

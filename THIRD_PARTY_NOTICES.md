@@ -96,18 +96,6 @@ The fork contains this further third-party code:
 - **License:** CC-BY-SA-4.0. Contributor Covenant is stewarded by the Organization for Ethical Source.
 - **Upstream:** https://www.contributor-covenant.org/version/3/0/, version 3.0, as adapted in an NVIDIA open-source repository template. NVIDIA changes are limited to the project name. The attribution and license link are kept in the file.
 
-### repo_man launcher and bootstrapper (MIT exception)
-
-- **Locations:**
-  - `storage/api/tools/repoman/repoman_bootstrapper.py`
-  - `metadata/api/tools/repoman/repoman_bootstrapper.py`
-  - `storage/reference/storage-service/docs/tools/repoman/repoman_bootstrapper.py`
-  - `discovery/reference/discovery-service/operator/docs/api/`: `repo.sh`, `repo.bat` and `tools/repoman/repoman_bootstrapper.py`
-  - `discovery/reference/discovery-service/operator/docs/service/`: `repo.sh`, `repo.bat` and `tools/repoman/repoman_bootstrapper.py`
-- **License:** MIT. Copyright (c) 2019-2026 NVIDIA CORPORATION & AFFILIATES, as stated in each file's SPDX header.
-- **Origin:** NVIDIA repo_man build tooling, vendored unmodified, as in other public NVIDIA-Omniverse repositories. It is refreshed from that shared source, so the copies are snapshots taken at different times and are not byte-identical.
-- **Exception:** these files stay under MIT, not Apache-2.0. The rest of the packman and repo_man bootstrap in the same directories is Apache-2.0.
-
 ## 2. Weak-copyleft (MPL-2.0) package dependencies
 
 None of these packages are vendored or modified in this repository. Package managers download them from the public registries. Their source code is available at the upstream locations below.
@@ -124,3 +112,7 @@ None of these packages are vendored or modified in this repository. Package mana
 ## 3. Strong-copyleft package dependencies
 
 No component depends on a GPL, AGPL or LGPL-only package. `aiostream` (GPL-3.0-or-later) was previously a runtime dependency of `notifications/reference/event-consumer-service`; it has been removed and is no longer declared or imported by any component in this repository.
+
+## 4. Documentation build tools
+
+The HTML developer guide is built with Sphinx (see [docs/requirements.txt](docs/requirements.txt)). Its theme, `nvidia-sphinx-theme`, is distributed on PyPI under the NVIDIA License Agreement, not an open-source license. It is used only to build the guide; no component depends on it, and its assets appear only in the built site.

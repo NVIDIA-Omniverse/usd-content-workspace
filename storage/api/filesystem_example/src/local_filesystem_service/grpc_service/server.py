@@ -61,6 +61,12 @@ from nvidia.omniverse.storage.filefolder.v1beta import (
 from nvidia.omniverse.storage.filefolder.v1beta import (
     filefolder_service_pb2_grpc as filefolder_service_pb2_grpc_v1beta,
 )
+from nvidia.omniverse.storage.filefolder.v1beta2 import (
+    filefolder_service_pb2 as filefolder_service_pb2_v1beta2,
+)
+from nvidia.omniverse.storage.filefolder.v1beta2 import (
+    filefolder_service_pb2_grpc as filefolder_service_pb2_grpc_v1beta2,
+)
 from nvidia.omniverse.storage.fileobject.v1alpha import (
     fileobject_pb2 as fileobject_pb2_v1alpha,
 )
@@ -79,6 +85,15 @@ from nvidia.omniverse.storage.fileobject.v1beta import (
 from nvidia.omniverse.storage.fileobject.v1beta import (
     fileobject_service_pb2_grpc as fileobject_service_pb2_grpc_v1beta,
 )
+from nvidia.omniverse.storage.fileobject.v1beta2 import (
+    fileobject_pb2 as fileobject_pb2_v1beta2,
+)
+from nvidia.omniverse.storage.fileobject.v1beta2 import (
+    fileobject_service_pb2 as fileobject_service_pb2_v1beta2,
+)
+from nvidia.omniverse.storage.fileobject.v1beta2 import (
+    fileobject_service_pb2_grpc as fileobject_service_pb2_grpc_v1beta2,
+)
 from nvidia.omniverse.storage.metadata.v1alpha.metadata_pb2_grpc import (
     add_MetadataServiceServicer_to_server,
 )
@@ -93,6 +108,12 @@ from nvidia.omniverse.storage.versioning.v1beta import (
 )
 from nvidia.omniverse.storage.versioning.v1beta import (
     versioning_pb2_grpc as versioning_pb2_grpc_v1beta,
+)
+from nvidia.omniverse.storage.versioning.v1beta2 import (
+    versioning_pb2 as versioning_pb2_v1beta2,
+)
+from nvidia.omniverse.storage.versioning.v1beta2 import (
+    versioning_pb2_grpc as versioning_pb2_grpc_v1beta2,
 )
 
 default_tmpdir = os.path.join(tempfile.gettempdir(), "storage_api_test")
@@ -110,10 +131,10 @@ def startGRPCserver(port: int, http_port: int) -> grpc.Server:
     """Start the gRPC server with all Storage API services registered.
 
     Initializes and starts a gRPC server with all required services:
-    - FileObjectService (v1alpha, v1beta)
-    - FileFolderService (v1alpha, v1beta)
+    - FileObjectService (v1alpha, v1beta, v1beta2)
+    - FileFolderService (v1alpha, v1beta, v1beta2)
     - CapabilitiesService (v1alpha, v1beta)
-    - VersioningService (v1alpha, v1beta)
+    - VersioningService (v1alpha, v1beta, v1beta2)
     - MetadataService (v1alpha)
 
     Also enables gRPC reflection for service discovery.
@@ -156,6 +177,18 @@ def startGRPCserver(port: int, http_port: int) -> grpc.Server:
         ),
         server,
     )
+    fileobject_service_pb2_grpc_v1beta2.add_FileObjectServiceServicer_to_server(
+        make_fileobject_service_servicer(
+            STATIC_DIR,
+            REDIRECT_HOST,
+            fileobject_pb2_v1beta2,
+            fileobject_service_pb2_v1beta2,
+            fileobject_service_pb2_grpc_v1beta2,
+            redirect_port=http_port,
+            version_tag="v1beta2",
+        ),
+        server,
+    )
 
     pb2_grpc_capabilities_v1alpha.add_CapabilitiesServiceServicer_to_server(
         make_filesystem_capabilities_servicer(SERVER_BASE_URI, pb2_capabilities_v1alpha, pb2_grpc_capabilities_v1alpha, "v1alpha"),
@@ -183,6 +216,15 @@ def startGRPCserver(port: int, http_port: int) -> grpc.Server:
         ),
         server,
     )
+    filefolder_service_pb2_grpc_v1beta2.add_FileFolderServiceServicer_to_server(
+        make_filefolder_service_servicer(
+            fileobject_pb2_v1beta2,
+            filefolder_service_pb2_v1beta2,
+            filefolder_service_pb2_grpc_v1beta2,
+            is_alpha=False,
+        ),
+        server,
+    )
     versioning_pb2_grpc_v1alpha.add_VersioningServiceServicer_to_server(
         make_versioning_service(
             fileobject_pb2_v1alpha,
@@ -197,6 +239,15 @@ def startGRPCserver(port: int, http_port: int) -> grpc.Server:
             fileobject_pb2_v1beta,
             versioning_pb2_v1beta,
             versioning_pb2_grpc_v1beta,
+            False,
+        ),
+        server,
+    )
+    versioning_pb2_grpc_v1beta2.add_VersioningServiceServicer_to_server(
+        make_versioning_service(
+            fileobject_pb2_v1beta2,
+            versioning_pb2_v1beta2,
+            versioning_pb2_grpc_v1beta2,
             False,
         ),
         server,

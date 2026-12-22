@@ -1,0 +1,646 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Publish one component's container images and Helm charts to NGC.
+#
+# A release reaches this repository as a pull request from a
+# release/<component>-<version> branch, opened by the GitLab github:publish
+# job. When such a pull request is merged into main, this workflow builds that
+# component -- and only that component -- from the merged commit, tags its
+# images <version>, stamps its charts with that version and points them at
+# the images it just pushed, and publishes both to nvcr.io/<NGC_ORG>/<NGC_TEAM>.
+# Image and chart names are the ones the component's GitLab pipeline publishes;
+# .github/ngc-publish.json lists them. Components not listed there (libraries,
+# protos) are ignored. The notification services are listed under their release
+# names: notifications-consumer-service (event-consumer-service) and
+# notifications-publisher-service (event-aggregation-service).
+#
+# It can also be started by hand (workflow_dispatch) for a component, a version
+# and a source ref. With dry_run it builds and packages everything and prints
+# what it would publish, without credentials and without pushing. A real
+# dispatch only publishes a commit that is already on main.
+#
+# Credentials come from the ngc-publish environment: the secret NGC_API_KEY and
+# the variables NGC_ORG and NGC_TEAM. Until they exist the workflow still
+# builds everything, then skips the push with a notice, so it is safe to have
+# on main before the NGC team is provisioned. Image builds that do not push
+# log in with the repository secret NGC_PULL_API_KEY to pull nvcr.io base
+# images that are not anonymously pullable (simple-nginx).
+#
+# Charts are pushed with the ngc CLI (ngc registry chart create/push), the same
+# way the GitLab cds helm-push-ngc component does it; images with docker push
+# after docker login nvcr.io as $oauthtoken. A version that already exists in
+# NGC is left alone.
+
+name: ngc-publish
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      component:
+        description: Component to publish (a key of .github/ngc-publish.json).
+        required: true
+        type: choice
+        options:
+          - storage-service
+          - permission-service
+          - permission-ui
+          - auto-discovery-service
+          - microsoft-graph-userinfo-service
+          - storage-navigator
+          - thumbnail-service
+          - envoy-auth-extension
+          - notifications-consumer-service
+          - notifications-publisher-service
+      version:
+        description: Release version, e.g. 0.0.55 or 1.2.6-rc.9.
+        required: true
+        type: string
+      ref:
+        description: >-
+          Commit, branch or tag to build. Empty means the commit this workflow
+          runs on. A release branch (release/<component>-<version>) works for a
+          dry run; a real publish needs a commit that is on main.
+        required: false
+        default: ''
+        type: string
+      dry_run:
+        description: Build and package only; push nothing.
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || format('{0}-{1}', inputs.component, inputs.version) }}
+  cancel-in-progress: false
+
+env:
+  NGC_CLI_VERSION: 5.2.0
+  NGC_CLI_SHA256: 86278bac0bdb4f2b63a1daa3a138abf1980f49bf94cc812fd4fecf1281673bf6
+
+jobs:
+  plan:
+    name: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      publish: ${{ steps.plan.outputs.publish }}
+      component: ${{ steps.plan.outputs.component }}
+      version: ${{ steps.plan.outputs.version }}
+      sha: ${{ steps.plan.outputs.sha }}
+      dry-run: ${{ steps.plan.outputs.dry-run }}
+      images: ${{ steps.plan.outputs.images }}
+      charts: ${{ steps.plan.outputs.charts }}
+    steps:
+      # Only the catalog is needed here, and it is read from the commit the
+      # workflow runs on, not from the commit being built.
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/ngc-publish.json
+          sparse-checkout-cone-mode: false
+
+      - name: Resolve component, version and commit
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          SHA: ${{ github.sha }}
+          HEAD_MESSAGE: ${{ github.event.head_commit.message }}
+          IN_COMPONENT: ${{ inputs.component }}
+          IN_VERSION: ${{ inputs.version }}
+          IN_REF: ${{ inputs.ref }}
+          IN_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          catalog=.github/ngc-publish.json
+          # SemVer without build metadata: '+' is not valid in a Docker tag.
+          semver='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
+
+          skip() {
+            echo "::notice title=ngc-publish::$1"
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+
+          # release/<component>-<version> -> "<component> <version>", matching
+          # the longest component name in the catalog.
+          parse_branch() {
+            local rest=${1#release/} c
+            for c in $(jq -r '.components | keys[]' "$catalog" | awk '{ print length, $0 }' | sort -rn | cut -d' ' -f2); do
+              if [[ $rest == "$c-"* && ${rest#"$c-"} =~ $semver ]]; then
+                echo "$c ${rest#"$c-"}"
+                return 0
+              fi
+            done
+            return 1
+          }
+
+          if [ "$EVENT" = push ]; then
+            dry_run=false
+            # The pull request this commit merged. Squash and rebase merges
+            # carry no branch name in the commit, so ask the API first and fall
+            # back to the merge commit message.
+            branch=$(gh api "repos/$REPO/commits/$SHA/pulls" \
+              --jq '[.[] | select(.merged_at != null and .base.ref == "main"
+                                  and (.head.ref | startswith("release/")))][0].head.ref // empty' || true)
+            if [ -z "$branch" ]; then
+              branch=$(sed -nE '1s#^Merge pull request \#[0-9]+ from [^/]+/(release/[^ ]+)$#\1#p' <<< "$HEAD_MESSAGE")
+            fi
+            [ -n "$branch" ] || skip "$SHA is not a merged release/<component>-<version> pull request; nothing to publish."
+            echo "Release branch: $branch"
+            parsed=$(parse_branch "$branch") \
+              || skip "$branch is not a release of a component in $catalog; nothing to publish."
+            read -r component version <<< "$parsed"
+            # GitLab manual trunk snapshots, not releases.
+            [[ $version != 0.0.0-manual.* ]] || skip "$version is a manual snapshot, not a release; nothing to publish."
+            sha=$SHA
+          else
+            dry_run=$IN_DRY_RUN
+            component=$IN_COMPONENT
+            version=$IN_VERSION
+            jq -e --arg c "$component" '.components[$c]' "$catalog" > /dev/null \
+              || { echo "::error::Unknown component $component."; exit 1; }
+            [[ $version =~ $semver ]] \
+              || { echo "::error::$version is not a SemVer version without build metadata."; exit 1; }
+            ref=${IN_REF:-$SHA}
+            sha=$(gh api "repos/$REPO/commits/$ref" --jq .sha) \
+              || { echo "::error::Cannot resolve $ref."; exit 1; }
+            if [ "$dry_run" != true ]; then
+              # Publishing is for released code only: the commit must be on main.
+              status=$(gh api "repos/$REPO/compare/$sha...main" --jq .status)
+              case "$status" in
+                ahead|identical) ;;
+                *) echo "::error::$sha is not on main (compare: $status). Merge it first, or use dry_run."; exit 1 ;;
+              esac
+            fi
+          fi
+
+          images=$(jq -c --arg c "$component" '.components[$c].images' "$catalog")
+          charts=$(jq -c --arg c "$component" '.components[$c].charts' "$catalog")
+          {
+            echo "publish=true"
+            echo "component=$component"
+            echo "version=$version"
+            echo "sha=$sha"
+            echo "dry-run=$dry_run"
+            echo "images=$images"
+            echo "charts=$charts"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### ngc-publish: $component $version"
+            echo
+            echo "- Commit: \`$sha\`"
+            echo "- Dry run: $dry_run"
+            echo "- Images: $(jq -r 'map("`" + .name + "`") | join(", ")' <<< "$images")"
+            echo "- Charts: $(jq -r 'map("`" + .path + "`") | join(", ")' <<< "$charts")"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "$component $version from $sha (dry run: $dry_run)"
+
+  images:
+    name: image ${{ matrix.image.name }}
+    needs: plan
+    if: needs.plan.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    # No environment, and so no credentials, for a dry run.
+    environment: ${{ needs.plan.outputs.dry-run != 'true' && 'ngc-publish' || '' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(needs.plan.outputs.images) }}
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      DRY_RUN: ${{ needs.plan.outputs.dry-run }}
+    steps:
+      # Same reclaim as docker-image.yml: a Rust release build plus its
+      # `cargo vendor` tarball does not fit in a hosted runner's free space.
+      - name: Free disk space
+        run: |
+          df -h / | tail -1
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" || true
+          sudo docker image prune --all --force >/dev/null 2>&1 || true
+          df -h / | tail -1
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+
+      - name: Credentials
+        id: creds
+        env:
+          NGC_API_KEY: ${{ secrets.NGC_API_KEY }}
+          NGC_ORG: ${{ vars.NGC_ORG }}
+          NGC_TEAM: ${{ vars.NGC_TEAM }}
+          NAME: ${{ matrix.image.name }}
+        run: |
+          set -euo pipefail
+          push=true
+          if [ "$DRY_RUN" = true ]; then
+            echo "::notice title=ngc-publish::Dry run: nothing is pushed."
+            push=false
+          elif [ -z "$NGC_API_KEY" ] || [ -z "$NGC_ORG" ] || [ -z "$NGC_TEAM" ]; then
+            echo "::notice title=ngc-publish::NGC_API_KEY, NGC_ORG or NGC_TEAM is not set in the ngc-publish environment; building only, nothing is pushed."
+            push=false
+          fi
+          # Placeholders keep the dry-run output readable when the team does not exist yet.
+          {
+            echo "push=$push"
+            echo "org=${NGC_ORG:-ngc-org-unset}"
+            echo "team=${NGC_TEAM:-ngc-team-unset}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Log in to nvcr.io
+        if: steps.creds.outputs.push == 'true'
+        env:
+          NGC_API_KEY: ${{ secrets.NGC_API_KEY }}
+        run: printf '%s' "$NGC_API_KEY" | docker login nvcr.io --username '$oauthtoken' --password-stdin
+
+      # nvcr.io/nvidia/omniverse/simple-nginx (the permission-ui and
+      # storage-navigator base image) is not anonymously pullable, so a build
+      # that does not log in to push logs in with the pull key instead, as
+      # docker-image.yml does. When pushing, NGC_API_KEY must be able to pull
+      # it too: docker keeps one login per registry.
+      - name: Log in to nvcr.io to pull base images
+        if: steps.creds.outputs.push != 'true'
+        env:
+          NGC_PULL_API_KEY: ${{ secrets.NGC_PULL_API_KEY }}
+        run: |
+          if [ -z "$NGC_PULL_API_KEY" ]; then
+            echo "::notice title=nvcr.io::NGC_PULL_API_KEY is not set; pulling nvcr.io anonymously."
+            exit 0
+          fi
+          printf '%s' "$NGC_PULL_API_KEY" | docker login nvcr.io --username '$oauthtoken' --password-stdin
+
+      - name: Image reference
+        id: ref
+        env:
+          ORG: ${{ steps.creds.outputs.org }}
+          TEAM: ${{ steps.creds.outputs.team }}
+          NAME: ${{ matrix.image.name }}
+          PUSH: ${{ steps.creds.outputs.push }}
+          BUILD_ARGS: ${{ matrix.image.build-args }}
+          GIT_SHA: ${{ needs.plan.outputs.sha }}
+        run: |
+          set -euo pipefail
+          image="nvcr.io/$ORG/$TEAM/$NAME:$VERSION"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          push=$PUSH
+          # Release tags are immutable: never overwrite one.
+          if [ "$push" = true ] && docker manifest inspect "$image" > /dev/null 2>&1; then
+            echo "::notice title=ngc-publish::$image already exists; it is not overwritten."
+            push=false
+          fi
+          echo "push=$push" >> "$GITHUB_OUTPUT"
+          {
+            echo "build-args<<BUILD_ARGS_EOF"
+            # Literal ${VERSION} / ${GIT_SHA} placeholders from the catalog.
+            # shellcheck disable=SC2016
+            args=${BUILD_ARGS//'${VERSION}'/$VERSION}
+            # shellcheck disable=SC2016
+            echo "${args//'${GIT_SHA}'/$GIT_SHA}"
+            echo "BUILD_ARGS_EOF"
+          } >> "$GITHUB_OUTPUT"
+          echo "$image (push: $push)"
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # See docker-image.yml: the published Cargo.lock needs its first-party
+      # path crates re-resolved before a --locked build.
+      - name: Reconcile the published lockfile
+        if: matrix.image.cargo-manifest-dir
+        env:
+          MANIFEST_DIR: ${{ matrix.image.cargo-manifest-dir }}
+        run: cargo metadata --format-version 1 --manifest-path "$MANIFEST_DIR/Cargo.toml" > /dev/null
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.image.context }}
+          file: ${{ matrix.image.dockerfile }}
+          target: ${{ matrix.image.target }}
+          build-args: ${{ steps.ref.outputs.build-args }}
+          # Named contexts, e.g. common=notifications/reference/common for the
+          # notification services' shared library.
+          build-contexts: ${{ matrix.image.build-contexts }}
+          tags: ${{ steps.ref.outputs.image }}
+          push: ${{ steps.ref.outputs.push == 'true' }}
+          # A plain image manifest, as GitLab's docker push publishes, rather
+          # than an index carrying a provenance attestation.
+          provenance: false
+
+      - name: Summary
+        env:
+          IMAGE: ${{ steps.ref.outputs.image }}
+          PUSHED: ${{ steps.ref.outputs.push }}
+        run: |
+          echo "- image \`$IMAGE\`: built, pushed: $PUSHED" >> "$GITHUB_STEP_SUMMARY"
+
+  charts:
+    name: chart ${{ matrix.chart.path }}
+    needs: [plan, images]
+    if: needs.plan.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: ${{ needs.plan.outputs.dry-run != 'true' && 'ngc-publish' || '' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        chart: ${{ fromJSON(needs.plan.outputs.charts) }}
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      DRY_RUN: ${{ needs.plan.outputs.dry-run }}
+      CHART: ${{ matrix.chart.path }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+
+      - uses: azure/setup-helm@v4
+
+      - name: Credentials
+        id: creds
+        env:
+          NGC_API_KEY: ${{ secrets.NGC_API_KEY }}
+          NGC_ORG: ${{ vars.NGC_ORG }}
+          NGC_TEAM: ${{ vars.NGC_TEAM }}
+        run: |
+          set -euo pipefail
+          push=true
+          if [ "$DRY_RUN" = true ]; then
+            echo "::notice title=ngc-publish::Dry run: nothing is pushed."
+            push=false
+          elif [ -z "$NGC_API_KEY" ] || [ -z "$NGC_ORG" ] || [ -z "$NGC_TEAM" ]; then
+            echo "::notice title=ngc-publish::NGC_API_KEY, NGC_ORG or NGC_TEAM is not set in the ngc-publish environment; building only, nothing is pushed."
+            push=false
+          fi
+          # Placeholders keep the dry-run output readable when the team does not exist yet.
+          {
+            echo "push=$push"
+            echo "org=${NGC_ORG:-ngc-org-unset}"
+            echo "team=${NGC_TEAM:-ngc-team-unset}"
+          } >> "$GITHUB_OUTPUT"
+
+
+      # What GitLab's version-sync does (version, appVersion, image.tag), plus
+      # pointing every image the chart deploys at the team it is published to.
+      - name: Stamp version and image repositories
+        env:
+          ORG: ${{ steps.creds.outputs.org }}
+          TEAM: ${{ steps.creds.outputs.team }}
+          REPOSITORIES: ${{ toJSON(matrix.chart.repositories) }}
+        run: |
+          set -euo pipefail
+          yq --version
+          yq -i '.version = strenv(VERSION) | .appVersion = strenv(VERSION)' "$CHART/Chart.yaml"
+          yq -i '.image.tag = strenv(VERSION)' "$CHART/values.yaml"
+          while IFS=$'\t' read -r key name; do
+            REPO="nvcr.io/$ORG/$TEAM/$name" yq -i ".$key = strenv(REPO)" "$CHART/values.yaml"
+          done < <(jq -r 'to_entries[] | [.key, .value] | @tsv' <<< "$REPOSITORIES")
+
+          echo "::group::$CHART/Chart.yaml"
+          cat "$CHART/Chart.yaml"
+          echo "::endgroup::"
+          {
+            echo "#### \`$CHART\`"
+            echo
+            echo '```yaml'
+            echo "# Chart.yaml"
+            yq '{"name": .name, "version": .version, "appVersion": .appVersion}' "$CHART/Chart.yaml"
+            echo "# values.yaml"
+            echo "image.tag: $(yq '.image.tag' "$CHART/values.yaml")"
+            jq -r 'keys[]' <<< "$REPOSITORIES" | while read -r key; do
+              echo "$key: $(yq ".$key" "$CHART/values.yaml")"
+            done
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          git diff --stat -- "$CHART"
+
+      - name: Package
+        id: package
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/package"
+          helm lint "$CHART"
+          helm package --destination "$RUNNER_TEMP/package" --dependency-update "$CHART"
+          tgz=$(ls "$RUNNER_TEMP"/package/*.tgz)
+          name=$(helm show chart "$tgz" | yq '.name')
+          {
+            echo "tgz=$tgz"
+            echo "name=$name"
+            echo "description=$(helm show chart "$tgz" | yq '.description // ""')"
+          } >> "$GITHUB_OUTPUT"
+          helm show chart "$tgz"
+          helm template ci "$tgz" > /dev/null 2>&1 \
+            || echo "::notice::helm template with default values does not render $name; the chart needs deployment values (not an error)."
+
+      - name: Upload chart package
+        uses: actions/upload-artifact@v4
+        with:
+          name: chart-${{ steps.package.outputs.name }}-${{ needs.plan.outputs.version }}
+          path: ${{ steps.package.outputs.tgz }}
+          retention-days: 14
+
+      # Installed in a dry run too, so the dry run shows the push would work.
+      - name: Install the ngc CLI
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL -o ngccli_linux.zip \
+            "https://api.ngc.nvidia.com/v2/resources/nvidia/ngc-apps/ngc_cli/versions/$NGC_CLI_VERSION/files/ngccli_linux.zip"
+          echo "$NGC_CLI_SHA256  ngccli_linux.zip" | sha256sum -c -
+          unzip -q ngccli_linux.zip
+          echo "$RUNNER_TEMP/ngc-cli" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/ngc-cli/ngc" --version
+
+      - name: Push to NGC
+        env:
+          NGC_CLI_API_KEY: ${{ secrets.NGC_API_KEY }}
+          NGC_CLI_ORG: ${{ steps.creds.outputs.org }}
+          NGC_CLI_TEAM: ${{ steps.creds.outputs.team }}
+          PUSH: ${{ steps.creds.outputs.push }}
+          TGZ: ${{ steps.package.outputs.tgz }}
+          NAME: ${{ steps.package.outputs.name }}
+          DESCRIPTION: ${{ steps.package.outputs.description }}
+        run: |
+          set -euo pipefail
+          target="$NGC_CLI_ORG/$NGC_CLI_TEAM/$NAME"
+          if [ "$PUSH" != true ]; then
+            # The subcommands and flags the push uses still exist in this CLI.
+            for sub in info create push; do
+              ngc registry chart "$sub" --help > "$RUNNER_TEMP/ngc-$sub.help"
+            done
+            grep -q -- --short-desc "$RUNNER_TEMP/ngc-create.help"
+            grep -q -- --source "$RUNNER_TEMP/ngc-push.help"
+            echo "Would push $(basename "$TGZ") to $target:$VERSION"
+            echo "- chart \`$target:$VERSION\`: packaged, pushed: false" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          export NGC_CLI_FORMAT_TYPE=ascii
+          if ! ngc registry chart info "$target" > /dev/null 2>&1; then
+            echo "Creating chart $target"
+            ngc registry chart create "$target" --short-desc "${DESCRIPTION:-$NAME}"
+          fi
+          if ngc registry chart info "$target:$VERSION" > /dev/null 2>&1; then
+            echo "::notice title=ngc-publish::$target:$VERSION already exists; it is not overwritten."
+            pushed=false
+          else
+            # As cds helm-push-ngc: --source is the directory holding the package.
+            ngc registry chart push --source "$(dirname "$TGZ")" "$target:$VERSION"
+            pushed=true
+          fi
+          echo "- chart \`$target:$VERSION\`: pushed: $pushed" >> "$GITHUB_STEP_SUMMARY"
+
+  # An SBOM and a vulnerability scan of every image this run published. It
+  # runs after the push, from the registry, so it covers exactly the bytes
+  # in NGC; it does not change what is built or pushed. Dry runs, and runs
+  # without credentials, publish nothing and have nothing to scan.
+  #
+  # syft writes CycloneDX and SPDX SBOMs, grype scans the image with the
+  # accepted findings in .github/grype.yaml, and the artifact
+  # image-sbom-<image>-<version> holds all three files. The job fails on a
+  # Critical finding that has not been accepted, so a release with one shows
+  # up red; the image is already in NGC by then, so fix it in the source
+  # project and publish a new version.
+  scan:
+    name: scan ${{ matrix.image.name }}
+    needs: [plan, images]
+    if: needs.plan.outputs.publish == 'true' && needs.plan.outputs.dry-run != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: ngc-publish
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(needs.plan.outputs.images) }}
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      # Only the grype configuration is needed.
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/grype.yaml
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Image reference
+        id: ref
+        env:
+          NGC_API_KEY: ${{ secrets.NGC_API_KEY }}
+          NGC_ORG: ${{ vars.NGC_ORG }}
+          NGC_TEAM: ${{ vars.NGC_TEAM }}
+          NAME: ${{ matrix.image.name }}
+        run: |
+          set -euo pipefail
+          if [ -z "$NGC_API_KEY" ] || [ -z "$NGC_ORG" ] || [ -z "$NGC_TEAM" ]; then
+            echo "::notice title=ngc-publish::NGC_API_KEY, NGC_ORG or NGC_TEAM is not set; nothing was published, nothing to scan."
+            echo "scan=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          printf '%s' "$NGC_API_KEY" | docker login nvcr.io --username '$oauthtoken' --password-stdin
+          image="nvcr.io/$NGC_ORG/$NGC_TEAM/$NAME:$VERSION"
+          if ! docker manifest inspect "$image" > /dev/null 2>&1; then
+            echo "::warning title=ngc-publish::$image is not in NGC; nothing to scan."
+            echo "scan=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # sbom-action writes output-file without creating its directory.
+          mkdir -p scan
+          {
+            echo "scan=true"
+            echo "image=$image"
+            echo "base=$NAME-$VERSION"
+          } >> "$GITHUB_OUTPUT"
+
+      # syft and grype read the registry login from docker's config.
+      - name: CycloneDX SBOM
+        if: steps.ref.outputs.scan == 'true'
+        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0.24.0
+        with:
+          image: ${{ steps.ref.outputs.image }}
+          format: cyclonedx-json
+          output-file: scan/${{ steps.ref.outputs.base }}.cdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      - name: SPDX SBOM
+        if: steps.ref.outputs.scan == 'true'
+        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0.24.0
+        with:
+          image: ${{ steps.ref.outputs.image }}
+          format: spdx-json
+          output-file: scan/${{ steps.ref.outputs.base }}.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      # Scans the SBOM rather than pulling the image a third time; the SBOM
+      # holds the same package list grype would build from the image.
+      - name: Scan
+        id: scan
+        if: steps.ref.outputs.scan == 'true'
+        uses: anchore/scan-action@e1165082ffb1fe366ebaf02d8526e7c4989ea9d2 # v7.4.0
+        with:
+          sbom: scan/${{ steps.ref.outputs.base }}.cdx.json
+          config: .github/grype.yaml
+          output-format: json
+          output-file: scan/${{ steps.ref.outputs.base }}.grype.json
+          fail-build: false
+
+      - name: Summary
+        id: summary
+        if: steps.ref.outputs.scan == 'true'
+        env:
+          IMAGE: ${{ steps.ref.outputs.image }}
+          BASE: ${{ steps.ref.outputs.base }}
+        run: |
+          set -euo pipefail
+          report="scan/$BASE.grype.json"
+          critical=$(jq '[.matches[] | select(.vulnerability.severity == "Critical")] | length' "$report")
+          {
+            echo "### \`$IMAGE\`"
+            echo
+            echo "- Packages: $(jq '.components | length' "scan/$BASE.cdx.json")"
+            echo
+            echo "| Severity | Count |"
+            echo "| --- | --- |"
+            jq -r '[.matches[].vulnerability.severity] | group_by(.) | map("| \(.[0]) | \(length) |") | .[]' "$report"
+            if [ "$critical" -gt 0 ]; then
+              echo
+              echo "#### Critical"
+              echo
+              echo "| Vulnerability | Package | Fixed in |"
+              echo "| --- | --- | --- |"
+              jq -r '.matches[] | select(.vulnerability.severity == "Critical")
+                     | "| \(.vulnerability.id) | \(.artifact.name) \(.artifact.version) | \(.vulnerability.fix.versions | join(", ")) |"' \
+                "$report" | sort -u
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "critical=$critical" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.ref.outputs.scan == 'true'
+        with:
+          name: image-sbom-${{ steps.ref.outputs.base }}
+          path: scan/
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Fail on Critical findings
+        if: steps.ref.outputs.scan == 'true' && steps.summary.outputs.critical != '0'
+        env:
+          CRITICAL: ${{ steps.summary.outputs.critical }}
+          IMAGE: ${{ steps.ref.outputs.image }}
+        run: |
+          echo "::error title=grype::$IMAGE has $CRITICAL Critical finding(s) not accepted in .github/grype.yaml; see the job summary."
+          exit 1

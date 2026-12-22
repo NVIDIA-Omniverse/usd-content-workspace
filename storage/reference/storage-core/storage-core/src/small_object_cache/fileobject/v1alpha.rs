@@ -180,6 +180,9 @@ fn read_response_to_read_part(
 ) -> std::result::Result<ReadPart, StorageError> {
     match val.reply_type {
         Some(read_response::ReplyType::Metadata(metadata)) => Ok(ReadPart::ResourceInfo(ResourceInfo {
+            resource_address: String::new(),
+            versioned_resource_address: None,
+            etag: String::new(),
             native_metadata: metadata.native_metadata,
             encoded_identity: resource_identity,
             data_object_size: metadata.data_object_size,
@@ -215,6 +218,9 @@ fn read_from_address_response_to_read_part(
                 .metadata
                 .ok_or_else(|| Error::internal("Resource info has no metadata"))?;
             Ok(ReadPart::ResourceInfo(ResourceInfo {
+                resource_address: String::new(),
+                versioned_resource_address: None,
+                etag: String::new(),
                 native_metadata: metadata.native_metadata,
                 encoded_identity: canonical_backend_identity(&resource_identity.encoded_identity)?,
                 data_object_size: metadata.data_object_size,
@@ -250,6 +256,9 @@ fn stat_response_to_metadata_entry(response: &StatResponse) -> Option<SmallObjec
     Some(SmallObjectCacheEntry {
         bytes: None,
         resource_info: ResourceInfo {
+            resource_address: String::new(),
+            versioned_resource_address: None,
+            etag: String::new(),
             // Carry native metadata so cache hits match the backend stat (already gated at the source).
             native_metadata: resource_info
                 .metadata
@@ -323,6 +332,9 @@ fn list_item_to_metadata_entry(entry: &ListFolderItem) -> Option<SmallObjectCach
     Some(SmallObjectCacheEntry {
         bytes: None,
         resource_info: ResourceInfo {
+            resource_address: String::new(),
+            versioned_resource_address: None,
+            etag: String::new(),
             native_metadata: resource_info
                 .metadata
                 .as_ref()

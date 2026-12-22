@@ -4,12 +4,12 @@
 """Unit tests for REST server."""
 
 import runpy
-import sys
 
 import pytest
 from fastapi.middleware.cors import CORSMiddleware
 from notification_common.rest.notification_rest_server import NotificationRestServer
 
+from app.config import settings as _settings_module
 from app.rest.rest_server import rest_server, RestServer
 
 
@@ -65,15 +65,12 @@ class TestCreateApp:
 
     @pytest.mark.filterwarnings("ignore:'app.rest.rest_server' found in sys.modules")
     def test_configured_origins_reach_the_cors_middleware(self, mocker):
-        # Patch the settings object that the module imports now. Tests that
-        # reload app.config.settings replace its `settings` instance, so the
-        # one imported when this file was collected may be stale.
-        current_settings = sys.modules["app.config.settings"].settings
         origins = ["https://a.example.com"]
-        mocker.patch.object(current_settings, "cors_allow_origins", origins)
+        mocker.patch.object(_settings_module.settings, "cors_allow_origins", origins)
 
-        # Execute the module afresh without replacing the imported one, so the
-        # RestServer class other tests hold stays the same object.
+        # The module reads the CORS origins once, at import, so execute it afresh.
+        # Run it without replacing the imported module, so the RestServer class
+        # other tests hold stays the same object.
         module_globals = runpy.run_module("app.rest.rest_server")
 
         allowed = [
@@ -127,3 +124,11 @@ class TestCustomOpenapi:
         assert "properties" in validation_error
         assert "loc" in validation_error["properties"]
         assert "maxItems" in validation_error["properties"]["loc"]
+
+    def test_openapi_schema_declares_the_apache_licence(self):
+        """Test that info.license declares Apache-2.0."""
+        schema = rest_server.openapi()
+        assert schema["info"]["license"] == {
+            "name": "Apache-2.0",
+            "url": "https://www.apache.org/licenses/LICENSE-2.0",
+        }

@@ -1,0 +1,11 @@
+dist/
+node_modules/
+
+coverage/
+
+.eslintcache
+
+# Local agent settings and generated development sessions
+.claude/settings.local.json
+.superpowers/
+*.tgz

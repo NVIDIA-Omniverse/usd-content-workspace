@@ -26,7 +26,9 @@ use storage_service_metrics::{
     future::FutureExt,
     utils::{record_metric, record_metric_value},
 };
-use storage_service_protos::google::protobuf::Value;
+use storage_service_protos::{
+    google::protobuf::Value, nvidia::omniverse::storage::metadata::v1alpha::GetMetadataResponse,
+};
 use tokio::sync::Semaphore;
 use tonic::async_trait;
 use tracing::{debug, error, instrument, warn};

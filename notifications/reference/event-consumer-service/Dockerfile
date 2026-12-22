@@ -1,7 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-FROM --platform=linux/amd64 python:3.14-slim as builder
+# The builder is pinned to the base's Python patch release (3.14.10 in
+# 3.14-v4.2.1); bump both together.
+FROM --platform=linux/amd64 python:3.14.10-slim as builder
 
 WORKDIR /code
 
@@ -24,20 +26,30 @@ COPY --from=common . /common/
 
 # --locked, not --frozen: the export refuses a uv.lock that no longer matches
 # pyproject.toml, so a dependency edit committed without its lock fails the
-# image build instead of shipping the old dependency set.
+# image build instead of shipping the old dependency set. The packages go into a
+# directory of their own rather than the builder's site-packages,
+# so the runtime stage copies exactly the locked runtime closure (the one
+# ATTRIBUTIONS.md lists) and not the builder image's own pip. Their console
+# scripts under bin/ are dropped, as they were before: the image runs Python
+# directly. Bytecode is compiled with the runtime path recorded, so tracebacks
+# can show source lines.
 RUN /opt/uv/bin/uv export --no-dev --locked --no-emit-project > requirements.txt && \
-    /opt/uv/bin/uv pip install --system --compile-bytecode --no-deps packaging -r requirements.txt
+    /opt/uv/bin/uv pip install --target /site-packages --no-deps packaging -r requirements.txt && \
+    rm -rf /site-packages/bin && \
+    python -m compileall -q -j 0 -s /site-packages \
+        -p /usr/local/lib/python3.14/site-packages /site-packages
 
 ################################################################################
 ######################### Production Distroless Stage ##########################
 ################################################################################
 
-FROM nvcr.io/nvidia/distroless/python:3.14-v4.1.4
+FROM nvcr.io/nvidia/distroless/python:3.14-v4.2.1
+LABEL org.opencontainers.image.licenses="Apache-2.0"
 
 WORKDIR /code
 
 # Copy Python packages from builder stage
-COPY --from=builder /usr/local/lib/python3.14/site-packages /usr/local/lib/python3.14/site-packages
+COPY --from=builder /site-packages /usr/local/lib/python3.14/site-packages
 
 # Copy application code
 COPY . /code

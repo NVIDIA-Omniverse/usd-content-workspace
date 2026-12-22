@@ -25,12 +25,15 @@ service FileObjectService {
   //     aip.dev/not-precedent: A better name would have been StatFileObject --)
   rpc Stat(StatRequest) returns (StatResponse);
 
+  // Deprecated: use v1beta2, which addresses resources by resource_address + etag.
   // Read the binary data of a specific data object instance, providing the ResourceIdentity
   // (-- api-linter: core::0131::synonyms=disabled
   //     aip.dev/not-precedent: In storage, we use Read and Write instead of Get and Create. --)
   // (-- api-linter: core::0136::verb-noun=disabled
   //     aip.dev/not-precedent: A better name would have been GetFileObject --)
-  rpc Read(ReadRequest) returns (stream ReadResponse);
+  rpc Read(ReadRequest) returns (stream ReadResponse) {
+    option deprecated = true;
+  }
 
   // Read the binary data of a data object currently stored at a specific location, providing a ResourceAddress
   // (-- api-linter: core::0131::synonyms=disabled
@@ -103,7 +106,8 @@ message StatResponse {
 // The ReadRequest message defines the input parameters for the Read() operation
 message ReadRequest {
   // The ResourceIdentity as returned by a prior Stat or Enumerate call
-  ResourceIdentity resource_identity = 1;
+  // Deprecated: use v1beta2, which addresses resources by resource_address + etag.
+  ResourceIdentity resource_identity = 1 [deprecated = true];
   // Optionally, a preference on how the data is to be delivered. For simple clients wanting to avoid
   // the multipart complexity the server might offer to stream instead.
   optional DownloadPreference download_preference = 2;
@@ -196,7 +200,8 @@ message WriteParameters {
   string destination_resource_address = 1;
 
   // Optionally, supply a ResourceIdentity for optimistic locking - only when the version referenced is still head the write operation will succeed.
-  optional ResourceIdentity previous_version = 2;
+  // Deprecated: use v1beta2, which addresses resources by resource_address + etag.
+  optional ResourceIdentity previous_version = 2 [deprecated = true];
 
   // The client must supply the size of the data object along with the write request, which can help
   // the service instance to decide if redirection or multipart upload is recommended.
@@ -386,7 +391,8 @@ message DeleteRequest {
   string resource_address = 1;
   // Optionally specify the resource identity of the previous version at the given address. Delete will fail if this is no
   // longer the latest version.
-  optional v1beta.ResourceIdentity previous_version = 2;
+  // Deprecated: use v1beta2, which addresses resources by resource_address + etag.
+  optional v1beta.ResourceIdentity previous_version = 2 [deprecated = true];
 }
 
 // Delete operation response.

@@ -44,8 +44,10 @@ def make_filesystem_capabilities_servicer(SERVER_BASE_URI: str, pb2_version, pb2
         pb2_grpc_version: The capabilities gRPC module containing the servicer
                          base class.
         version_tag: API version string ('v1alpha' or 'v1beta').
-                    - v1alpha includes all services and the ListRoutes method
-                    - v1beta includes only stable services, no ListRoutes
+                    - v1alpha advertises the alpha and beta services
+                    - v1beta advertises only the beta services
+                    Both versions implement ListServices, ListTopLevelAddresses
+                    and ListRoutes.
 
     Returns:
         An instance of a dynamically created CapabilitiesServiceServicer class
@@ -71,26 +73,27 @@ def make_filesystem_capabilities_servicer(SERVER_BASE_URI: str, pb2_version, pb2
             each specifying a service name and its available versions.
 
         Services Returned (v1alpha):
-            - fileobject: v1alpha, v1beta
-            - filefolder: v1alpha, v1beta
-            - versioning: v1alpha, v1beta
+            - fileobject: v1alpha, v1beta, v1beta2
+            - filefolder: v1alpha, v1beta, v1beta2
+            - versioning: v1alpha, v1beta, v1beta2
             - capabilities: v1alpha, v1beta
             - metadata: v1alpha
 
         Services Returned (v1beta):
-            - fileobject: v1beta
-            - filefolder: v1beta
-            - versioning: v1beta
+            - fileobject: v1beta, v1beta2
+            - filefolder: v1beta, v1beta2
+            - versioning: v1beta, v1beta2
             - capabilities: v1beta
 
         Note:
             Alpha versions include experimental services and test versions.
             Beta versions include only stable, production-ready services.
         """
+        # v1beta2 is a beta-channel version, so both capability versions advertise it.
         services = [
-            pb2_version.ServiceEntry(service_name="fileobject", service_versions=["v1beta"]),
-            pb2_version.ServiceEntry(service_name="filefolder", service_versions=["v1beta"]),
-            pb2_version.ServiceEntry(service_name="versioning", service_versions=["v1beta"]),
+            pb2_version.ServiceEntry(service_name="fileobject", service_versions=["v1beta", "v1beta2"]),
+            pb2_version.ServiceEntry(service_name="filefolder", service_versions=["v1beta", "v1beta2"]),
+            pb2_version.ServiceEntry(service_name="versioning", service_versions=["v1beta", "v1beta2"]),
             pb2_version.ServiceEntry(service_name="capabilities", service_versions=["v1beta"]),
         ]
         alpha_services = [
@@ -125,8 +128,7 @@ def make_filesystem_capabilities_servicer(SERVER_BASE_URI: str, pb2_version, pb2
             - Identity schema pattern (e.g., 'omniverse-identity://fileservice/**')
 
         Note:
-            This method is only available in v1alpha, not in v1beta.
-            The '**' wildcard matches any path under the base.
+            Served by both v1alpha and v1beta. The '**' wildcard matches any path under the base.
         """
         parsed_base = urllib.parse.urlparse(get_backend().base_uri)
         return pb2_version.ListRoutesResponse(
@@ -175,6 +177,7 @@ def make_filesystem_capabilities_servicer(SERVER_BASE_URI: str, pb2_version, pb2
             {
                 "ListServices": ListServices,
                 "ListTopLevelAddresses": ListTopLevelAddresses,
+                "ListRoutes": ListRoutes,
             },
         )
     else:

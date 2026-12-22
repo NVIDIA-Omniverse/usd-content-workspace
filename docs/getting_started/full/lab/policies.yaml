@@ -1,0 +1,8 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+policies:
+  - policy: >-
+      permit(principal == Principal::"conformance-test-principal",
+             action == Action::"conformance-test:read",
+             resource == ConformanceTestResource::"conformance-test-resource");

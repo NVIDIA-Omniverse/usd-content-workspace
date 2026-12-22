@@ -19,9 +19,9 @@ Each client registration in the auth configuration is keyed by a client name. St
 Once an auth configuration is found, Storage Navigator:
 
 1. Fetches the identity provider's OpenID Connect discovery document (from the URL in the auth configuration) to learn the authorization, token, userinfo, and end-session endpoints.
-2. Generates a PKCE code verifier and its SHA-256 code challenge, and stores the verifier in the browser tab's session storage until the redirect returns.
-3. Redirects the browser to the identity provider's authorization endpoint with `response_type=code`, the resolved client ID and scope, a random nonce, the PKCE code challenge (`S256` method), and a redirect URI pointing back at Storage Navigator's OpenID callback route. The discovery URL for the stack being authenticated is carried through this redirect as opaque state, so the callback can resume against the same stack.
-4. On return, exchanges the authorization code and the PKCE code verifier for tokens at the identity provider's token endpoint, using the `authorization_code` grant.
+2. Generates a PKCE code verifier and its SHA-256 code challenge, and a random one-time sign-in ID. The ID, the verifier, and the discovery URL of the stack being authenticated are kept together in the browser tab's session storage until the redirect returns.
+3. Redirects the browser to the identity provider's authorization endpoint with `response_type=code`, the resolved client ID and scope, a random nonce, the PKCE code challenge (`S256` method), a redirect URI pointing back at Storage Navigator's OpenID callback route, and the sign-in ID as the `state` parameter. The state carries no configuration of its own.
+4. On return, checks that the `state` matches the sign-in ID saved in the tab and that the sign-in started no more than 10 minutes ago, then discards the saved sign-in so it cannot be reused. A callback with an unknown, mismatched, expired, or already used state is rejected before any request is made. Otherwise, exchanges the authorization code and the saved PKCE code verifier for tokens at the token endpoint of the saved stack's identity provider, using the `authorization_code` grant.
 
 The result is an access token (attached to every API request as a bearer token), an id token (parsed locally to display the signed-in user's email, never sent to another service), and, when the identity provider issues one, a refresh token.
 

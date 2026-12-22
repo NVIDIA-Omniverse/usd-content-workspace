@@ -1,0 +1,6 @@
+^thumbnails/reference/thumbnail-service/crates/service/src/access_log/tests\.rs$
+^thumbnails/reference/thumbnail-service/crates/service/src/access_log/tests/review\.rs$
+^notifications/reference/event-consumer-service/tests/app/lib/rabbitmq/test_dead_letter_limit_check\.py$
+^notifications/reference/event-consumer-service/tests/app/lib/rabbitmq/management_api/test_retries\.py$
+^notifications/reference/event-consumer-service/tests/app/lib/rabbitmq/management_api/test_read_queue\.py$
+^notifications/reference/event-consumer-service/tests/app/config/settings/test_settings_validation\.py$

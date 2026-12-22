@@ -16,9 +16,10 @@
 use crate::state::AppState;
 use axum::extract::{Request, State};
 use axum::http;
-use axum::http::StatusCode;
+use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::Response;
+use permission_auth::access_token::{extract_access_token, AccessTokenError};
 use permission_auth::AuthError;
 use permission_core::Principal;
 use std::sync::Arc;
@@ -42,57 +43,72 @@ pub async fn auth_middleware(
         return Ok(next.run(request).await);
     }
 
-    let auth_header = match request
-        .headers()
-        .get(http::header::AUTHORIZATION)
-        .and_then(|h| h.to_str().ok())
-    {
-        Some(header) => header,
-        None => {
+    let headers = request.headers();
+    let token = match extract_access_token(
+        headers
+            .get(http::header::AUTHORIZATION)
+            .map(HeaderValue::as_bytes),
+        headers
+            .get_all(http::header::COOKIE)
+            .iter()
+            .map(HeaderValue::as_bytes),
+        state.config.auth.cookies.enabled_names(),
+    ) {
+        Ok(token) => token,
+        Err(AccessTokenError::Missing) => {
             tracing::debug!("No Authorization header");
             return Err((
                 StatusCode::UNAUTHORIZED,
                 "No Authorization header".to_string(),
             ));
         }
+        Err(err @ AccessTokenError::InvalidAuthorizationHeader) => {
+            tracing::debug!("{}", err);
+            return Err((StatusCode::UNAUTHORIZED, err.to_string()));
+        }
+        Err(err @ AccessTokenError::NotBearer) => {
+            tracing::warn!("{}", err);
+            return Err((StatusCode::UNAUTHORIZED, err.to_string()));
+        }
     };
 
-    match auth_header.split_once(' ') {
-        Some(("Bearer", token)) => {
-            match permission_auth::verify_user_token(
-                token,
-                &state.config.auth,
-                &state.client,
-                &state.auth_cache,
-            )
-            .await
-            {
-                Ok(principal) => {
-                    request.extensions_mut().insert(principal);
-                    Ok(next.run(request).await)
-                }
-                Err(err) => match err {
-                    AuthError::Forbidden() => {
-                        tracing::debug!("Failed to verify user token: {}", err);
-                        Err((StatusCode::FORBIDDEN, "Forbidden".to_string()))
-                    }
-                    AuthError::Unauthorized() => {
-                        tracing::debug!("Failed to verify user token: {}", err);
-                        Err((StatusCode::UNAUTHORIZED, "Unauthorized".to_string()))
-                    }
-                    _ => {
-                        tracing::error!("Failed to verify user token: {}", err);
-                        Err((StatusCode::UNAUTHORIZED, "Unauthorized".to_string()))
-                    }
-                },
+    match permission_auth::verify_user_token(
+        token,
+        &state.config.auth,
+        &state.client,
+        &state.auth_cache,
+    )
+    .await
+    {
+        Ok(principal) => {
+            request.extensions_mut().insert(principal);
+            Ok(next.run(request).await)
+        }
+        Err(err) => match err {
+            AuthError::Forbidden() => {
+                tracing::debug!("Failed to verify user token: {}", err);
+                Err((StatusCode::FORBIDDEN, "Forbidden".to_string()))
             }
-        }
-        _ => {
-            tracing::warn!("Authorization header is not in Bearer format");
-            Err((
-                StatusCode::UNAUTHORIZED,
-                "Authorization header is not in Bearer format".to_string(),
-            ))
-        }
+            AuthError::Unauthorized() => {
+                tracing::debug!("Failed to verify user token: {}", err);
+                Err((StatusCode::UNAUTHORIZED, "Unauthorized".to_string()))
+            }
+            AuthError::NetworkError(_) => {
+                tracing::error!("Failed to verify user token: {}", err);
+                Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    UNAVAILABLE_RESPONSE_BODY.to_string(),
+                ))
+            }
+            _ => {
+                tracing::error!("Failed to verify user token: {}", err);
+                Err((StatusCode::UNAUTHORIZED, "Unauthorized".to_string()))
+            }
+        },
     }
 }
+
+/// Canonical body returned when the identity provider cannot verify the
+/// token. The detailed cause is logged only, so callers never learn how the
+/// identity provider failed.
+const UNAVAILABLE_RESPONSE_BODY: &str = "Service Unavailable";

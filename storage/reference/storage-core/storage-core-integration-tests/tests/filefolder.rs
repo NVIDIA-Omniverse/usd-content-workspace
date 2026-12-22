@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+// These tests drive v1alpha and v1beta, which keep the deprecated identity surface.
+#![allow(deprecated)]
 #![allow(clippy::too_many_arguments)]
 
 use std::collections::HashSet;
@@ -21,7 +23,10 @@ use storage_core_integration_tests::fixture::*;
 use storage_core_integration_tests::utils::*;
 use storage_core_integration_tests::{assert_method_metric, storage_fixture};
 use storage_core_test::{
-    clients::traits::{filefolder::FileFolder as TestFileFolder, fileobject::FileObject as TestFileObject},
+    clients::traits::{
+        filefolder::FileFolder as TestFileFolder, fileobject::FileObject as TestFileObject,
+        v1beta2::FileObjectV1Beta2 as TestFileObjectV1Beta2,
+    },
     service::{ApiVersion, Interface},
 };
 use storage_core_util::url_path::canonicalize_url_path;
@@ -1178,6 +1183,148 @@ async fn create_folder_impl(
     );
 }
 
+// Small empty-folder listing test - selected by the nextest small profile
+#[rstest]
+#[test_log::test(tokio::test)]
+async fn list_created_empty_folder_basic(
+    storage_fixture: &StorageFixture,
+    #[values(Backend::S3, Backend::Azure)] backend: Backend,
+    #[values(Interface::Grpc)] interface: Interface,
+    #[values(Access::PrivateKey)] access: Access,
+    #[values(ApiVersion::V1Alpha, ApiVersion::V1Beta)] folder_api_version: ApiVersion,
+    #[values(Cache::List, Cache::Disabled)] cache: Cache,
+) {
+    list_created_empty_folder_impl(storage_fixture, backend, interface, access, folder_api_version, cache).await;
+}
+
+// Full empty-folder listing test - selected by the nextest full profile
+#[rstest]
+#[test_log::test(tokio::test)]
+async fn list_created_empty_folder_full(
+    storage_fixture: &StorageFixture,
+    #[values(Backend::S3, Backend::Azure, Backend::Minio, Backend::GCPS3Compat)] backend: Backend,
+    #[values(Interface::Grpc, Interface::Rest)] interface: Interface,
+    #[values(Access::PrivateKey, Access::Versioned)] access: Access,
+    #[values(ApiVersion::V1Alpha, ApiVersion::V1Beta)] folder_api_version: ApiVersion,
+    #[values(Cache::List, Cache::Stat, Cache::Disabled)] cache: Cache,
+) {
+    list_created_empty_folder_impl(storage_fixture, backend, interface, access, folder_api_version, cache).await;
+}
+
+/// A folder that was created explicitly exists while it is empty: List and ListStat answer OK with
+/// no entries right after CreateFolder and again after its last child is deleted, and NOT_FOUND
+/// only once the folder itself is deleted. Every client goes through the cache under test, since
+/// the list cache serves List from the backend's ListStat.
+async fn list_created_empty_folder_impl(
+    storage_fixture: &StorageFixture,
+    backend: Backend,
+    interface: Interface,
+    access: Access,
+    folder_api_version: ApiVersion,
+    cache: Cache,
+) {
+    use storage_core::traits::filefolder::v1beta2::{
+        FolderAddress as FolderAddressV1Beta2, ListStatRequest as ListStatRequestV1Beta2,
+    };
+
+    let Some(mut temp_dir) = storage_fixture
+        .temp_directory(backend, access, cache, ApiVersion::V1Alpha)
+        .await
+    else {
+        debug!("Skipping test for {:?} {:?}", backend, access);
+        return;
+    };
+
+    let mut folder_mutation_client = storage_fixture
+        .file_folder_client(backend, cache, interface, ApiVersion::V1Alpha)
+        .await;
+    let mut folder_read_client = storage_fixture
+        .file_folder_client(backend, cache, interface, folder_api_version)
+        .await;
+    let mut folder_v1beta2_client = storage_fixture
+        .file_folder_v1beta2_client(backend, cache, interface)
+        .await;
+    let mut file_client = storage_fixture
+        .file_object_client(backend, cache, interface, ApiVersion::V1Alpha)
+        .await;
+
+    let folder = temp_dir.new_folder();
+    let list_stat_v1beta2 = ListStatRequestV1Beta2 {
+        folder: Some(FolderAddressV1Beta2 { uri: folder.clone() }),
+    };
+
+    folder_mutation_client
+        .create_folder(CreateFolderRequest {
+            folder: Some(FolderAddress { uri: folder.clone() }),
+        })
+        .await
+        .unwrap();
+
+    // The new folder is empty, and it exists.
+    list_folder(&folder, None, Vec::new(), Vec::new(), &mut folder_read_client).await;
+    list_stat_folder(&folder, None, Vec::new(), Vec::new(), &mut folder_read_client).await;
+    let entries = folder_v1beta2_client
+        .list_stat(list_stat_v1beta2.clone())
+        .await
+        .expect("v1beta2 ListStat of a created empty folder should succeed");
+    assert!(entries.is_empty(), "unexpected entries: {entries:?}");
+
+    // With a child it lists the child.
+    let file = temp_dir.new_file_in_folder(&folder);
+    let data = random_data(2048);
+    write_data_body(&file, &data, None, None, &mut file_client).await;
+    list_folder(&folder, None, Vec::new(), vec![&file], &mut folder_read_client).await;
+    list_stat_folder(
+        &folder,
+        None,
+        Vec::new(),
+        vec![(&file, data.len() as u64)],
+        &mut folder_read_client,
+    )
+    .await;
+
+    // Deleting the last child leaves the folder in place, empty again.
+    delete_file(&file, None, None, &mut file_client).await;
+    list_folder(&folder, None, Vec::new(), Vec::new(), &mut folder_read_client).await;
+    list_stat_folder(&folder, None, Vec::new(), Vec::new(), &mut folder_read_client).await;
+    let entries = folder_v1beta2_client
+        .list_stat(list_stat_v1beta2.clone())
+        .await
+        .expect("v1beta2 ListStat of a folder emptied of its last child should succeed");
+    assert!(entries.is_empty(), "unexpected entries: {entries:?}");
+
+    // Only deleting the folder itself makes it NOT_FOUND.
+    folder_mutation_client
+        .delete_folder(DeleteFolderRequest {
+            folder: Some(FolderAddress { uri: folder.clone() }),
+        })
+        .await
+        .unwrap();
+    list_folder(
+        &folder,
+        Some(Code::NotFound),
+        Vec::new(),
+        Vec::new(),
+        &mut folder_read_client,
+    )
+    .await;
+    list_stat_folder(
+        &folder,
+        Some(Code::NotFound),
+        Vec::new(),
+        Vec::new(),
+        &mut folder_read_client,
+    )
+    .await;
+    let status = folder_v1beta2_client
+        .list_stat(list_stat_v1beta2)
+        .await
+        .expect_err("v1beta2 ListStat of a deleted folder should fail");
+    assert_eq!(status.code(), Code::NotFound);
+
+    temp_dir.cleanup().await;
+}
+
 #[rstest]
 #[case::case_01_missing_folder("unittests/list/nonexistent")]
 #[case::case_02_missing_folder_slash("unittests/list/nonexistent/")]
@@ -1493,6 +1640,200 @@ async fn list_cache_l2_ancestor_invalidation(
     list_folder(&folder_a, None, vec![&folder_ab], Vec::new(), &mut folder_client).await;
 
     temp_dir.cleanup().await;
+}
+
+/// A paginated REST List resumes after the last object a page returned, even when the folder
+/// changes between pages. The write of `a.txt` invalidates the cached listing, and the refilled
+/// listing holds `a.txt` before the object the first page returned: a handle holding the index
+/// of the next object would resume at `b.txt` again and list it twice.
+#[rstest]
+#[test_log::test(tokio::test)]
+async fn list_cache_rest_list_resumes_after_the_last_listed_object_v1alpha(storage_fixture: &StorageFixture) {
+    let (backend, cache) = (Backend::Minio, Cache::List);
+    let Some(mut temp_dir) = storage_fixture
+        .temp_directory(backend, Access::PrivateKey, cache, ApiVersion::V1Alpha)
+        .await
+    else {
+        debug!("Skipping test for {:?}", backend);
+        return;
+    };
+    let mut file_client = storage_fixture
+        .file_object_client(backend, cache, Interface::Rest, ApiVersion::V1Alpha)
+        .await;
+    let mut folder_client = storage_fixture.rest_file_folder_v1alpha_client(backend, cache);
+
+    let folder = format!("{}/", temp_dir.url());
+    let address = |name: &str| format!("{folder}{name}");
+    let list_request = || ListRequest {
+        folder: Some(FolderAddress { uri: folder.clone() }),
+    };
+
+    for name in ["b.txt", "c.txt"] {
+        write_data_body(&address(name), name.as_bytes(), None, None, &mut file_client).await;
+    }
+
+    let first_page = folder_client
+        .list_page(list_request(), Some(1), None)
+        .await
+        .expect("the first page should list");
+    assert_eq!(first_page.response.sub_resource_addresses, vec![address("b.txt")]);
+    let handle = first_page
+        .continue_token
+        .expect("the first page of two objects should return a continuation handle");
+
+    // Sorts before the object the first page returned.
+    write_data_body(&address("a.txt"), b"a.txt", None, None, &mut file_client).await;
+
+    let second_page = folder_client
+        .list_page(list_request(), Some(1), Some(handle))
+        .await
+        .expect("the second page should list");
+    assert_eq!(
+        second_page.response.sub_resource_addresses,
+        vec![address("c.txt")],
+        "the listing should resume after b.txt, the last object listed"
+    );
+    assert_eq!(
+        second_page.continue_token, None,
+        "c.txt is the last object of the folder"
+    );
+
+    temp_dir.cleanup().await;
+}
+
+/// `list_cache_rest_list_resumes_after_the_last_listed_object_v1alpha` over the v1beta REST API.
+#[rstest]
+#[test_log::test(tokio::test)]
+async fn list_cache_rest_list_resumes_after_the_last_listed_object_v1beta(storage_fixture: &StorageFixture) {
+    use storage_core::traits::filefolder::v1beta::{FolderAddress, ListRequest};
+
+    let (backend, cache) = (Backend::Minio, Cache::List);
+    let Some(mut temp_dir) = storage_fixture
+        .temp_directory(backend, Access::PrivateKey, cache, ApiVersion::V1Alpha)
+        .await
+    else {
+        debug!("Skipping test for {:?}", backend);
+        return;
+    };
+    let mut file_client = storage_fixture
+        .file_object_client(backend, cache, Interface::Rest, ApiVersion::V1Beta)
+        .await;
+    let mut folder_client = storage_fixture.rest_file_folder_v1beta_client(backend, cache);
+
+    let folder = format!("{}/", temp_dir.url());
+    let address = |name: &str| format!("{folder}{name}");
+    let list_request = || ListRequest {
+        folder: Some(FolderAddress { uri: folder.clone() }),
+    };
+
+    for name in ["b.txt", "c.txt"] {
+        write_data_body(&address(name), name.as_bytes(), None, None, &mut file_client).await;
+    }
+
+    let first_page = folder_client
+        .list_page(list_request(), Some(1), None)
+        .await
+        .expect("the first page should list");
+    assert_eq!(first_page.response.sub_resource_addresses, vec![address("b.txt")]);
+    let handle = first_page
+        .continue_token
+        .expect("the first page of two objects should return a continuation handle");
+
+    // Sorts before the object the first page returned.
+    write_data_body(&address("a.txt"), b"a.txt", None, None, &mut file_client).await;
+
+    let second_page = folder_client
+        .list_page(list_request(), Some(1), Some(handle))
+        .await
+        .expect("the second page should list");
+    assert_eq!(
+        second_page.response.sub_resource_addresses,
+        vec![address("c.txt")],
+        "the listing should resume after b.txt, the last object listed"
+    );
+    assert_eq!(
+        second_page.continue_token, None,
+        "c.txt is the last object of the folder"
+    );
+
+    temp_dir.cleanup().await;
+}
+
+/// `list_cache_rest_list_resumes_after_the_last_listed_object_v1alpha` over the v1beta2 REST API.
+#[rstest]
+#[test_log::test(tokio::test)]
+async fn list_cache_rest_list_resumes_after_the_last_listed_object_v1beta2(storage_fixture: &StorageFixture) {
+    use storage_core::traits::filefolder::v1beta2::{FolderAddress, ListRequest};
+
+    let (backend, cache) = (Backend::Minio, Cache::List);
+    let Some(mut temp_dir) = storage_fixture
+        .temp_directory(backend, Access::PrivateKey, cache, ApiVersion::V1Alpha)
+        .await
+    else {
+        debug!("Skipping test for {:?}", backend);
+        return;
+    };
+    let mut file_client = storage_fixture
+        .file_object_v1beta2_client(backend, cache, Interface::Rest)
+        .await;
+    let mut folder_client = storage_fixture.rest_file_folder_v1beta2_client(backend, cache);
+
+    let folder = format!("{}/", temp_dir.url());
+    let address = |name: &str| format!("{folder}{name}");
+    let list_request = || ListRequest {
+        folder: Some(FolderAddress { uri: folder.clone() }),
+    };
+
+    for name in ["b.txt", "c.txt"] {
+        write_v1beta2_body(&mut file_client, &address(name), name.as_bytes()).await;
+    }
+
+    let first_page = folder_client
+        .list_page(list_request(), Some(1), None)
+        .await
+        .expect("the first page should list");
+    assert_eq!(first_page.response.sub_resource_addresses, vec![address("b.txt")]);
+    let handle = first_page
+        .continue_token
+        .expect("the first page of two objects should return a continuation handle");
+
+    // Sorts before the object the first page returned.
+    write_v1beta2_body(&mut file_client, &address("a.txt"), b"a.txt").await;
+
+    let second_page = folder_client
+        .list_page(list_request(), Some(1), Some(handle))
+        .await
+        .expect("the second page should list");
+    assert_eq!(
+        second_page.response.sub_resource_addresses,
+        vec![address("c.txt")],
+        "the listing should resume after b.txt, the last object listed"
+    );
+    assert_eq!(
+        second_page.continue_token, None,
+        "c.txt is the last object of the folder"
+    );
+
+    temp_dir.cleanup().await;
+}
+
+/// Writes `data` to `resource_address` in the body of a v1beta2 Write.
+async fn write_v1beta2_body(client: &mut Box<dyn TestFileObjectV1Beta2>, resource_address: &str, data: &[u8]) {
+    use storage_core::traits::fileobject::v1beta2::{UploadPreference, WriteParameters};
+
+    client
+        .write(
+            WriteParameters {
+                destination_resource_address: resource_address.to_string(),
+                if_match_etag: None,
+                fail_if_exists: None,
+                data_object_size: data.len() as u64,
+                upload_preference: Some(UploadPreference::Body.into()),
+            },
+            bytes::Bytes::copy_from_slice(data),
+        )
+        .await
+        .unwrap_or_else(|status| panic!("v1beta2 write of {resource_address} failed: {status:?}"));
 }
 
 #[rstest]

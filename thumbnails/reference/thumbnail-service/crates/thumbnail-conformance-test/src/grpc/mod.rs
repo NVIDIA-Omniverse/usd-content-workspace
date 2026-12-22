@@ -136,6 +136,13 @@ pub struct Client {
 }
 
 impl Client {
+    pub(crate) async fn get_thumbnails(
+        &mut self,
+        request: proto::GetThumbnailsRequest,
+    ) -> Result<tonic::Response<proto::GetThumbnailsResponse>, RpcError> {
+        bounded_call(self.timeout, self.inner.get_thumbnails(request)).await
+    }
+
     pub(crate) async fn associate_thumbnail(
         &mut self,
         request: proto::AssociateThumbnailRequest,

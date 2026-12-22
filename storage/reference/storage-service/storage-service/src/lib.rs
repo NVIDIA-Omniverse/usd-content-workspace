@@ -15,6 +15,7 @@
 
 #![recursion_limit = "256"]
 
+pub mod access_log;
 pub mod api;
 pub mod args;
 pub mod backend;

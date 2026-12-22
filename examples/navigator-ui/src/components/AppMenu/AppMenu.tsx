@@ -15,9 +15,12 @@
 
 import { IconInfoCircle, IconMenu2 } from "@tabler/icons-react";
 import { ActionIcon, Menu } from "@mantine/core";
-import { modals } from "@mantine/modals";
+import { openAboutModal } from "@/components/AboutModal";
+import { useAppStore } from "@/state/appStore";
 
 export function AppMenu() {
+  const activeConnection = useAppStore((state) => state.activeConnection);
+
   return (
     <Menu position="bottom-end" shadow="md" width={200}>
       <Menu.Target>
@@ -27,18 +30,10 @@ export function AppMenu() {
       </Menu.Target>
 
       <Menu.Dropdown>
-        <Menu.Item leftSection={<IconInfoCircle size={16} />} onClick={openAboutModal}>
+        <Menu.Item leftSection={<IconInfoCircle size={16} />} onClick={() => openAboutModal(activeConnection)}>
           About
         </Menu.Item>
       </Menu.Dropdown>
     </Menu>
   );
-}
-
-function openAboutModal() {
-  modals.openContextModal({
-    modal: "about",
-    innerProps: {},
-    withCloseButton: false,
-  });
 }

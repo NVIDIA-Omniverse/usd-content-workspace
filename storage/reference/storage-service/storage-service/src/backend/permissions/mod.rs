@@ -43,6 +43,7 @@ pub mod filefolder;
 pub mod fileobject;
 pub mod filter;
 pub mod metadata;
+pub mod namespace;
 pub mod versioning;
 
 mod action;
@@ -50,6 +51,9 @@ mod request;
 mod visibility;
 
 use filter::PermissionRequestFilter;
+use namespace::NamespacePermissionFilter;
+
+const METADATA_NAMESPACE_RESOURCE_TYPE_NAME: &str = "MetadataNamespace";
 
 /// Permission layer configuration.
 #[derive(Deserialize, Debug, Clone)]
@@ -88,6 +92,7 @@ impl PermissionsLayer {
     pub async fn try_from_config(
         config: PermissionsConfig,
         filter: PermissionRequestFilter,
+        namespace_filter: Option<NamespacePermissionFilter>,
     ) -> Result<Option<Self>, InitError> {
         if !config.enabled {
             return Ok(None);
@@ -104,6 +109,7 @@ impl PermissionsLayer {
                 include_acl_in_all_keys: config.include_acl_in_all_keys,
                 batch_size: config.batch_size,
                 filter,
+                namespace_filter,
                 forward_headers: config.forward_headers,
             }),
         }))
@@ -298,6 +304,26 @@ impl BatchQueryBuilder<'_> {
         Ok(())
     }
 
+    /// Add a metadata namespace. Namespaces have no parents.
+    pub(self) fn add_metadata_namespace(&mut self, namespace: &str, action: Action) {
+        let action = self.shared.action_map.get_action_name(action);
+        let resource_action_ref = ResourceActionRef {
+            resource: namespace,
+            resource_type: METADATA_NAMESPACE_RESOURCE_TYPE_NAME,
+            action,
+        };
+        let index = self.queries.get_index_of(&resource_action_ref).unwrap_or_else(|| {
+            let (index, _) = self.queries.insert_full(ResourceAction {
+                resource: namespace.into(),
+                resource_type: METADATA_NAMESPACE_RESOURCE_TYPE_NAME.into(),
+                action: action.into(),
+            });
+            index
+        });
+
+        self.lookup.extend_from_slice(&[1, index]);
+    }
+
     /// Add a resource with all its parents. They will be evaluated as a whole.
     pub(self) fn add_resource_hierarchically(
         &mut self,
@@ -475,6 +501,7 @@ struct PermissionLayerInner {
     include_acl_in_all_keys: bool,
     batch_size: NonZero<usize>,
     filter: PermissionRequestFilter,
+    namespace_filter: Option<NamespacePermissionFilter>,
     forward_headers: ForwardedHeaderNames,
 }
 

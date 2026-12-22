@@ -7,8 +7,8 @@
 This service is the **reference implementation** of the Omniverse Storage Thumbnail API — the runnable service that implements the published REST and gRPC contracts so other teams can validate integrations and ship compatible alternatives.
 
 Thumbnail Service generates preview images for files stored in the Omniverse Storage service and records the
-**association** between each source file and its thumbnails. It ships as two cooperating deployables from one
-Helm chart:
+**association** between each source file and its thumbnails. By default, one Helm chart deploys two
+cooperating components for asynchronous generation:
 
 - **Thumbnail Service** (the orchestrator) exposes the REST and gRPC APIs, consumes storage lifecycle events,
   decides *what* to generate and *where* each thumbnail is written, and is the single authority for association
@@ -18,8 +18,12 @@ Helm chart:
   association.
 
 Both components authenticate outbound calls with one shared **service identity** issued by an OpenID Connect
-identity provider, and both exchange work exclusively through durable queues on the Omniverse **Notification
-Service**.
+identity provider. Generation work travels through durable queues on the Omniverse **Notification Service**.
+
+Set `synchronousMode: true` to run generation inside Thumbnail Service instead. This mode deploys only the
+API service, completes generation and association before responding, and neither connects to Notifications
+nor consumes or publishes events. Storage and the service identity are still required. See
+{ref}`Synchronous deployment <thumbnail-service-deployment-synchronous-deployment>`.
 
 (thumbnail-service-index-table-of-contents)=
 ## Table of Contents
@@ -33,28 +37,30 @@ Service**.
 - {ref}`Association metadata and queries <thumbnail-service-associations-association-metadata-and-queries>`
 - {ref}`Service notifications <thumbnail-service-notifications-service-notifications>`
 - {ref}`Observability <thumbnail-service-observability-observability>`
+- {ref}`Access logs <thumbnail-service-access-logs-access-logs>`
 - {ref}`Conformance and smoke tests <thumbnail-service-conformance-and-smoke-tests-conformance-and-smoke-tests>`
 - {ref}`Troubleshooting <thumbnail-service-troubleshooting-troubleshooting>`
 
 (thumbnail-service-index-use-cases)=
 ## Use Cases
 
-- **Automatic previews** — a durable subscription to `omni.storage.created` events turns every eligible image
+- **Automatic previews (async mode)** — a durable subscription to `omni.storage.created` events turns every eligible image
   landing in a watched storage container into one thumbnail per configured size, with no client call.
 - **On-demand generation** — clients call `POST /v1alpha/thumbnails` or `CreateThumbnails` to request
-  thumbnails for a specific source with their own specifications, and receive per-specification acceptance.
+  thumbnails for a specific source with their own specifications. Async responses report acceptance;
+  sync responses report completed generation and association attempts.
 - **Registering pre-generated thumbnails** — a `MANUAL` specification lets a caller associate a thumbnail it
   produced itself, without any conversion.
 - **Discovering previews** — `GET /v1alpha/thumbnails` and `GetThumbnails` list the thumbnails associated
   with a file or folder, filtered by size, format, or transform, so clients render previews without deriving
   storage paths.
-- **Lifecycle hygiene** — when a source is deleted from storage, every association it carried is removed and
+- **Lifecycle hygiene (async mode)** — when a source is deleted from storage, every association it carried is removed and
   the service-generated blobs are deleted; caller-owned thumbnails are left alone.
 
 (thumbnail-service-index-architecture)=
 ## Architecture
 
-The diagram below shows the two Deployments rendered by the Helm chart, the two durable Notification queues that
+The diagram below shows the default async deployment, the two durable Notification queues that
 connect them, and the external services each one calls.
 
 ```{image} images/architecture.svg
@@ -62,7 +68,7 @@ connect them, and the external services each one calls.
 ```
 
 (thumbnail-service-index-request-flow)=
-### Request Flow
+### Asynchronous request flow
 
 1. A file is created in a watched storage container and the Storage service publishes `omni.storage.created`.
    **Thumbnail Service** receives it from **StorageEventQueue** and checks eligibility: the address must name a
@@ -86,6 +92,20 @@ For the eligibility rules and acknowledgement semantics of step 1 see
 {ref}`Storage event consumption <thumbnail-service-event-consumption-storage-event-consumption>`; for steps 4–5 see
 {ref}`Thumbnail generation worker <thumbnail-service-generation-pipeline-thumbnail-generation-worker>` and {ref}`Association metadata and queries <thumbnail-service-associations-association-metadata-and-queries>`.
 
+(thumbnail-service-index-synchronous-request-flow)=
+### Synchronous request flow
+
+A Create request validates and resolves the source using the caller's token, then processes each
+specification sequentially in the API service. Source reads use the caller's token; thumbnail writes and
+association metadata use the service identity. The output template, defaults and conversion limits are
+the same as in async mode. Successful outputs are queryable when the response arrives.
+
+Both modes retain HTTP `202` / gRPC `OK` with a `failed` list for full or partial success. Sync changes
+completion timing, not the response shape. There is no worker, queue, automatic generation or source-delete
+sweep in sync mode; callers manage disassociation and blob cleanup. See
+{ref}`Synchronous generation limits <thumbnail-service-generation-pipeline-synchronous-generation-limits>`
+for deadlines and cancellation behavior, and the Thumbnail API documentation for the full contract.
+
 (thumbnail-service-index-how-other-services-interact-with-thumbnail-service)=
 ### How Other Services Interact with Thumbnail Service
 
@@ -108,9 +128,9 @@ check is the authorization decision.
 
 | External System | Role |
 |---|---|
-| **Storage service** | Source of truth for files and metadata. The orchestrator calls `Stat` and the metadata API (read, write, delete) to resolve identities and store associations; the worker reads source bytes and writes thumbnail blobs through the file-object API; the deletion sweep removes service-generated blobs. |
-| **Notification Service — Event Consumer API** | Hosts the two durable queues. Each component provisions its own queue at startup (ensure-exists) and consumes with explicit acknowledgements; retryable failures are negatively acknowledged and redelivered. |
-| **Notification Service — Event Aggregation API** | Receives every event the orchestrator publishes: `omni.thumbnail.generate` (consumed by the worker), `omni.thumbnail.associated`, and `omni.thumbnail.disassociated`. |
+| **Storage service** | Source of truth for files and metadata. The service resolves identities and stores associations; the worker (async) or service (sync) reads source bytes and writes thumbnails. Async source-delete cleanup removes service-generated blobs. |
+| **Notification Service — Event Consumer API** | Async only: hosts the two durable queues. Each component provisions its queue and consumes with explicit acknowledgements; retryable failures are negatively acknowledged and redelivered. |
+| **Notification Service — Event Aggregation API** | Async only: receives `omni.thumbnail.generate`, `omni.thumbnail.associated`, and `omni.thumbnail.disassociated`. |
 | **OpenID Connect Identity Provider** | Issues the bearer token both components present on outbound calls, either exchanged in-process with client credentials or provisioned into a shared file by a sidecar. See {ref}`Authenticating with an OpenID Connect Identity Provider <thumbnail-service-authentication-authenticating-with-an-openid-connect-identity-provider>`. |
 | **Discovery operator** | Learns which APIs this deployment serves by calling the unauthenticated `CapabilitiesService/ListServices` RPC on the Service annotated `discovery.omniverse.nvidia.com/enabled: "true"`. |
 | **OpenTelemetry** | Optional. Metrics, traces, and structured logs can be exported to your observability stack. See {ref}`Observability <thumbnail-service-observability-observability>`. |
@@ -118,8 +138,8 @@ check is the authorization decision.
 (thumbnail-service-index-two-durable-queues-two-acknowledgement-domains)=
 ### Two durable queues, two acknowledgement domains
 
-Thumbnail work crosses the Notification Service twice, on two separate durable queues with two distinct ids.
-This is the single most important thing to understand before operating the service.
+In async mode, thumbnail work crosses the Notification Service twice, on two separate durable queues with
+two distinct ids. Sync mode does not use these queues.
 
 ```{image} images/two-queues.svg
 :alt: StorageEventQueue feeding the orchestrator and WorkerEventQueue feeding the task-worker
@@ -143,9 +163,9 @@ listing mean the two components agree on their prefixes; differing digests mean 
 
 | Area | Overview |
 |---|---|
-| Implementation | Two cooperating processes (`task-worker` and the orchestrator), built for container deployment on a distroless base as a non-root user |
+| Implementation | Default async mode runs the orchestrator and task-worker; sync mode runs only the API service. Both modes use distroless containers running as a non-root user. |
 | APIs | HTTP REST with JSON (OpenAPI 3.1 and Swagger UI bundled), gRPC with reflection and the standard health service |
-| Work distribution | Durable Notification Service queues with explicit acknowledgements and negative acknowledgements; no broker or database of its own |
+| Work distribution | Async mode uses durable Notification Service queues with explicit acknowledgements and negative acknowledgements; sync mode completes generation in the API service without Notifications. Neither mode owns a broker or database. |
 | Image processing | Built-in decoders and encoders for JPEG, PNG, GIF, BMP, TIFF, ICO, and WebP input and JPEG, PNG, GIF, and WebP output, with memory bounds enforced before allocation |
 | Durable state | None owned by the service — associations live as metadata in the Storage service, thumbnails as blobs |
 | Observability | OpenTelemetry metrics and traces over OTLP, W3C trace context end to end, structured JSON logs; a Prometheus text endpoint on the worker |
@@ -162,6 +182,7 @@ generation-pipeline
 associations
 notifications
 observability
+access-logs
 conformance-and-smoke-tests
 troubleshooting
 ```

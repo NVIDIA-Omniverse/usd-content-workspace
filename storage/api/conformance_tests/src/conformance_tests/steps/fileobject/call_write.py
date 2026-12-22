@@ -40,6 +40,10 @@ from pytest_bdd import (
 from ..common_fixtures import identity_from_fixture
 from ..common_memory_steps import get_resource_address
 from ..context_fixture import ContextFixture
+from ..utils.etag_header import (
+    assert_strong_etag,
+    etag_from_headers,
+)
 from ..utils.rest_client import RestClient
 from ..utils.structured_api_call import structured_api_call
 from ..utils.upload_helpers import (
@@ -90,6 +94,25 @@ def _has_proto_field(message: Any, field_name: str) -> bool:
     return message.HasField(field_name)
 
 
+def assert_names_written_version(resource_info) -> None:
+    """Assert that a ResourceInfo returned for a write names the version written.
+
+    v1alpha and v1beta name it by resource identity; v1beta2 has none and names it by address and etag.
+    Accepts the gRPC message or the REST JSON body.
+    """
+    if isinstance(resource_info, dict):
+        if "resource_identity" in resource_info:
+            assert resource_info["resource_identity"]
+        else:
+            assert resource_info["resource_address"]
+            assert_strong_etag(resource_info["etag"], "the write result")
+    elif "resource_identity" in resource_info.DESCRIPTOR.fields_by_name:
+        assert resource_info.resource_identity.encoded_identity
+    else:
+        assert resource_info.resource_address
+        assert_strong_etag(resource_info.etag, "the write result")
+
+
 @pytest.fixture
 def upload_headers() -> Generator[ContextFixture, None, None]:
     # This records the headers delivered by the last http upload operation
@@ -133,11 +156,11 @@ def step_write(
     )
     if return_code == 201 and (upload_preference is None or upload_preference == "body"):
         response_json = response.json()
-        assert response_json["resource_identity"]
+        assert_names_written_version(response_json)
         assert response_json["metadata"]["data_object_size"] == len(blob)
     if protocol == "GRPC" and return_code == "OK" and (upload_preference is None or upload_preference == "body"):
         assert response.HasField("resource_info")
-        assert response.resource_info.HasField("resource_identity")
+        assert_names_written_version(response.resource_info)
         assert response.resource_info.HasField("metadata")
         assert response.resource_info.metadata.data_object_size == len(blob)
     scenario_state.last_response = response
@@ -315,11 +338,11 @@ def step_write_only_first_roundtrip(
     )
     if return_code == 201 and (upload_preference is None or upload_preference == "body"):
         response_json = response.json()
-        assert response_json["resource_identity"]
+        assert_names_written_version(response_json)
         assert response_json["metadata"]["data_object_size"] == len(blob)
     if protocol == "GRPC" and return_code == "OK" and (upload_preference is None or upload_preference == "body"):
         assert response.HasField("resource_info")
-        assert response.resource_info.HasField("resource_identity")
+        assert_names_written_version(response.resource_info)
         assert response.resource_info.HasField("metadata")
         assert response.resource_info.metadata.data_object_size == len(blob)
     _remember_multipart_upload_id(protocol, scenario_state, response)
@@ -416,6 +439,7 @@ def _call_write(
     upload_preference: Optional[str] = None,
     previous_version: Optional[str] = None,
     fail_if_exists: Optional[bool] = None,
+    if_match_etag: Optional[str] = None,
     native_metadata: Optional[Mapping[str, Any]] = None,
     rest_native_metadata_header: Optional[str] = None,
     grpc_native_metadata_values: Optional[Mapping[str, Any]] = None,
@@ -423,6 +447,9 @@ def _call_write(
     def rest_call():
         headers: Dict[str, str] = native_metadata_rest_headers(native_metadata, raw_header=rest_native_metadata_header)
         params: Dict[str, Any] = {"data_object_size": len(blob)}
+        if if_match_etag is not None:
+            # The v1beta2 conditional is a query parameter, like fail_if_exists.
+            params["if_match_etag"] = if_match_etag
         if previous_version is not None:
             params["previous_version"] = previous_version
         if fail_if_exists is not None:
@@ -459,6 +486,7 @@ def _call_write(
             previous_version=previous_version,
             continue_upload=continue_upload,
             fail_if_exists=fail_if_exists,
+            if_match_etag=if_match_etag,
             native_metadata=native_metadata,
             native_metadata_values=grpc_native_metadata_values,
         )
@@ -739,11 +767,10 @@ def uploading_a_file_in_multiple_parts_succeeds(protocol, return_code, scenario_
     response = structured_api_call(protocol, return_code, grpc_call=grpc_call, rest_call=rest_call)
     scenario_state.last_response = response
     if return_code == "OK" and protocol == "GRPC":
-        assert response.resource_info.resource_identity.encoded_identity
+        assert_names_written_version(response.resource_info)
     elif return_code == "200" and protocol == "REST":
         assert response.status_code == 200
-        response_json = response.json()
-        assert response_json["resource_identity"]
+        assert_names_written_version(response.json())
 
 
 MAX_CHUNK_PAYLOAD_SIZE = 3 * (2**20)
@@ -784,6 +811,7 @@ def grpc_perform_write(
     continue_upload=True,
     previous_version: Optional[str] = None,
     fail_if_exists: Optional[bool] = None,
+    if_match_etag: Optional[str] = None,
     native_metadata: Optional[Mapping[str, Any]] = None,
     native_metadata_values: Optional[Mapping[str, Any]] = None,
 ):
@@ -811,6 +839,8 @@ def grpc_perform_write(
             # field; the server-side check distinguishes unset from explicit
             # via HasField.
             params.fail_if_exists = fail_if_exists
+        if if_match_etag is not None:
+            params.if_match_etag = if_match_etag
         apply_native_metadata_to_grpc_write_parameters(
             params,
             native_metadata=native_metadata,
@@ -1066,3 +1096,91 @@ def _rest_perform_multipart_upload(
         )
     ]
     return _complete_multipart_upload_request("REST", upload_id, resource_address, parts, scenario_state, expected_completion_return_code)
+
+
+def _etag_from_memorized_stat(scenario_state, memory_name: str) -> str:
+    """Read the first-class etag out of a memorized stat response, on either transport."""
+    response = scenario_state.memorized_responses[memory_name]
+    headers = getattr(response, "headers", None)
+    if headers is not None:
+        return etag_from_headers(headers)
+    return response.resource_info.etag
+
+
+@then(
+    parsers.parse(
+        "calling '{protocol}' write on memorized '{memory_name}' with the etag memorized as '{etag_alias}' returns '{return_code}'"
+    )
+)
+@when(
+    parsers.parse(
+        "calling '{protocol}' write on memorized '{memory_name}' with the etag memorized as '{etag_alias}' returns '{return_code}'"
+    )
+)
+def step_write_with_memorized_if_match(protocol, memory_name, etag_alias, return_code, scenario_state, blob, sapi_test_server_launch):
+    scenario_state.last_response = _call_write(
+        protocol=protocol,
+        resource_address=get_resource_address(scenario_state, memory_name),
+        blob=blob,
+        scenario_state=scenario_state,
+        return_value=return_code,
+        if_match_etag=_etag_from_memorized_stat(scenario_state, etag_alias),
+        continue_upload=True,
+    )
+
+
+@then(
+    parsers.parse(
+        "calling 'REST' write on memorized '{memory_name}' with the if_match_etag value '{template}' for the etag memorized as '{etag_alias}' returns '{return_code}'"
+    )
+)
+@when(
+    parsers.parse(
+        "calling 'REST' write on memorized '{memory_name}' with the if_match_etag value '{template}' for the etag memorized as '{etag_alias}' returns '{return_code}'"
+    )
+)
+def step_write_with_if_match_header_form(memory_name, template, etag_alias, return_code, scenario_state, blob, sapi_test_server_launch):
+    """Send an if_match_etag value built from a memorized etag: ETAG in the template is its opaque-tag without the
+    surrounding quotes.
+
+    Exercises the exact-match contract of the v1beta2 if_match_etag: only the etag exactly as reported matches,
+    not a weak, unquoted or listed form of it.
+    """
+    scenario_state.last_response = _call_write(
+        protocol="REST",
+        resource_address=get_resource_address(scenario_state, memory_name),
+        blob=blob,
+        scenario_state=scenario_state,
+        return_value=return_code,
+        if_match_etag=template.replace("ETAG", _etag_from_memorized_stat(scenario_state, etag_alias)[1:-1]),
+        continue_upload=True,
+    )
+
+
+@then(parsers.parse("calling '{protocol}' write on memorized '{memory_name}' with if_match_etag '{etag}' returns '{return_code}'"))
+@when(parsers.parse("calling '{protocol}' write on memorized '{memory_name}' with if_match_etag '{etag}' returns '{return_code}'"))
+def step_write_with_literal_if_match(protocol, memory_name, etag, return_code, scenario_state, blob, sapi_test_server_launch):
+    scenario_state.last_response = _call_write(
+        protocol=protocol,
+        resource_address=get_resource_address(scenario_state, memory_name),
+        blob=blob,
+        scenario_state=scenario_state,
+        return_value=return_code,
+        if_match_etag=etag,
+        continue_upload=True,
+    )
+
+
+@then(parsers.parse("calling '{protocol}' write on memorized '{memory_name}' with an empty if_match_etag returns '{return_code}'"))
+@when(parsers.parse("calling '{protocol}' write on memorized '{memory_name}' with an empty if_match_etag returns '{return_code}'"))
+def step_write_with_empty_if_match(protocol, memory_name, return_code, scenario_state, blob, sapi_test_server_launch):
+    """An explicitly empty conditional is malformed, not "unconditional" -- same contract as if_match_source_etag."""
+    scenario_state.last_response = _call_write(
+        protocol=protocol,
+        resource_address=get_resource_address(scenario_state, memory_name),
+        blob=blob,
+        scenario_state=scenario_state,
+        return_value=return_code,
+        if_match_etag="",
+        continue_upload=True,
+    )

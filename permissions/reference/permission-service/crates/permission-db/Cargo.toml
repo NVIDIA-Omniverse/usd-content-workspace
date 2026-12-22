@@ -25,6 +25,7 @@ license.workspace = true
 async-trait = { workspace = true }
 clap = { workspace = true, features = ["derive", "env"] }
 deadpool-postgres = { workspace = true }
+garde = { workspace = true }
 humantime = { workspace = true }
 permission-core = { package = "permission-core", path = "../permission-core" }
 serde = { workspace = true, features = ["derive"] }

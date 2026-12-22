@@ -67,10 +67,6 @@ impl InvalidArgumentError {
     pub fn metadata_key_is_not_editable(key: impl std::fmt::Debug) -> Self {
         Self::new(format!("metadata key {:?} is not editable", key))
     }
-
-    pub fn resource_location_missing() -> Self {
-        Self::new("resource location is missing")
-    }
 }
 
 impl StorageErrorExt for InvalidArgumentError {

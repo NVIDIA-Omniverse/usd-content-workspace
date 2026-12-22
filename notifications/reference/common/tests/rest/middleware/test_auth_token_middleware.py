@@ -16,6 +16,7 @@ from notification_common.auth.principal_source import PrincipalSource
 from notification_common.config.auth_settings import auth_settings
 from notification_common.errors.errors import AuthenticationError, ServerError
 
+from notification_common.rest.middleware import auth_token_middleware
 from notification_common.rest.middleware.auth_token_middleware import (
     create_auth_token_middleware,
 )
@@ -71,7 +72,15 @@ def _errors(caplog):
 async def mock_request():
     mock = MagicMock(spec=Request)
     mock.headers = {}
+    # A real Request always has its ASGI scope, which a 401 is recorded on.
+    mock.scope = {"type": "http"}
     return mock
+
+
+@pytest.fixture
+def recorded_rejection(mocker):
+    """A spy standing in for ``record_rejection`` where the middleware calls it."""
+    return mocker.patch.object(auth_token_middleware, "record_rejection")
 
 
 @pytest_asyncio.fixture
@@ -210,6 +219,15 @@ class TestTokenResolution:
 
             mock_call_next.assert_not_called()
 
+        async def test_records_the_401_with_the_refusal_message(
+            self, middleware, mock_request, mock_call_next, recorded_rejection
+        ):
+            await middleware(mock_request, mock_call_next)
+
+            recorded_rejection.assert_called_once_with(
+                mock_request.scope, 401, message=REFUSAL_MESSAGE
+            )
+
         async def test_logs_one_warning(
             self, middleware, mock_request, mock_call_next, real_get_logger, caplog
         ):
@@ -330,6 +348,23 @@ class TestInvalidAuthHeader:
         result = await middleware(mock_request, mock_call_next)
 
         assert result.status_code == 401
+
+    @pytest.mark.parametrize(
+        "headers",
+        [{}, {"Authorization": "Basic dXNlcjpwYXNz"}],
+        ids=["missing", "not-bearer"],
+    )
+    async def test_records_the_401_with_the_body_detail(
+        self, mock_request, mock_call_next, recorded_rejection, headers
+    ):
+        mock_request.headers = headers
+
+        middleware = create_auth_token_middleware()
+        result = await middleware(mock_request, mock_call_next)
+
+        recorded_rejection.assert_called_once_with(
+            mock_request.scope, 401, message=json.loads(result.body)["detail"]
+        )
 
 
 @pytest.mark.asyncio

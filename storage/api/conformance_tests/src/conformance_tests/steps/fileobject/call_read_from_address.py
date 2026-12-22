@@ -66,25 +66,31 @@ def step_readfrom_address(
     )
 
 
+def grpc_read_by_address(scenario_state, **request_fields):
+    """Read a data object by resource address over gRPC.
+
+    v1alpha and v1beta call this ReadFromAddress, beside their Read by identity; v1beta2 has no identity and calls
+    it Read.
+    """
+    fov = scenario_state.version_under_test["fileobject"]
+    pb2 = scenario_state.sapi_test_client.fileobject_pb2(fov)
+    client = scenario_state.sapi_test_client.fileobject_grpc_client(fov)
+    if hasattr(pb2, "ReadFromAddressRequest"):
+        return client.ReadFromAddress(pb2.ReadFromAddressRequest(**request_fields))
+    return client.Read(pb2.ReadRequest(**request_fields))
+
+
 def _calling_read_from_address_returns_status_code(
     protocol, resource_address, scenario_state, status_code=None, download_preference=None, seed=None
 ):
     def create_grpc_stream():
         if download_preference:
-            request = scenario_state.sapi_test_client.fileobject_pb2(
-                scenario_state.version_under_test["fileobject"]
-            ).ReadFromAddressRequest(
-                resource_address=resource_address, download_preference=map_download_preference(download_preference, scenario_state)
-            )
-        else:
-            request = scenario_state.sapi_test_client.fileobject_pb2(
-                scenario_state.version_under_test["fileobject"]
-            ).ReadFromAddressRequest(
+            return grpc_read_by_address(
+                scenario_state,
                 resource_address=resource_address,
+                download_preference=map_download_preference(download_preference, scenario_state),
             )
-        return scenario_state.sapi_test_client.fileobject_grpc_client(scenario_state.version_under_test["fileobject"]).ReadFromAddress(
-            request
-        )
+        return grpc_read_by_address(scenario_state, resource_address=resource_address)
 
     def create_rest_call_with_params(params: Optional[Dict] = None):
         rest_params = params or {}

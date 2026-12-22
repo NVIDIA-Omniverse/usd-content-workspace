@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Extend ovlive/service/conformance_tests/docker-compose.yml for this local test only.
+services:
+  conformance:
+    environment:
+      CONFORMANCE_AUTH_TOKEN_FILE: /fixture.jwt
+    volumes:
+      - "${LIVE_FIXTURE:?Set LIVE_FIXTURE to the disposable public test file}:/fixture.jwt:ro"
+networks:
+  default:
+    internal: true

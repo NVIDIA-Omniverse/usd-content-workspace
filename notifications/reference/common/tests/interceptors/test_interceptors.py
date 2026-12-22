@@ -12,6 +12,14 @@ from notification_common.interceptors import (
     auth_interceptor,
     exception_interceptor,
 )
+from notification_common.interceptors.access_log_interceptor import (
+    AccessLogHandlerInterceptor,
+    AccessLogInterceptor,
+)
+from notification_common.interceptors import interceptors as interceptors_module
+from notification_common.interceptors.header_forwarding_interceptor import (
+    HeaderForwardingInterceptor,
+)
 from notification_common.interceptors.interceptors import (
     get_interceptors,
 )
@@ -69,6 +77,16 @@ class TestGetInterceptors:
     def mock_common_settings(self, mocker):
         mocker.patch.object(common_settings, "metrics_enabled", False)
         mocker.patch.object(common_settings, "tracing_enabled", False)
+        mocker.patch.object(common_settings, "access_log_enabled", False)
+
+    @pytest.fixture
+    def every_layer_on(self, mocker, access_log_enabled):
+        """Turn on every optional interceptor, authentication included."""
+        mocker.patch.object(common_settings, "metrics_enabled", True)
+        mocker.patch.object(common_settings, "tracing_enabled", True)
+        mock_settings = mocker.Mock()
+        mock_settings.authentication_enabled.return_value = True
+        mocker.patch.object(interceptors_module, "auth_settings", mock_settings)
 
     @pytest.mark.parametrize("is_enabled", [True, False])
     @pytest.mark.parametrize(
@@ -134,3 +152,66 @@ class TestGetInterceptors:
 
         mock_create_filter.assert_called_once()
         mock_aio_server.assert_called_once_with(filter_=mock_filter)
+
+    async def test_access_log_pair_wraps_every_other_interceptor(
+        self, every_layer_on, forwarded_header_listed
+    ):
+        interceptors = await get_interceptors()
+
+        assert [
+            type(interceptors[0]),
+            type(interceptors[1]),
+            interceptors[2:-1],
+            type(interceptors[-1]),
+        ] == [
+            AccessLogInterceptor,
+            HeaderForwardingInterceptor,
+            [
+                "test-aio-interceptor",
+                "test-metrics-interceptor",
+                "test-exception-interceptor",
+                "test-auth-interceptor",
+            ],
+            AccessLogHandlerInterceptor,
+        ]
+
+    async def test_an_empty_forward_list_leaves_header_forwarding_out(
+        self, every_layer_on
+    ):
+        interceptors = await get_interceptors()
+
+        assert not any(
+            isinstance(interceptor, HeaderForwardingInterceptor)
+            for interceptor in interceptors
+        )
+
+    async def test_a_list_of_never_forwarded_names_leaves_header_forwarding_out(
+        self, every_layer_on, forward_headers
+    ):
+        forward_headers("authorization,traceparent")
+
+        interceptors = await get_interceptors()
+
+        assert not any(
+            isinstance(interceptor, HeaderForwardingInterceptor)
+            for interceptor in interceptors
+        )
+
+    async def test_header_forwarding_is_first_with_access_logs_off(
+        self, forwarded_header_listed
+    ):
+        interceptors = await get_interceptors()
+
+        assert isinstance(interceptors[0], HeaderForwardingInterceptor)
+
+    async def test_access_logs_off_leaves_the_pair_out(self):
+        interceptors = await get_interceptors()
+
+        assert not any(
+            isinstance(interceptor, (AccessLogInterceptor, AccessLogHandlerInterceptor))
+            for interceptor in interceptors
+        )
+
+    async def test_refuses_hooks_of_the_wrong_type(self):
+        with pytest.raises(TypeError, match="AccessLogHooks"):
+            await get_interceptors(access_log_hooks={"excluded_methods": ()})

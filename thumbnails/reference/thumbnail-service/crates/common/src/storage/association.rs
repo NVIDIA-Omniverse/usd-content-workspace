@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::access_log_config::redact_address_for_log;
 use crate::notifications::event_publisher::{self, AssociationEventKind, AssociationEventParams};
 use crate::outbound::OutboundClients;
 use crate::resource::{canonicalize_resource_address, validate_resource, ResourceValidationError};
@@ -207,10 +208,11 @@ pub enum AssociationError {
     #[error("{0}")]
     StorageWrite(StorageMetadataError),
 
-    /// The thumbnail-side write failed and rolling back the association-target-side key
-    /// failed too, so a read-visible association with no thumbnail metadata behind it is
-    /// still on the association target. Names both failures, leading with the original,
-    /// so a caller's retry behavior is driven by the same cause it would have been.
+    /// The thumbnail-side write and compensation both failed. A first association may
+    /// leave a new target-side entry; a reassociation may leave its replacement over a
+    /// previously valid entry. Restore or reconcile the known prior state, accounting
+    /// for concurrent writes, rather than assuming the key should be deleted. Names
+    /// both failures, leading with the original so retry classification is unchanged.
     #[error(
         "{write_error} (and the association-target-side key '{key}' on {resource_address} \
          could not be rolled back: {compensation_error})"
@@ -251,15 +253,17 @@ impl AssociationError {
     /// `NotFound` is permanent: the association target the caller named does not
     /// exist, and replaying the same request will keep finding it absent.
     /// `PermissionDenied` is permanent for the same reason a permission decision
-    /// is not a transient fault. `Failed` is the catch-all storage error and is
-    /// the one genuinely worth retrying.
+    /// is not a transient fault. `InvalidSnapshot` needs stored data repaired;
+    /// retrying cannot make its rollback snapshot restorable. `Failed` is the
+    /// catch-all storage error and remains retryable.
     pub fn is_retryable(&self) -> bool {
         fn storage_is_retryable(error: &StorageMetadataError) -> bool {
             match error {
                 StorageMetadataError::Failed(_) => true,
                 StorageMetadataError::NotFound
                 | StorageMetadataError::Unauthenticated(_)
-                | StorageMetadataError::PermissionDenied(_) => false,
+                | StorageMetadataError::PermissionDenied(_)
+                | StorageMetadataError::InvalidSnapshot => false,
             }
         }
 
@@ -305,7 +309,7 @@ impl AssociationError {
 /// Classify a failed metadata write.
 ///
 /// A rejected token is the caller's to fix and is reported as such; anything else is an
-/// upstream fault they can only retry.
+/// internal failure whose retryability is classified by `AssociationError`.
 fn write_failure(error: StorageMetadataError) -> AssociationError {
     match error {
         StorageMetadataError::Unauthenticated(message) => {
@@ -317,14 +321,14 @@ fn write_failure(error: StorageMetadataError) -> AssociationError {
 
 fn deterministic_key_suffix(
     association_target: &str,
-    thumbnail_resource_identity: &str,
+    thumbnail_resource_address: &str,
     spec: &AssociationSpec,
 ) -> Result<String, AssociationInvariant> {
     let mut hasher = Sha256::new();
     hasher.update(association_target.len().to_le_bytes());
     hasher.update(association_target.as_bytes());
-    hasher.update(thumbnail_resource_identity.len().to_le_bytes());
-    hasher.update(thumbnail_resource_identity.as_bytes());
+    hasher.update(thumbnail_resource_address.len().to_le_bytes());
+    hasher.update(thumbnail_resource_address.as_bytes());
     hasher.update(spec.width().to_le_bytes());
     hasher.update(spec.height().to_le_bytes());
     hasher.update(spec.encoding_format().to_string().as_bytes());
@@ -373,7 +377,7 @@ fn build_thumbnail_key(
 /// One deterministic metadata write produced by the canonical association output builder.
 #[derive(Debug)]
 pub struct AssociationMetadataWrite {
-    /// Address-keyed storage URI the metadata is written on (ADR 0002 §4).
+    /// Address-keyed storage URI the metadata is written on.
     pub resource_address: String,
     pub key: String,
     pub value: serde_json::Value,
@@ -609,7 +613,7 @@ pub struct AssociationMessageParams<'a> {
     pub specification: Option<&'a AssociationSpec>,
 }
 
-/// Build the canonical nested association message (ADR 0002 §2/§3) shared by
+/// Build the canonical nested association message shared by
 /// stored metadata and emitted `omni.thumbnail.*` events. `thumbnail` and
 /// `association_target` are `{resource_address, resource_identity?}` objects;
 /// FOLDER targets omit `association_target.resource_identity` entirely;
@@ -659,11 +663,11 @@ pub fn build_association_message(
 /// Build the storage write plan for an association from an already validated and
 /// normalized request.
 ///
-/// The stored value is the unified nested shape (ADR 0002 §2): `thumbnail` and
+/// The stored value is the unified nested shape: `thumbnail` and
 /// `association_target` are objects carrying `resource_address` (always) and
 /// `resource_identity` (files only). For a FOLDER target,
 /// `association_target.resource_identity` is omitted entirely. Both writes are keyed
-/// on the resource address (ADR 0002 §4).
+/// on the resource address.
 ///
 /// This remains pure so transport contract tests can compare the exact deterministic
 /// key and stored message produced after their real HTTP/protobuf mappings.
@@ -681,10 +685,10 @@ pub fn build_association_metadata_writes(
     let mut metadata_value = build_association_message(&params)?;
     metadata_value["create_time"] = serde_json::Value::String(create_time.to_string());
 
-    // Key derivation (storage layout) is unchanged — see ADR 0001, out of scope here.
+    // Key derivation (storage layout) is unchanged by adding create_time.
     let key_suffix = deterministic_key_suffix(
         &req.association_target.resource_address,
-        params.thumbnail.resource_identity.as_deref().unwrap_or(""),
+        &req.thumbnail.resource_address,
         spec,
     )?;
     let thumbnail_key = build_thumbnail_key(
@@ -710,29 +714,45 @@ pub fn build_association_metadata_writes(
 
 /// Undo the association-target-side write after the thumbnail-side write failed.
 ///
-/// `GET /thumbnails` resolves association state from the association-target-side key
-/// alone, so leaving that key behind would report an association whose thumbnail
-/// metadata was never written — a failure the caller was told about but readers were
-/// not. Removing it is what makes a failed association leave nothing behind.
+/// Restore the captured prior value for a reassociation, or remove the new key when
+/// no prior value existed. `GET /thumbnails` reads the target-side entry, so retaining
+/// the failed replacement could expose an association the caller was told had failed.
+/// Compensation is unconditional: concurrent association or removal operations can
+/// change the key after the snapshot, and this function does not resolve those races.
 ///
-/// Returns the error to report: the original write failure, or one naming both when the
-/// rollback also failed and the leftover key became an operator's problem.
+/// Returns the original write failure, or both failures when compensation also fails.
+/// In the latter case an operator must restore or reconcile the known prior state and
+/// current writes; deleting the key blindly could discard a prior valid association.
 async fn roll_back_association_target_write(
     association_target_side: &AssociationMetadataWrite,
     write_error: StorageMetadataError,
+    previous: Option<&serde_json::Value>,
     auth_token: &str,
 ) -> AssociationError {
-    match remove_storage_metadata(
-        &association_target_side.resource_address,
-        &association_target_side.key,
-        auth_token,
-    )
-    .await
-    {
-        // An already-absent key is the outcome the rollback wanted, not a failure.
-        Ok(()) | Err(StorageMetadataError::NotFound) => {
+    let compensation = if let Some(value) = previous {
+        update_storage_metadata(
+            &association_target_side.resource_address,
+            &association_target_side.key,
+            value,
+            auth_token,
+        )
+        .await
+    } else {
+        remove_storage_metadata(
+            &association_target_side.resource_address,
+            &association_target_side.key,
+            auth_token,
+        )
+        .await
+    };
+    let compensation = match compensation {
+        Err(StorageMetadataError::NotFound) if previous.is_none() => Ok(()),
+        other => other,
+    };
+    match compensation {
+        Ok(()) => {
             warn!(
-                resource_address = %association_target_side.resource_address,
+                resource_address = %redact_address_for_log(&association_target_side.resource_address),
                 key = %association_target_side.key,
                 %write_error,
                 "Thumbnail-side metadata write failed; rolled back the association-target-side key"
@@ -741,12 +761,12 @@ async fn roll_back_association_target_write(
         }
         Err(compensation_error) => {
             error!(
-                resource_address = %association_target_side.resource_address,
+                resource_address = %redact_address_for_log(&association_target_side.resource_address),
                 key = %association_target_side.key,
                 %write_error,
                 %compensation_error,
                 "Thumbnail-side metadata write failed and its rollback failed too; this key \
-                 still reports an association with no thumbnail metadata and must be removed \
+                 may contain an incomplete association and must be reconciled \
                  by hand"
             );
             AssociationError::UncompensatedWrite {
@@ -759,11 +779,102 @@ async fn roll_back_association_target_write(
     }
 }
 
+/// Best-effort cleanup results; association success does not depend on them.
+#[derive(Debug, Default)]
+pub struct PruneReport {
+    pub pruned: Vec<String>,
+    pub failures: Vec<(Option<String>, StorageMetadataError)>,
+}
+#[derive(Clone)]
+pub struct AssociationMetrics {
+    pruned: opentelemetry::metrics::Counter<u64>,
+    failures: opentelemetry::metrics::Counter<u64>,
+}
+impl AssociationMetrics {
+    pub fn new(meter: &opentelemetry::metrics::Meter) -> Self {
+        Self {
+            pruned: meter
+                .u64_counter("thumbnail_association_duplicates_pruned_total")
+                .build(),
+            failures: meter
+                .u64_counter("thumbnail_association_prune_failures_total")
+                .build(),
+        }
+    }
+    fn record(&self, report: &PruneReport) {
+        self.pruned.add(report.pruned.len() as u64, &[]);
+        self.failures.add(report.failures.len() as u64, &[]);
+    }
+}
+
+/// Re-derive the key from stored data, keeping unreadable or unresolved entries.
+fn is_duplicate(target: &str, written_key: &str, key: &str, value: &serde_json::Value) -> bool {
+    if !key.starts_with("thumbnail_") || key == written_key || key == THUMBNAIL_METADATA_KEY {
+        return false;
+    }
+    let Some(address) = value
+        .pointer("/thumbnail/resource_address")
+        .and_then(|v| v.as_str())
+        .filter(|a| !a.is_empty())
+    else {
+        return false;
+    };
+    let Some(spec) = value
+        .get("specification")
+        .and_then(|v| serde_json::from_value::<AssociationSpec>(v.clone()).ok())
+    else {
+        return false;
+    };
+    let Ok(suffix) =
+        deterministic_key_suffix(target, &canonicalize_resource_address(address), &spec)
+    else {
+        return false;
+    };
+    build_thumbnail_key(spec.width(), spec.height(), spec.encoding_format(), &suffix) == written_key
+}
+async fn prune_duplicates(written: &AssociationMetadataWrite, auth_token: &str) -> PruneReport {
+    let mut report = PruneReport::default();
+    let entries = match super::metadata::get_all_storage_metadata_values(
+        &written.resource_address,
+        auth_token,
+    )
+    .await
+    {
+        Ok(entries) => entries,
+        Err(error) => {
+            warn!(resource_address=%redact_address_for_log(&written.resource_address),%error,"Association duplicate enumeration failed");
+            report.failures.push((None, error));
+            return report;
+        }
+    };
+    for (key, meta) in entries {
+        let Some(value) = meta
+            .value
+            .as_ref()
+            .and_then(crate::thumbnails::parsing::protobuf_value_to_json_strict)
+            .and_then(crate::thumbnails::parsing::decode_association_value)
+        else {
+            continue;
+        };
+        if !is_duplicate(&written.resource_address, &written.key, &key, &value) {
+            continue;
+        }
+        match remove_storage_metadata(&written.resource_address, &key, auth_token).await {
+            Ok(()) | Err(StorageMetadataError::NotFound) => report.pruned.push(key),
+            Err(error) => {
+                warn!(resource_address=%redact_address_for_log(&written.resource_address),%key,%error,"Association duplicate removal failed");
+                report.failures.push((Some(key), error));
+            }
+        }
+    }
+    report
+}
+
 pub async fn store_association(
     req: &AssociationRequest,
     auth_token: &str,
     outbound: Arc<OutboundClients>,
-) -> Result<(), AssociationError> {
+) -> Result<PruneReport, AssociationError> {
     // Storage's MetadataService parses these strings as RFC URIs and rejects raw
     // path spaces/Unicode even though upstream event and HTTP layers accept them.
     // Normalize once at the shared store boundary so gRPC, HTTP, and retried work
@@ -802,9 +913,11 @@ pub async fn store_association(
         .as_deref()
         .unwrap_or_default();
 
+    let log_thumbnail = redact_address_for_log(&req.thumbnail.resource_address);
+    let log_target = redact_address_for_log(&req.association_target.resource_address);
     info!(
         "[CONNECT] Associating thumbnail {} with {:?} target {}",
-        thumb_identity, req.target_kind, target_identity
+        log_thumbnail, req.target_kind, log_target
     );
 
     let metadata_writes =
@@ -812,9 +925,16 @@ pub async fn store_association(
 
     info!(
         "Writing association-target-side thumbnail metadata on resource: {}",
-        req.association_target.resource_address
+        log_target
     );
     let association_target_side = &metadata_writes.association_target_side;
+    let previous = super::metadata::get_storage_metadata_value(
+        &association_target_side.resource_address,
+        &association_target_side.key,
+        auth_token,
+    )
+    .await
+    .map_err(write_failure)?;
     update_storage_metadata(
         &association_target_side.resource_address,
         &association_target_side.key,
@@ -826,7 +946,7 @@ pub async fn store_association(
 
     info!(
         "Writing thumbnail_metadata on thumbnail resource: {}",
-        req.thumbnail.resource_address
+        log_thumbnail
     );
     let thumbnail_side = &metadata_writes.thumbnail_side;
     if let Err(write_error) = update_storage_metadata(
@@ -840,6 +960,7 @@ pub async fn store_association(
         return Err(roll_back_association_target_write(
             association_target_side,
             write_error,
+            previous.as_ref(),
             auth_token,
         )
         .await);
@@ -847,7 +968,7 @@ pub async fn store_association(
 
     info!(
         "[OK] Successfully associated thumbnail {} with {}",
-        thumb_identity, target_identity
+        log_thumbnail, log_target
     );
 
     let thumbnail = AssociationResource {
@@ -859,8 +980,9 @@ pub async fn store_association(
         resource_identity: Some(target_identity.to_string()),
     };
     let target_kind = req.target_kind;
-    // Emit the same normalized spec that was stored, so the event payload and the
-    // stored metadata cannot drift.
+    // Both writes committed. Spawn publication before the next await so a caller
+    // cancellation or deadline during best-effort pruning cannot suppress it.
+    // Emit the same normalized spec that was stored, so the payload cannot drift.
     let event_specification = spec;
     spawn_association_publish(
         AssociationEventKind::Associated,
@@ -868,10 +990,15 @@ pub async fn store_association(
         association_target,
         target_kind,
         Some(event_specification),
-        outbound,
+        outbound.clone(),
     );
 
-    Ok(())
+    let report = prune_duplicates(association_target_side, auth_token).await;
+    if let Some(metrics) = &outbound.association_metrics {
+        metrics.record(&report);
+    }
+
+    Ok(report)
 }
 
 /// Publish an association lifecycle event off the caller's critical path, in the
@@ -899,6 +1026,7 @@ fn spawn_association_publish(
     outbound: Arc<OutboundClients>,
 ) {
     let captured = crate::work_events::CapturedTraceContext::capture();
+    let forwarded = crate::forward::current();
     // Read here, not in the task. `current_runtime_config()` panics when the config
     // is not installed, and this task's `JoinHandle` is dropped — a panic inside it
     // reaches stderr and nothing else, losing the event with no failure anyone can
@@ -918,7 +1046,7 @@ fn spawn_association_publish(
             captured.tracestate.as_deref(),
         );
 
-        async move {
+        crate::forward::scope(forwarded, async move {
             let params = AssociationEventParams {
                 event_kind,
                 message: AssociationMessageParams {
@@ -929,7 +1057,7 @@ fn spawn_association_publish(
                 },
             };
             event_publisher::publish_event(outbound, &params, request_timeout).await;
-        }
+        })
         .instrument(span)
         .await;
     });
@@ -1268,7 +1396,7 @@ fn publish_disassociated_event(
     let association_target_resource = AssociationResource {
         resource_address: association_target_resource_address.to_string(),
         // Folder entries store an empty string for the identity; map that to None
-        // so the event message omits the field entirely (ADR 0002 §3).
+        // so the event message omits the field entirely.
         resource_identity: if association_target_id.is_empty() {
             None
         } else {
@@ -1339,62 +1467,61 @@ pub async fn disassociate_thumbnail(
             Err(e) => return aborted(DisassociateAbort::Enumeration(e)),
         };
 
-    // Find the single entry whose stored thumbnail.resource_address matches the request.
-    // Entries that have no thumbnail address are skipped (they cannot match), not reported
-    // as failures: only the targeted thumbnail matters.
-    let matching = raw_entries
+    // Select every entry for the canonical address. Newest timestamp wins the
+    // reported identity; key order breaks ties and orders entries without dates.
+    let mut matching = raw_entries
         .into_iter()
-        .filter(|(k, _)| k.starts_with("thumbnail_"))
-        .find_map(|(key, value)| {
+        .filter(|(key, _)| key.starts_with("thumbnail_") && key != THUMBNAIL_METADATA_KEY)
+        .filter_map(|(key, value)| {
+            let value = crate::thumbnails::parsing::decode_association_value(value)?;
             let entry = StoredAssociationEntry::read(&value, target_kind);
-            if entry.thumbnail_address.as_deref() == Some(req.thumbnail_resource_address.as_str()) {
-                Some((key, entry))
-            } else {
-                None
+            if entry
+                .thumbnail_address
+                .as_deref()
+                .map(canonicalize_resource_address)
+                .as_deref()
+                != Some(req.thumbnail_resource_address.as_str())
+            {
+                return None;
             }
-        });
-
-    let (source_key, entry) = match matching {
-        None => {
-            // Already removed or never associated — idempotent success.
-            info!(
-                "[OK] Disassociate {}: not found on {}, nothing to remove",
-                req.thumbnail_resource_address, association_target_resource_address
-            );
-            return DisassociateOutcome::default();
-        }
-        Some(found) => found,
+            let time = value
+                .get("create_time")
+                .and_then(|v| v.as_str())
+                .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok());
+            Some((key, entry, time))
+        })
+        .collect::<Vec<_>>();
+    matching.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    let Some((_, entry, _)) = matching.first() else {
+        return DisassociateOutcome::default();
     };
-
     let thumbnail = entry.reported_thumbnail();
-
-    // Remove the source-side key. The thumbnail resource and its thumbnail_metadata are
-    // left intact; callers manage the thumbnail's lifecycle. A NOT_FOUND counts as
-    // success so a retry after a partial failure completes cleanly.
-    match remove_storage_metadata(association_target_resource_address, &source_key, auth_token)
-        .await
-    {
-        Ok(()) | Err(StorageMetadataError::NotFound) => {}
-        Err(e) => {
-            warn!(
-                "Disassociate: source-side removal failed for key '{source_key}' on {}: {}",
-                association_target_resource_address, e
-            );
-            return DisassociateOutcome {
-                failed: vec![DisassociateEntryFailure {
-                    thumbnail,
-                    error: DisassociateEntryError::AssociationTargetSideRemoval {
-                        key: source_key,
-                        source: e,
-                    },
-                }],
-                ..Default::default()
-            };
+    let mut first_failure = None;
+    for (source_key, _, _) in &matching {
+        match remove_storage_metadata(association_target_resource_address, source_key, auth_token)
+            .await
+        {
+            Ok(()) | Err(StorageMetadataError::NotFound) => {}
+            Err(source) => {
+                warn!(resource_address=association_target_resource_address,key=%source_key,%source,"Disassociate source-side removal failed");
+                if first_failure.is_none() {
+                    first_failure = Some(DisassociateEntryError::AssociationTargetSideRemoval {
+                        key: source_key.clone(),
+                        source,
+                    });
+                }
+            }
         }
+    }
+    if let Some(error) = first_failure {
+        return DisassociateOutcome {
+            failed: vec![DisassociateEntryFailure { thumbnail, error }],
+            ..Default::default()
+        };
     }
 
     publish_disassociated_event(
-        &entry,
+        entry,
         &thumbnail,
         association_target_resource_address,
         outbound.clone(),
@@ -2377,7 +2504,39 @@ mod tests {
         // Key reflects the new hash ordering (spec_type hashed before transform/crop).
         assert_eq!(
             writes.association_target_side.key,
-            "thumbnail_256x256_PNG_1272de75c2b0a3bfdc524f4c"
+            "thumbnail_256x256_PNG_992b4e6eeeddabaf812ab942"
+        );
+    }
+
+    /// Regenerating a thumbnail rewrites it, so its
+    /// resource identity changes. The docs promise one association per (target,
+    /// thumbnail, specification), but the key hashes the thumbnail identity, so
+    /// re-associating writes a second key next to the first.
+    #[test]
+    fn reassociating_a_regenerated_thumbnail_keeps_the_same_key() {
+        let target_addr = "https://storage.example.test/container/assets/source-file.usd";
+        let thumb_addr = "https://storage.example.test/container/thumbnails/thumb.png";
+        let key_for = |thumb_id: &str| {
+            let req = request(
+                target_addr,
+                "source-id",
+                thumb_addr,
+                thumb_id,
+                AssociationTargetKind::File,
+            );
+            build_association_metadata_writes(
+                &req,
+                req.specification.as_ref().expect("test specification"),
+                TEST_CREATE_TIME,
+            )
+            .expect("default specification is normalized")
+            .association_target_side
+            .key
+        };
+
+        assert_eq!(
+            key_for("thumb-identity-before"),
+            key_for("thumb-identity-after-regeneration")
         );
     }
 
@@ -2430,7 +2589,7 @@ mod tests {
         )
         .expect("metadata write plan should build");
 
-        // Both sides keyed on address (ADR 0002 §4).
+        // Both sides keyed on address.
         assert_eq!(writes.association_target_side.resource_address, target_addr);
         assert!(writes
             .association_target_side
@@ -3906,6 +4065,10 @@ mod tests {
             "a permission decision is not a transient fault"
         );
         assert!(
+            !AssociationError::StorageWrite(StorageMetadataError::InvalidSnapshot).is_retryable(),
+            "stored data needs repair before its snapshot can be restored"
+        );
+        assert!(
             AssociationError::StorageWrite(StorageMetadataError::Failed(
                 "storage down".to_string()
             ))
@@ -3934,5 +4097,1119 @@ mod tests {
             key: "thumbnail_256x256_PNG_abc".to_string(),
         };
         assert!(retryable.is_retryable());
+    }
+    #[test]
+    fn key_distinguishes_addresses_and_crop_strategy() {
+        let first = request(
+            "https://store.test/target",
+            "target-id",
+            "https://store.test/a.png",
+            "same-id",
+            AssociationTargetKind::File,
+        );
+        let mut other = first.clone();
+        other.thumbnail.resource_address = "https://store.test/b.png".into();
+        let key = |req: &AssociationRequest| {
+            build_association_metadata_writes(
+                req,
+                req.specification.as_ref().unwrap(),
+                TEST_CREATE_TIME,
+            )
+            .unwrap()
+            .association_target_side
+            .key
+        };
+        assert_ne!(
+            key(&first),
+            key(&other),
+            "different addresses must stay distinct"
+        );
+        let mut crop = first.clone();
+        if let AssociationSpec::ImageToImage { crop_strategy, .. } =
+            crop.specification.as_mut().unwrap()
+        {
+            *crop_strategy = CropStrategy::Top;
+        }
+        assert_ne!(key(&first), key(&crop), "crop is part of the association");
+    }
+    fn plan(req: &AssociationRequest) -> AssociationMetadataWrites {
+        build_association_metadata_writes(
+            req,
+            req.specification.as_ref().unwrap(),
+            TEST_CREATE_TIME,
+        )
+        .unwrap()
+    }
+    fn seed_duplicate(req: &AssociationRequest, key: &str) {
+        crate::test_fixtures::mock_storage_server::mock_storage().seed(
+            &req.association_target.resource_address,
+            key,
+            plan(req).association_target_side.value,
+        );
+    }
+    #[test]
+    fn duplicate_matcher_keeps_distinct_unresolved_and_unreadable_entries() {
+        let req = request(
+            "https://store.test/target",
+            "target-id",
+            "https://store.test/thumb%20one.png",
+            "thumb-id",
+            AssociationTargetKind::File,
+        );
+        let written = plan(&req).association_target_side;
+        let duplicate = |value: &serde_json::Value| {
+            is_duplicate(
+                &written.resource_address,
+                &written.key,
+                "thumbnail_legacy",
+                value,
+            )
+        };
+        assert!(duplicate(&written.value));
+        assert!(!is_duplicate(
+            &written.resource_address,
+            &written.key,
+            &written.key,
+            &written.value
+        ));
+        let mut raw = written.value.clone();
+        raw["thumbnail"]["resource_address"] = "https://store.test/thumb one.png".into();
+        assert!(duplicate(&raw));
+        for value in [
+            serde_json::json!({}),
+            serde_json::json!({"thumbnail":{"resource_address":"https://store.test/other.png"},"specification":written.value["specification"]}),
+            serde_json::json!({"thumbnail":written.value["thumbnail"],"specification":{"type":"unknown"}}),
+        ] {
+            assert!(!duplicate(&value));
+        }
+        let mut other = written.value.clone();
+        other["specification"]["crop_strategy"] = "TOP".into();
+        assert!(!duplicate(&other));
+        for field in ["quality", "preserve_aspect_ratio"] {
+            let mut unresolved = written.value.clone();
+            unresolved["specification"]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+            assert!(!duplicate(&unresolved));
+        }
+        let wire = crate::utils::json_to_prost_value(&written.value).unwrap();
+        let converted = crate::thumbnails::parsing::protobuf_value_to_json(&wire).unwrap();
+        assert!(
+            duplicate(&converted),
+            "protobuf integral numbers must still parse as a specification"
+        );
+        let mut integer = written.value.clone();
+        integer["specification"]["quality"] = serde_json::json!(85);
+        let mut float = integer.clone();
+        float["specification"]["quality"] = serde_json::json!(85.0);
+        assert_eq!(duplicate(&integer), duplicate(&float));
+        assert!(duplicate(&integer));
+    }
+    #[tokio::test]
+    async fn regeneration_and_encoded_addresses_converge_and_failed_reassociation_restores_previous_value(
+    ) {
+        use crate::test_fixtures::mock_storage_server::{mock_storage, MetadataOp};
+        let mut req = association_against_fresh_addresses("regeneration");
+        req.thumbnail.resource_address.push_str(" raw space.png");
+        let clients = Arc::new(OutboundClients::for_tests());
+        store_association(&req, "test-token", clients.clone())
+            .await
+            .unwrap();
+        let original_metadata = mock_storage().metadata(&req.association_target.resource_address);
+        assert_eq!(original_metadata.len(), 1);
+        let original_key = original_metadata.keys().next().unwrap().clone();
+        let original = readable_associations(&req.association_target.resource_address).await;
+        req.thumbnail.resource_address =
+            canonicalize_resource_address(&req.thumbnail.resource_address);
+        req.thumbnail.resource_identity = Some("new-identity".into());
+        mock_storage().fail_times(
+            MetadataOp::Update,
+            &req.thumbnail.resource_address,
+            Some(THUMBNAIL_METADATA_KEY),
+            tonic::Code::Internal,
+            1,
+        );
+        assert!(store_association(&req, "test-token", clients.clone())
+            .await
+            .is_err());
+        assert_eq!(
+            mock_storage().metadata(&req.association_target.resource_address),
+            original_metadata,
+            "compensation must restore the exact prior key and value"
+        );
+        assert_eq!(
+            readable_associations(&req.association_target.resource_address).await,
+            original
+        );
+        let report = store_association(&req, "test-token", clients)
+            .await
+            .unwrap();
+        let remaining = mock_storage().metadata(&req.association_target.resource_address);
+        assert_eq!(remaining.keys().collect::<Vec<_>>(), vec![&original_key]);
+        assert!(
+            report.pruned.is_empty(),
+            "key reuse must not depend on pruning"
+        );
+        assert!(report.failures.is_empty());
+        assert_eq!(
+            readable_associations(&req.association_target.resource_address).await,
+            vec!["new-identity"]
+        );
+    }
+
+    #[tokio::test]
+    async fn raw_and_encoded_target_and_thumbnail_addresses_reuse_the_stored_key() {
+        use crate::test_fixtures::mock_storage_server::mock_storage;
+
+        for (raw_target, raw_thumbnail) in [(true, false), (false, true), (true, true)] {
+            let mut req = association_against_fresh_addresses("raw-and-encoded-key");
+            let target_base = req.association_target.resource_address.clone();
+            let thumbnail_base = req.thumbnail.resource_address.clone();
+            let encoded_target = format!("{target_base}%20source.png");
+            let encoded_thumbnail = format!("{thumbnail_base}%20%C3%B6.png");
+            req.association_target.resource_address = if raw_target {
+                format!("{target_base} source.png")
+            } else {
+                encoded_target.clone()
+            };
+            req.thumbnail.resource_address = if raw_thumbnail {
+                format!("{thumbnail_base} ö.png")
+            } else {
+                encoded_thumbnail.clone()
+            };
+            let clients = Arc::new(OutboundClients::for_tests());
+            let first = store_association(&req, "test-token", clients.clone())
+                .await
+                .unwrap();
+            assert!(first.pruned.is_empty());
+            assert!(first.failures.is_empty());
+            let original = mock_storage().metadata(&encoded_target);
+            assert_eq!(original.len(), 1);
+            let original_key = original.keys().next().unwrap();
+
+            req.association_target.resource_address = encoded_target.clone();
+            req.thumbnail.resource_address = encoded_thumbnail;
+            let second = store_association(&req, "test-token", clients)
+                .await
+                .unwrap();
+            let remaining = mock_storage().metadata(&encoded_target);
+            assert_eq!(
+                remaining.keys().collect::<Vec<_>>(),
+                vec![original_key],
+                "raw target={raw_target}, raw thumbnail={raw_thumbnail} must reuse the key"
+            );
+            assert!(
+                second.pruned.is_empty(),
+                "key reuse must not depend on pruning"
+            );
+            assert!(second.failures.is_empty());
+        }
+    }
+    #[tokio::test]
+    async fn prewrite_read_failure_writes_nothing_and_restore_failure_names_the_key() {
+        use crate::test_fixtures::mock_storage_server::{mock_storage, MetadataOp};
+        let req = association_against_fresh_addresses("read-before-write");
+        let key = plan(&req).association_target_side.key;
+        mock_storage().fail(
+            MetadataOp::Get,
+            &req.association_target.resource_address,
+            Some(&key),
+            tonic::Code::Internal,
+        );
+        assert!(
+            store_association(&req, "test-token", Arc::new(OutboundClients::for_tests()))
+                .await
+                .is_err()
+        );
+        assert!(mock_storage()
+            .calls_for(&req.association_target.resource_address)
+            .iter()
+            .all(|c| c.op == MetadataOp::Get));
+        assert!(mock_storage()
+            .calls_for(&req.thumbnail.resource_address)
+            .is_empty());
+        let req = association_against_fresh_addresses("restore-failure");
+        let key = plan(&req).association_target_side.key;
+        store_association(&req, "test-token", Arc::new(OutboundClients::for_tests()))
+            .await
+            .unwrap();
+        mock_storage().fail(
+            MetadataOp::Update,
+            &req.thumbnail.resource_address,
+            Some(THUMBNAIL_METADATA_KEY),
+            tonic::Code::Internal,
+        );
+        mock_storage().fail_after(
+            MetadataOp::Update,
+            &req.association_target.resource_address,
+            &key,
+            1,
+            tonic::Code::PermissionDenied,
+        );
+        let error = store_association(&req, "test-token", Arc::new(OutboundClients::for_tests()))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error,AssociationError::UncompensatedWrite {resource_address:ref a,key:ref k,..} if a==&req.association_target.resource_address && k==&key)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unrestorable_nested_snapshot_prevents_both_association_writes() {
+        use crate::test_fixtures::mock_storage_server::{mock_storage, MetadataOp};
+        use prost_types::{value::Kind, ListValue, Struct, Value};
+
+        // Exercise invalid children in both container kinds, including nested
+        // containers: no level may silently omit an unrepresentable child.
+        for invalid in [
+            Value { kind: None },
+            Value {
+                kind: Some(Kind::NumberValue(f64::NAN)),
+            },
+            Value {
+                kind: Some(Kind::NumberValue(f64::INFINITY)),
+            },
+            Value {
+                kind: Some(Kind::NumberValue(f64::NEG_INFINITY)),
+            },
+        ] {
+            for in_list in [false, true] {
+                let req = association_against_fresh_addresses("invalid-rollback-snapshot");
+                let written = plan(&req).association_target_side;
+                let previous = written.value.clone();
+                mock_storage().seed(&written.resource_address, &written.key, previous.clone());
+                let invalid_container = if in_list {
+                    Kind::ListValue(ListValue {
+                        values: vec![
+                            Value {
+                                kind: Some(Kind::BoolValue(true)),
+                            },
+                            invalid.clone(),
+                        ],
+                    })
+                } else {
+                    Kind::StructValue(Struct {
+                        fields: [("invalid".to_string(), invalid.clone())].into(),
+                    })
+                };
+                let mut wire = crate::utils::json_to_prost_value(&previous).unwrap();
+                let Some(Kind::StructValue(fields)) = wire.kind.as_mut() else {
+                    panic!("association metadata must be an object");
+                };
+                fields.fields.insert(
+                    "nested".to_string(),
+                    Value {
+                        kind: Some(invalid_container),
+                    },
+                );
+                mock_storage().override_metadata_read(
+                    &written.resource_address,
+                    &written.key,
+                    wire,
+                );
+
+                let result =
+                    store_association(&req, "test-token", Arc::new(OutboundClients::for_tests()))
+                        .await;
+
+                let error =
+                    result.expect_err("a partial rollback snapshot must reject the association");
+                assert!(
+                    !error.is_retryable(),
+                    "retrying the same unrestorable snapshot cannot repair it"
+                );
+                let calls = mock_storage().calls_for(&written.resource_address);
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].op, MetadataOp::Get);
+                assert_eq!(calls[0].key.as_deref(), Some(written.key.as_str()));
+                assert!(mock_storage()
+                    .calls_for(&req.thumbnail.resource_address)
+                    .is_empty());
+                assert_eq!(
+                    mock_storage().metadata(&written.resource_address)[&written.key],
+                    previous
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_reassociation_restores_the_complete_nested_snapshot() {
+        use crate::test_fixtures::mock_storage_server::{mock_storage, MetadataOp};
+
+        let req = association_against_fresh_addresses("complete-rollback-snapshot");
+        let target = plan(&req).association_target_side;
+        let mut previous = target.value;
+        previous["extension"] = serde_json::json!({
+            "list": [true, null, "preserved", -42, 0.125, {"nested": [256]}]
+        });
+        // Match the mock server's stored numeric representation after a real
+        // protobuf round trip, so we can compare the complete restored value.
+        let previous = crate::utils::prost_to_json_value(
+            &crate::utils::json_to_prost_value(&previous).unwrap(),
+        );
+        mock_storage().seed(&target.resource_address, &target.key, previous.clone());
+        mock_storage().fail_times(
+            MetadataOp::Update,
+            &req.thumbnail.resource_address,
+            Some(THUMBNAIL_METADATA_KEY),
+            tonic::Code::Internal,
+            1,
+        );
+
+        let result =
+            store_association(&req, "test-token", Arc::new(OutboundClients::for_tests())).await;
+
+        assert!(result.is_err());
+        assert_eq!(
+            mock_storage().metadata(&target.resource_address)[&target.key],
+            previous
+        );
+        assert_eq!(
+            mock_storage()
+                .calls_for(&target.resource_address)
+                .iter()
+                .filter(|call| call.op == MetadataOp::Update)
+                .count(),
+            2,
+            "the failed write must restore the snapshot after replacing the target key"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_reassociation_restores_the_exact_json_string_snapshot() {
+        use crate::test_fixtures::mock_storage_server::{mock_storage, MetadataOp};
+
+        let req = association_against_fresh_addresses("json-string-rollback-snapshot");
+        let target = plan(&req).association_target_side;
+        // A legacy JSON-string value must retain its storage type and exact
+        // contents; decoding it for matching must not normalize rollback data.
+        let previous = serde_json::Value::String(format!(
+            "  {}\n",
+            serde_json::to_string_pretty(&target.value).unwrap()
+        ));
+        mock_storage().seed(&target.resource_address, &target.key, previous.clone());
+        mock_storage().fail_times(
+            MetadataOp::Update,
+            &req.thumbnail.resource_address,
+            Some(THUMBNAIL_METADATA_KEY),
+            tonic::Code::Internal,
+            1,
+        );
+
+        let error = store_association(&req, "test-token", Arc::new(OutboundClients::for_tests()))
+            .await
+            .expect_err("a failed thumbnail-side write must trigger compensation");
+
+        assert!(matches!(error, AssociationError::StorageWrite(_)));
+        assert_eq!(
+            mock_storage().metadata(&target.resource_address)[&target.key],
+            previous
+        );
+        assert_eq!(
+            mock_storage()
+                .calls_for(&target.resource_address)
+                .iter()
+                .filter(|call| call.op == MetadataOp::Update)
+                .count(),
+            2,
+            "restore the original string after replacing the target key"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_during_pruning_preserves_the_associated_event() {
+        use crate::test_fixtures::{
+            mock_publisher_server::MockPublisherServer, mock_storage_server::mock_storage,
+        };
+        use std::time::Duration;
+
+        const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+        let req = association_against_fresh_addresses("cancel-during-prune");
+        let target_write = plan(&req).association_target_side;
+        seed_duplicate(&req, "thumbnail_legacy");
+        let publisher = MockPublisherServer::start().await;
+        let (entered, release) =
+            mock_storage().gate_metadata_enumeration(&target_write.resource_address);
+        let mut associate = Box::pin(store_association(&req, "test-token", publisher.outbound()));
+
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            tokio::select! {
+                result = &mut associate => panic!("association returned before the held prune: {result:?}"),
+                entered = entered => entered.expect("prune enumeration must arrive"),
+            }
+        }).await.expect("association must reach pruning after both writes");
+        assert!(mock_storage().has_key(&target_write.resource_address, &target_write.key));
+        assert!(mock_storage().has_key(&req.thumbnail.resource_address, THUMBNAIL_METADATA_KEY));
+
+        // Dropping the caller while its prune RPC is held must not prevent the
+        // already committed association from publishing its lifecycle event.
+        drop(associate);
+        let _ = release.send(());
+        let events = publisher.await_events(1, TEST_TIMEOUT).await;
+
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, "omni.thumbnail.associated");
+        assert_eq!(
+            events[0].message_str("/thumbnail/resource_address"),
+            Some(req.thumbnail.resource_address.as_str())
+        );
+        assert_eq!(
+            events[0].message_str("/association_target/resource_address"),
+            Some(target_write.resource_address.as_str())
+        );
+        assert!(mock_storage().has_key(&target_write.resource_address, "thumbnail_legacy"));
+    }
+
+    #[tokio::test]
+    async fn pruning_preserves_entries_with_unreadable_nested_values() {
+        use crate::test_fixtures::mock_storage_server::{mock_storage, MetadataOp};
+        use prost_types::{value::Kind, ListValue, Struct, Value};
+
+        const READABLE_KEY: &str = "thumbnail_readable_legacy";
+        const UNREADABLE_KEY: &str = "thumbnail_unreadable_legacy";
+        for invalid in [
+            Value { kind: None },
+            Value {
+                kind: Some(Kind::NumberValue(f64::NAN)),
+            },
+        ] {
+            for in_list in [false, true] {
+                let req = association_against_fresh_addresses("unreadable-prune-entry");
+                let target = &req.association_target.resource_address;
+                let previous = plan(&req).association_target_side.value;
+                mock_storage().seed(target, READABLE_KEY, previous.clone());
+                mock_storage().seed(target, UNREADABLE_KEY, previous.clone());
+                let mut wire = crate::utils::json_to_prost_value(&previous).unwrap();
+                let Some(Kind::StructValue(fields)) = wire.kind.as_mut() else {
+                    panic!("association metadata must be an object");
+                };
+                let nested = if in_list {
+                    Kind::ListValue(ListValue {
+                        values: vec![invalid.clone()],
+                    })
+                } else {
+                    Kind::StructValue(Struct {
+                        fields: [("invalid".to_string(), invalid.clone())].into(),
+                    })
+                };
+                fields
+                    .fields
+                    .insert("extension".to_string(), Value { kind: Some(nested) });
+                mock_storage().override_metadata_read(target, UNREADABLE_KEY, wire);
+
+                let report =
+                    store_association(&req, "test-token", Arc::new(OutboundClients::for_tests()))
+                        .await
+                        .unwrap();
+
+                assert_eq!(report.pruned, vec![READABLE_KEY]);
+                assert!(report.failures.is_empty());
+                assert!(!mock_storage().has_key(target, READABLE_KEY));
+                assert_eq!(mock_storage().metadata(target)[UNREADABLE_KEY], previous);
+                assert!(mock_storage().calls_for(target).iter().all(|call| {
+                    call.op != MetadataOp::Delete || call.key.as_deref() != Some(UNREADABLE_KEY)
+                }));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn json_string_pruning_removes_readable_duplicates_and_keeps_unmatched_values() {
+        use crate::test_fixtures::mock_storage_server::mock_storage;
+
+        let req = association_against_fresh_addresses("json-string-pruning");
+        let target = &req.association_target.resource_address;
+        let mut previous = plan(&req).association_target_side.value;
+        previous["thumbnail"]["resource_identity"] = "old-identity".into();
+        const STRUCTURED: &str = "thumbnail_256x256_PNG_legacy_structured";
+        const STRING: &str = "thumbnail_256x256_PNG_legacy_string";
+        const FLOAT_STRING: &str = "thumbnail_256x256_PNG_legacy_float_string";
+        mock_storage().seed(target, STRUCTURED, previous.clone());
+        mock_storage().seed(target, STRING, serde_json::json!(previous.to_string()));
+        // Storage REST renders protobuf numbers as doubles. Copying that JSON
+        // into a string must retain the structured entry's matching behavior.
+        let mut floating = previous.clone();
+        floating["specification"]["width"] = serde_json::json!(256.0);
+        floating["specification"]["height"] = serde_json::json!(256.0);
+        floating["specification"]["quality"] = serde_json::json!(85.0);
+        mock_storage().seed(
+            target,
+            FLOAT_STRING,
+            serde_json::json!(floating.to_string()),
+        );
+
+        let mut other_address = previous.clone();
+        other_address["thumbnail"]["resource_address"] = "https://store.test/other.png".into();
+        let mut other_spec = previous.clone();
+        other_spec["specification"]["crop_strategy"] = "TOP".into();
+        let mut unresolved = previous.clone();
+        unresolved["specification"]
+            .as_object_mut()
+            .unwrap()
+            .remove("quality");
+        let mut unsupported = previous.clone();
+        unsupported["specification"]["type"] = "FUTURE_TYPE".into();
+        let mut fractional = floating.clone();
+        fractional["specification"]["width"] = serde_json::json!(256.5);
+        let mut out_of_range = floating.clone();
+        out_of_range["specification"]["width"] = serde_json::json!(4_294_967_296.0);
+        let keep = [
+            ("other_address", other_address.to_string()),
+            ("other_spec", other_spec.to_string()),
+            ("unresolved", unresolved.to_string()),
+            ("unsupported", unsupported.to_string()),
+            ("fractional", fractional.to_string()),
+            ("out_of_range", out_of_range.to_string()),
+            ("malformed", "{invalid json".into()),
+            ("scalar", "42".into()),
+            ("list", format!("[{previous}]")),
+            (
+                "double_encoded",
+                serde_json::json!(previous.to_string()).to_string(),
+            ),
+        ];
+        for (suffix, value) in &keep {
+            mock_storage().seed(
+                target,
+                &format!("thumbnail_256x256_PNG_{suffix}"),
+                serde_json::json!(value),
+            );
+        }
+
+        let report = store_association(&req, "test-token", Arc::new(OutboundClients::for_tests()))
+            .await
+            .unwrap();
+
+        assert!(report.failures.is_empty());
+        assert_eq!(report.pruned.len(), 3);
+        assert!(report.pruned.contains(&STRUCTURED.to_string()));
+        assert!(report.pruned.contains(&STRING.to_string()));
+        assert!(report.pruned.contains(&FLOAT_STRING.to_string()));
+        let remaining = mock_storage().metadata(target);
+        assert_eq!(remaining.len(), keep.len() + 1);
+        for (suffix, value) in keep {
+            assert_eq!(remaining[&format!("thumbnail_256x256_PNG_{suffix}")], value);
+        }
+        assert!(remaining.contains_key(&plan(&req).association_target_side.key));
+    }
+
+    #[tokio::test]
+    async fn prune_removes_only_equivalent_metadata_and_publishes_only_associated() {
+        use crate::test_fixtures::{
+            mock_publisher_server::MockPublisherServer,
+            mock_storage_server::{mock_storage, FileOp},
+        };
+        let req = association_against_fresh_addresses("prune-equivalent");
+        for key in ["thumbnail_old_a", "thumbnail_old_b"] {
+            seed_duplicate(&req, key);
+        }
+        let mut different = req.clone();
+        different.thumbnail.resource_address.push_str("-different");
+        seed_duplicate(&different, "thumbnail_other");
+        let publisher = MockPublisherServer::start().await;
+        let report = store_association(&req, "test-token", publisher.outbound())
+            .await
+            .unwrap();
+        assert_eq!(report.pruned.len(), 2);
+        assert!(report.failures.is_empty());
+        assert_eq!(
+            mock_storage()
+                .metadata(&req.association_target.resource_address)
+                .len(),
+            2
+        );
+        assert!(mock_storage().has_key(&req.thumbnail.resource_address, THUMBNAIL_METADATA_KEY));
+        assert!(!mock_storage()
+            .file_calls_for(&req.thumbnail.resource_address)
+            .iter()
+            .any(|c| c.op == FileOp::Delete));
+        let events = publisher
+            .await_events(1, std::time::Duration::from_secs(2))
+            .await;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, "omni.thumbnail.associated");
+    }
+    #[tokio::test]
+    async fn write_failures_prune_nothing() {
+        use crate::test_fixtures::mock_storage_server::{mock_storage, MetadataOp};
+        for thumbnail_side in [false, true] {
+            let req = association_against_fresh_addresses("no-prune-after-write-failure");
+            seed_duplicate(&req, "thumbnail_old");
+            let written = plan(&req);
+            let side = if thumbnail_side {
+                written.thumbnail_side
+            } else {
+                written.association_target_side
+            };
+            mock_storage().fail(
+                MetadataOp::Update,
+                &side.resource_address,
+                Some(&side.key),
+                tonic::Code::Internal,
+            );
+            assert!(
+                store_association(&req, "test-token", Arc::new(OutboundClients::for_tests()))
+                    .await
+                    .is_err()
+            );
+            assert!(
+                mock_storage().has_key(&req.association_target.resource_address, "thumbnail_old")
+            );
+        }
+    }
+    #[tokio::test]
+    async fn prune_failures_are_best_effort_and_counted_through_an_injected_meter() {
+        use crate::test_fixtures::mock_storage_server::{mock_storage, MetadataOp};
+        use opentelemetry::metrics::MeterProvider as _;
+        use opentelemetry_sdk::metrics::{
+            data::{AggregatedMetrics, MetricData},
+            InMemoryMetricExporter, PeriodicReader, SdkMeterProvider,
+        };
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_reader(PeriodicReader::builder(exporter.clone()).build())
+            .build();
+        let clients = Arc::new(OutboundClients {
+            association_metrics: Some(AssociationMetrics::new(
+                &provider.meter("association-tests"),
+            )),
+            ..OutboundClients::for_tests()
+        });
+        let req = association_against_fresh_addresses("prune-metrics");
+        for key in ["thumbnail_a", "thumbnail_b"] {
+            seed_duplicate(&req, key);
+        }
+        let report = store_association(&req, "test-token", clients.clone())
+            .await
+            .unwrap();
+        assert_eq!(report.pruned.len(), 2);
+        // Query faults leave the pre-write single-key GetMetadata read intact.
+        mock_storage().fail_times(
+            MetadataOp::Query,
+            &req.association_target.resource_address,
+            None,
+            tonic::Code::Internal,
+            1,
+        );
+        let report = store_association(&req, "test-token", clients.clone())
+            .await
+            .unwrap();
+        assert_eq!(report.failures.len(), 1);
+        assert_eq!(
+            readable_associations(&req.association_target.resource_address)
+                .await
+                .len(),
+            1
+        );
+        for key in ["thumbnail_c", "thumbnail_d"] {
+            seed_duplicate(&req, key);
+        }
+        mock_storage().fail_times(
+            MetadataOp::Delete,
+            &req.association_target.resource_address,
+            Some("thumbnail_c"),
+            tonic::Code::Internal,
+            1,
+        );
+        let report = store_association(&req, "test-token", clients.clone())
+            .await
+            .unwrap();
+        assert_eq!(report.failures.len(), 1);
+        assert_eq!(report.pruned.len(), 1);
+        let report = store_association(&req, "test-token", clients.clone())
+            .await
+            .unwrap();
+        assert_eq!(report.pruned, vec!["thumbnail_c"]);
+        provider.force_flush().unwrap();
+        let mut totals = HashMap::new();
+        for batch in exporter.get_finished_metrics().unwrap() {
+            for scope in batch.scope_metrics() {
+                for metric in scope.metrics() {
+                    if let AggregatedMetrics::U64(MetricData::Sum(sum)) = metric.data() {
+                        totals.insert(
+                            metric.name().to_string(),
+                            sum.data_points().map(|p| p.value()).sum::<u64>(),
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(totals["thumbnail_association_duplicates_pruned_total"], 4);
+        assert_eq!(totals["thumbnail_association_prune_failures_total"], 2);
+        let req = association_against_fresh_addresses("prune-already-gone");
+        seed_duplicate(&req, "thumbnail_gone");
+        mock_storage().fail(
+            MetadataOp::Delete,
+            &req.association_target.resource_address,
+            Some("thumbnail_gone"),
+            tonic::Code::NotFound,
+        );
+        let report = store_association(&req, "test-token", clients)
+            .await
+            .unwrap();
+        assert_eq!(report.pruned, vec!["thumbnail_gone"]);
+        assert!(report.failures.is_empty());
+    }
+    #[tokio::test]
+    async fn targeted_removal_attempts_all_duplicates_and_reports_newest_once() {
+        use crate::test_fixtures::{
+            mock_publisher_server::MockPublisherServer,
+            mock_storage_server::{mock_storage, MetadataOp},
+        };
+        for fail in [false, true] {
+            let req = association_against_fresh_addresses("multi-disassociate");
+            for (index, key) in ["thumbnail_a", "thumbnail_b", "thumbnail_c"]
+                .into_iter()
+                .enumerate()
+            {
+                let mut value = plan(&req).association_target_side.value;
+                value["thumbnail"]["resource_identity"] = format!("identity-{index}").into();
+                value["create_time"] = format!("2026-11-09T00:00:0{index}Z").into();
+                mock_storage().seed(&req.association_target.resource_address, key, value);
+            }
+            mock_storage().seed(
+                &req.thumbnail.resource_address,
+                THUMBNAIL_METADATA_KEY,
+                serde_json::json!({"keep":true}),
+            );
+            if fail {
+                mock_storage().fail_times(
+                    MetadataOp::Delete,
+                    &req.association_target.resource_address,
+                    Some("thumbnail_a"),
+                    tonic::Code::Internal,
+                    1,
+                );
+            }
+            let publisher = MockPublisherServer::start().await;
+            let remove = targeted_request(
+                &req.association_target.resource_address,
+                &req.thumbnail.resource_address,
+            );
+            let result = disassociate_thumbnail(&remove, "test-token", publisher.outbound()).await;
+            assert!(mock_storage().has_key(&req.thumbnail.resource_address, THUMBNAIL_METADATA_KEY));
+            if fail {
+                assert_eq!(result.failed.len(), 1);
+                assert!(result.succeeded.is_empty());
+                assert_eq!(
+                    result.failed[0].thumbnail.resource_identity.as_deref(),
+                    Some("identity-2")
+                );
+                assert_eq!(
+                    mock_storage()
+                        .metadata(&req.association_target.resource_address)
+                        .len(),
+                    1
+                );
+                let retry =
+                    disassociate_thumbnail(&remove, "test-token", publisher.outbound()).await;
+                assert_eq!(retry.succeeded.len(), 1);
+            } else {
+                assert_eq!(result.succeeded.len(), 1);
+                assert_eq!(
+                    result.succeeded[0].resource_identity.as_deref(),
+                    Some("identity-2")
+                );
+            }
+            assert!(mock_storage()
+                .metadata(&req.association_target.resource_address)
+                .is_empty());
+            let events = publisher
+                .await_events(1, std::time::Duration::from_secs(2))
+                .await;
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].event_type, "omni.thumbnail.disassociated");
+        }
+    }
+
+    #[tokio::test]
+    async fn streamed_reads_and_pruning_cover_more_than_one_hundred_metadata_entries() {
+        use crate::test_fixtures::mock_storage_server::{mock_storage, MetadataOp};
+
+        let req = association_against_fresh_addresses("streamed-prune");
+        let target = &req.association_target.resource_address;
+        for index in 0..121 {
+            seed_duplicate(&req, &format!("thumbnail_256x256_PNG_legacy_{index:03}"));
+        }
+        let mut other = req.clone();
+        other.thumbnail.resource_address.push_str("-different");
+        seed_duplicate(&other, "thumbnail_256x256_PNG_other");
+        mock_storage().seed(target, "unrelated", serde_json::json!({"keep": true}));
+        let unreadable = serde_json::json!({"specification": {"type": "unknown"}});
+        mock_storage().seed(
+            target,
+            "thumbnail_256x256_PNG_unreadable",
+            unreadable.clone(),
+        );
+
+        let before = crate::thumbnails::get_thumbnails_for_resource_with_details(
+            target,
+            &crate::thumbnails::ThumbnailFilters::default(),
+            "test-token",
+            None,
+        )
+        .await
+        .expect("all pages must be available to the thumbnail read path");
+        assert_eq!(before.len(), 122);
+
+        let report = store_association(&req, "test-token", Arc::new(OutboundClients::for_tests()))
+            .await
+            .unwrap();
+
+        assert_eq!(report.pruned.len(), 121);
+        assert!(report.failures.is_empty());
+        let remaining = mock_storage().metadata(target);
+        assert_eq!(remaining.len(), 4);
+        assert!(remaining.contains_key(&plan(&req).association_target_side.key));
+        assert!(remaining.contains_key("thumbnail_256x256_PNG_other"));
+        assert_eq!(remaining["thumbnail_256x256_PNG_unreadable"], unreadable);
+        assert_eq!(remaining["unrelated"], serde_json::json!({"keep": true}));
+        assert_eq!(readable_associations(target).await.len(), 2);
+        let calls = mock_storage().calls_for(target);
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|call| call.op == MetadataOp::Query)
+                .count(),
+            3,
+            "the initial read, pruning, and final read each enumerate once"
+        );
+        assert!(calls
+            .iter()
+            .filter(|call| call.op == MetadataOp::Get)
+            .all(
+                |call| call.key.as_deref() == Some(plan(&req).association_target_side.key.as_str())
+            ));
+    }
+
+    #[tokio::test]
+    async fn json_string_targeted_removal_removes_all_formats_and_reports_newest_identity() {
+        use crate::test_fixtures::{
+            mock_publisher_server::MockPublisherServer,
+            mock_storage_server::{mock_storage, MetadataOp},
+        };
+
+        for fail in [false, true] {
+            let req = association_against_fresh_addresses("json-string-targeted-removal");
+            let target = &req.association_target.resource_address;
+            let keys = [
+                "thumbnail_256x256_PNG_old_string",
+                "thumbnail_256x256_PNG_structured",
+                "thumbnail_256x256_PNG_new_string",
+            ];
+            for (index, key) in keys.iter().enumerate() {
+                let mut value = plan(&req).association_target_side.value;
+                value["thumbnail"]["resource_identity"] = format!("identity-{index}").into();
+                value["create_time"] = format!("2026-11-09T00:00:0{index}Z").into();
+                if index != 1 {
+                    value = serde_json::json!(value.to_string());
+                }
+                mock_storage().seed(target, key, value);
+            }
+            assert_eq!(readable_associations(target).await.len(), 3);
+            let mut other = plan(&req).association_target_side.value;
+            other["thumbnail"]["resource_address"] = "https://store.test/other.png".into();
+            let other = serde_json::json!(other.to_string());
+            mock_storage().seed(target, "thumbnail_other", other.clone());
+            mock_storage().seed(
+                target,
+                "thumbnail_malformed",
+                serde_json::json!("{invalid json"),
+            );
+            mock_storage().seed(
+                &req.thumbnail.resource_address,
+                THUMBNAIL_METADATA_KEY,
+                serde_json::json!({"keep": true}),
+            );
+            if fail {
+                mock_storage().fail_times(
+                    MetadataOp::Delete,
+                    target,
+                    Some(keys[2]),
+                    tonic::Code::Internal,
+                    1,
+                );
+            }
+            let publisher = MockPublisherServer::start().await;
+            let remove = targeted_request(target, &req.thumbnail.resource_address);
+            let outcome = disassociate_thumbnail(&remove, "test-token", publisher.outbound()).await;
+
+            assert!(outcome.aborted.is_none());
+            let reported = if fail {
+                assert!(outcome.succeeded.is_empty());
+                assert_eq!(outcome.failed.len(), 1);
+                assert!(mock_storage().has_key(target, keys[2]));
+                assert!(!mock_storage().has_key(target, keys[0]));
+                assert!(!mock_storage().has_key(target, keys[1]));
+                let retry =
+                    disassociate_thumbnail(&remove, "test-token", publisher.outbound()).await;
+                assert!(retry.failed.is_empty());
+                assert_eq!(retry.succeeded.len(), 1);
+                &outcome.failed[0].thumbnail
+            } else {
+                assert!(outcome.failed.is_empty());
+                assert_eq!(outcome.succeeded.len(), 1);
+                &outcome.succeeded[0]
+            };
+            assert_eq!(reported.resource_identity.as_deref(), Some("identity-2"));
+            let remaining = mock_storage().metadata(target);
+            assert_eq!(remaining.len(), 2);
+            assert_eq!(remaining["thumbnail_other"], other);
+            assert_eq!(remaining["thumbnail_malformed"], "{invalid json");
+            assert!(readable_associations(target).await.is_empty());
+            assert!(mock_storage().has_key(&req.thumbnail.resource_address, THUMBNAIL_METADATA_KEY));
+            assert!(mock_storage()
+                .file_calls_for(&req.thumbnail.resource_address)
+                .is_empty());
+            let events = publisher
+                .await_events(1, std::time::Duration::from_secs(2))
+                .await;
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].event_type, "omni.thumbnail.disassociated");
+        }
+    }
+
+    #[tokio::test]
+    async fn streamed_targeted_removal_collects_matching_entries_from_every_page() {
+        use crate::test_fixtures::mock_storage_server::{mock_storage, MetadataOp};
+
+        let req = association_against_fresh_addresses("streamed-targeted-removal");
+        let target = &req.association_target.resource_address;
+        for index in 0..121 {
+            seed_duplicate(&req, &format!("thumbnail_256x256_PNG_legacy_{index:03}"));
+        }
+        let mut other = req.clone();
+        other.thumbnail.resource_address.push_str("-different");
+        seed_duplicate(&other, "thumbnail_256x256_PNG_other");
+        mock_storage().seed(target, "unrelated", serde_json::json!("keep"));
+        mock_storage().seed(
+            &req.thumbnail.resource_address,
+            THUMBNAIL_METADATA_KEY,
+            serde_json::json!({"keep": true}),
+        );
+        mock_storage().seed_blob(&req.thumbnail.resource_address, vec![1, 2, 3]);
+
+        let outcome = disassociate_thumbnail(
+            &targeted_request(target, &req.thumbnail.resource_address),
+            "test-token",
+            Arc::new(OutboundClients::for_tests()),
+        )
+        .await;
+
+        assert!(outcome.aborted.is_none());
+        assert!(outcome.failed.is_empty());
+        assert_eq!(outcome.succeeded.len(), 1);
+        assert_eq!(
+            outcome.succeeded[0].resource_address,
+            req.thumbnail.resource_address
+        );
+        let remaining = mock_storage().metadata(target);
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining.contains_key("thumbnail_256x256_PNG_other"));
+        assert_eq!(remaining["unrelated"], serde_json::json!("keep"));
+        assert_eq!(
+            mock_storage()
+                .calls_for(target)
+                .iter()
+                .filter(|call| call.op == MetadataOp::Delete)
+                .count(),
+            121
+        );
+        assert!(mock_storage().has_key(&req.thumbnail.resource_address, THUMBNAIL_METADATA_KEY));
+        assert_eq!(
+            mock_storage().blob(&req.thumbnail.resource_address),
+            Some(vec![1, 2, 3])
+        );
+        assert!(mock_storage()
+            .file_calls_for(&req.thumbnail.resource_address)
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn late_metadata_stream_errors_never_expose_or_remove_a_partial_collection() {
+        use crate::test_fixtures::mock_storage_server::{mock_storage, MetadataOp};
+
+        for code in [tonic::Code::Internal, tonic::Code::NotFound] {
+            let req = association_against_fresh_addresses("late-metadata-stream-error");
+            let target = &req.association_target.resource_address;
+            for index in 0..121 {
+                seed_duplicate(&req, &format!("thumbnail_256x256_PNG_legacy_{index:03}"));
+            }
+            mock_storage().seed_blob(&req.thumbnail.resource_address, vec![1, 2, 3]);
+            let outbound = Arc::new(OutboundClients::for_tests());
+
+            mock_storage().fail_metadata_query_stream(target, code);
+            let report = store_association(&req, "test-token", outbound.clone())
+                .await
+                .expect("a failed prune leaves both committed writes successful");
+            assert!(report.pruned.is_empty());
+            assert_eq!(report.failures.len(), 1);
+            assert_eq!(mock_storage().metadata(target).len(), 122);
+            assert!(mock_storage().has_key(target, &plan(&req).association_target_side.key));
+            let target_before = mock_storage().metadata(target);
+            let thumbnail_before = mock_storage().metadata(&req.thumbnail.resource_address);
+
+            mock_storage().fail_metadata_query_stream(target, code);
+            let read = crate::thumbnails::get_thumbnails_for_resource_with_details(
+                target,
+                &crate::thumbnails::ThumbnailFilters::default(),
+                "test-token",
+                None,
+            )
+            .await;
+            assert!(matches!(read, Err(crate::thumbnails::ThumbnailQueryError::Storage(_))),
+                "late {code:?} must fail the read, not return a prefix or an empty result: {read:?}");
+
+            mock_storage().fail_metadata_query_stream(target, code);
+            let targeted = disassociate_thumbnail(
+                &targeted_request(target, &req.thumbnail.resource_address),
+                "test-token",
+                outbound.clone(),
+            )
+            .await;
+            assert!(matches!(
+                targeted.aborted,
+                Some(DisassociateAbort::Enumeration(
+                    StorageMetadataError::Failed(_)
+                ))
+            ));
+            assert!(targeted.succeeded.is_empty());
+            assert!(targeted.failed.is_empty());
+
+            mock_storage().fail_metadata_query_stream(target, code);
+            let sweep =
+                disassociate_all_thumbnails(target, req.target_kind, "test-token", outbound).await;
+            assert!(matches!(
+                sweep.aborted,
+                Some(DisassociateAbort::Enumeration(
+                    StorageMetadataError::Failed(_)
+                ))
+            ));
+            assert!(sweep.succeeded.is_empty());
+            assert!(sweep.failed.is_empty());
+            assert_eq!(mock_storage().metadata(target), target_before);
+            assert_eq!(
+                mock_storage().metadata(&req.thumbnail.resource_address),
+                thumbnail_before
+            );
+            assert_eq!(
+                mock_storage().blob(&req.thumbnail.resource_address),
+                Some(vec![1, 2, 3])
+            );
+            assert!(mock_storage()
+                .calls_for(target)
+                .iter()
+                .chain(
+                    mock_storage()
+                        .calls_for(&req.thumbnail.resource_address)
+                        .iter()
+                )
+                .all(|call| call.op != MetadataOp::Delete));
+            assert!(mock_storage()
+                .file_calls_for(&req.thumbnail.resource_address)
+                .is_empty());
+        }
     }
 }

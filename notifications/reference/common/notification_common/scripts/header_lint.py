@@ -5,11 +5,11 @@
 """Self-contained, in-repo Apache-2.0 header lint.
 
 Fails closed when a published NVIDIA-authored Python source file is missing the
-wrapped 3-physical-line ``Apache-2.0`` header written by the Epic 2 license
-swap, so the Apache posture cannot silently regress. This module is published
-in the GitHub mirror and is under the package coverage gate, so its core scan
-is written as a pure, injectable function (no process exit / print) that the
-tests can drive against a temporary fixture tree.
+wrapped 3-physical-line ``Apache-2.0`` header written by the Apache-2.0
+relicensing, so the Apache posture cannot silently regress. This module is
+published in the GitHub mirror and is under the package coverage gate, so its
+core scan is written as a pure, injectable function (no process exit / print)
+that the tests can drive against a temporary fixture tree.
 
 The expected header is the 2-statement SPDX form with the copyright statement
 physically wrapped across two comment lines (a single-line copyright is 98
@@ -34,7 +34,7 @@ import sys
 from pathlib import Path
 
 # The published NVIDIA-authored Python source roots, relative to the repo root.
-# Kept as an explicit, documented list so the alignment with Epic 1's published
+# Kept as an explicit, documented list so the alignment with the published file
 # set is auditable. These three trees carry the header: the authored
 # ``notification_common/`` and ``tests/`` trees, and the generated ``nvidia/``
 # PEP-420 namespace tree (stamped by ``update_proto``). Every ``.publishignore``

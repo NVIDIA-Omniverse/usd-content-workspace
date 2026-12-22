@@ -18,7 +18,6 @@ members = [
     "crates/microsoft-graph-userinfo-service",
     "crates/microsoft-graph-userinfo-capabilities-proto",
     "crates/microsoft-graph-userinfo-publishing",
-    "crates/microsoft-graph-userinfo-licensing",
     "crates/microsoft-graph-userinfo-smoke-test",
     "crates/userinfo-conformance-test",
 ]
@@ -31,5 +30,5 @@ resolver = "2"
 [workspace.package]
 license = "Apache-2.0"
 # In-development version; CI uses it as the dev-version base and replaces it with the Git tag on tagged builds.
-version = "0.0.9"
+version = "0.0.10"
 edition = "2024"

@@ -54,7 +54,7 @@ If none are supplied the test runs unauthenticated (only valid when the target s
 
 Each suite first runs a **fixture sampling phase** that probes its own transport (REST suite → REST fixture sampling; gRPC suite → gRPC fixture sampling) for: a sample user, a user with an `email` field, a sample group, and a `(group, member)` pair (group-first sampling). The negative tests use generated identifiers that no directory entry can collide with.
 
-### REST (`/api/v1alpha`)
+### REST (`/api/v1beta`)
 
 - `GET /users/{id}` — returns the sampled user with the documented schema and matching `id`.
 - `GET /users/{id}` — returns 404 / `not_found` for a generated unknown identifier.
@@ -62,6 +62,7 @@ Each suite first runs a **fixture sampling phase** that probes its own transport
 - `GET /users?display_name=<prefix>*` — prefix filter contains the sampled user, and every returned item has a `display_name` starting with the prefix.
 - `GET /users?limit=1` — pagination cap is enforced and the page envelope is well-formed.
 - `GET /users/{member}/groups` — direct memberships of the sampled member contain the sampled group.
+- `GET /users/{unknown}/groups` — 404 for a generated unknown user identifier.
 - `GET /users/{member}/groups/{group}` — confirmed membership returns the group.
 - `GET /users/{user}/groups/{unknown}` — 404 for a generated non-member group identifier.
 - `GET /groups/{id}` — returns the sampled group with the documented schema.
@@ -72,13 +73,13 @@ Each suite first runs a **fixture sampling phase** that probes its own transport
 - `GET /groups/{group}/users/{member}` — confirmed membership returns the user.
 - `GET /groups/{group}/users/{unknown}` — 404 for a generated non-member user identifier.
 
-### gRPC (`nvidia.omniverse.userinfo.v1alpha.UserInfoService`)
+### gRPC (`nvidia.omniverse.userinfo.v1beta.UserInfoService`)
 
 - `GetUser` — returns the sampled user; `NOT_FOUND` for a generated unknown identifier.
 - `ListUsers` with `email` exact match — contains the sampled email-bearing user; every returned item satisfies the filter.
 - `ListUsers` with `display_name` prefix — contains the sampled user; every returned item starts with the prefix.
 - `ListUsers` with `page_size=1` — pagination cap is enforced.
-- `ListUserGroups` — contains the sampled group for the sampled member.
+- `ListUserGroups` — contains the sampled group for the sampled member; `NOT_FOUND` for a generated unknown user identifier.
 - `GetUserGroup` — returns the group on confirmed membership; `NOT_FOUND` for a generated non-member group.
 - `GetGroup` — returns the sampled group; `NOT_FOUND` for a generated unknown identifier.
 - `ListGroups` with `display_name` prefix — contains the sampled group; every returned item starts with the prefix.

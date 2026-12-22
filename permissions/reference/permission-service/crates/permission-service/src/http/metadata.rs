@@ -21,10 +21,12 @@ use crate::service::authorization::{
 use crate::state::AppState;
 use axum::extract::{Path, State};
 use axum::{Extension, Json};
+use garde::Validate;
 use permission_core::{Action, Principal};
 use permission_db::{ResourceTypeMeta, ServiceMeta, StorageErr, StorageErrKind};
 use reqwest::StatusCode;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 const METADATA_TAG: &str = "metadata";
@@ -32,19 +34,23 @@ const METADATA_TAG: &str = "metadata";
 /// Invalidates caches keyed under the intrinsic `permissions` service. Meta
 /// checks resolve a resource's hierarchy `parentType` from its resource type
 /// metadata and cache both the resolved `Meta` and the decision under
-/// `permissions`, so any resource-type mutation must clear them.
-fn invalidate_meta_caches(state: &AppState) {
+/// `permissions`, so any resource-type mutation, including deleting a service
+/// with its resource types, must clear them.
+async fn invalidate_meta_caches(state: &AppState) {
     state
         .metadata_cache
-        .invalidate_service(PERMISSIONS_SERVICE_NAME);
+        .invalidate_service(PERMISSIONS_SERVICE_NAME)
+        .await;
     state
         .evaluation_cache
-        .invalidate_service(PERMISSIONS_SERVICE_NAME);
+        .invalidate_service(PERMISSIONS_SERVICE_NAME)
+        .await;
 }
 
 #[utoipa::path(
     get,
     path = "/v1beta/services/",
+    operation_id = "list_services",
     description = "Returns all services and their metadata registered in the database.",
     tag = METADATA_TAG,
     responses(
@@ -86,6 +92,7 @@ pub async fn get_service(
 #[utoipa::path(
     get,
     path = "/v1beta/services/{service}/",
+    operation_id = "get_service",
     description = "Returns metadata for the specified service.",
     tag = METADATA_TAG,
     params(
@@ -131,6 +138,7 @@ pub async fn get_service_metadata(
 #[utoipa::path(
     put,
     path = "/v1beta/services/{service}/",
+    operation_id = "put_service",
     description = "Updates metadata for the specified service.",
     tag = METADATA_TAG,
     params(
@@ -152,16 +160,25 @@ pub async fn put_service_metadata(
 ) -> Result<Json<ServiceMeta>, (StatusCode, String)> {
     access.params(json!({ "service": service, "id_claim": payload.id_claim }));
 
+    payload.service = service.clone();
+    payload
+        .validate()
+        .map_err(|e| access.fail(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))?;
+
     ensure_metadata_can_be_changed(&state, &requester)
         .await
         .map_err(|err| access.fail_err(&err))?;
 
-    payload.service = service.clone();
-
     match state.metadata.set_service_meta(&payload).await {
         Ok(()) => {
-            state.evaluation_cache.invalidate_service(&payload.service);
-            state.metadata_cache.invalidate_service(&payload.service);
+            state
+                .metadata_cache
+                .invalidate_service(&payload.service)
+                .await;
+            state
+                .evaluation_cache
+                .invalidate_service(&payload.service)
+                .await;
             publish_metadata_event(
                 &state,
                 &payload.service,
@@ -191,6 +208,7 @@ pub async fn put_service_metadata(
 #[utoipa::path(
     delete,
     path = "/v1beta/services/{service}/",
+    operation_id = "delete_service",
     description = "Removes metadata for the specified service.",
     tag = METADATA_TAG,
     params(
@@ -216,8 +234,9 @@ pub async fn delete_service_metadata(
 
     match state.metadata.delete_service_meta(&service).await {
         Ok(()) => {
-            state.evaluation_cache.invalidate_service(&service);
-            state.metadata_cache.invalidate_service(&service);
+            state.metadata_cache.invalidate_service(&service).await;
+            state.evaluation_cache.invalidate_service(&service).await;
+            invalidate_meta_caches(&state).await;
             publish_metadata_event(
                 &state,
                 &service,
@@ -247,6 +266,7 @@ pub async fn delete_service_metadata(
 #[utoipa::path(
     get,
     path = "/v1beta/services/{service}/actions/",
+    operation_id = "list_service_actions",
     description = "Gets registered actions for the specified service.",
     tag = METADATA_TAG,
     params(
@@ -292,6 +312,7 @@ pub async fn get_service_actions(
 #[utoipa::path(
     put,
     path = "/v1beta/services/{service}/actions/",
+    operation_id = "replace_service_actions",
     description = "Replaces registered actions for the specified service (deletes all existing actions and replaces them with the specified value).",
     tag = METADATA_TAG,
     params(
@@ -323,13 +344,23 @@ pub async fn replace_service_actions(
         }
     }
 
-    ensure_metadata_can_be_changed(&state, &requester)
-        .await
-        .map_err(|err| access.fail_err(&err))?;
-
     for action in payload.iter_mut() {
         action.service = service.clone();
     }
+    payload
+        .validate()
+        .map_err(|e| access.fail(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))?;
+
+    if let Some(name) = first_duplicate(payload.iter().map(|action| action.name.as_str())) {
+        return Err(access.fail(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("Action '{name}' is listed more than once"),
+        ));
+    }
+
+    ensure_metadata_can_be_changed(&state, &requester)
+        .await
+        .map_err(|err| access.fail_err(&err))?;
 
     match state
         .metadata
@@ -337,8 +368,8 @@ pub async fn replace_service_actions(
         .await
     {
         Ok(_) => {
-            state.metadata_cache.invalidate_service(&service);
-            state.evaluation_cache.invalidate_service(&service);
+            state.metadata_cache.invalidate_service(&service).await;
+            state.evaluation_cache.invalidate_service(&service).await;
             publish_metadata_event(
                 &state,
                 &service,
@@ -365,9 +396,16 @@ pub async fn replace_service_actions(
     }
 }
 
+/// Returns the first name that occurs more than once in `names`.
+fn first_duplicate<'a>(names: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    let mut seen = HashSet::new();
+    names.into_iter().find(|name| !seen.insert(*name))
+}
+
 #[utoipa::path(
     put,
     path = "/v1beta/services/{service}/actions/{action}/",
+    operation_id = "put_service_action",
     description = "Adds or updates an action for the specified service.",
     tag = METADATA_TAG,
     params(
@@ -388,14 +426,21 @@ pub async fn put_service_action(
 ) -> Result<Json<Action>, (StatusCode, String)> {
     access.params(json!({ "service": service, "name": action }));
 
+    Action {
+        name: action.clone(),
+        service: service.clone(),
+    }
+    .validate()
+    .map_err(|e| access.fail(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))?;
+
     ensure_metadata_can_be_changed(&state, &requester)
         .await
         .map_err(|err| access.fail_err(&err))?;
 
     match state.metadata.set_service_action(&service, &action).await {
         Ok(created) => {
-            state.metadata_cache.invalidate_service(&service);
-            state.evaluation_cache.invalidate_service(&service);
+            state.metadata_cache.invalidate_service(&service).await;
+            state.evaluation_cache.invalidate_service(&service).await;
             publish_metadata_event(
                 &state,
                 &service,
@@ -425,6 +470,7 @@ pub async fn put_service_action(
 #[utoipa::path(
     delete,
     path = "/v1beta/services/{service}/actions/{action}/",
+    operation_id = "delete_service_action",
     description = "Deletes an action with the specified name for the specified service.",
     tag = METADATA_TAG,
     params(
@@ -455,8 +501,8 @@ pub async fn delete_service_action(
         .await
     {
         Ok(_) => {
-            state.metadata_cache.invalidate_service(&service);
-            state.evaluation_cache.invalidate_service(&service);
+            state.metadata_cache.invalidate_service(&service).await;
+            state.evaluation_cache.invalidate_service(&service).await;
             publish_metadata_event(
                 &state,
                 &service,
@@ -486,6 +532,7 @@ pub async fn delete_service_action(
 #[utoipa::path(
     get,
     path = "/v1beta/services/{service}/resource-types/",
+    operation_id = "list_resource_types",
     description = "Gets registered resource types for the specified service.",
     tag = METADATA_TAG,
     params(
@@ -531,6 +578,7 @@ pub async fn get_service_resource_types(
 #[utoipa::path(
     put,
     path = "/v1beta/services/{service}/resource-types/",
+    operation_id = "replace_resource_types",
     description = "Replaces registered resource types for the specified service (deletes all existing resource types and replaces them with specified value).",
     tag = METADATA_TAG,
     params(
@@ -562,13 +610,27 @@ pub async fn replace_service_resource_types(
         }
     }
 
-    ensure_metadata_can_be_changed(&state, &requester)
-        .await
-        .map_err(|err| access.fail_err(&err))?;
-
     for resource_type in payload.iter_mut() {
         resource_type.service = service.clone();
     }
+    payload
+        .validate()
+        .map_err(|e| access.fail(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))?;
+
+    if let Some(kind) = first_duplicate(
+        payload
+            .iter()
+            .map(|resource_type| resource_type.kind.as_str()),
+    ) {
+        return Err(access.fail(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("Resource type '{kind}' is listed more than once"),
+        ));
+    }
+
+    ensure_metadata_can_be_changed(&state, &requester)
+        .await
+        .map_err(|err| access.fail_err(&err))?;
 
     match state
         .metadata
@@ -576,9 +638,9 @@ pub async fn replace_service_resource_types(
         .await
     {
         Ok(_) => {
-            state.metadata_cache.invalidate_service(&service);
-            state.evaluation_cache.invalidate_service(&service);
-            invalidate_meta_caches(&state);
+            state.metadata_cache.invalidate_service(&service).await;
+            state.evaluation_cache.invalidate_service(&service).await;
+            invalidate_meta_caches(&state).await;
             publish_metadata_event(
                 &state,
                 &service,
@@ -628,6 +690,7 @@ fn resource_type_params(service: &str, resource_type: &ResourceTypeMeta) -> Valu
 #[utoipa::path(
     get,
     path = "/v1beta/services/{service}/resource-types/{type}/",
+    operation_id = "get_resource_type",
     description = "Gets metadata for the specified service resource type.",
     tag = METADATA_TAG,
     params(
@@ -678,6 +741,7 @@ pub async fn get_resource_metadata(
 #[utoipa::path(
     put,
     path = "/v1beta/services/{service}/resource-types/{type}/",
+    operation_id = "put_resource_type",
     description = "Updates metadata for the specified service resource type.",
     tag = METADATA_TAG,
     params(
@@ -702,6 +766,10 @@ pub async fn put_resource_metadata(
     payload.kind = resource_type.clone();
     access.params(resource_type_params(&service, &payload));
 
+    payload
+        .validate()
+        .map_err(|e| access.fail(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))?;
+
     ensure_metadata_can_be_changed(&state, &requester)
         .await
         .map_err(|err| access.fail_err(&err))?;
@@ -710,8 +778,8 @@ pub async fn put_resource_metadata(
         Ok(()) => {
             let cache_key = (service.clone(), Some(resource_type.clone()));
             state.metadata_cache.invalidate(&cache_key).await;
-            state.evaluation_cache.invalidate_service(&service);
-            invalidate_meta_caches(&state);
+            state.evaluation_cache.invalidate_service(&service).await;
+            invalidate_meta_caches(&state).await;
             publish_metadata_event(
                 &state,
                 &service,
@@ -746,6 +814,7 @@ pub async fn put_resource_metadata(
 #[utoipa::path(
     delete,
     path = "/v1beta/services/{service}/resource-types/{type}/",
+    operation_id = "delete_resource_type",
     description = "Deletes metadata for the specified service resource type.",
     tag = METADATA_TAG,
     params(
@@ -778,8 +847,8 @@ pub async fn delete_resource_metadata(
         Ok(()) => {
             let cache_key = (service.clone(), Some(resource_type.clone()));
             state.metadata_cache.invalidate(&cache_key).await;
-            state.evaluation_cache.invalidate_service(&service);
-            invalidate_meta_caches(&state);
+            state.evaluation_cache.invalidate_service(&service).await;
+            invalidate_meta_caches(&state).await;
             publish_metadata_event(
                 &state,
                 &service,

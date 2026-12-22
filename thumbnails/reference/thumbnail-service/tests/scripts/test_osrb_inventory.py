@@ -252,9 +252,7 @@ class TestLicenseEvidence(unittest.TestCase):
         self.assertIn("no license file published", evidence)
 
     def test_vendor_dir_reports_the_file_actually_present(self):
-        """The `--vendor-dir` branch, which produces the evidence the docstring
-        foregrounds and which `docs/oss-compliance.md` does not currently invoke --
-        the subject of 8.16."""
+        """The `--vendor-dir` branch reports evidence from the supplied source tree."""
         import tempfile
 
         with tempfile.TemporaryDirectory() as vendor:

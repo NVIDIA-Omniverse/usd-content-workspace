@@ -3,8 +3,11 @@
 
 use std::sync::atomic::Ordering;
 
+use crate::traits::MetadataMap;
+
 use axum::{extract::State, response::Response as AxumResponse, routing::*};
-use http::{HeaderMap, StatusCode};
+use http::StatusCode;
+use storage_core_util::axum::RequestParts;
 use tracing::instrument;
 use utoipa::OpenApi;
 
@@ -12,12 +15,9 @@ use crate::{
     api_services::error::{log_http_error, ProblemDetails},
     api_services::rest_utils::json_response,
     ingress::rest::{OpenAPI, ToRestService},
-    traits::{
-        capabilities::v1alpha::{
-            Capabilities as CapabilitiesTrait, ListRoutesRequest, ListRoutesResponse, ListServicesResponse,
-            ListTopLevelAddressesRequest, ListTopLevelAddressesResponse,
-        },
-        Extensions, MetadataMap,
+    traits::capabilities::v1alpha::{
+        Capabilities as CapabilitiesTrait, ListRoutesRequest, ListRoutesResponse, ListServicesResponse,
+        ListTopLevelAddressesRequest, ListTopLevelAddressesResponse,
     },
 };
 
@@ -73,14 +73,14 @@ async fn list_services() -> Result<AxumResponse, ProblemDetails> {
 )]
 #[instrument(name = "rest::list_top_level_addresses", skip_all, fields(request_id = REQUEST_ID.fetch_add(1, Ordering::Relaxed)))]
 async fn list_top_level_addresses<S: CapabilitiesTrait>(
-    headers: HeaderMap,
     State(state): State<Capabilities<S>>,
+    RequestParts(headers, extensions, _): RequestParts,
 ) -> Result<AxumResponse, ProblemDetails> {
     let request = ListTopLevelAddressesRequest {};
     let result = state
         .capabilities
         .list_top_level_addresses(
-            tonic::Request::from_parts(MetadataMap::from_headers(headers), Extensions::new(), request).into(),
+            tonic::Request::from_parts(MetadataMap::from_headers(headers), extensions, request).into(),
         )
         .await
         .map_err(|e| log_http_error(e.as_ref(), "list_top_level_addresses"))?;
@@ -98,13 +98,13 @@ async fn list_top_level_addresses<S: CapabilitiesTrait>(
 )]
 #[instrument(name = "rest::list_routes", skip_all, fields(request_id = REQUEST_ID.fetch_add(1, Ordering::Relaxed)))]
 async fn list_routes<S: CapabilitiesTrait>(
-    headers: HeaderMap,
     State(state): State<Capabilities<S>>,
+    RequestParts(headers, extensions, _): RequestParts,
 ) -> Result<AxumResponse, ProblemDetails> {
     let request = ListRoutesRequest {};
     let result = state
         .capabilities
-        .list_routes(tonic::Request::from_parts(MetadataMap::from_headers(headers), Extensions::new(), request).into())
+        .list_routes(tonic::Request::from_parts(MetadataMap::from_headers(headers), extensions, request).into())
         .await
         .map_err(|e| log_http_error(e.as_ref(), "list_routes"))?;
 

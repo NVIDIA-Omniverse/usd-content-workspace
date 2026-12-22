@@ -26,7 +26,7 @@ use storage_core::{
 use tracing::debug;
 
 use crate::{
-    backend::metadata::{batch::*, *},
+    backend::metadata::{batch::*, location::ResourceLocationRef, *},
     common::{request::RequestExt, vec::VecExt},
 };
 
@@ -213,7 +213,7 @@ trait DedupKey {
 impl DedupKey for UpdateMetadataBatchRequestEntry {
     fn dedup_key<'a>(&'a self) -> impl Hash + Eq + 'a {
         get_dedup_key(
-            self.resource_location.as_ref(),
+            &self.resource_location,
             &self.user_metadata_key,
             self.namespace.as_deref(),
         )
@@ -223,32 +223,25 @@ impl DedupKey for UpdateMetadataBatchRequestEntry {
 impl DedupKey for DeleteMetadataBatchRequestEntry {
     fn dedup_key<'a>(&'a self) -> impl Hash + Eq + 'a {
         get_dedup_key(
-            self.resource_location.as_ref(),
+            &self.resource_location,
             &self.user_metadata_key,
             self.namespace.as_deref(),
         )
     }
 }
 
+/// Keys an entry by its resource location, which keeps resource addresses, the content at a resource address and
+/// folder addresses apart, its metadata key and its namespace.
 fn get_dedup_key<'a, 'b, 'c>(
-    resource_location: Option<&'a ResourceLocation>,
+    resource_location: &'a ResourceLocation,
     metadata_key: &'b str,
     namespace: Option<&'c str>,
-) -> (&'a str, &'b str, &'c str) {
-    use resource_location::Resource;
-
-    let resource_uri = resource_location
-        .map(|value| value.resource.as_ref())
-        .unwrap_or_default()
-        .map(|value| match value {
-            Resource::ResourceAddress(value) => value.as_str(),
-            Resource::ResourceIdentity(value) => value.encoded_identity.as_str(),
-            Resource::FolderAddress(value) => value.uri.as_str(),
-        })
-        .unwrap_or_default();
-    let namespace = namespace.unwrap_or(DEFAULT_NAMESPACE_NAME);
-
-    (resource_uri, metadata_key, namespace)
+) -> (ResourceLocationRef<'a>, &'b str, &'c str) {
+    (
+        ResourceLocationRef::new(resource_location),
+        metadata_key,
+        namespace.unwrap_or(DEFAULT_NAMESPACE_NAME),
+    )
 }
 
 fn create_duplicate_error_entry() -> BatchErrorEntry {

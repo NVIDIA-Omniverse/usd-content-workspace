@@ -38,6 +38,7 @@ class ScenarioStateFixture:
         self.last_list_stat_response: Any = None
         self.last_metadata_response: Any = None
         self.last_enumerate_versions_response: Any = None
+        self.last_routes: list[str] = []
         self.memorized_responses: Dict[str, Any] = {}
         self.seeded_blob_sizes: Dict[int, int] = {}
         # Per-operation batch request entries, built up one cucumber step at a

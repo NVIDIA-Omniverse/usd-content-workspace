@@ -246,9 +246,12 @@ try:
     else:
         print(f"Failed to publish: {response.result.failure_reason}")
 except grpc.RpcError as e:
-    if e.code() == grpc.StatusCode.RESOURCE_EXHAUSTED:
-        # Retry with exponential backoff
-        print("Service temporarily unavailable, retrying...")
+    if e.code() == grpc.StatusCode.UNAVAILABLE:
+        # The service could not be reached: retry with exponential backoff
+        print("Service unreachable, retrying...")
+    elif e.code() == grpc.StatusCode.RESOURCE_EXHAUSTED:
+        # The request is too large: resending it unchanged fails the same way
+        print("Request too large - split it into smaller batches or shrink its events")
     elif e.code() == grpc.StatusCode.PERMISSION_DENIED:
         print("Permission denied - check your authorization")
     else:
@@ -270,9 +273,11 @@ Now that you've published and consumed your first events:
 
 Make sure you have the appropriate permissions configured. See the [Permissions](permissions.md) guide.
 
-### "Service unavailable" errors
+### "Service unavailable" and `RESOURCE_EXHAUSTED` errors
 
-The service may be temporarily overloaded. Implement retry logic with exponential backoff.
+From the Event Consumer Service, `503 Service Unavailable` or `RESOURCE_EXHAUSTED` means it has no capacity for your request right now. Retry with exponential backoff.
+
+From the Event Aggregation Service, `RESOURCE_EXHAUSTED` (or `413` on REST) means the request is too large, and resending it unchanged fails the same way. See [When a Request Breaks a Limit](publishing-events.md#when-a-request-breaks-a-limit).
 
 ### Events not being received
 

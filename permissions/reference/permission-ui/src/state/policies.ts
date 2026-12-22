@@ -1,19 +1,18 @@
-/*
- * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
- * SPDX-License-Identifier: Apache-2.0
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+// SPDX-FileCopyrightText: Copyright 2026 NVIDIA CORPORATION & AFFILIATES
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 import type { User } from "oidc-client-ts";
 import z from "zod";
 import type { Config } from "../context/ConfigContext";
@@ -28,6 +27,7 @@ export interface FetchPoliciesParams {
     action?: string;
     resource?: string;
     order?: string;
+    createdBy?: string;
   };
   page?: number;
   limit?: number;
@@ -55,6 +55,9 @@ export async function fetchPolicies({
   }
   if (search?.order) {
     url.searchParams.set("order", search.order);
+  }
+  if (search?.createdBy) {
+    url.searchParams.set("created_by", search.createdBy);
   }
   url.searchParams.set("page", page.toString());
   url.searchParams.set("limit", limit.toString());
@@ -105,6 +108,22 @@ export async function fetchPolicy({
 
 export function getPolicyEffect(policy: Policy): "permit" | "forbid" {
   return policy.policy.trim().startsWith("permit") ? "permit" : "forbid";
+}
+
+export function formatPolicyResource(policy: Policy): string {
+  if (policy.resource) {
+    return `${policy.resource.type}:${policy.resource.id}`;
+  }
+  if (policy.resource_prefix) {
+    return `in ${policy.resource_prefix.type}:${policy.resource_prefix.id}`;
+  }
+  return "Any";
+}
+
+export function validateResourceId(value: string): string | undefined {
+  if (value.includes('"')) {
+    return "Resource ID must not contain quotes.";
+  }
 }
 
 export interface PutPolicyParams {

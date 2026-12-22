@@ -13,6 +13,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// v1alpha and v1beta keep the resource identity surface, deprecated in favour of v1beta2.
+#![allow(deprecated)]
+
 use futures::StreamExt;
 use storage_core::traits::{
     fileobject::v1beta::{ResourceIdentity, ResourceInfo},
@@ -36,7 +39,7 @@ impl<T: Metadata> UrlRemapper<T> {
         &self,
         rule_tag: RuleTag,
         value: VersionInfo,
-        cache: Option<&mut CheckpointMetadataCache>,
+        mut cache: Option<&mut CheckpointMetadataCache>,
     ) -> Result<VersionInfo> {
         // Nucleus resource addresses and identities are the same if there is checkpoint metadata for that state.
         // Therefore, we resolve the checkpoint url from the provided identity and use it for both values. If the
@@ -49,11 +52,22 @@ impl<T: Metadata> UrlRemapper<T> {
             .encoded_identity;
 
         let resource_identity = self
-            .rev_rewrite_versioned_url_with_tag(rule_tag, &resource_identity, cache)
+            .rev_rewrite_versioned_url_with_tag(rule_tag, &resource_identity, cache.as_deref_mut())
             .await
             .map_err(UnexpectedError::url_rewrite_failed)?
             .map(|(identity, _)| identity)
             .unwrap_or(resource_identity);
+        // The address a version is read by: a checkpoint is matched by the version ID of a versioned address, or by
+        // the etag of an unversioned storage's one.
+        let resource_address = if value.resource_address.is_empty() {
+            value.resource_address
+        } else {
+            self.rev_rewrite_versioned_url_with_tag(rule_tag, &value.resource_address, cache)
+                .await
+                .map_err(UnexpectedError::url_rewrite_failed)?
+                .map(|(address, _)| address)
+                .unwrap_or(value.resource_address)
+        };
 
         Ok(VersionInfo {
             resource_info: Some(ResourceInfo {
@@ -62,6 +76,7 @@ impl<T: Metadata> UrlRemapper<T> {
                 }),
                 ..resource_info
             }),
+            resource_address,
             sorting_key: value.sorting_key,
         })
     }

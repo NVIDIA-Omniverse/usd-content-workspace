@@ -13,6 +13,7 @@ from app.lib.rabbitmq.event_consumer_connector import (
     EventConsumerConnector,
     logger as connector_logger,
 )
+from tests.fixtures.exception_text import SENTINEL_EXCEPTION_TEXT, record_text
 
 # The stable, greppable prefix of the drift ERROR. It is a documented log
 # signature operators alert on, so it is pinned exactly here even though the
@@ -26,6 +27,13 @@ PRECONDITION_FAILED_MESSAGE = (
     "received '500000' but current is '1000000'"
 )
 
+# The argument that reply names, as the drift ERROR quotes it.
+DRIFTED_ARGUMENT = "'x-max-length'"
+
+# Text of the reply the drift ERROR never carries: the vhost and the live and
+# received values come from the broker, not from this service.
+BROKER_REPLY_FRAGMENTS = ("inequivalent arg", "in vhost", "received '500000'")
+
 # A passive declare against a queue that does not exist closes the channel
 # with AMQP 404, which aiormq raises as ChannelNotFoundEntity. That is a real
 # broker problem, not argument drift.
@@ -38,7 +46,8 @@ CLOSE_FAILURE_LOG_PREFIX = "Failed to close the channel the broker killed"
 
 # What the failing close raises in the best-effort tests below: a
 # connection-level problem is the realistic way an in-flight close breaks.
-CLOSE_FAILURE_MESSAGE = "connection lost"
+# Its text is a sentinel, because the WARNING never carries it.
+CLOSE_FAILURE_MESSAGE = SENTINEL_EXCEPTION_TEXT
 
 
 def connector_error_messages(caplog):
@@ -56,6 +65,17 @@ def connector_warning_messages(caplog):
         record.getMessage()
         for record in caplog.records
         if record.levelno == logging.WARNING and record.name == connector_logger.name
+    ]
+
+
+def close_failure_records(caplog):
+    """The connector module's WARNING records for the failed close."""
+    return [
+        record
+        for record in caplog.records
+        if record.levelno == logging.WARNING
+        and record.name == connector_logger.name
+        and record.getMessage().startswith(CLOSE_FAILURE_LOG_PREFIX)
     ]
 
 
@@ -474,8 +494,14 @@ class TestDeadLetterTopologyArgumentDrift:
     async def test_error_reports_the_desired_overflow(self, drift_error_message):
         assert "x-overflow=drop-head" in drift_error_message
 
-    async def test_error_reports_the_broker_error(self, drift_error_message):
-        assert PRECONDITION_FAILED_MESSAGE in drift_error_message
+    async def test_error_names_the_argument_the_broker_names(self, drift_error_message):
+        assert f"the broker names {DRIFTED_ARGUMENT}." in drift_error_message
+
+    @pytest.mark.parametrize("fragment", BROKER_REPLY_FRAGMENTS)
+    async def test_error_carries_none_of_the_brokers_reply(
+        self, drift_error_message, fragment
+    ):
+        assert fragment not in drift_error_message
 
     async def test_error_offers_the_policy_remedy_for_lowering(
         self, drift_error_message
@@ -485,6 +511,49 @@ class TestDeadLetterTopologyArgumentDrift:
         message = drift_error_message.lower()
         assert "policy" in message
         assert "min-wins" in message
+
+    async def test_error_points_at_the_charts_dead_letter_policy_values(
+        self, drift_error_message
+    ):
+        # With the chart's hook, the chart's dead-letter-queue policy is the
+        # one policy on the queue, so lowering a bound goes through its values.
+        assert "policyHook.deadLetterPolicy.definition.messageTtlMs" in (
+            drift_error_message
+        )
+
+    async def test_error_names_both_bounds_the_chart_can_lower(
+        self, drift_error_message
+    ):
+        assert "maxLength" in drift_error_message
+
+    async def test_error_says_a_hand_applied_policy_must_carry_a_delivery_limit(
+        self, drift_error_message
+    ):
+        # Without the chart's hook, a hand-applied policy displaces nothing
+        # but is the only one on the queue, so it must carry delivery-limit or
+        # RabbitMQ's default of 20 deletes returned dead letters.
+        assert "must also carry 'delivery-limit'" in drift_error_message
+
+    async def test_error_says_what_a_missing_delivery_limit_costs(
+        self, drift_error_message
+    ):
+        assert "default limit of 20" in drift_error_message
+
+    async def test_error_still_forbids_overflow_in_the_policy(
+        self, drift_error_message
+    ):
+        assert "must omit 'overflow'" in drift_error_message
+
+    async def test_error_says_a_classic_queue_loses_dead_letters_on_restart(
+        self, drift_error_message
+    ):
+        # Events are published non-persistent, so a classic DLQ holds its dead
+        # letters in a form a broker restart discards. The operator has to be
+        # told that keeping such a queue is data loss, not a cosmetic drift.
+        assert "do not survive a broker restart" in drift_error_message
+
+    async def test_error_says_the_queue_must_be_quorum(self, drift_error_message):
+        assert "The queue must be quorum" in drift_error_message
 
     async def test_error_offers_the_delete_remedy_for_raising(
         self, drift_error_message
@@ -622,6 +691,57 @@ class TestDeadLetterTopologyArgumentDrift:
         mock_non_durable_pool.return_channel.assert_not_awaited()
 
 
+#: Text in a 406 reply that names no argument in the form RabbitMQ writes.
+UNMATCHED_REPLY_SENTINEL = "sentinel-reply-text"
+
+
+@pytest.mark.asyncio
+class TestDeadLetterTopologyArgumentDriftWithoutANamedArgument:
+    """
+    A 406 reply that names no argument the way RabbitMQ writes one (an
+    unexpected reply, a name with characters a queue argument is not written
+    with, or one over 64 characters) gives a drift ERROR that says so, and
+    still none of the reply's text.
+    """
+
+    @pytest_asyncio.fixture(
+        params=[
+            f"PRECONDITION_FAILED - {UNMATCHED_REPLY_SENTINEL}",
+            f"inequivalent arg 'x max {UNMATCHED_REPLY_SENTINEL}' for queue",
+            f"inequivalent arg '{'x' * 65}' {UNMATCHED_REPLY_SENTINEL}",
+            "",
+        ],
+        ids=["unexpected-reply", "space-in-name", "name-too-long", "empty-reply"],
+    )
+    async def drift_error_message(
+        self,
+        request,
+        connector,
+        mock_durable_pool,
+        mock_durable_channel,
+        mock_second_durable_channel,
+        error_logs,
+    ):
+        mock_durable_channel.declare_queue.side_effect = (
+            aio_pika.exceptions.ChannelPreconditionFailed(request.param)
+        )
+        mock_durable_pool.get_channel.side_effect = [
+            mock_durable_channel,
+            mock_second_durable_channel,
+        ]
+
+        await connector._declare_dead_letter_topology()
+
+        (message,) = connector_error_messages(error_logs)
+        return message
+
+    async def test_error_says_the_broker_names_none(self, drift_error_message):
+        assert "the broker names none in its reply." in drift_error_message
+
+    async def test_error_carries_none_of_the_reply(self, drift_error_message):
+        assert UNMATCHED_REPLY_SENTINEL not in drift_error_message
+
+
 @pytest.mark.asyncio
 class TestKilledChannelCloseIsBestEffort:
     """
@@ -660,14 +780,26 @@ class TestKilledChannelCloseIsBestEffort:
         warnings = connector_warning_messages(warning_logs)
         assert any(message.startswith(CLOSE_FAILURE_LOG_PREFIX) for message in warnings)
 
-    async def test_warning_reports_the_underlying_close_error(
+    async def test_warning_names_the_underlying_close_error_class(
         self, connector, warning_logs
     ):
-        # Without the cause, an operator cannot tell a benign already-closed
-        # race from a connection that is genuinely gone.
+        # Without the cause's class, an operator cannot tell a benign
+        # already-closed race from a connection that is genuinely gone.
         await connector._declare_dead_letter_topology()
-        warnings = connector_warning_messages(warning_logs)
-        assert any(CLOSE_FAILURE_MESSAGE in message for message in warnings)
+        (record,) = close_failure_records(warning_logs)
+        assert record.getMessage().endswith("Error: RuntimeError")
+
+    async def test_warning_keeps_the_close_error_frames(self, connector, warning_logs):
+        await connector._declare_dead_letter_topology()
+        (record,) = close_failure_records(warning_logs)
+        assert "in _close_channel_killed_by_406" in record.exc_text
+
+    async def test_warning_holds_no_close_error_text(self, connector, warning_logs):
+        # The text of an exception the service did not compose can carry
+        # broker or connection internals.
+        await connector._declare_dead_letter_topology()
+        (record,) = close_failure_records(warning_logs)
+        assert CLOSE_FAILURE_MESSAGE not in record_text(record)
 
     async def test_still_reprovisions_passively_on_a_second_channel(
         self, connector, mock_second_durable_channel

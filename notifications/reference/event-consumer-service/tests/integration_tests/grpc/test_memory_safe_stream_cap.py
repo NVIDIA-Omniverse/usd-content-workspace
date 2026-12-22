@@ -15,11 +15,12 @@ places, deliberately:
    real configured cap. The gRPC surface signals the 503 as
    ``RESOURCE_EXHAUSTED`` plus the exhaustion detail pinned below; the
    retry-with-backoff *wording* is REST/OpenAPI-only
-   (``CHANNEL_POOL_EXHAUSTED_RESPONSE`` in ``app/rest/routes.py``), so it
+   (``CHANNEL_POOL_EXHAUSTED_RESPONSE`` in ``app/rest/route_common.py``), so it
    is asserted on the REST surface rather than invented here. The REST
    shed row under this same cap lives in
-   ``tests/app/rest/test_routes.py`` (``TestStreamMemoryCapRestShed``),
-   next to the existing 503-body and OpenAPI-description pins it leans on.
+   ``tests/app/rest/routes/test_capacity_refusals.py``
+   (``TestStreamMemoryCapRestShed``), next to the existing 503-body and
+   OpenAPI-description pins it leans on.
 2. **Publishers remain unblocked** -- discharged arithmetically in
    ``tests/app/lib/rabbitmq/test_stream_memory_cap.py``, by the
    fleet-budget invariant ``cap x scaler_max_replicas x per-stream bytes
@@ -31,8 +32,8 @@ places, deliberately:
    arithmetic, not an RPC.
 
 No live broker is used here, for the same reason. Provoking the watermark
-needs a prod-sized broker filled to ~2.4 GB, while CI runs a plain
-``rabbitmq:4.1.3`` container; the ``live_broker_connection`` template in
+needs a prod-sized broker filled to ~2.4 GB, while CI runs default-sized
+stock RabbitMQ containers; the ``live_broker_connection`` template in
 ``tests/integration_tests/rabbitmq/conftest.py`` also skips when the
 broker is unreachable, which would put a silent hole in an acceptance
 test. The cap is enforced entirely service-side from
@@ -48,7 +49,7 @@ at the RPC level, by admitting a stream into a pool that is already
 full. The exhaustive tier table -- soft threshold, shed threshold, hard
 bound -- and the two-surface (non-durable vs durable pool) contract are
 covered in ``tests/integration_tests/grpc/test_capacity_guard.py`` and
-``tests/app/lib/rabbitmq/test_capacity_guard.py``.
+``tests/app/lib/rabbitmq/capacity_guard/``.
 
 Every client in this file is unstamped and therefore PINNED, which is
 what makes each rejection below unambiguously the cap's: the re-routable
@@ -278,7 +279,7 @@ class TestStreamsPastTheCapAreShed:
         # The client-visible half of AC-7's "503s with retry guidance": on
         # gRPC the guidance is carried by the retryable status code plus
         # this detail. The prose form of the guidance is the REST
-        # surface's, pinned in tests/app/rest/test_routes.py.
+        # surface's, pinned in tests/app/rest/routes/test_capacity_refusals.py.
         real_guard_under_cap(STREAM_CAP, non_durable_clients=STREAM_CAP)
 
         with pytest.raises(AioRpcError) as exc_info:
@@ -466,10 +467,10 @@ class TestFullPoolUnderANonBindingCapAbsorbsTheBurst:
     incomputable-cap fallback, where a prefetch of 0 or less leaves the
     per-stream footprint undefined and the pool bound stands in as the
     hard bound. That case is unit-tested in
-    ``tests/app/lib/rabbitmq/test_capacity_guard.py``, where the None cap
-    is produced through the real settings; it is not reproduced here,
-    because reaching it is a settings condition rather than anything an
-    RPC can express.
+    ``tests/app/lib/rabbitmq/capacity_guard/test_memory_safe_stream_cap.py``,
+    where the None cap is produced through the real settings; it is not
+    reproduced here, because reaching it is a settings condition rather
+    than anything an RPC can express.
 
     What this asserts is the admission DECISION. The crafted stats are
     the guard's input only -- the suite nulls the connector's real pools

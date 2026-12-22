@@ -65,9 +65,10 @@ class CacheScope:
     @property
     def key(self) -> str:
         """
-        The value that addresses this scope's storage: every Redis key, the
-        CacheWriter registry entry, the ``_active_queue_id_var`` ContextVar
-        that binds a request to that entry, and the metric depth baseline.
+        The value that addresses this scope's storage: every Redis key and
+        the CacheWriter registry entry. The
+        ``_active_queue_id_var`` ContextVar that binds a request to that
+        entry holds the scope itself, and the lookup reads this key from it.
 
         Never export it -- it embeds the queue name, and a non-durable
         queue name embeds the reconnect token. Use :attr:`queue_ref`.

@@ -23,6 +23,7 @@ import { FileWithPath } from "@mantine/dropzone";
 import * as fileObjectServiceModule from "@/services/storage/fileObjectService";
 import * as appStore from "@/state/appStore";
 import { Connection } from "@/state/appStore";
+import { populateSearchCacheForInvalidationTests } from "@/test-utils/searchQueries";
 import { createTestAuth, createTestQueryClient } from "@/test-utils/utils";
 import { useFileUpload } from "./useFileUpload";
 
@@ -195,10 +196,19 @@ describe("useFileUpload", () => {
   it("should upload files successfully", async () => {
     const testNotification = createMockNotification();
     mockFileActionNotification.mockReturnValue(testNotification);
+    const queryClient = createTestQueryClient();
+    const { searchKeys, otherEndpointKey } = populateSearchCacheForInvalidationTests(
+      queryClient,
+      mockActiveConnection.endpoint
+    );
 
     setupMockUploadCompleteHandler("https://test-endpoint.com/v1alpha/fileobject/by-address/%2Ftest-folder%2Ffile*");
 
-    const { result } = renderHook(() => useFileUpload(), { wrapper });
+    const { result } = renderHook(() => useFileUpload(), {
+      wrapper: ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+      ),
+    });
 
     const files = [
       createMockFileHandle("file1.txt", "____16 bytes____"),
@@ -211,6 +221,11 @@ describe("useFileUpload", () => {
 
     expect(mockFileActionNotification).toHaveBeenCalled();
     expect(testNotification.complete).toHaveBeenCalledWith(["/test-folder/file1.txt", "/test-folder/file2.txt"]);
+    for (const key of searchKeys) {
+      expect(queryClient.getQueryState(key)?.isInvalidated).toBe(true);
+    }
+    expect(queryClient.getQueryState(otherEndpointKey)?.isInvalidated).toBe(false);
+    queryClient.clear();
   });
 
   it("should encode file names with special characters in the upload request", async () => {
@@ -497,6 +512,11 @@ describe("useFileUpload", () => {
   it("should handle partial upload failures", async () => {
     const testNotification = createMockNotification();
     mockFileActionNotification.mockReturnValue(testNotification);
+    const queryClient = createTestQueryClient();
+    const { searchKeys, otherEndpointKey } = populateSearchCacheForInvalidationTests(
+      queryClient,
+      mockActiveConnection.endpoint
+    );
 
     server.use(
       http.put("https://test-endpoint.com/v1alpha/fileobject/by-address/%2Ftest-folder%2Ftest*", ({ request }) => {
@@ -531,7 +551,11 @@ describe("useFileUpload", () => {
         () => new HttpResponse(null, { status: 200 })
       )
     );
-    const { result } = renderHook(() => useFileUpload(), { wrapper });
+    const { result } = renderHook(() => useFileUpload(), {
+      wrapper: ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+      ),
+    });
 
     const dirHandle = createMockDirectoryHandle("test-dir", [
       createMockFileHandle("test1.txt", "____16 bytes____"),
@@ -558,6 +582,11 @@ describe("useFileUpload", () => {
         ["/test-folder/test-dir/test2.txt"]
       );
     });
+    for (const key of searchKeys) {
+      expect(queryClient.getQueryState(key)?.isInvalidated).toBe(true);
+    }
+    expect(queryClient.getQueryState(otherEndpointKey)?.isInvalidated).toBe(false);
+    queryClient.clear();
   });
 
   it("should handle complete upload failure", async () => {

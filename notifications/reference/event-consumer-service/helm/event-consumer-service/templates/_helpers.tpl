@@ -103,17 +103,22 @@ is a client of event-consumer-service, not the service itself.
 
 {{/*
 Name of the post-install/post-upgrade Job that applies the event-queue
-bounds policy to the broker. Its own name (rather than the release
-fullname) so it never collides with the Deployment or the smoke-test Job.
+bounds policy and the dead-letter-queue policy to the broker. Its own name
+(rather than the release fullname) so it never collides with the Deployment
+or the smoke-test Job.
 */}}
 {{- define "event-consumer-service.queuePolicyJobName" -}}
 {{- printf "%s-queue-policy" (include "event-consumer-service.fullname" .) | trunc 63 | trimSuffix "-" -}}
 {{- end }}
 
 {{/*
-Refuse a non-numeric value for one of the policy's numeric bounds.
+Refuse a non-numeric value for one of the policies' numeric bounds, or for
+the dead-letter-queue policy's priority.
 
-Takes a dict of `path` (the values path, for the message) and `value`.
+Takes a dict of `path` (the FULL values path, such as
+`policyHook.deadLetterPolicy.definition.deliveryLimit`, for the message) and
+`value`. The full path is what tells the event-queue policy's keys apart from
+the dead-letter-queue policy's keys of the same name.
 
 The range guards in templates/queue-policy-hook-job.yaml are not enough on
 their own, because they run through `int`, and Helm's `int` maps ANY
@@ -136,7 +141,47 @@ JSON) and as `int64` from `--set`, so both are accepted.
 */}}
 {{- define "event-consumer-service.requireNumericPolicyBound" -}}
 {{- if not (or (kindIs "int64" .value) (kindIs "float64" .value)) -}}
-{{- fail (printf "policyHook.policy.definition.%s must be a number, but got %s (%v). Helm coerces an unparseable string to 0, so this would otherwise ship a bound of 0 -- silently destructive for deliveryLimit/messageTtlMs/maxLength, rejected by the broker for expiresMs, and below RabbitMQ's supported floor for consumerTimeoutMs (a consumer-timeout of 0 cancels every consumer on every durable queue). Quote nothing here: write %s as a bare number, or leave it null on the keys whose null omits the bound (expiresMs, consumerTimeoutMs). Set policyHook.enabled=false to manage the event-queue policy outside this chart." .path (kindOf .value) .value .path) -}}
+{{- fail (printf "%s must be a number, but got %s (%v). Helm coerces an unparseable string to 0, so this would otherwise ship a bound of 0. For the event-queue policy (policyHook.policy.definition.*) that is silently destructive for deliveryLimit/messageTtlMs/maxLength, rejected by the broker for expiresMs, and below RabbitMQ's supported floor for consumerTimeoutMs (a consumer-timeout of 0 cancels every consumer on every durable queue). For the dead-letter-queue policy (policyHook.deadLetterPolicy.definition.*) a deliveryLimit of 0 deletes every dead letter on its first return to the dead-letter queue, and a messageTtlMs or maxLength of 0 expires or evicts every dead letter on arrival; its priority (policyHook.deadLetterPolicy.priority) at 0 ties with a priority-0 policy of your own, so which one applies is nondeterministic. Quote nothing here: write %s as a bare number, or leave it null on the keys whose null omits the bound (the event-queue policy's expiresMs and consumerTimeoutMs, and the dead-letter-queue policy's messageTtlMs and maxLength). Set policyHook.enabled=false to manage both the event-queue policy and the dead-letter-queue policy outside this chart." .path (kindOf .value) .value .path) -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+Render a value bound for an integer setting (an `int` or `int | None` field)
+as the text pydantic parses, without coercing it.
+
+Call with the value itself: (include "event-consumer-service.integer" .Values.x).
+
+Why it exists: Helm reads a values file through JSON, so every number in one
+arrives as float64, and the template prints a float64 of 1,000,000 or more in
+exponent form ("1e+06"), which pydantic refuses for an int field. So a values
+file that sets an integer setting to a million or more would crash-loop the pod.
+
+The rule: a float64 that is integral and whose magnitude is below 2^53 (where
+every integer is exactly representable) is printed through int64, as plain
+digits. Every other value is printed exactly as the template would print it
+without this helper -- a string (including a `--set` value Helm kept as a
+string), a non-integral number, an int64 from `--set`, a bool, and null (which
+prints as nothing) -- so a value the setting cannot take still reaches pydantic
+and fails loudly at startup, as before.
+
+It deliberately does not use a bare `int` or `int64` on every value: Helm's
+`int` maps an unparseable string to 0 (see requireNumericPolicyBound above),
+truncates 15.5 to 15, and wraps a value of 2^63 or more to a negative number,
+each of which would ship a value the operator did not write. Float rows do not
+need it: pydantic's float accepts exponent form.
+*/}}
+{{- define "event-consumer-service.integer" -}}
+{{- $rendered := false -}}
+{{- if kindIs "float64" . -}}
+{{- if and (lt . 9007199254740992.0) (gt . -9007199254740992.0) -}}
+{{- if eq (floor .) . -}}
+{{- int64 . -}}
+{{- $rendered = true -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if not $rendered -}}
+{{- . -}}
 {{- end -}}
 {{- end }}
 
@@ -207,22 +252,30 @@ policies differ in kind as well -- see each helper's own comment.
 
 Policies applied to the long-lived STREAMING routes of both HTTPProxy
 objects: the load-balancing strategy (steering only -- it never affects
-admission) and the retry policy that re-routes a pod's capacity refusal
--- when it arrives as a trailers-only RESOURCE_EXHAUSTED before any
-response commits -- onto a fresh load-balancer selection that can land
-on another pod, never a guaranteed different one; bounded retries
-exhaust into the documented 503 / RESOURCE_EXHAUSTED + backoff.
+admission) and the retry policy that re-places a stream open onto a
+fresh load-balancer selection that can land on another pod, never a
+guaranteed different one, in two cases: a pod's capacity refusal, when
+it arrives as a trailers-only RESOURCE_EXHAUSTED before any response
+commits, and a stream open Envoy could not deliver to the selected pod
+at all. Bounded retries exhaust into the documented 503 /
+RESOURCE_EXHAUSTED + backoff.
 
 Call with (dict "settings" <merged proxySettings> "kind" "grpc"|"rest").
 
-The retry CONDITIONS are intentionally not operator-tunable: they mirror
-this service's error contract exactly -- a capacity refusal is
-RESOURCE_EXHAUSTED on gRPC and 503 on REST. Both spellings are always
-emitted explicitly, because Contour honours retriableStatusCodes only
-when retryOn contains retriable-status-codes, and an EMPTY retryOn is
-not "no conditions" -- Contour substitutes 5xx, which would retry
-genuine server errors. perTryTimeout is deliberately never emitted: it
-applies to the initial attempt too and would cut healthy 240m streams.
+The retry CONDITIONS are intentionally not operator-tunable. The first
+mirrors this service's capacity-refusal contract exactly --
+RESOURCE_EXHAUSTED on gRPC, 503 on REST. The other two, connect-failure
+and refused-stream, are the provably-unsent pair the unary helper below
+retries on: a terminating pod stays in Envoy's endpoint set until its
+pod object is deleted, after its servers have stopped, and without them
+a stream opened in that window reaches the client as UNAVAILABLE / 503.
+refused-stream is inert against the HTTP/1.1 REST backend, so the list
+is uniform. All spellings are always emitted explicitly, because Contour
+honours retriableStatusCodes only when retryOn contains
+retriable-status-codes, and an EMPTY retryOn is not "no conditions" --
+Contour substitutes 5xx, which would retry genuine server errors.
+perTryTimeout is deliberately never emitted: it applies to the initial
+attempt too and would cut healthy 240m streams.
 */}}
 {{- define "event-consumer-service.streaming-route-policies" -}}
 {{- $streaming := .settings.streaming | default dict -}}
@@ -237,6 +290,10 @@ retryPolicy:
     - resource-exhausted
   {{- else }}
     - retriable-status-codes
+  {{- end }}
+    - connect-failure
+    - refused-stream
+  {{- if ne .kind "grpc" }}
   retriableStatusCodes:
     - 503
   {{- end }}
@@ -322,8 +379,8 @@ The accepted JWT audiences as one comma-separated string:
 openId.additionalJwtAudience plus the "default" client registration's
 clientId, each trimmed, with empty entries dropped (as the library's
 parsed_jwt_audiences reads them). OMNI_EVENTS_JWT_AUDIENCES renders this
-helper, and principalSource reads it to decide whether OpenID is configured,
-so the chart can never select jwt on audiences the service does not receive.
+helper, and validateAuthSettings reads it for jwt's audience requirement, so
+the check sees exactly the audiences the service receives.
 openId.additionalJwtAudience must be a list; null or an empty string mean no
 extra audience, and any other value fails with a message naming the value
 path rather than a raw template error from append.
@@ -343,75 +400,38 @@ path rather than a raw template error from append.
 {{- end -}}
 
 {{/*
-The effective principalSource:
-1. A non-empty .Values.principalSource, used as given (validateAuthSettings
-   refuses an unknown value).
-2. Otherwise jwt, in which the service verifies every token itself, when
-   OpenID is configured: openId.openIdConfigurationUri is set and
-   jwtAudiences is non-empty.
-3. Otherwise the render fails, naming which of the two is missing, because no
-   safe mode is left to choose.
-The chart never selects jwtUnverified by itself. The Envoy auth extension
-verifies only the requests that come through the HTTPProxy, and the Service
-stays reachable from inside the cluster without it, so jwtUnverified is
-always a human decision (see allowUnverifiedJwt).
+The effective principalSource: .Values.principalSource as given, or
+jwtUnverified when it is empty. jwtUnverified reads the principal from a token
+that an upstream component, such as the Envoy auth extension, has already
+verified. validateAuthSettings refuses an unknown value.
 */}}
 {{- define "event-consumer-service.principalSource" -}}
-{{- if .Values.principalSource -}}
-{{- .Values.principalSource -}}
-{{- else if and .Values.openId.openIdConfigurationUri (include "event-consumer-service.jwtAudiences" .) -}}
-jwt
-{{- else -}}
-{{- $uri := ternary "set" "missing" (not (empty .Values.openId.openIdConfigurationUri)) -}}
-{{- $audience := ternary "set" "missing" (not (empty (include "event-consumer-service.jwtAudiences" .))) -}}
-{{- fail (printf "principalSource is unset and OpenID is not fully configured (openId.openIdConfigurationUri: %s; JWT audience: %s), so the chart cannot choose how the service authenticates callers. Set openId.openIdConfigurationUri plus at least one JWT audience (a \"default\" entry in openId.clientRegistrations, whose clientId is the audience, or openId.additionalJwtAudience) so the service verifies tokens itself (principalSource jwt), or set principalSource explicitly (disabled for a local or test run without tokens)." $uri $audience) -}}
-{{- end -}}
-{{- end -}}
-
-{{/*
-OMNI_EVENTS_ALLOW_UNVERIFIED_JWT, "true" or "false". It is the library's
-opt-in for jwtUnverified, which reads the principal from a token without
-verifying it, and only a person makes that choice: the result is "true" only
-when the values set both principalSource: jwtUnverified and
-allowUnverifiedJwt: true. allowUnverifiedJwt: true without principalSource:
-jwtUnverified fails the render, and so does jwtUnverified without
-allowUnverifiedJwt: true; allowUnverifiedJwt: false renders "false" in every
-other mode. The checks read the explicit .Values.principalSource because the
-effective one is jwtUnverified only when it is set explicitly.
-*/}}
-{{- define "event-consumer-service.allowUnverifiedJwt" -}}
-{{- $allow := .Values.allowUnverifiedJwt -}}
-{{- if not (or (kindIs "bool" $allow) (kindIs "invalid" $allow)) -}}
-{{- fail (printf "allowUnverifiedJwt must be true, false, or null; got a value of kind %s (%v). Write it unquoted: a quoted \"true\" or \"false\" is a string." (kindOf $allow) $allow) -}}
-{{- end -}}
-{{- $explicitlyUnverified := eq (toString .Values.principalSource) "jwtUnverified" -}}
-{{- if and $allow (not $explicitlyUnverified) -}}
-{{- fail "allowUnverifiedJwt applies only to principalSource: jwtUnverified; set both, or remove it." -}}
-{{- end -}}
-{{- if and $explicitlyUnverified (not $allow) -}}
-{{- fail "principalSource jwtUnverified trusts any token that reaches the pod. Set allowUnverifiedJwt: true only when every path to the pods verifies tokens first: the Envoy auth extension covers only HTTPProxy traffic, so the Service must also be unreachable directly (for example through a NetworkPolicy). Otherwise use principalSource: jwt (openId.openIdConfigurationUri plus a default client registration)." -}}
-{{- end -}}
-{{- if $allow -}}true{{- else -}}false{{- end -}}
+{{- .Values.principalSource | default "jwtUnverified" -}}
 {{- end -}}
 
 {{/*
 A render-time copy of the auth checks the service runs at startup
 (notification-common's AuthSettings validator, and the service's own
-permissions.enabled-needs-permissions.endpoint check), so auth values the
-service would refuse fail `helm template` and `helm upgrade` instead of
-crash-looping the pods. The service's own Settings validators beyond the auth
-checks mirrored here, and the library's CORS origin format check, are not
-repeated. Prints nothing. The allowUnverifiedJwt checks run first because they
-do not depend on the effective principalSource, so a quoted value is reported
-as such even when the selection would also fail. jwtAudiences runs next, in
+permissions.enabled-needs-permissions.endpoint and
+permissions.per_queue.enabled-needs-permissions.enabled checks), so an unknown
+principalSource, a mode without the values it needs, and the permissions
+conflicts checked below fail `helm template` and `helm upgrade` instead of
+crash-looping the pods. openId.tokenVerificationType is not checked here: the
+service refuses a value outside its case-sensitive jwt | opaque enum only at
+startup. The openId block is a cross-service standard, so a check here would
+tie it to this service's enum, and the value selects no auth behavior, since
+principalSource selects validation. The service's own Settings validators
+beyond the auth checks mirrored here, and the library's CORS origin format
+check, are not repeated either. Prints nothing. jwtAudiences runs first, in
 every mode, so a mistyped openId.additionalJwtAudience fails even where the
-audiences are not rendered. permissions.enabled is read the way pydantic reads
-the rendered string: Go template truthiness would treat a quoted "false" as
-true.
+audiences are not rendered. permissions.enabled and
+permissions.per_queue.enabled are read the way pydantic reads the rendered
+string (pydanticBool): Go template truthiness would treat a quoted "false" as
+true. A spelling pydantic cannot read counts as not enabled here, and the
+service refuses it at startup.
 */}}
 {{- define "event-consumer-service.validateAuthSettings" -}}
-{{- $_ := include "event-consumer-service.allowUnverifiedJwt" . -}}
-{{- $_ = include "event-consumer-service.jwtAudiences" . -}}
+{{- $_ := include "event-consumer-service.jwtAudiences" . -}}
 {{- $ps := include "event-consumer-service.principalSource" . -}}
 {{- $known := list "disabled" "jwtUnverified" "jwt" "opaque" "userInfoService" -}}
 {{- if not (has $ps $known) -}}
@@ -430,13 +450,136 @@ true.
 {{- if and (eq $ps "userInfoService") (not .Values.userInfoService.uri) -}}
 {{- fail "principalSource userInfoService needs userInfoService.uri." -}}
 {{- end -}}
-{{- /* The spellings pydantic reads as a true bool from the rendered string. */ -}}
-{{- $permissionsEnabled := has (toString .Values.permissions.enabled | lower) (list "true" "1" "yes" "on" "t" "y") -}}
+{{- $permissionsEnabled := eq (include "event-consumer-service.pydanticBool" .Values.permissions.enabled) "true" -}}
 {{- if and (eq $ps "disabled") $permissionsEnabled -}}
 {{- fail "permissions.enabled requires an authenticated caller, but principalSource is disabled. Choose a principalSource that authenticates callers, or set permissions.enabled: false." -}}
 {{- end -}}
 {{- if and $permissionsEnabled (not .Values.permissions.endpoint) -}}
 {{- fail "permissions.enabled needs permissions.endpoint, the permissions service the checks are made against. Set it, or set permissions.enabled: false." -}}
+{{- end -}}
+{{- $perQueueEnabled := eq (include "event-consumer-service.pydanticBool" .Values.permissions.per_queue.enabled) "true" -}}
+{{- if and $perQueueEnabled (not $permissionsEnabled) -}}
+{{- fail "permissions.per_queue.enabled needs permissions.enabled: per-queue durable-queue checks are made by the permissions service. Set permissions.enabled: true, or set permissions.per_queue.enabled: false." -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+How the service reads a value as a bool once it is rendered into an env var,
+as pydantic parses a bool from a string: "true" for true, "false" for false,
+and "" for a value it cannot read, which the service refuses when its settings
+load. Call it with the value itself as the context. pydantic reads true, 1,
+yes, on, t and y as true and false, 0, no, off, f and n as false, in any case,
+with no trimming. A YAML boolean renders as true or false and a number as its
+digits, so those are read the same way. Go template truthiness differs: it
+treats a quoted "false" or "0" as true.
+*/}}
+{{- define "event-consumer-service.pydanticBool" -}}
+{{- $text := toString . | lower -}}
+{{- if has $text (list "true" "1" "yes" "on" "t" "y") -}}
+true
+{{- else if has $text (list "false" "0" "no" "off" "f" "n") -}}
+false
+{{- end -}}
+{{- end -}}
+
+{{/*
+Whether the service uses the RabbitMQ management API:
+rabbitmq.managementApi.enabled, or false when the key, or any block above it,
+is absent or null, or when the value is empty, because the service cannot read
+an empty string as a bool.
+
+The value is read the way the service reads the rendered string (the
+pydanticBool helper), as the observability switches are: any other value the
+service could not read as a bool fails the render, with the same message as
+those switches. Otherwise the value renders as given, which the service reads
+the same way.
+
+It is the only reader of the value: the settings ConfigMap renders it as
+OMNI_EVENTS_RABBITMQ_MANAGEMENT_ENABLED and decides from it whether the
+management API URL row and its validation render, and deployment.yaml decides
+from it whether the credential rows and the credential Secret's checksum
+annotation render, so the two cannot disagree. A template gates on it with
+`eq (include "event-consumer-service.pydanticBool" (include
+"event-consumer-service.managementApiEnabled" .)) "true"`.
+*/}}
+{{- define "event-consumer-service.managementApiEnabled" -}}
+{{- $rabbitmq := .Values.rabbitmq | default dict -}}
+{{- $value := dig "managementApi" "enabled" false $rabbitmq -}}
+{{- if eq (toString $value) "" }}{{ $value = false }}{{ end -}}
+{{- if not (include "event-consumer-service.pydanticBool" $value) -}}
+{{- fail (printf "%s must be true or false (got %q). Any case is accepted, and so are 1, yes, on, t and y for true and 0, no, off, f and n for false." "rabbitmq.managementApi.enabled" (toString $value)) -}}
+{{- end -}}
+{{- $value -}}
+{{- end -}}
+
+{{/*
+The RabbitMQ management API base URL the service reads queue bindings from:
+rabbitmq.managementApi.baseUrl, or policyHook.managementApi.baseUrl when that is
+empty, so a broker URL already set for the policy hook is not configured twice.
+Only the URL is shared; the credential never is (see
+validateManagementApiSettings).
+*/}}
+{{- define "event-consumer-service.managementApiBaseUrl" -}}
+{{- .Values.rabbitmq.managementApi.baseUrl | default .Values.policyHook.managementApi.baseUrl -}}
+{{- end -}}
+
+{{/*
+A render-time copy of the service's startup check on the RabbitMQ management
+API settings (Settings.require_rabbitmq_management_settings, which
+app.main.run() calls at service startup before anything starts), so a release
+the service would refuse fails `helm template` and `helm upgrade` instead of
+crash-looping the pods. Like that check, it applies only while
+rabbitmq.managementApi.enabled is on: the settings ConfigMap calls it only
+then, and with the switch off the management API values are inert.
+
+The URL checks run on the effective URL and are never stricter than the
+service's, so every URL the service accepts renders. Before matching, they
+drop a leading run of ASCII control characters and spaces, U+0085 and every
+Unicode separator (\p{Z}, which includes U+00A0 and U+3000). That is a superset
+of what the service drops, which is str.strip()'s Unicode whitespace followed by
+urlsplit's leading control characters and spaces. Trailing whitespace needs no
+stripping, because no check below looks at the end of the URL. Like urlsplit,
+they also drop every tab, CR and LF anywhere in the URL, and they take the
+scheme in any case. They refuse a raw `?` or `#` anywhere (the service
+checks the raw value too), a scheme other than http or https, an `@` in the
+authority (urlsplit reads it as credentials), and an authority with no host
+before the port. A port and a path prefix are allowed, and a bracketed IPv6
+host counts as a host. What a regex cannot judge, such as whether the port is a
+number, stays with the startup check. Messages name the value key that supplied
+the URL, never the URL.
+
+It also refuses to give the service the policy hook's Secret, whether or not
+the hook is enabled: that Secret holds a policymaker credential meant for deploy
+time only, while the service's credential must be read-only.
+Prints nothing.
+*/}}
+{{- define "event-consumer-service.validateManagementApiSettings" -}}
+{{- $url := include "event-consumer-service.managementApiBaseUrl" . -}}
+{{- if not $url -}}
+{{- fail "rabbitmq.managementApi.baseUrl is required: the RabbitMQ management API base URL (scheme, host, port) the service pods read queue bindings from, e.g. http://rabbitmq.<namespace>.svc.cluster.local:15672. Set it, or set policyHook.managementApi.baseUrl, which it falls back to when empty." -}}
+{{- end -}}
+{{- $key := ternary "rabbitmq.managementApi.baseUrl" "policyHook.managementApi.baseUrl" (not (empty .Values.rabbitmq.managementApi.baseUrl)) -}}
+{{- $shape := "an http or https URL: scheme, host, an optional port and an optional path prefix, e.g. http://rabbitmq.<namespace>.svc.cluster.local:15672" -}}
+{{- if or (contains "?" $url) (contains "#" $url) -}}
+{{- fail (printf "%s must not carry a query or a fragment (no '?' or '#'): the service appends the bindings API path to it. Set it to %s." $key $shape) -}}
+{{- end -}}
+{{- $clean := regexReplaceAll `[\t\r\n]` (regexReplaceAll `^[\x00-\x20\x85\p{Z}]+` $url "") "" -}}
+{{- if not (regexMatch `^(?i)https?://` $clean) -}}
+{{- fail (printf "%s must be %s." $key $shape) -}}
+{{- end -}}
+{{- $authority := regexFind `^[^/?#]*` (regexReplaceAll `^(?i)https?://` $clean "") -}}
+{{- if contains "@" $authority -}}
+{{- fail (printf "%s must not carry credentials. Remove them from the URL; the service's credential comes from rabbitmq.managementApi.existingSecret." $key) -}}
+{{- end -}}
+{{- if or (not $authority) (hasPrefix ":" $authority) -}}
+{{- fail (printf "%s has no host name. Set it to %s." $key $shape) -}}
+{{- end -}}
+{{- $secret := .Values.rabbitmq.managementApi.existingSecret.name -}}
+{{- if not $secret -}}
+{{- fail "rabbitmq.managementApi.existingSecret.name is required: a Secret in the release namespace holding a read-only RabbitMQ management credential (a user tagged management, with a permission entry on the service's vhost whose patterns are empty: rabbitmqctl set_user_tags <user> management; rabbitmqctl set_permissions -p <vhost> <user> '' '' ''). Its keys are named by rabbitmq.managementApi.existingSecret.usernameKey and passwordKey." -}}
+{{- end -}}
+{{- if eq $secret .Values.policyHook.managementApi.existingSecret.name -}}
+{{- fail (printf "rabbitmq.managementApi.existingSecret.name must not be the policy hook's Secret (%s, from policyHook.managementApi.existingSecret.name), whether or not the hook is enabled: that Secret holds the policymaker credential, which is used at deploy time only and must never reach the running service. Create a separate Secret holding a read-only management credential and set rabbitmq.managementApi.existingSecret.name to it." $secret) -}}
 {{- end -}}
 {{- end -}}
 
@@ -465,4 +608,237 @@ failing here keeps that out of a crash-loop. The origin format itself
 {{- end -}}
 {{- end -}}
 {{- $origins | default list | toJson -}}
+{{- end -}}
+
+{{/*
+The service's log level: observability.logging.level when set, else the
+deprecated top-level logging.level (kept so values written for earlier chart
+versions still apply), else INFO.
+
+The value is trimmed and upper-cased, so any case works: the service hands it
+to Python logging, which accepts only upper-case names. The Python aliases
+WARN, FATAL and NOTSET become WARNING, CRITICAL and DEBUG, because uvicorn,
+which serves the REST API, does not accept them. Any other value fails the
+render instead of crash-looping the pods: the result must be one of the five
+names that Python logging and uvicorn both accept. The message names the key
+that supplied the value.
+*/}}
+{{- define "event-consumer-service.logLevel" -}}
+{{- $logging := (.Values.observability | default dict).logging | default dict -}}
+{{- $legacy := .Values.logging | default dict -}}
+{{- $key := "observability.logging.level" -}}
+{{- if empty $logging.level -}}
+{{- $key = "logging.level" -}}
+{{- end -}}
+{{- $given := $logging.level | default $legacy.level | default "INFO" | toString -}}
+{{- $level := $given | trim | upper -}}
+{{- $aliases := dict "WARN" "WARNING" "FATAL" "CRITICAL" "NOTSET" "DEBUG" -}}
+{{- $level = get $aliases $level | default $level -}}
+{{- $allowed := list "DEBUG" "INFO" "WARNING" "ERROR" "CRITICAL" -}}
+{{- if not (has $level $allowed) -}}
+{{- fail (printf "%s %q is not a log level. Use one of %s; any case is accepted. The service takes a single level name, not per-module directives." $key $given (join ", " $allowed)) -}}
+{{- end -}}
+{{- $level -}}
+{{- end -}}
+
+{{/*
+Whether log lines are written as JSON: observability.logging.structured.enabled,
+or false when the key, or any block above it, is absent or null, or when the
+value is empty, because the service cannot read an empty string as a bool.
+
+The value is read the way the service reads the rendered string (the
+pydanticBool helper), as the tracing, metrics and access-records switches are
+in the settings ConfigMap: any other value the service could not read as a
+bool fails the render, with the same message as those switches. Otherwise the
+value renders as given, which the service reads the same way.
+
+Every pod that logs through the service's shared logging setup reads the same
+setting, so the settings ConfigMap row and the explicit env entries of the
+autoscaler and queue-policy hook pods all render this helper rather than
+reading the value themselves, and the pods cannot disagree on the format.
+*/}}
+{{- define "event-consumer-service.structuredLogging" -}}
+{{- $obs := .Values.observability | default dict -}}
+{{- $value := dig "logging" "structured" "enabled" false $obs -}}
+{{- if eq (toString $value) "" }}{{ $value = false }}{{ end -}}
+{{- if not (include "event-consumer-service.pydanticBool" $value) -}}
+{{- fail (printf "%s must be true or false (got %q). Any case is accepted, and so are 1, yes, on, t and y for true and 0, no, off, f and n for false." "observability.logging.structured.enabled" (toString $value)) -}}
+{{- end -}}
+{{- $value -}}
+{{- end -}}
+
+{{/*
+The service name reported in telemetry: observability.serviceName, trimmed,
+or the chart name when that is empty, whitespace-only, absent or null, so the
+rendered value is never empty.
+
+It renames telemetry's service.name only; permission checks keep the
+service's own name. It is not called `serviceName`, because
+event-consumer-service.servicename above is the Kubernetes Service name and
+the two would differ only in case. Like structuredLogging, every pod that
+logs renders this helper, so their JSON lines name the same service.
+*/}}
+{{- define "event-consumer-service.telemetryServiceName" -}}
+{{- $obs := .Values.observability | default dict -}}
+{{- dig "serviceName" "" $obs | toString | trim | default .Chart.Name -}}
+{{- end -}}
+
+{{/*
+The trace sampling ratio: observability.tracing.samplingRatio, trimmed, or
+"1.0" when the key is absent or null.
+
+A value that is not a number from 0 to 1 fails the render instead of
+crash-looping the pods, because the service refuses such a ratio when its
+settings load. The render also refuses an empty value, which the service would
+treat as unset.
+
+The text test is the shutdown bounds' pattern in deployment.yaml: plain or
+exponent notation, no sign other than "+", no nan or inf. That grammar is
+deliberately narrower than the service's, so the render also refuses some text
+the service would accept: a negative zero ("-0", "-0.0", "-.0"), which the
+service reads as 0, and digit-grouping underscores ("0.2_5"), which it reads
+as 0.25.
+
+sprig's float64 yields 0 for text it cannot represent as a float64, such as
+"1e400", which overflows and would otherwise pass the range check here and
+reach the service as inf. So a value that is numeric, does not spell zero and
+yet converts to 0 is refused. That also refuses text that underflows to 0,
+such as "1e-400", which the service would read as 0: write such a ratio as 0.
+*/}}
+{{- define "event-consumer-service.traceSamplingRatio" -}}
+{{- $obs := .Values.observability | default dict -}}
+{{- $ratio := dig "tracing" "samplingRatio" "1.0" $obs | toString | trim -}}
+{{- $numeric := regexMatch "^\\+?([0-9]+(\\.[0-9]*)?|\\.[0-9]+)([eE][-+]?[0-9]+)?$" $ratio -}}
+{{- $zero := regexMatch "^\\+?(0+(\\.0*)?|\\.0+)([eE][-+]?[0-9]+)?$" $ratio -}}
+{{- $unrepresentable := and (not $zero) (eq ($ratio | float64) 0.0) -}}
+{{- if or (not $numeric) $unrepresentable (gt ($ratio | float64) 1.0) -}}
+{{- fail (printf "observability.tracing.samplingRatio must be a number from 0 to 1, such as \"0.25\" (got %q); a nonzero value that a float64 cannot represent, such as \"1e-400\", is refused too: write 0 instead" $ratio) -}}
+{{- end -}}
+{{- $ratio -}}
+{{- end -}}
+
+{{/*
+The access-log header map, as the JSON object OMNI_EVENTS_ACCESS_LOG_HEADERS
+takes: observability.logging.access.headers, or {} when the key, or any block
+above it, is absent or null.
+
+The render fails on a value that is not a map of string to string, which the
+service would refuse when its settings load, and on an entry whose header is
+Last-Event-ID in any case: that header carries the non-durable stream's
+reconnect token, which never goes into an access record. The service matches
+header names case-insensitively, and its settings refuse the same entry at
+startup, which covers a deployment made without this chart. Messages name the
+field, never a header value.
+*/}}
+{{- define "event-consumer-service.accessLogHeaders" -}}
+{{- $obs := .Values.observability | default dict -}}
+{{- $headers := dig "logging" "access" "headers" dict $obs -}}
+{{- if not (kindIs "map" $headers) -}}
+{{- fail (printf "observability.logging.access.headers must be a map of record field name to request header name, such as {\"ua\": \"user-agent\"} (got a %s)" (kindOf $headers)) -}}
+{{- end -}}
+{{- range $field, $header := $headers -}}
+{{- if not (kindIs "string" $header) -}}
+{{- fail (printf "observability.logging.access.headers.%s must be a request header name (a string), not a %s" $field (kindOf $header)) -}}
+{{- end -}}
+{{- if eq (lower $header) "last-event-id" -}}
+{{- fail (printf "observability.logging.access.headers.%s names the Last-Event-ID header, which carries the non-durable stream's reconnect token; the reconnect token is never written to access records. Remove the entry." $field) -}}
+{{- end -}}
+{{- end -}}
+{{- $headers | toJson -}}
+{{- end -}}
+
+{{/*
+The access-record operation filter, as a JSON object of two comma-joined
+lists, {"include": "...", "exclude": "..."}, for
+OMNI_EVENTS_ACCESS_LOG_INCLUDE_OPERATIONS and
+OMNI_EVENTS_ACCESS_LOG_EXCLUDE_OPERATIONS:
+observability.logging.access.operations, with "" for a list that is empty,
+null or absent, as it is when the key, or any block above it, is absent or
+null. Entries are joined as given; the service strips the whitespace around
+each one.
+
+These checks fail the render whether access records are on or off, so a
+mistake shows at install, before records are turned on. A message about an
+entry quotes it: operation names are a closed, public set. The render fails
+when operations is not a map, a list is not a list (a common --set slip
+without {}), an entry is not a string, an entry contains a comma, which the
+service would split into two names, or both lists are set; those five checks
+and their messages are the sapi-helm-observability skill's, verbatim. It also
+fails on an entry that is empty or only whitespace, which the service would
+silently drop, so the list would select other operations than it reads as
+selecting; this check and its message are this chart's own.
+
+While access records are on, the render also fails on an entry that, trimmed,
+is not one of the operations the service publishes, as the service refuses to
+start on one then; this check and its message are this chart's own too. While
+they are off, the service ignores the lists, and so does this check. The
+published names below are the chart's copy of the service's published set
+(PUBLISHED_OPERATIONS in app/lib/observability/access_log_hooks.py); the chart
+tests tie the two together. The access-records switch is read the way the
+service reads it (pydanticBool), with an empty value counting as off.
+*/}}
+{{- define "event-consumer-service.accessLogOperations" -}}
+{{- $obs := .Values.observability | default dict -}}
+{{- $published := list "consume_durable_events" "consume_durable_events_with_acks" "consume_non_durable_events" "create_durable_queue" "delete_durable_queue" "manage_dead_lettered_events" "update_durable_queue" -}}
+{{- $enabled := eq (include "event-consumer-service.pydanticBool" (dig "logging" "access" "enabled" false $obs)) "true" -}}
+{{- $operations := dig "logging" "access" "operations" dict $obs | default dict -}}
+{{- if not (kindIs "map" $operations) -}}
+{{- fail "observability.logging.access.operations must be a map with include and exclude lists" -}}
+{{- end -}}
+{{- $includeOperations := get $operations "include" | default (list) -}}
+{{- $excludeOperations := get $operations "exclude" | default (list) -}}
+{{- range $setting, $names := dict "include" $includeOperations "exclude" $excludeOperations -}}
+{{- if not (kindIs "slice" $names) -}}
+{{- fail (printf "observability.logging.access.operations.%s must be a list of operation names; with --set, use {name1,name2}" $setting) -}}
+{{- end -}}
+{{- range $names -}}
+{{- if not (kindIs "string" .) -}}
+{{- fail (printf "observability.logging.access.operations.%s entry %v must be a string" $setting .) -}}
+{{- end -}}
+{{- if contains "," . -}}
+{{- fail (printf "observability.logging.access.operations.%s entry %q must not contain a comma" $setting .) -}}
+{{- end -}}
+{{- if not (trim .) -}}
+{{- fail (printf "observability.logging.access.operations.%s entry %q must not be empty or only whitespace" $setting .) -}}
+{{- end -}}
+{{- if and $enabled (not (has (trim .) $published)) -}}
+{{- fail (printf "observability.logging.access.operations.%s entry %q is not an operation this service publishes; use one of: %s" $setting . (join ", " $published)) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if and $includeOperations $excludeOperations -}}
+{{- fail "observability.logging.access.operations.include and observability.logging.access.operations.exclude must not both be set" -}}
+{{- end -}}
+{{- dict "include" (join "," $includeOperations) "exclude" (join "," $excludeOperations) | toJson -}}
+{{- end -}}
+
+{{/*
+The forwarded request headers, as the comma-separated list
+OMNI_EVENTS_FORWARD_HEADERS takes: observability.headers.forward, or "" when
+the key, or any block above it, is absent or null. An empty list renders "",
+which forwards nothing.
+
+The render fails on a value that is not a list of strings, which the service
+could not read as header names, and on an entry that is blank or contains a
+comma: the service splits the rendered value on commas and silently drops a
+blank name, so such an entry would forward a different set of headers than
+the list names. Messages name the entry's index, never its value. Whether
+each name is a valid header name is left to the service, which refuses an
+invalid one at startup.
+*/}}
+{{- define "event-consumer-service.forwardHeaders" -}}
+{{- $obs := .Values.observability | default dict -}}
+{{- $forward := dig "headers" "forward" (list) $obs -}}
+{{- if not (kindIs "slice" $forward) -}}
+{{- fail (printf "observability.headers.forward must be a list of request header names, such as [\"x-request-id\"] (got a %s)" (kindOf $forward)) -}}
+{{- end -}}
+{{- range $index, $name := $forward -}}
+{{- if not (kindIs "string" $name) -}}
+{{- fail (printf "observability.headers.forward[%d] must be a request header name (a string), not a %s" $index (kindOf $name)) -}}
+{{- end -}}
+{{- if or (not (trim $name)) (contains "," $name) -}}
+{{- fail (printf "observability.headers.forward[%d] must be one header name: it is empty or contains a comma" $index) -}}
+{{- end -}}
+{{- end -}}
+{{- join "," $forward -}}
 {{- end -}}

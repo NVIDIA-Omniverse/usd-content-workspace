@@ -47,6 +47,7 @@ CACHE_SCOPE = CacheScope(NON_DURABLE_QUEUE_NAME, TEST_PRINCIPAL_REF)
 #: different ``key``.
 SECOND_CACHE_SCOPE = CacheScope(NON_DURABLE_QUEUE_NAME, SECOND_PRINCIPAL_REF)
 
-#: What addresses the standard scope's storage: every Redis key, the writer
-#: registry entry, and the ContextVar the mutators read.
+#: What addresses the standard scope's storage: every Redis key and the writer
+#: registry entry. The ContextVar the mutators read holds ``CACHE_SCOPE``
+#: itself, not this key; the registry lookup reads the key from it.
 CACHE_SCOPE_KEY = CACHE_SCOPE.key

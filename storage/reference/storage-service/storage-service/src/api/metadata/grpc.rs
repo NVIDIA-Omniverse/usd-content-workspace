@@ -14,11 +14,14 @@
 // limitations under the License.
 
 pub mod v1alpha {
-    use async_stream::try_stream;
-    use futures::{stream::BoxStream, TryStreamExt};
+    use futures::{
+        future::ready,
+        stream::{once, BoxStream},
+        TryStreamExt,
+    };
     use storage_core::{
         ingress::ToGrpcService,
-        traits::{async_trait, StreamingOptions},
+        traits::{async_trait, Request as CoreRequest, StreamingOptions},
     };
     use storage_service_protos::nvidia::omniverse::storage::metadata::v1alpha::{
         metadata_service_server::{MetadataService, MetadataServiceServer},
@@ -29,15 +32,17 @@ pub mod v1alpha {
 
     use crate::{
         api::metadata::{
-            adapters::{invoke_delete_metadata, invoke_get_metadata, invoke_update_metadata},
+            adapters::{
+                delete_metadata_batch_request, get_metadata_batch_request, invoke_delete_metadata, invoke_get_metadata,
+                invoke_update_metadata, query_metadata_request, update_metadata_batch_request,
+            },
             v1alpha::Metadata,
         },
         backend::metadata::Metadata as MetadataTrait,
+        common::request::RequestExt,
     };
 
     type ResponseResult<T> = std::result::Result<Response<T>, Status>;
-
-    const RESPONSE_PAGE_SIZE: usize = 32;
 
     impl<T: MetadataTrait> ToGrpcService for Metadata<T> {
         type Service = MetadataServiceServer<Metadata<T>>;
@@ -98,25 +103,36 @@ pub mod v1alpha {
             &self,
             request: Request<GetMetadataBatchRequest>,
         ) -> ResponseResult<Self::GetMetadataBatchStream> {
+            let (metadata, extensions, body) = CoreRequest::from(request).into_parts();
+            let body = get_metadata_batch_request(body)
+                .map_err(|error| error.tonic_status())
+                .inspect_err(|status| error!(?status, "get metadata batch request failed"))?;
+
             let response = self
                 .inner
-                .get_metadata_batch(request.into())
+                .get_metadata_batch(CoreRequest::from_parts(metadata, extensions, body))
                 .await
                 .map_err(|error| error.tonic_status())
                 .inspect_err(|status| error!(?status, "get metadata batch request failed"))?;
 
-            Ok(Response::new(paginate_results(response.results, |results| {
-                GetMetadataBatchResponse { results }
-            })))
+            Ok(Response::new(Box::pin(once(ready(Ok(response))))))
         }
 
         async fn query_metadata(
             &self,
             request: Request<QueryMetadataRequest>,
         ) -> ResponseResult<Self::QueryMetadataStream> {
+            let (metadata, extensions, body) = CoreRequest::from(request).into_parts();
+            let body = query_metadata_request(body)
+                .map_err(|error| error.tonic_status())
+                .inspect_err(|status| error!(?status, "query metadata request failed"))?;
+
             let response = self
                 .inner
-                .query_metadata(request.into(), StreamingOptions::Streamed)
+                .query_metadata(
+                    CoreRequest::from_parts(metadata, extensions, body),
+                    StreamingOptions::Streamed,
+                )
                 .await
                 .map_err(|error| error.tonic_status())
                 .inspect_err(|status| error!(?status, "query metadata request failed"))?;
@@ -133,57 +149,38 @@ pub mod v1alpha {
             &self,
             request: Request<UpdateMetadataBatchRequest>,
         ) -> ResponseResult<Self::UpdateMetadataBatchStream> {
+            let (metadata, extensions, body) = CoreRequest::from(request).into_parts();
+            let body = update_metadata_batch_request(body)
+                .map_err(|error| error.tonic_status())
+                .inspect_err(|status| error!(?status, "update metadata batch request failed"))?;
+
             let response = self
                 .inner
-                .update_metadata_batch(request.into())
+                .update_metadata_batch(CoreRequest::from_parts(metadata, extensions, body))
                 .await
                 .map_err(|error| error.tonic_status())
                 .inspect_err(|status| error!(?status, "update metadata batch request failed"))?;
 
-            Ok(Response::new(paginate_results(response.results, |results| {
-                UpdateMetadataBatchResponse { results }
-            })))
+            Ok(Response::new(Box::pin(once(ready(Ok(response))))))
         }
 
         async fn delete_metadata_batch(
             &self,
             request: Request<DeleteMetadataBatchRequest>,
         ) -> ResponseResult<Self::DeleteMetadataBatchStream> {
+            let (metadata, extensions, body) = CoreRequest::from(request).into_parts();
+            let body = delete_metadata_batch_request(body)
+                .map_err(|error| error.tonic_status())
+                .inspect_err(|status| error!(?status, "delete metadata batch request failed"))?;
+
             let response = self
                 .inner
-                .delete_metadata_batch(request.into())
+                .delete_metadata_batch(CoreRequest::from_parts(metadata, extensions, body))
                 .await
                 .map_err(|error| error.tonic_status())
                 .inspect_err(|status| error!(?status, "delete metadata batch request failed"))?;
 
-            Ok(Response::new(paginate_results(response.results, |results| {
-                DeleteMetadataBatchResponse { results }
-            })))
+            Ok(Response::new(Box::pin(once(ready(Ok(response))))))
         }
-    }
-
-    fn paginate_results<T, F, P>(results: Vec<T>, map: F) -> BoxStream<'static, Result<P, Status>>
-    where
-        F: Fn(Vec<T>) -> P + Send + Sync + 'static,
-        T: Send + Sync + 'static,
-        P: Send + Sync + 'static,
-    {
-        Box::pin(try_stream! {
-            let mut results = results.into_iter();
-            while let Some(first) = results.next() {
-                let mut current = Vec::with_capacity(RESPONSE_PAGE_SIZE);
-                current.push(first);
-
-                while current.len() < RESPONSE_PAGE_SIZE {
-                    if let Some(next) = results.next() {
-                        current.push(next);
-                    } else {
-                        break;
-                    }
-                }
-
-                yield map(current);
-            }
-        })
     }
 }

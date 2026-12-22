@@ -3,6 +3,7 @@
 
 use async_trait::async_trait;
 
+use crate::utils::{check_pinned_etag, instance_etag, mismatch_is_missing, stream_mismatch_is_missing};
 use bytesize::ByteSize;
 use snafu::prelude::*;
 use storage_core_util::api_types::{ReadPart, ResourceInfo};
@@ -49,12 +50,15 @@ impl FileObject for Storage {
         let mut resource_address = Address::parse(&request.resource_address)?;
         let client = self.client(&mut resource_address).await?;
 
+        let resource_info = self.stat_sdk(&client, resource_address, additional_headers).await?;
+        // An etag-versioned address names the instance only while the object still has that etag.
+        check_pinned_etag(
+            &request.resource_address,
+            &instance_etag(&resource_info),
+            super::pinned_instance_gone,
+        )?;
         let response = StatResponse {
-            resource_info: Some(
-                self.stat_sdk(&client, resource_address, additional_headers)
-                    .await?
-                    .into(),
-            ),
+            resource_info: Some(resource_info.into()),
         };
         debug_limited!(?response);
 
@@ -84,6 +88,17 @@ impl FileObject for Storage {
             },
         };
         debug_limited!(?resource_info);
+        // An etag-versioned address names the instance only while the object still has that etag. The
+        // GET is pinned to the etag of the stat checked here, so an overwrite after it cannot serve
+        // other bytes.
+        check_pinned_etag(
+            &request.resource_address,
+            &instance_etag(&resource_info),
+            super::pinned_instance_gone,
+        )?;
+        // The GET is pinned to that etag: an overwrite after the check fails it with
+        // FAILED_PRECONDITION, which for an etag-versioned address means the instance is gone.
+        let pinned = storage_core_util::api_types::pinned_etag(&request.resource_address).is_some();
 
         self.read_sdk(
             &client,
@@ -104,6 +119,8 @@ impl FileObject for Storage {
             },
         )
         .await
+        .map(|stream| stream_mismatch_is_missing(pinned, stream, super::pinned_instance_gone))
+        .map_err(|error| mismatch_is_missing(pinned, error, super::pinned_instance_gone))
     }
 
     #[instrument(name = "s3::read", skip_all)]
@@ -137,6 +154,9 @@ impl FileObject for Storage {
             },
         };
         let resource_info = ResourceInfo {
+            resource_address: String::new(),
+            versioned_resource_address: None,
+            etag: String::new(),
             // Carry the native metadata the stat already surfaced (gated at the stat source);
             // an empty map when the backend has native metadata disabled.
             native_metadata: stat_result.native_metadata,
@@ -544,6 +564,13 @@ impl FileObject for Storage {
         // Validate the address and resolve the configured endpoint before answering (per the proto
         // contract: malformed addresses / unconfigured endpoints are explicit errors). No remote call.
         let mut address = Address::parse(&request.into_inner().resource_address)?;
+        // The query is about writing at the address, and a version is never a write target.
+        if address.is_versioned() {
+            return Err(error::Error::invalid_argument(format!(
+                "Versioned resource addresses are not supported for querying native metadata support: {address}"
+            ))
+            .into());
+        }
         let _client = self.client(&mut address).await?;
         // Report false in the pre-release state: native-metadata *writes* are not supported through this
         // API (every non-empty native_metadata write is rejected with UNIMPLEMENTED, coherent with this
@@ -708,6 +735,7 @@ mod strict_mode_tests {
 mod native_metadata_support_tests {
     use super::*;
     use crate::s3::service::Config;
+    use storage_core_protos::google;
 
     const ADDRESS: &str = "https://bucket.s3.us-east-1.amazonaws.com/key";
 
@@ -747,59 +775,83 @@ mod native_metadata_support_tests {
 
     #[tokio::test]
     async fn multipart_write_with_native_metadata_is_unimplemented() {
-        assert_eq!(
-            write_code(UploadPreference::Multipart).await,
-            tonic::Code::Unimplemented
-        );
+        assert_unsupported(write_error(UploadPreference::Multipart, string_metadata()).await);
     }
 
     #[tokio::test]
     async fn redirect_write_with_native_metadata_is_unimplemented() {
-        assert_eq!(write_code(UploadPreference::Redirect).await, tonic::Code::Unimplemented);
+        assert_unsupported(write_error(UploadPreference::Redirect, string_metadata()).await);
     }
 
     // Coherent-false: a direct-body write carrying native metadata is rejected too (not just
     // redirect/multipart), so the write surface matches the false capability.
     #[tokio::test]
     async fn direct_body_write_with_native_metadata_is_unimplemented() {
-        assert_eq!(write_code(UploadPreference::Body).await, tonic::Code::Unimplemented);
+        assert_unsupported(write_error(UploadPreference::Body, string_metadata()).await);
+    }
+
+    // Nothing is stored, so key and value constraints of the backend do not apply: any valid map,
+    // including non-string values and keys the backend could not store, is unsupported.
+    #[tokio::test]
+    async fn non_string_native_metadata_is_unimplemented() {
+        let metadata = storage_core_util::api_types::native_metadata_from_json(
+            r#"{"bad key":"v","number":42.5,"boolean":true,"object":{"list":["item",7,false,null]},"null":null}"#,
+        )
+        .expect("metadata parses");
+
+        assert_unsupported(write_error(UploadPreference::Body, metadata).await);
     }
 
     #[tokio::test]
-    async fn invalid_native_metadata_key_is_invalid_argument() {
-        let storage = storage(Some(true));
-        let data_future = Box::pin(async { Ok(bytes::Bytes::new()) });
-        let err = storage
-            .write(
-                Request::new(WriteParameters {
-                    destination_resource_address: ADDRESS.to_string(),
-                    native_metadata: storage_core_util::api_types::native_metadata_from_strings([(
-                        "bad key".to_string(),
-                        "v".to_string(),
-                    )]),
-                    data_object_size: 3,
-                    upload_preference: Some(UploadPreference::Body as i32),
-                    ..Default::default()
-                }),
-                data_future,
-            )
-            .await
-            .err()
-            .expect("a native metadata key the backend cannot represent must be rejected");
-        assert_eq!(err.tonic_status().code(), tonic::Code::InvalidArgument);
+    async fn non_finite_native_metadata_is_invalid_argument() {
+        let metadata = [(
+            "not_finite".to_string(),
+            google::protobuf::Value {
+                kind: Some(google::protobuf::value::Kind::NumberValue(f64::NAN)),
+            },
+        )]
+        .into();
+
+        let error = write_error(UploadPreference::Body, metadata).await;
+
+        assert_eq!(error.tonic_status().code(), tonic::Code::InvalidArgument);
     }
 
-    async fn write_code(preference: UploadPreference) -> tonic::Code {
+    #[tokio::test]
+    async fn native_metadata_support_rejects_versioned_addresses() {
+        for address in [format!("{ADDRESS}?version-id=1"), format!("{ADDRESS}?etag=0x1")] {
+            let error = storage(Some(true))
+                .get_native_metadata_support(Request::new(GetNativeMetadataSupportRequest {
+                    resource_address: address.clone(),
+                }))
+                .await
+                .expect_err("a versioned address must be rejected");
+
+            assert_eq!(error.tonic_status().code(), tonic::Code::InvalidArgument, "{address}");
+        }
+    }
+
+    fn string_metadata() -> std::collections::HashMap<String, google::protobuf::Value> {
+        storage_core_util::api_types::native_metadata_from_strings([("k".to_string(), "v".to_string())])
+    }
+
+    #[track_caller]
+    fn assert_unsupported(error: crate::traits::error::StorageError) {
+        assert_eq!(error.tonic_status().code(), tonic::Code::Unimplemented);
+        assert_eq!(error.http_status(), http::StatusCode::NOT_IMPLEMENTED);
+    }
+
+    async fn write_error(
+        preference: UploadPreference,
+        native_metadata: std::collections::HashMap<String, google::protobuf::Value>,
+    ) -> crate::traits::error::StorageError {
         let storage = storage(Some(true));
         let data_future = Box::pin(async { Ok(bytes::Bytes::new()) });
-        let err = storage
+        storage
             .write(
                 Request::new(WriteParameters {
                     destination_resource_address: ADDRESS.to_string(),
-                    native_metadata: storage_core_util::api_types::native_metadata_from_strings([(
-                        "k".to_string(),
-                        "v".to_string(),
-                    )]),
+                    native_metadata,
                     data_object_size: 3,
                     upload_preference: Some(preference as i32),
                     ..Default::default()
@@ -808,8 +860,7 @@ mod native_metadata_support_tests {
             )
             .await
             .err()
-            .expect("write carrying native metadata on a non-body path must fail");
-        err.tonic_status().code()
+            .expect("write carrying native metadata must fail")
     }
 }
 

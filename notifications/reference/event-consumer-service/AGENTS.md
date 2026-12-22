@@ -17,7 +17,7 @@ The Event Consumer Service lets clients subscribe to and consume events that the
 Both surfaces support consuming events from two queue types and managing durable queues:
 
 - **Durable queue** — explicitly created, persists across client disconnects, and buffers messages while the queue exists.
-- **Non-durable queue** — ephemeral per-connection, deleted on disconnect, with reconnect-token support for short-window reconnection.
+- **Non-durable queue** — created for one stream and kept for a short reconnect-grace window after the stream ends, then deleted. Any authenticated principal that presents a reconnect token can attach to its queue from any connection, and receives only the events its own permissions allow.
 
 This folder, `notifications/reference/event-consumer-service` in the `usd-content-workspace` repository, holds the reference implementation together with the published API contract. All paths below are relative to this folder. The contract consists of:
 
@@ -53,11 +53,11 @@ Start with `../../api/protos/nvidia/omniverse/notifications/consumer/v1beta/even
 
 - **`ConsumeDurableEvents`** — stream events from an existing durable queue. **Deprecated**: the server auto-acknowledges messages after a short delay, which leaves a window for message loss on disconnect. Use `ConsumeDurableEventsWithAcks` instead; this RPC will be removed in a future release.
 - **`ConsumeDurableEventsWithAcks`** — the recommended durable-consume RPC: a bidirectional stream that delivers events with per-message delivery tags and requires the client to acknowledge them explicitly, closing the auto-ack message-loss window. Unacknowledged messages are redelivered on reconnect a bounded number of times, then moved to a dead-letter queue.
-- **`ConsumeNonDurableEvents`** — stream events over an ephemeral queue, with reconnect-token support.
+- **`ConsumeNonDurableEvents`** — stream events over a non-durable queue: one created for the stream and kept for a reconnect-grace window after it ends, so a client can resume with its reconnect token, then deleted.
 - **`CreateDurableQueue`** — create a durable queue (optionally with a client-specified queue id).
-- **`UpdateDurableQueue`** — change a durable queue's filters.
+- **`UpdateDurableQueue`** — change a durable queue's filters to the complete set in `new_filter_groups`. The contract has two modes, chosen per deployment by whether the service uses the RabbitMQ management API (off by default): without it, the update diffs the client's `current_filter_groups` (its record of the queue's filters) against `new_filter_groups`, and an empty `new_filter_groups` is accepted; with it, the update replaces the queue's whole filter set from the broker's bindings, ignores `current_filter_groups`, and refuses an empty `new_filter_groups`. The proto comments and `openapi.yaml` state both. When you run the conformance suite, set `CONFORMANCE_MANAGEMENT_API_ENABLED` to the mode your implementation runs in (see `conformance_tests/README.md`).
 - **`DeleteDurableQueue`** — delete a durable queue.
-- **`ManageDeadLetteredEvents`** — a bidirectional stream for an operator to inspect and triage dead-lettered events across the deployment. The server streams each dead-lettered message and the client replies with a per-message action (replay, discard, or leave); the server streams back an outcome for each action.
+- **`ManageDeadLetteredEvents`** — a bidirectional stream for an operator to inspect and triage dead-lettered events across the deployment. The server streams each dead-lettered message and the client replies with a per-message action (replay, discard, or leave); the server streams back an outcome for each action on a message the session holds.
 
 If you are also implementing the REST surface, read `openapi.yaml`. It maps the same operations onto HTTP, using SSE for the streaming endpoints. The REST endpoints the conformance suite exercises include:
 
@@ -92,8 +92,6 @@ export CONFORMANCE_GRPC_ENDPOINT=localhost:50052
 export CONFORMANCE_REST_ENDPOINT=http://localhost:8000
 
 uv run run-conformance-tests
-# or equivalently:
-./run_tests.sh
 ```
 
 To spin up the suite in a container instead, use the bundled docker-compose flow documented in `conformance_tests/README.md`.
@@ -102,7 +100,7 @@ To spin up the suite in a container instead, use the bundled docker-compose flow
 
 The bundled `conformance_tests/` suite currently exercises only the five core RPCs (`ConsumeDurableEvents`, `ConsumeNonDurableEvents`, `CreateDurableQueue`, `UpdateDurableQueue`, `DeleteDurableQueue`) and their REST equivalents. It does **not** yet cover `ConsumeDurableEventsWithAcks` or `ManageDeadLetteredEvents`, so a green conformance run does not by itself prove those two RPCs are compatible — validate them with your own tests against the `.proto` contract.
 
-The suite verifies the **wire protocol** — message shapes, status codes, SSE event framing, and documented error responses for every RPC and endpoint it covers. It does **not** verify identity or authorization internals (how tokens are minted, signed, scoped, or mapped to permissions); it offers only an opt-in "anonymous request is rejected" check via `CONFORMANCE_AUTH_REQUIRED=true`. Full auth-layer conformance is a separate concern for your own integration tests. If your service runs with auth enabled, supply a bearer token via `CONFORMANCE_AUTH_TOKEN` so the happy-path requests are authorized; our own runs disable auth to sidestep this, and you may do the same.
+The suite verifies the **wire protocol** — message shapes, status codes, SSE event framing, and documented error responses for every RPC and endpoint it covers. It does **not** verify identity or authorization internals (how tokens are minted, signed, scoped, or mapped to permissions); it offers only an opt-in "anonymous request is rejected" check via `CONFORMANCE_AUTH_REQUIRED=true`. Full auth-layer conformance is a separate concern for your own integration tests. If your service runs with auth enabled, supply a bearer token via `CONFORMANCE_AUTH_TOKEN` so the happy-path requests are authorized; our own runs disable auth to sidestep this, and you may do the same. If it enforces per-queue durable-queue authorization, that token's principal needs durable-queue grants covering every queue (an unconstrained `resource`): the suite creates queues with server-assigned ids and expects `NOT_FOUND` for ids that have no queue — see `conformance_tests/README.md`.
 
 ### Gating merges on conformance
 
@@ -130,4 +128,4 @@ Use these terms consistently when reasoning about the contract:
 - **Event Consumer Service** — the service defined by this contract; the thing you are reimplementing.
 - **Event Aggregation Service** — the upstream service that publishes events to the broker. Out of scope for a consumer reimplementation.
 - **Durable queue** — explicitly created, persists across disconnects, buffers messages while it exists.
-- **Non-durable queue** — ephemeral per-connection, deleted on disconnect, with reconnect-token support.
+- **Non-durable queue** — created for one stream, kept for a short reconnect-grace window after the stream ends, then deleted. Any authenticated principal that presents a reconnect token can attach to its queue, and receives only the events its own permissions allow.

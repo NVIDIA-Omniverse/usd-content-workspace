@@ -9,15 +9,13 @@ weaken or disable the check.
 
 ## Scope
 
-- **Producer:** `crates/permission-auth/src/claim_rules.rs` — `parse_claim_rules` (L21–24),
-  `ClaimRules::evaluate` (L31–43), `ClaimRule::is_satisfied_by` (L124–145), `ClaimValue::matches` (L149–158),
-  `is_scalar` (L161–163), `contains` (L165–170), and rule validation in `RawClaimRule` / `TryFrom<RawClaimRule>`
-  (L187–236). Configuration lives in `crates/permission-auth/src/config.rs` (L80–87); enforcement is
-  `enforce_required_claims` in `crates/permission-auth/src/lib.rs` (L432–446), called from `opaque_auth_check`
-  (L406) and `decode_principal_from_key` (L485).
+- **Producer:** `crates/permission-auth/src/claim_rules.rs` — `parse_claim_rules`,
+  `ClaimRules::evaluate`, `ClaimRule::is_satisfied_by`, `ClaimValue::matches`,
+  `is_scalar`, `contains`, and rule validation in `RawClaimRule` / `TryFrom<RawClaimRule>`. Configuration lives in `crates/permission-auth/src/config.rs`; enforcement is
+  `enforce_required_claims` in `crates/permission-auth/src/lib.rs`, called from `opaque_auth_check` and `decode_principal_from_key`.
 - **Consumers:** the REST and gRPC authentication paths of `permission-service`, which call `verify_user_token`
-  for every authenticated request; `crates/permission-auth` is also consumed by other services through the
-  internal Cargo registry, which inherit the same field (empty by default).
+  for every authenticated request; `crates/permission-auth` is also consumed by other services as a library,
+  which inherit the same field (empty by default).
 - **Upstream dependencies:** the OpenID identity provider that issues the tokens (JWT modes) or answers
   `userinfo` (opaque mode); the Helm chart that renders `openId.requiredJwtClaims` into `JWT_REQUIRED_CLAIMS`
   with `toJson` (`helm/permission-service/templates/deployment.yaml`).
@@ -39,7 +37,7 @@ weaken or disable the check.
 
 - **Untrusted:** the bearer token and every claim in it until the token has been verified. The rules are
   evaluated only after verification succeeded — after signature, `exp`/`nbf`, `aud`, and `iss` checks for JWTs
-  (`lib.rs` L88), or after a successful `userinfo` response for opaque tokens.
+  (`lib.rs`), or after a successful `userinfo` response for opaque tokens.
 - **Trusted:** the identity provider as the source of claim values once the token is verified; the operator as
   the author of the rules; the Helm values file and the container environment.
 - **Deployment assumptions:** the IdP populates the claims the rules reference; only operators can change the
@@ -48,7 +46,7 @@ weaken or disable the check.
   - If the IdP stops emitting a referenced claim, every token fails the rule and the service rejects all
     callers (fail closed, visible as a spike of `401`s).
   - In `jwtuserinfo` mode the rules see only the JWT claims (they are enforced while decoding the JWT, before
-    `userinfo` is fetched and merged at `lib.rs` L99). A rule on a claim that only `userinfo` returns always fails; it cannot be satisfied by an
+    `userinfo` is fetched and merged at `lib.rs`). A rule on a claim that only `userinfo` returns always fails; it cannot be satisfied by an
     attacker, only by fixing the configuration.
   - In `opaque` mode the claim set is the `userinfo` response, so the rules are only as trustworthy as the
     `userinfo` endpoint and the TLS channel to it.
@@ -76,14 +74,14 @@ Non-goals:
 ## Design and rationale
 
 **Decision: evaluate rules on the verified claim set, at the two points where verification succeeds.**
-`enforce_required_claims` (`lib.rs` L432–446) runs right after a JWT passes decoding and validation
-(`lib.rs` L485, covering `jwt` and `jwtuserinfo`) and right after `userinfo` accepts an opaque token
-(`lib.rs` L406), before the principal is built. Evaluating earlier would act on unverified claims; evaluating
+`enforce_required_claims` (`lib.rs`) runs right after a JWT passes decoding and validation
+(`lib.rs`, covering `jwt` and `jwtuserinfo`) and right after `userinfo` accepts an opaque token
+(`lib.rs`), before the principal is built. Evaluating earlier would act on unverified claims; evaluating
 after the `userinfo` merge in `jwtuserinfo` would let `userinfo` data override token claims.
 
 **Decision: record rule rejections in the negative cache.** A rule verdict is deterministic for a given token
 and rule set, so `enforce_required_claims` calls `cache_invalid_token` before returning `Unauthorized`
-(`lib.rs` L442). Retries with the same token are answered from `invalid_tokens` for
+(`lib.rs`). Retries with the same token are answered from `invalid_tokens` for
 `invalid_token_cache_ttl` without re-verifying the signature or, in `opaque` mode, calling `userinfo` again —
 the same amplification bound that applies to tokens with invalid signatures (see `security/token-caching.md`).
 The negative cache keys on the keyed fingerprint only and stays separate from `valid_tokens`, so these
@@ -91,27 +89,27 @@ rejections cannot evict verified principals. Changing the rules requires a resta
 cache, so a cached rejection never outlives the rule set that produced it.
 
 **Decision: fail closed on missing, `null`, mistyped, or mis-shaped claims.** `is_satisfied_by` returns `false`
-for an absent or `null` claim before looking at the operator (`claim_rules.rs` L125–128). `notEquals` and
-`notIn` additionally require a scalar (`claim_rules.rs` L131–135), so a deny-list rule cannot be bypassed by an
+for an absent or `null` claim before looking at the operator (`claim_rules.rs`). `notEquals` and
+`notIn` additionally require a scalar (`claim_rules.rs`), so a deny-list rule cannot be bypassed by an
 IdP emitting the claim as an array or object. `ClaimValue::matches` compares only like types and uses
 `serde_json::Number::as_i64`, which returns `None` for floats and for integers above `i64::MAX`
-(serde_json 1.0.145 `src/number.rs` L130–146), so `3.0` never equals `3` and `u64::MAX` never wraps to `-1`.
+(serde_json 1.0.145 `src/number.rs`), so `3.0` never equals `3` and `u64::MAX` never wraps to `-1`.
 
 **Decision: array operators accept a single value as a one-element array.** RFC 7519 section 4.1.3 permits
 `aud` to be a single string when there is one audience, and IdPs vary in how they emit single-element lists.
-Treating a scalar as a one-element array in `contains` (`claim_rules.rs` L165–170) keeps `containsAny` usable
+Treating a scalar as a one-element array in `contains` (`claim_rules.rs`) keeps `containsAny` usable
 for such claims without widening what the rule accepts — the scalar still has to equal a configured value. The
 reverse (single-value operators accepting arrays) is deliberately not done: it would let `["allowed",
 "anything"]` satisfy `equals "allowed"` and turn `notIn` into "at least one element is not denied".
 
 **Decision: validate the configuration at startup.** `parse_claim_rules` is the clap value parser for
-`JWT_REQUIRED_CLAIMS` (`config.rs` L86). `RawClaimRule` uses `deny_unknown_fields`, operators are a closed
+`JWT_REQUIRED_CLAIMS` (`config.rs`). `RawClaimRule` uses `deny_unknown_fields`, operators are a closed
 enum, values must deserialize into string/integer/boolean, and `TryFrom<RawClaimRule>` enforces the operand
-each operator needs and rejects empty `values` and blank claim names (`claim_rules.rs` L187–236). A rule that
+each operator needs and rejects empty `values` and blank claim names (`claim_rules.rs`). A rule that
 is silently ignored would leave the service accepting tokens the operator believed were excluded.
 
 **Decision: log only the claim name and operator.** The rejection log in `enforce_required_claims` renders
-`ClaimRuleViolation`, which carries the claim name and operator but no claim values (`claim_rules.rs` L46–60),
+`ClaimRuleViolation`, which carries the claim name and operator but no claim values (`claim_rules.rs`),
 so group memberships or identifiers from rejected tokens are not written to logs.
 
 ## Accepted trade-offs
@@ -132,22 +130,20 @@ Reviewers should not re-raise these; each is **accepted**.
 ## Tests that lock this in
 
 - Operator × value-type tables, shape handling, and fail-closed cases — `crates/permission-auth/src/claim_rules.rs`:
-  `equals_matches_string_integer_and_boolean_claims` (L283), `not_equals_matches_string_integer_and_boolean_claims`
-  (L307), `in_matches_string_integer_and_boolean_claims` (L330), `not_in_matches_string_integer_and_boolean_claims`
-  (L349), `contains_matches_string_integer_and_boolean_claims` (L377),
-  `contains_any_matches_string_integer_and_boolean_claims` (L408),
-  `contains_all_matches_string_integer_and_boolean_claims` (L431),
-  `contains_all_accepts_scalar_claim_as_single_element_array` (L454), `exists_matches_any_present_non_null_claim`
-  (L463), `integers_outside_i64_range_never_match` (L480).
-- AND semantics and defaults — `sample_token_satisfies_every_documented_example` (L499),
-  `evaluate_requires_every_rule_to_pass` (L530), `empty_rules_accept_any_claims` (L547).
-- Startup validation — `parser_rejects_invalid_rules` (L569), `parser_error_explains_operand_requirement` (L607),
-  `rules_round_trip_through_serialization` (L618).
+  `equals_matches_string_integer_and_boolean_claims`, `not_equals_matches_string_integer_and_boolean_claims`,
+  `in_matches_string_integer_and_boolean_claims`, `not_in_matches_string_integer_and_boolean_claims`,
+  `contains_matches_string_integer_and_boolean_claims`, `contains_any_matches_string_integer_and_boolean_claims`,
+  `contains_all_matches_string_integer_and_boolean_claims`,
+  `contains_all_accepts_scalar_claim_as_single_element_array`, `exists_matches_any_present_non_null_claim`,
+  `integers_outside_i64_range_never_match`.
+- AND semantics and defaults — `sample_token_satisfies_every_documented_example`,
+  `evaluate_requires_every_rule_to_pass`, `empty_rules_accept_any_claims`.
+- Startup validation — `parser_rejects_invalid_rules`, `parser_error_explains_operand_requirement`,
+  `rules_round_trip_through_serialization`.
 - Enforcement and negative caching — `enforce_required_claims_accepts_satisfying_claims_without_caching` and
-  `enforce_required_claims_rejects_and_caches_violating_token` in `crates/permission-auth/src/lib.rs` (L849,
-  L862); `test_jwt_required_claims_are_enforced` (L3535) and
-  `test_opaque_token_violating_required_claims_is_negative_cached` (L3572, a single `userinfo` call for two
-  requests) in `crates/permission-service/src/tests.rs`.
+  `enforce_required_claims_rejects_and_caches_violating_token` in `crates/permission-auth/src/lib.rs`;
+  `test_jwt_required_claims_are_enforced` and `test_opaque_token_violating_required_claims_is_negative_cached` (a
+  single `userinfo` call for two requests) in `crates/permission-service/src/tests.rs`.
 
 ## See also
 

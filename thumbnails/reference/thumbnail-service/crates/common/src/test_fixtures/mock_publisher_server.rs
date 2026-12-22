@@ -44,6 +44,7 @@ use tonic::{Request, Response, Status};
 /// One event the service published.
 #[derive(Clone, Debug)]
 pub struct PublishedEvent {
+    pub headers: tonic::codegen::http::HeaderMap,
     pub event_type: String,
     pub resource_id: String,
     pub message: serde_json::Value,
@@ -60,7 +61,7 @@ pub struct PublishedEvent {
 
 impl PublishedEvent {
     /// A string out of the event message by JSON pointer, e.g.
-    /// `/thumbnail/resource_address`. The message is the nested ADR 0002 shape, so
+    /// `/thumbnail/resource_address`. The message has nested resource objects, so
     /// most fields of interest are a level down.
     pub fn message_str(&self, pointer: &str) -> Option<&str> {
         self.message
@@ -106,6 +107,19 @@ struct RecordingPublisher {
     answered: Arc<Mutex<usize>>,
 }
 
+struct ReplaceTokenOnRefresh {
+    token: Arc<Mutex<Option<thumbnail_auth::Token>>>,
+    refreshed: String,
+}
+
+#[tonic::async_trait]
+impl thumbnail_auth::TokenRefresher for ReplaceTokenOnRefresh {
+    async fn refresh(&self) {
+        *self.token.lock().expect("test token lock") =
+            Some(thumbnail_auth::Token::new(self.refreshed.clone(), 3600));
+    }
+}
+
 /// A header from the request metadata, as a `String` a test can compare.
 fn header(metadata: &tonic::metadata::MetadataMap, name: &str) -> Option<String> {
     metadata
@@ -133,6 +147,7 @@ impl RecordingPublisher {
             .lock()
             .expect("published-event log must not be poisoned")
             .push(PublishedEvent {
+                headers: metadata.clone().into_headers(),
                 event_type: event.event_type,
                 resource_id: event
                     .resource
@@ -255,6 +270,25 @@ impl MockPublisherServer {
     }
 
     pub async fn start_with(behavior: PublisherBehavior) -> Self {
+        Self::start_configured(behavior, None).await
+    }
+
+    /// Enforce a peer's HTTP/2 header-list limit before the recorder is called.
+    pub async fn start_with_header_limit(max_header_list_size: u32) -> Self {
+        Self::start_configured(PublisherBehavior::Succeed, Some(max_header_list_size)).await
+    }
+
+    pub async fn start_with_behavior_and_header_limit(
+        behavior: PublisherBehavior,
+        max_header_list_size: u32,
+    ) -> Self {
+        Self::start_configured(behavior, Some(max_header_list_size)).await
+    }
+
+    async fn start_configured(
+        behavior: PublisherBehavior,
+        max_header_list_size: Option<u32>,
+    ) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("mock publisher server must bind an ephemeral loopback port");
@@ -271,7 +305,11 @@ impl MockPublisherServer {
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let server_task = tokio::spawn(async move {
-            let _ = tonic::transport::Server::builder()
+            let mut server = tonic::transport::Server::builder();
+            if let Some(limit) = max_header_list_size {
+                server = server.http2_max_header_list_size(limit);
+            }
+            let _ = server
                 .add_service(EventPublishingServiceServer::new(service))
                 .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
                     let _ = shutdown_rx.await;
@@ -306,6 +344,37 @@ impl MockPublisherServer {
         Arc::new(crate::outbound::OutboundClients {
             event_publishing_channel: Some(channel),
             ..crate::outbound::OutboundClients::for_tests_with_token_refresh()
+        })
+    }
+
+    /// Use credentials of different sizes across the production refresh path.
+    pub fn outbound_with_refreshing_token(
+        &self,
+        initial: &str,
+        refreshed: &str,
+    ) -> Arc<crate::outbound::OutboundClients> {
+        use thumbnail_auth::{AuthInterceptor, ClientCredentialsInterceptor, Token, TokenManager};
+        let manager = Arc::new(TokenManager::new(
+            Arc::new(reqwest::Client::new()),
+            "test-client".into(),
+            "test-secret".into(),
+            "test-scope".into(),
+            "http://127.0.0.1/token".into(),
+            Default::default(),
+            Default::default(),
+        ));
+        let token = manager.get_token_handle();
+        *token.lock().expect("test token lock") = Some(Token::new(initial.to_string(), 3600));
+        Arc::new(crate::outbound::OutboundClients {
+            interceptor: AuthInterceptor::ClientCredentials(ClientCredentialsInterceptor::new(
+                token.clone(),
+            )),
+            token_gate: crate::auth::TokenGate::client_credentials(manager),
+            refresher: Arc::new(ReplaceTokenOnRefresh {
+                token,
+                refreshed: refreshed.to_string(),
+            }),
+            ..crate::outbound::OutboundClients::for_tests_publishing_to(self.addr)
         })
     }
 

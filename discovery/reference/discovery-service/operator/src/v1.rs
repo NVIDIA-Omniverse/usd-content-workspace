@@ -181,6 +181,7 @@ mod tests {
     fn service(name: &str, rest: Option<RestBlock>, grpc: Option<GrpcBlock>) -> ServiceInfo {
         ServiceInfo {
             name: name.to_string(),
+            version: None,
             capability_source: CapabilitySource::Grpc,
             rest,
             grpc,

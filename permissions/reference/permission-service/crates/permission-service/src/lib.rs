@@ -22,6 +22,7 @@ pub mod http;
 pub mod metrics;
 pub mod pool;
 pub mod service;
+pub mod shutdown;
 pub mod state;
 pub mod traces;
 pub mod url_remapper;

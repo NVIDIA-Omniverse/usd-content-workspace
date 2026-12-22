@@ -46,7 +46,7 @@
 //! `Internal` (or the specific code under test, like `Unauthenticated`) to keep tests
 //! fast and deterministic; use a retryable code only when retry itself is the subject.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -58,8 +58,9 @@ use storage_proto::nvidia::omniverse::storage::metadata::v1alpha::metadata_servi
 use storage_proto::nvidia::omniverse::storage::metadata::v1alpha::{
     DeleteMetadataBatchRequest, DeleteMetadataBatchResponse, DeleteMetadataRequest,
     DeleteMetadataResponse, GetMetadataBatchRequest, GetMetadataBatchResponse, GetMetadataRequest,
-    GetMetadataResponse, QueryMetadataRequest, QueryMetadataResponse, UpdateMetadataBatchRequest,
-    UpdateMetadataBatchResponse, UpdateMetadataRequest, UpdateMetadataResponse, UserMetadataValue,
+    GetMetadataResponse, QueryMetadataRequest, QueryMetadataResponse, QueryMetadataResponseEntry,
+    UpdateMetadataBatchRequest, UpdateMetadataBatchResponse, UpdateMetadataRequest,
+    UpdateMetadataResponse, UserMetadataValue,
 };
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::Server;
@@ -69,6 +70,7 @@ use tonic::{Code, Request, Response, Status};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MetadataOp {
     Get,
+    Query,
     Update,
     Delete,
 }
@@ -89,8 +91,10 @@ pub enum FileOp {
 /// One recorded file-object call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecordedFileCall {
+    pub headers: tonic::codegen::http::HeaderMap,
     pub op: FileOp,
     pub address: String,
+    pub authorization: Option<String>,
 }
 
 /// The identity the double reports for a blob at `address`.
@@ -104,9 +108,10 @@ pub fn mock_identity_for(address: &str) -> String {
 /// One recorded call, for asserting what the code under test actually did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecordedCall {
+    pub headers: tonic::codegen::http::HeaderMap,
     pub op: MetadataOp,
     pub address: String,
-    /// The metadata key. `None` for `Get`, which enumerates rather than naming a key.
+    /// The metadata key. `None` for streamed queries and multi-key unary reads.
     pub key: Option<String>,
     /// The W3C `traceparent` that arrived, if any.
     ///
@@ -126,6 +131,7 @@ pub struct RecordedCall {
 /// A fault to raise instead of performing the operation.
 #[derive(Clone, Debug)]
 struct Fault {
+    skip: usize,
     code: Code,
     /// Faults left to raise. `None` raises the fault on every matching call, which is
     /// what a genuinely broken upstream looks like; `Some(n)` lets a test fail the
@@ -136,12 +142,47 @@ struct Fault {
 /// Address plus optional key a fault is scoped to. A `None` key matches any key for
 /// that address, so a test can break a whole resource in one line.
 type FaultKey = (MetadataOp, String, Option<String>);
+/// One step in an address-scoped streamed metadata response.
+pub enum MetadataQueryStep {
+    /// Send a response page or terminate with a gRPC status.
+    Page(Result<QueryMetadataResponse, Code>),
+    /// Stay quiet without completing the response stream.
+    Wait(std::time::Duration),
+    /// Never complete; stop the producer when the client cancels the stream.
+    Stall,
+}
+
+type QueryStreamScript = Vec<MetadataQueryStep>;
 
 #[derive(Default)]
 struct MockStorageState {
     /// address -> key -> value.
     metadata: HashMap<String, HashMap<String, serde_json::Value>>,
+    /// Wire values that JSON cannot represent, for metadata-reader failure cases.
+    metadata_read_overrides: HashMap<(String, String), prost_types::Value>,
+    /// One-shot gates that hold enumeration after signaling that it has arrived.
+    metadata_enumeration_gates: HashMap<
+        String,
+        (
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        ),
+    >,
+    /// One-shot gates before committing an exact metadata write.
+    metadata_update_gates: HashMap<
+        (String, String),
+        (
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        ),
+    >,
     faults: HashMap<FaultKey, Fault>,
+    /// Preserve the location variant and namespace for wire-contract assertions.
+    query_requests: Vec<(String, QueryMetadataRequest)>,
+    /// One script per attempt, allowing a retry to observe different metadata.
+    query_stream_scripts: HashMap<String, VecDeque<QueryStreamScript>>,
+    /// One-shot failures after the first normal query page.
+    query_stream_faults: HashMap<String, Code>,
     /// Address-scoped terminal errors sent after a batch response.
     delete_batch_stream_faults: HashMap<String, Code>,
     /// Bearer tokens the downstream rejects as unauthenticated, whatever the call.
@@ -153,6 +194,7 @@ struct MockStorageState {
     /// reply, and the case worth testing is the peer that does not reply at all —
     /// which connect timeouts and keepalive both miss.
     file_stalls: HashSet<(FileOp, String)>,
+    metadata_stalls: HashSet<(MetadataOp, String)>,
 
     /// address -> bytes, for the file-object side of the double.
     blobs: HashMap<String, Vec<u8>>,
@@ -170,9 +212,46 @@ struct MockStorageState {
 pub struct MockStorageServer {
     addr: SocketAddr,
     state: Arc<Mutex<MockStorageState>>,
+    server_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl MockStorageServer {
+    /// An isolated peer with a transport-enforced HTTP/2 header-list limit.
+    /// Its task stops when this fixture is dropped; the shared default fixture
+    /// keeps its original limit and lifetime.
+    pub async fn start_with_header_limit(max_header_list_size: u32) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = Arc::new(Mutex::new(MockStorageState::default()));
+        let server_state = state.clone();
+        let server_task = tokio::spawn(async move {
+            Server::builder()
+                .http2_max_header_list_size(max_header_list_size)
+                .add_service(MetadataServiceServer::new(MockMetadataService {
+                    state: server_state.clone(),
+                }))
+                .add_service(
+                    fileobject::file_object_service_server::FileObjectServiceServer::new(
+                        MockFileObjectService {
+                            state: server_state,
+                        },
+                    ),
+                )
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await
+                .expect("mock storage server must serve");
+        });
+        Self {
+            addr,
+            state,
+            server_task: Some(server_task),
+        }
+    }
+
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
     /// The metadata stored for one address, as a disassociation operation would enumerate it.
     pub fn metadata(&self, address: &str) -> HashMap<String, serde_json::Value> {
         self.lock()
@@ -197,6 +276,62 @@ impl MockStorageServer {
             .entry(address.to_string())
             .or_default()
             .insert(key.to_string(), value);
+    }
+
+    /// Override a key's read response with an exact protobuf value, including
+    /// malformed nested values that cannot be seeded through JSON.
+    pub fn override_metadata_read(&self, address: &str, key: &str, value: prost_types::Value) {
+        self.lock()
+            .metadata_read_overrides
+            .insert((address.to_string(), key.to_string()), value);
+    }
+
+    /// Hold the next metadata enumeration for this address. The receiver signals
+    /// arrival; sending or dropping the sender releases the held RPC. Single-key
+    /// reads remain unaffected, so an association can reach its post-write prune.
+    pub fn gate_metadata_enumeration(
+        &self,
+        address: &str,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        self.lock()
+            .metadata_enumeration_gates
+            .insert(address.to_string(), (entered_tx, release_rx));
+        (entered_rx, release_tx)
+    }
+
+    /// Hold an exact metadata write before commit, signaling when it arrives.
+    /// Release is explicit so tests can inspect a partially written association
+    /// across the caller's deadline without using sleeps to locate the write.
+    pub fn gate_metadata_update(
+        &self,
+        address: &str,
+        key: &str,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        self.lock().metadata_update_gates.insert(
+            (address.to_string(), key.to_string()),
+            (entered_tx, release_rx),
+        );
+        (entered_rx, release_tx)
+    }
+
+    /// Reset one test-owned address without changing its faults or call history.
+    pub fn clear_metadata(&self, address: &str) {
+        self.lock().metadata.remove(address);
+    }
+
+    /// Accept and record a metadata call without answering it.
+    pub fn stall_metadata(&self, op: MetadataOp, address: &str) {
+        self.lock().metadata_stalls.insert((op, address.to_owned()));
     }
 
     /// Fail every matching call with `code` until [`Self::clear_faults`].
@@ -239,6 +374,45 @@ impl MockStorageServer {
         self.lock()
             .delete_batch_stream_faults
             .insert(address.to_string(), code);
+    }
+
+    /// Script the next query attempt. Subsequent attempts read normal metadata.
+    pub fn queue_metadata_query_stream(
+        &self,
+        address: &str,
+        pages: Vec<Result<QueryMetadataResponse, Code>>,
+    ) {
+        self.queue_metadata_query_steps(
+            address,
+            pages.into_iter().map(MetadataQueryStep::Page).collect(),
+        );
+    }
+
+    /// Script page delivery, delays, and stalls for the next query attempt.
+    /// Later attempts use the next script or the normal stored metadata.
+    pub fn queue_metadata_query_steps(&self, address: &str, steps: Vec<MetadataQueryStep>) {
+        self.lock()
+            .query_stream_scripts
+            .entry(address.to_string())
+            .or_default()
+            .push_back(steps);
+    }
+
+    /// Fail the next query stream after its first normal response page.
+    pub fn fail_metadata_query_stream(&self, address: &str, code: Code) {
+        self.lock()
+            .query_stream_faults
+            .insert(address.to_string(), code);
+    }
+
+    /// Query request bodies received for this test-owned resource.
+    pub fn query_requests_for(&self, address: &str) -> Vec<QueryMetadataRequest> {
+        self.lock()
+            .query_requests
+            .iter()
+            .filter(|(queried, _)| queried == address)
+            .map(|(_, request)| request.clone())
+            .collect()
     }
 
     /// Every call the double has served, in order, for the given address.
@@ -321,14 +495,42 @@ impl MockStorageServer {
     ) {
         self.lock().faults.insert(
             (op, address.to_string(), key.map(|k| k.to_string())),
-            Fault { code, remaining },
+            Fault {
+                code,
+                remaining,
+                skip: 0,
+            },
+        );
+    }
+
+    /// Fail only after successful calls to this exact key (for compensation tests).
+    pub fn fail_after(
+        &self,
+        op: MetadataOp,
+        address: &str,
+        key: &str,
+        successful_calls: usize,
+        code: Code,
+    ) {
+        self.lock().faults.insert(
+            (op, address.to_string(), Some(key.to_string())),
+            Fault {
+                code,
+                remaining: None,
+                skip: successful_calls,
+            },
         );
     }
 
     fn insert_file_fault(&self, op: FileOp, address: &str, code: Code, remaining: Option<usize>) {
-        self.lock()
-            .file_faults
-            .insert((op, address.to_string()), Fault { code, remaining });
+        self.lock().file_faults.insert(
+            (op, address.to_string()),
+            Fault {
+                code,
+                remaining,
+                skip: 0,
+            },
+        );
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, MockStorageState> {
@@ -351,6 +553,10 @@ impl MockStorageState {
             let Some(fault) = self.faults.get_mut(&fault_key) else {
                 continue;
             };
+            if fault.skip > 0 {
+                fault.skip -= 1;
+                continue;
+            }
             let code = fault.code;
             match &mut fault.remaining {
                 Some(0) => continue,
@@ -363,10 +569,18 @@ impl MockStorageState {
     }
 
     /// Record a file-object call and consume any fault armed for it.
-    fn admit_file(&mut self, op: FileOp, address: &str) -> Option<Code> {
+    fn admit_file(
+        &mut self,
+        op: FileOp,
+        address: &str,
+        headers: tonic::codegen::http::HeaderMap,
+        authorization: Option<String>,
+    ) -> Option<Code> {
         self.file_calls.push(RecordedFileCall {
+            headers,
             op,
             address: address.to_string(),
+            authorization,
         });
 
         let fault = self.file_faults.get_mut(&(op, address.to_string()))?;
@@ -399,6 +613,7 @@ impl MockMetadataService {
         let mut state = self.lock();
 
         state.calls.push(RecordedCall {
+            headers: request.metadata().clone().into_headers(),
             op,
             address: address.to_string(),
             key: key.map(|k| k.to_string()),
@@ -413,10 +628,72 @@ impl MockMetadataService {
             return Err(Status::unauthenticated("mock storage: token rejected"));
         }
 
-        match state.take_fault(op, address, key) {
+        match state.take_fault(
+            op,
+            address,
+            if op == MetadataOp::Get {
+                key.or(Some(""))
+            } else {
+                key
+            },
+        ) {
             Some(code) => Err(Status::new(code, "mock storage: injected fault")),
             None => Ok(()),
         }
+    }
+
+    async fn maybe_stall(&self, op: MetadataOp, address: &str) {
+        let stalled = self
+            .lock()
+            .metadata_stalls
+            .contains(&(op, address.to_owned()));
+        if stalled {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    fn metadata_values(
+        &self,
+        address: &str,
+        requested_keys: &[String],
+    ) -> HashMap<String, UserMetadataValue> {
+        let stored = self
+            .lock()
+            .metadata
+            .get(address)
+            .cloned()
+            .unwrap_or_default();
+
+        let mut user_metadata: HashMap<_, _> = stored
+            .into_iter()
+            .filter(|(key, _)| requested_keys.is_empty() || requested_keys.contains(key))
+            .map(|(key, value)| {
+                let value = crate::utils::json_to_prost_value(&value)
+                    .expect("seeded mock storage metadata must convert to a proto value");
+                (
+                    key,
+                    UserMetadataValue {
+                        value: Some(value),
+                        etag: "mock-etag".to_string(),
+                    },
+                )
+            })
+            .collect();
+        for ((override_address, key), value) in &self.lock().metadata_read_overrides {
+            if override_address == address
+                && (requested_keys.is_empty() || requested_keys.contains(key))
+            {
+                user_metadata.insert(
+                    key.clone(),
+                    UserMetadataValue {
+                        value: Some(value.clone()),
+                        etag: "mock-etag".to_string(),
+                    },
+                );
+            }
+        }
+
+        user_metadata
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, MockStorageState> {
@@ -450,31 +727,36 @@ impl MetadataService for MockMetadataService {
         request: Request<GetMetadataRequest>,
     ) -> Result<Response<GetMetadataResponse>, Status> {
         let address = request.get_ref().uri.clone();
-        self.admit(&request, MetadataOp::Get, &address, None)?;
+        self.admit(
+            &request,
+            MetadataOp::Get,
+            &address,
+            if request.get_ref().user_metadata_keys.len() == 1 {
+                request
+                    .get_ref()
+                    .user_metadata_keys
+                    .first()
+                    .map(String::as_str)
+            } else {
+                None
+            },
+        )?;
+        self.maybe_stall(MetadataOp::Get, &address).await;
 
         let requested_keys = &request.get_ref().user_metadata_keys;
-        let stored = self
-            .lock()
-            .metadata
-            .get(&address)
-            .cloned()
-            .unwrap_or_default();
-
-        let user_metadata = stored
-            .into_iter()
-            .filter(|(key, _)| requested_keys.is_empty() || requested_keys.contains(key))
-            .map(|(key, value)| {
-                let value = crate::utils::json_to_prost_value(&value)
-                    .expect("seeded mock storage metadata must convert to a proto value");
-                (
-                    key,
-                    UserMetadataValue {
-                        value: Some(value),
-                        etag: "mock-etag".to_string(),
-                    },
-                )
-            })
-            .collect();
+        if requested_keys.is_empty() {
+            let gate = self.lock().metadata_enumeration_gates.remove(&address);
+            if let Some((entered, release)) = gate {
+                let _ = entered.send(());
+                let _ = release.await;
+            }
+        }
+        let user_metadata = self.metadata_values(&address, requested_keys);
+        if user_metadata.len() > 100 {
+            return Err(Status::invalid_argument(
+                "mock storage: response is too large",
+            ));
+        }
 
         Ok(Response::new(GetMetadataResponse { user_metadata }))
     }
@@ -486,6 +768,15 @@ impl MetadataService for MockMetadataService {
         let address = request.get_ref().uri.clone();
         let key = request.get_ref().user_metadata_key.clone();
         self.admit(&request, MetadataOp::Update, &address, Some(&key))?;
+        self.maybe_stall(MetadataOp::Update, &address).await;
+        let gate = self
+            .lock()
+            .metadata_update_gates
+            .remove(&(address.clone(), key.clone()));
+        if let Some((entered, release)) = gate {
+            let _ = entered.send(());
+            let _ = release.await;
+        }
 
         let value = request
             .get_ref()
@@ -512,6 +803,7 @@ impl MetadataService for MockMetadataService {
         let address = request.get_ref().uri.clone();
         let key = request.get_ref().user_metadata_key.clone();
         self.admit(&request, MetadataOp::Delete, &address, Some(&key))?;
+        self.maybe_stall(MetadataOp::Delete, &address).await;
 
         let removed = self
             .lock()
@@ -539,13 +831,105 @@ impl MetadataService for MockMetadataService {
         Err(Status::unimplemented("mock: get_metadata_batch"))
     }
 
-    type QueryMetadataStream = futures_util::stream::Empty<Result<QueryMetadataResponse, Status>>;
+    type QueryMetadataStream =
+        tokio_stream::wrappers::ReceiverStream<Result<QueryMetadataResponse, Status>>;
 
     async fn query_metadata(
         &self,
-        _request: Request<QueryMetadataRequest>,
+        request: Request<QueryMetadataRequest>,
     ) -> Result<Response<Self::QueryMetadataStream>, Status> {
-        Err(Status::unimplemented("mock: query_metadata"))
+        use storage_proto::nvidia::omniverse::storage::metadata::v1alpha::resource_location::Resource;
+        let address = match request
+            .get_ref()
+            .resource_location
+            .as_ref()
+            .and_then(|location| location.resource.as_ref())
+        {
+            Some(Resource::ResourceAddress(address)) => address.clone(),
+            Some(Resource::ResourceIdentity(identity)) => self
+                .lock()
+                .identities
+                .get(&identity.encoded_identity)
+                .cloned()
+                // Match FileObject.Read: unregistered identities remain usable
+                // as fixture addresses, without guessing how identities encode URIs.
+                .unwrap_or_else(|| identity.encoded_identity.clone()),
+            Some(Resource::FolderAddress(folder)) => folder.uri.clone(),
+            None => return Err(Status::invalid_argument("mock: missing resource location")),
+        };
+        self.lock()
+            .query_requests
+            .push((address.clone(), request.get_ref().clone()));
+        self.admit(&request, MetadataOp::Query, &address, None)?;
+        self.maybe_stall(MetadataOp::Query, &address).await;
+        let gate = self.lock().metadata_enumeration_gates.remove(&address);
+        if let Some((entered, release)) = gate {
+            let _ = entered.send(());
+            let _ = release.await;
+        }
+
+        let scripted = self
+            .lock()
+            .query_stream_scripts
+            .get_mut(&address)
+            .and_then(VecDeque::pop_front);
+        let steps = if let Some(scripted) = scripted {
+            scripted
+        } else {
+            let mut entries: Vec<_> = self.metadata_values(&address, &[]).into_iter().collect();
+            entries.sort_by(|(left, _), (right, _)| left.cmp(right));
+            let mut pages: Vec<_> = entries
+                .chunks(50)
+                .map(|entries| {
+                    Ok(QueryMetadataResponse {
+                        results: entries
+                            .iter()
+                            .map(|(key, value)| QueryMetadataResponseEntry {
+                                user_metadata_key: key.clone(),
+                                user_metadata: Some(value.clone()),
+                            })
+                            .collect(),
+                    })
+                })
+                .collect();
+            if let Some(code) = self.lock().query_stream_faults.remove(&address) {
+                pages.truncate(1);
+                if pages.is_empty() {
+                    pages.push(Ok(QueryMetadataResponse { results: vec![] }));
+                }
+                pages.push(Err(code));
+            }
+            pages.into_iter().map(MetadataQueryStep::Page).collect()
+        };
+
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tokio::spawn(async move {
+            for step in steps {
+                match step {
+                    MetadataQueryStep::Page(page) => {
+                        let response = page.map_err(|code| {
+                            Status::new(code, "mock storage: injected query stream fault")
+                        });
+                        if tx.send(response).await.is_err() {
+                            return;
+                        }
+                    }
+                    MetadataQueryStep::Wait(delay) => {
+                        tokio::select! {
+                            () = tokio::time::sleep(delay) => {}
+                            () = tx.closed() => return,
+                        }
+                    }
+                    MetadataQueryStep::Stall => {
+                        tx.closed().await;
+                        return;
+                    }
+                }
+            }
+        });
+        Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
+            rx,
+        )))
     }
 
     type UpdateMetadataBatchStream =
@@ -588,6 +972,7 @@ impl MetadataService for MockMetadataService {
         let traceparent = raw_header(&request, "traceparent");
         let authorization = raw_header(&request, "authorization");
 
+        let headers = request.metadata().clone().into_headers();
         let entries = request.into_inner().requests;
         let mut results = Vec::with_capacity(entries.len());
         let mut stream_fault = None;
@@ -612,6 +997,7 @@ impl MetadataService for MockMetadataService {
             let fault = {
                 let mut state = self.lock();
                 state.calls.push(RecordedCall {
+                    headers: headers.clone(),
                     op: MetadataOp::Delete,
                     address: address.clone(),
                     key: Some(key.clone()),
@@ -722,14 +1108,21 @@ impl MockFileObjectService {
                 .is_some_and(|token| state.rejected_tokens.remove(token))
             {
                 state.file_calls.push(RecordedFileCall {
+                    headers: request.metadata().clone().into_headers(),
                     op,
                     address: address.to_string(),
+                    authorization: raw_header(request, "authorization"),
                 });
                 return Err(Status::unauthenticated("mock storage: token rejected"));
             }
 
             let stalled = state.file_stalls.contains(&(op, address.to_string()));
-            let fault = state.admit_file(op, address);
+            let fault = state.admit_file(
+                op,
+                address,
+                request.metadata().clone().into_headers(),
+                raw_header(request, "authorization"),
+            );
             (stalled, fault)
         };
 
@@ -850,6 +1243,8 @@ impl fileobject::file_object_service_server::FileObjectService for MockFileObjec
         use fileobject::{write_request::WriteRequestType, write_response::WriteResponseType};
 
         let token = bearer_token(&request);
+        let headers = request.metadata().clone().into_headers();
+        let authorization = raw_header(&request, "authorization");
         let mut stream = request.into_inner();
 
         let mut destination: Option<String> = None;
@@ -867,14 +1262,27 @@ impl fileobject::file_object_service_server::FileObjectService for MockFileObjec
                             .is_some_and(|token| state.rejected_tokens.remove(token))
                         {
                             state.file_calls.push(RecordedFileCall {
+                                headers: headers.clone(),
                                 op: FileOp::Write,
                                 address,
+                                authorization: authorization.clone(),
                             });
                             return Err(Status::unauthenticated("mock storage: token rejected"));
                         }
-                        if let Some(code) = state.admit_file(FileOp::Write, &address) {
+                        if let Some(code) = state.admit_file(
+                            FileOp::Write,
+                            &address,
+                            headers.clone(),
+                            authorization.clone(),
+                        ) {
                             return Err(Status::new(code, "mock storage: injected fault"));
                         }
+                    }
+                    let stalled = self.lock().file_stalls.contains(&(FileOp::Write, address));
+                    if stalled {
+                        // Honor the same scripted stall as unary/Read calls without
+                        // retaining the shared fixture lock while the request waits.
+                        std::future::pending::<()>().await;
                     }
                     declared_size = params.data_object_size;
                     destination = Some(params.destination_resource_address);
@@ -1095,8 +1503,20 @@ pub(super) fn start_mock_storage() -> SocketAddr {
     let addr = addr_rx
         .recv()
         .expect("mock storage server must report its bound address");
-    let _ = MOCK_STORAGE.set(MockStorageServer { addr, state });
+    let _ = MOCK_STORAGE.set(MockStorageServer {
+        addr,
+        state,
+        server_task: None,
+    });
     addr
+}
+
+impl Drop for MockStorageServer {
+    fn drop(&mut self) {
+        if let Some(task) = &self.server_task {
+            task.abort();
+        }
+    }
 }
 
 /// A resource address no other test will use.

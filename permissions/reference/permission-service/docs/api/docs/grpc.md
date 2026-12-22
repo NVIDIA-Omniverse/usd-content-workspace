@@ -15,7 +15,11 @@ Service: `nvidia.omniverse.permission.v1beta.PermissionService`.
 | `CheckPermission` | `CheckPermissionRequest` | `CheckPermissionResponse` | Checks whether a principal is allowed to perform a single action on a resource. Equivalent to `POST /v1beta/authorization/`. |
 | `CheckPermissionBatch` | `CheckPermissionBatchRequest` | `CheckPermissionBatchResponse` | Checks whether a principal is allowed to perform several actions in one request. Equivalent to `POST /v1beta/authorization/batch/`. |
 
-The `decisions` field of `CheckPermissionBatchResponse` contains exactly one `ResourceActionDecisionBatch` per request batch, in order; the `results` within each batch follow the order of the actions in that batch. Each `ResourceActionDecision` MUST set `action` and `service` to echo the request values. `summary` is present only when `condition` is `CONDITION_OR` or `CONDITION_AND`.
+The `decisions` field of `CheckPermissionBatchResponse` contains exactly one `ResourceActionDecisionBatch` per request batch, in order; the `results` within each batch follow the order of the actions in that batch. Each `ResourceActionDecision` MUST set `action` and `service` to echo the request values. A batch MAY list the same action more than once; each copy has its own `ResourceActionDecision`, and all copies MUST carry the same decision, so a later copy is never reported as `DECISION_SKIP` when an earlier copy was evaluated. `summary` is present only when `condition` is `CONDITION_OR` or `CONDITION_AND`.
+
+A `context` that contains a non-integer number or an integer outside the signed 64-bit range MAY be treated as invalid, as in the REST API: `CheckPermission` MAY reject it with `INVALID_ARGUMENT`, and `CheckPermissionBatch` MAY either reject it with `INVALID_ARGUMENT` or deny each action evaluated with that `context`. Because `google.protobuf.Struct` carries every number as a double, a number with no fractional part (for example `54.0`) MUST be treated as an integer. A `google.protobuf.Struct` number MUST NOT be NaN or infinite; an implementation MUST reject such a request with `INVALID_ARGUMENT`.
+
+`Action`, `Resource`, and `Principal` fields follow the same constraints as the {ref}`REST API models <permission-api-rest-api-model-action>`; for example, a `Resource.type` that does not match the `type` grammar MUST be rejected with `INVALID_ARGUMENT`.
 
 (permission-api-grpc-pagination)=
 ## Pagination
@@ -38,11 +42,16 @@ The following conditions MUST be rejected before evaluation and MUST NOT be retu
 
 | Condition | gRPC status | REST status |
 |-----------|-------------|-------------|
-| The request is malformed or violates field constraints (including a missing required `action`). | `INVALID_ARGUMENT` | `400` |
+| The request does not match the request model or violates field constraints (including a missing required `action`). | `INVALID_ARGUMENT` | `422` |
+| The request is well-formed but contains information that cannot be evaluated (for example a resource `id` the implementation cannot process). | `INVALID_ARGUMENT` | `400` |
 | Authentication credentials are missing, invalid, or expired. | `UNAUTHENTICATED` | `401` |
 | The caller is not allowed to check authorization for the specified `principal` (when the implementation rejects the call rather than returning `DECISION_DENY`; see below). | `PERMISSION_DENIED` | `403` |
-| The client is rate limited, or the request exceeds the maximum allowed size. | `RESOURCE_EXHAUSTED` | `429` |
+| The client is rate limited. | `RESOURCE_EXHAUSTED` | `429` |
+| The request exceeds the maximum allowed size. | `RESOURCE_EXHAUSTED` | `413` |
 | An unexpected server error occurred. | `INTERNAL` | `500` |
+| The credentials cannot be verified right now, for example because the Identity Provider is unavailable. The credentials were not found invalid; the client MAY retry the call later. | `UNAVAILABLE` | `503` |
+
+REST `422` covers only request-model and field-constraint violations. A REST body that is not valid JSON is rejected with `400`, and a missing or non-JSON `Content-Type` with `415`; both conditions are specific to JSON request bodies and are not part of this mapping.
 
 When the caller is not allowed to check authorization for the specified `principal`, an implementation SHOULD reject the call with `PERMISSION_DENIED` (REST `403`), as in the table above. An implementation MAY instead evaluate the request and return `DECISION_DENY` in an `OK` response; either way the behavior MUST match its REST API.
 

@@ -120,8 +120,8 @@ Actions:
 
 | Name | Cedar reference | APIs |
 |------|-----------------|------|
-| `read` | `Action::"storage-service:read"` | Read APIs on `object` and `folder` — retrieving object content, listing folder contents, and reading object/folder metadata. |
-| `write` | `Action::"storage-service:write"` | Mutating APIs on `object` and `folder` — creating, updating, moving, and deleting objects and folders. |
+| `read` | `Action::"storage-service:read"` | Read APIs on `object`, `folder`, and `MetadataNamespace` — retrieving object content, listing folder contents, and reading or querying object/folder metadata. |
+| `write` | `Action::"storage-service:write"` | Mutating APIs on `object`, `folder`, and `MetadataNamespace` — creating, updating, moving, and deleting objects and folders, and updating or deleting their metadata. |
 
 Resource types:
 
@@ -129,6 +129,7 @@ Resource types:
 |------|-----------------|
 | `object` | `object::"<id>"` |
 | `folder` | `folder::"<id>"` |
+| `MetadataNamespace` | `MetadataNamespace::"<namespace>"` |
 
 Example:
 
@@ -152,6 +153,16 @@ permit(
 ```
 
 See {ref}`Resource hierarchies <permission-service-policy-language-resource-hierarchies>` for how these subtree matches work and how the `folder` parent type is configured.
+
+A `MetadataNamespace` id is the plain name of a metadata namespace, such as `thumbnails`; requests that name no namespace use `default`. storage-service checks this type only for metadata backends that enable namespace permissions, and only in addition to the `object` or `folder` check, so a metadata request is allowed only when both checks allow it. The type has no parent type, so `in` hierarchy policies do not apply to it. No policies for it are seeded: with namespace permissions enabled, every namespace that is not exempted in storage-service is denied until a policy permits it. For example, to let every caller read the `thumbnails` namespace:
+
+```text
+permit(
+  principal,
+  action == Action::"storage-service:read",
+  resource == MetadataNamespace::"thumbnails"
+);
+```
 
 (permission-service-policy-language-event-consumer-service)=
 ### `event-consumer-service`
@@ -285,7 +296,7 @@ How scopes are **inferred** from the Cedar text (summary):
 - **Group scope** is set when the head uses **`principal in Group::"<id>"`** (see {ref}`Groups and membership <permission-service-policy-language-groups-and-membership>`). Other principal forms (`principal` alone, `in` on a non-`Group` type, `is`, and so on) leave both principal and group scope unset.
 - **Action scope** is set for **`action == Action::"<service>:<name>"`**, or for **`action in [Action::"svc:n"]`** with **exactly one** action in the set. Otherwise action scope is unset.
 - **Resource scope** is set when the head pins the resource with **equality** — `resource == <Type>::"<id>"`, where `<Type>` is the resource kind — and scopes the policy to one resource.
-- **Resource-prefix scope** is set when the head uses a **hierarchy** `in` on a URL folder — `resource in <Type>::"<url>/"` — and scopes the policy to a whole URL subtree (see {ref}`Resource hierarchies <permission-service-policy-language-resource-hierarchies>`). Other resource forms (`resource` alone, `is`, and so on) leave both resource and resource-prefix scope unset.
+- **Resource-prefix scope** is set when the head uses a **hierarchy** `in` on a URL folder — `resource in <Type>::"<url>/"`, or `resource is <T> in <Type>::"<url>/"` to match only resources of type `<T>` — and scopes the policy to a whole URL subtree (see {ref}`Resource hierarchies <permission-service-policy-language-resource-hierarchies>`). Other resource forms (`resource` alone, `is` without `in`, `is <T> in` an id that is not a URL, and so on) leave both resource and resource-prefix scope unset.
 
 If a scope is unset for a dimension, any request value on that dimension can still match this policy for retrieval purposes. The full Cedar text (including `when` / `unless`) still determines the final allow/deny decision.
 
@@ -315,8 +326,8 @@ Use **`when { expression }`** to require extra facts for the policy to apply. Us
 You can combine them on the same policy. Expressions may reference:
 
 - **`principal.*`** — including `sub` and fields from principal `info`.
-- **`resource.*`** — including `id`, `type`, and fields from resource `data`.
-- **Context** — attributes from the optional **context** object on the authorization request, if your deployment supplies schema-valid context Cedar can see (see Cedar’s context documentation in the [official guide](https://docs.cedarpolicy.com/)).
+- **`resource.*`** — including `id`, `type`, and fields from resource `data`. Numbers in principal `info` and resource `data` must be whole numbers within the signed 64-bit range; see {ref}`Numbers in principal and resource attributes <permission-service-policy-evaluation-numbers-in-principal-and-resource-attributes>`.
+- **Context** — attributes from the optional **context** object on the authorization request, if your deployment supplies schema-valid context Cedar can see (see Cedar’s context documentation in the [official guide](https://docs.cedarpolicy.com/)). Numbers in context must be whole numbers within the signed 64-bit range; see {ref}`Numbers in context <permission-service-policy-evaluation-numbers-in-context>`.
 
 **Examples:**
 
@@ -327,7 +338,7 @@ when { principal.sub like "svc-*" && resource.type == "document" };
 
 ```text
 forbid(principal, action, resource)
-when { context.ipRange == "10.0.0.0/8" }
+when { context.ipRange == "192.0.2.0/24" }
 unless { principal.mfa == true };
 ```
 
@@ -381,6 +392,22 @@ How these policies match:
 - A request whose resource id is itself a folder form (ends in `/`) matches **inclusively** — a policy scoped to `folder::"https://main/docs/"` applies to a request on exactly `https://main/docs/`.
 - `<Type>` is the **parent type** of the resources you want to match (see below), not necessarily the request resource's own type.
 
+To match only resources of one type inside the subtree, add `is <T>` to the head:
+
+```text
+forbid(
+  principal,
+  action == Action::"storage-service:read",
+  resource is object in folder::"https://main/secret/"
+);
+```
+
+`resource is <T> in <Type>::"<url>"` is normalized, scoped, and matched like `resource in <Type>::"<url>"`, and in addition the request resource must be of type `<T>`: the example applies to `object`s under `https://main/secret/` but not to `folder`s there. The URL always denotes a folder, even when it names a single resource: `resource is object in object::"https://main/docs/a.usd"` is stored with `https://main/docs/a.usd/` and does not apply to `a.usd` itself. To target one resource, write `resource == <Type>::"<url>"`. When the id after `in` is not a URL, the policy is stored as written, gets no resource-prefix scope, and matches only a request on exactly that resource.
+
+```{note}
+Before version 0.0.55, `resource is <T> in <Type>::"<url>"` did not match any resource nested under the URL, so such a `permit` never allowed and such a `forbid` never denied. In PostgreSQL mode, policies created before the upgrade keep that behavior: delete each one and create it again to apply it. Policies from the configuration file and system policies from `database.init` are processed again when they are loaded and need no action, except for one whose URL names a single resource: after the upgrade it applies only to resources nested under that URL, not to the resource itself, so rewrite it with `resource == <Type>::"<url>"`.
+```
+
 (permission-service-policy-language-configuring-parent-relationships)=
 ### Configuring parent relationships
 
@@ -398,7 +425,7 @@ Permission Service protects its own management, metadata, and diagnostics APIs w
 | Action | Gates | Resource in the policy head |
 |--------|-------|-----------------------------|
 | `permissions:view` | Reading policies (`GET /v1beta/policies/`) and authorizing a request whose `principal` differs from the caller. | The **resource being probed** in the authorization request. |
-| `permissions:edit` | Creating and deleting policies (`PUT /v1beta/policies/`, `PUT /v1beta/policies/batch/`, and `DELETE /v1beta/policies/{id}`). | The **resource governed by the policy** being created or deleted. |
+| `permissions:edit` | Creating, updating, and deleting policies (`PUT /v1beta/policies/`, `PUT /v1beta/policies/batch/`, and `DELETE /v1beta/policies/{id}`). | The **resource governed by the policy** being created, updated, or deleted. |
 | `permissions:meta:read` | Reading service metadata (`GET /v1beta/services/`). | None. |
 | `permissions:meta:write` | Writing service metadata (`PUT`/`DELETE /v1beta/services/`). | None. |
 | `permissions:diagnostics` | Calling `POST /v1beta/diagnostics/authorize/`. | None. |
@@ -466,6 +493,7 @@ The management operation's other details are supplied to the meta-check through 
 | `context.principal.id` | Principal the edited policy targets (if it pins one). | Principal whose permissions are being probed. |
 | `context.action.name`, `context.action.service` | Action the edited policy targets (if it pins one). | Action being probed. |
 | `context.group.id` | Group the edited policy targets (if it pins one). | — |
+| `context.order` | Evaluation `order` of the policy being created, updated, or deleted, as an integer. See {ref}`Restricting policy order <permission-service-policy-language-meta-permissions-restricting-policy-order>`. | — |
 
 ```text
 // Editors may only manage policies for the "storage-service"
@@ -496,6 +524,39 @@ when {
   context.action.service == "storage-service"
 };
 ```
+
+(permission-service-policy-language-meta-permissions-restricting-policy-order)=
+### Restricting policy `order`
+
+Policies with a low `order` are evaluated first, and the first order group that matches decides a request (see {ref}`Grouping by order <permission-service-policy-evaluation-grouping-by-order>`). `context.order` lets you reserve those groups for a trusted set of administrators. The service supplies it as a Cedar `Long` on every `permissions:edit` check for an operation that touches a policy's order:
+
+- **Create** — the `order` sent in the request, or the deployment-wide `config.defaultPolicyOrder` when the request omits it.
+- **Update** — a `PUT` whose canonical text matches a stored policy updates that policy in place. When the update changes the order, the service runs the check twice, once with the stored order and once with the requested one, and both checks MUST allow the operation. When the order is unchanged, the check runs once.
+- **Delete** — the stored order of the policy being deleted. Deleting an identifier that does not exist runs the check without `context.order`, and nothing is deleted.
+
+Because every order an operation touches is checked, one guard blocks creating a policy below a threshold, moving a policy below it, and updating or deleting a policy that is already below it:
+
+```text
+// Only permission-admins may create, update, or delete policies with an order below 100
+forbid(
+  principal,
+  action == Action::"permissions:edit",
+  resource
+)
+when { context.order < 100 }
+unless { principal in Group::"permission-admins" };
+```
+
+When you write such a guard, keep the following in mind:
+
+- **Store the guard at an `order` no higher than any `permissions:edit` permit it restricts.** Meta-permissions are evaluated in order groups like any other request. A permit in a lower group allows the operation before the guard's group is reached. Within one group a matching `forbid` wins, because meta-permission checks always use the `forbid` evaluation priority.
+- **Define the guard and the administrator grants as initial policies.** Initial policies loaded through `database.init.policies` are system policies and cannot be updated or deleted through the REST API. A guard stored through the API is protected only by the meta-permissions in force, including itself when its own order is below the threshold. See {ref}`Granting administrative permissions <permission-service-deployment-granting-administrative-permissions>`.
+- **Writes are conditional on the checked order.** If another request changes or deletes the policy between the check and the write, nothing is written and the service returns `409 Conflict`. Retrying repeats the check against the current state. See {ref}`Managing policies through the REST API <permission-service-policy-management-managing-policies-through-the-rest-api>`.
+
+(permission-service-policy-language-references)=
+## References
+
+- [How Cedar authorization works](https://docs.cedarpolicy.com/auth/authorization.html) — default deny, and `forbid` overrides `permit`.
 
 (permission-service-policy-language-see-next)=
 ## See next

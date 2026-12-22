@@ -17,7 +17,7 @@ suite can be run as a blackbox against any Storage API service that exposes the 
 
 ### Prerequisites
 
-- **Python** 3.10, 3.11, or 3.12
+- **Python** 3.11 or 3.12
 - **Poetry** package manager
 
 ```bash

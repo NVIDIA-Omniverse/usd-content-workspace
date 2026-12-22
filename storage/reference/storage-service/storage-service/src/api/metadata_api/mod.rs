@@ -55,3 +55,37 @@ pub mod v1beta {
     // no `ServiceInfo`; it is discoverable through discovery v2 (`service_entries`).
     impl<T: MetadataTrait> ServiceInfoProvider for Metadata<T> {}
 }
+
+pub mod v1beta2 {
+    use std::sync::Arc;
+
+    use storage_core::service_registry::ServiceInfoProvider;
+
+    use crate::backend::metadata::Metadata as MetadataTrait;
+
+    pub struct Metadata<T: MetadataTrait> {
+        pub(super) inner: Arc<T>,
+    }
+
+    impl<T: MetadataTrait> Metadata<T> {
+        pub fn new(inner: T) -> Self {
+            Self { inner: Arc::new(inner) }
+        }
+    }
+
+    impl<T: MetadataTrait> From<T> for Metadata<T> {
+        fn from(value: T) -> Self {
+            Self::new(value)
+        }
+    }
+
+    impl<T: MetadataTrait> Clone for Metadata<T> {
+        fn clone(&self) -> Self {
+            Self {
+                inner: self.inner.clone(),
+            }
+        }
+    }
+
+    impl<T: MetadataTrait> ServiceInfoProvider for Metadata<T> {}
+}

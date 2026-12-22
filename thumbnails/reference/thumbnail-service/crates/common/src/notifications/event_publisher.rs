@@ -24,6 +24,7 @@ use prost_types::Timestamp;
 use tonic::Code;
 use tracing::{debug, error, info, warn};
 
+use crate::access_log_config::redact_address_for_log;
 use crate::outbound::OutboundClients;
 use crate::storage::{AssociationInvariant, AssociationMessageParams};
 
@@ -76,7 +77,7 @@ fn build_association_event(
         nanos: now.subsec_nanos() as i32,
     };
 
-    // Single source of truth for the message shape (ADR 0002 §2/§3): the same
+    // Single source of truth for the message shape: the same
     // builder produces the stored association metadata, so events cannot drift.
     let message_json = crate::storage::association::build_association_message(&params.message)?;
 
@@ -124,6 +125,7 @@ fn deadlined(
 ) -> tonic::Request<PublishEventRequest> {
     let mut request = tonic::Request::new(request);
     request.set_timeout(request_timeout);
+    crate::forward::apply(&mut request);
     request
 }
 
@@ -154,18 +156,8 @@ pub async fn publish_event(
     info!(
         "Publishing {} event (association_target={}, thumbnail={})",
         params.event_kind.as_str(),
-        params
-            .message
-            .association_target
-            .resource_identity
-            .as_deref()
-            .unwrap_or(""),
-        params
-            .message
-            .thumbnail
-            .resource_identity
-            .as_deref()
-            .unwrap_or(""),
+        redact_address_for_log(&params.message.association_target.resource_address),
+        redact_address_for_log(&params.message.thumbnail.resource_address),
     );
 
     let event = match build_association_event(params) {
@@ -344,7 +336,7 @@ mod tests {
                     resource_identity: Some(thumb_identity.to_string()),
                 },
                 // Folder targets carry no resource_identity — None causes the field
-                // to be omitted from the event message entirely (ADR 0002 §3).
+                // to be omitted from the event message entirely.
                 association_target: AssociationResource {
                     resource_address: assoc_target_address.to_string(),
                     resource_identity: None,
@@ -356,7 +348,7 @@ mod tests {
         let event = build_association_event(&params).expect("valid disassociated event");
 
         assert_eq!(event.event_type, "omni.thumbnail.disassociated");
-        // Folders have no identity — the field must be omitted entirely (ADR 0002 §3).
+        // Folders have no identity — the field must be omitted entirely.
         let assoc_target_struct = match &event
             .message
             .as_ref()

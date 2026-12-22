@@ -20,12 +20,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .and_then(|crates| crates.parent())
         .ok_or("expected crate at crates/microsoft-graph-userinfo-service under repo root")?;
     let protos_root = repo_root.join("protos");
-    let proto_file = protos_root.join("nvidia/omniverse/userinfo/v1alpha/user_info_service.proto");
+    let proto_files = ["v1beta", "v1alpha"].map(|version| {
+        protos_root.join(format!(
+            "nvidia/omniverse/userinfo/{version}/user_info_service.proto"
+        ))
+    });
     let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR")?);
 
     tonic_prost_build::configure()
         .file_descriptor_set_path(out_dir.join("userinfo_descriptor.bin"))
-        .compile_protos(&[proto_file], &[protos_root])?;
+        .extern_path(
+            ".nvidia.omniverse.userinfo.v1alpha",
+            "crate::grpc::proto::v1beta",
+        )
+        .compile_protos(&proto_files, &[protos_root])?;
 
     Ok(())
 }

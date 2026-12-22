@@ -17,6 +17,10 @@ use futures::{future::try_join_all, TryStreamExt};
 use snafu::{IntoError, Location, Snafu};
 use std::collections::HashMap;
 use storage_core::traits::{Request, Result, StorageErrorExt, StreamingOptions};
+use storage_service_protos::nvidia::omniverse::storage::metadata::v1alpha::{
+    self as ssp, DeleteMetadataRequest, DeleteMetadataResponse, GetMetadataRequest, GetMetadataResponse,
+    UpdateMetadataRequest, UpdateMetadataResponse,
+};
 
 use crate::{backend::metadata::*, common::request::RequestExt as _};
 
@@ -29,6 +33,66 @@ const GET_METADATA_MAX_ITEMS: usize = 100;
 
 /// The maximum number of keys in a forwarded GetMetadataBatch call.
 const GET_METADATA_BATCH_SIZE: usize = 100;
+
+pub fn get_metadata_batch_request(request: ssp::GetMetadataBatchRequest) -> Result<GetMetadataBatchRequest> {
+    Ok(GetMetadataBatchRequest {
+        requests: request
+            .requests
+            .into_iter()
+            .map(|entry| {
+                Ok(GetMetadataBatchRequestEntry {
+                    resource_location: resource_location_from_ssp(entry.resource_location)?,
+                    user_metadata_key: entry.user_metadata_key,
+                    namespace: entry.namespace,
+                })
+            })
+            .collect::<Result<_, Error>>()?,
+    })
+}
+
+pub fn query_metadata_request(request: ssp::QueryMetadataRequest) -> Result<QueryMetadataRequest> {
+    Ok(QueryMetadataRequest {
+        resource_location: resource_location_from_ssp(request.resource_location)?,
+        namespace: request.namespace,
+    })
+}
+
+pub fn update_metadata_batch_request(request: ssp::UpdateMetadataBatchRequest) -> Result<UpdateMetadataBatchRequest> {
+    Ok(UpdateMetadataBatchRequest {
+        requests: request
+            .requests
+            .into_iter()
+            .map(|entry| {
+                Ok(UpdateMetadataBatchRequestEntry {
+                    resource_location: resource_location_from_ssp(entry.resource_location)?,
+                    user_metadata_key: entry.user_metadata_key,
+                    user_metadata: entry
+                        .user_metadata
+                        .ok_or_else(|| error::UserMetadataValueMissing.build())?,
+                    expected_etag: entry.expected_etag,
+                    namespace: entry.namespace,
+                })
+            })
+            .collect::<Result<_, Error>>()?,
+    })
+}
+
+pub fn delete_metadata_batch_request(request: ssp::DeleteMetadataBatchRequest) -> Result<DeleteMetadataBatchRequest> {
+    Ok(DeleteMetadataBatchRequest {
+        requests: request
+            .requests
+            .into_iter()
+            .map(|entry| {
+                Ok(DeleteMetadataBatchRequestEntry {
+                    resource_location: resource_location_from_ssp(entry.resource_location)?,
+                    user_metadata_key: entry.user_metadata_key,
+                    expected_etag: entry.expected_etag,
+                    namespace: entry.namespace,
+                })
+            })
+            .collect::<Result<_, Error>>()?,
+    })
+}
 
 /// Emulate a GetMetadata call using the Metadata interface.
 pub async fn invoke_get_metadata(
@@ -48,7 +112,7 @@ pub async fn invoke_get_metadata(
                     metadata,
                     extensions,
                     QueryMetadataRequest {
-                        resource_location: Some(resource_location),
+                        resource_location,
                         namespace: None,
                     },
                 ),
@@ -84,7 +148,7 @@ pub async fn invoke_get_metadata(
                 requests: chunk
                     .iter()
                     .map(|key| GetMetadataBatchRequestEntry {
-                        resource_location: Some(resource_location.clone()),
+                        resource_location: resource_location.clone(),
                         user_metadata_key: key.clone(),
                         namespace: None,
                     })
@@ -147,9 +211,11 @@ pub async fn invoke_update_metadata(
             extensions,
             UpdateMetadataBatchRequest {
                 requests: vec![UpdateMetadataBatchRequestEntry {
-                    resource_location: Some(resource_location),
+                    resource_location,
                     user_metadata_key: request.user_metadata_key,
-                    user_metadata: request.user_metadata,
+                    user_metadata: request
+                        .user_metadata
+                        .ok_or_else(|| error::UserMetadataValueMissing.build())?,
                     expected_etag: request.expected_etag,
                     namespace: None,
                 }],
@@ -194,7 +260,7 @@ pub async fn invoke_delete_metadata(
             extensions,
             DeleteMetadataBatchRequest {
                 requests: vec![DeleteMetadataBatchRequestEntry {
-                    resource_location: Some(resource_location),
+                    resource_location,
                     user_metadata_key: request.user_metadata_key,
                     expected_etag: request.expected_etag,
                     namespace: None,
@@ -231,6 +297,18 @@ enum Error {
     #[snafu(display("resource uri is invalid"))]
     ResourceUriInvalid {
         source: fluent_uri::ParseError,
+        #[snafu(provide, implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("resource location is missing"))]
+    ResourceLocationMissing {
+        #[snafu(provide, implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("user metadata value is missing"))]
+    UserMetadataValueMissing {
         #[snafu(provide, implicit)]
         location: Location,
     },
@@ -278,7 +356,10 @@ impl StorageErrorExt for Error {
         use batch_error_entry::Code;
 
         match self {
-            Self::ResourceUriInvalid { .. } | Self::RequestBatchTooLarge { .. } => StatusCode::BAD_REQUEST,
+            Self::ResourceUriInvalid { .. }
+            | Self::ResourceLocationMissing { .. }
+            | Self::UserMetadataValueMissing { .. }
+            | Self::RequestBatchTooLarge { .. } => StatusCode::BAD_REQUEST,
             Self::BackendResponseTooShort { .. } | Self::BackendResponseOutcomeMissing { .. } => {
                 StatusCode::INTERNAL_SERVER_ERROR
             },
@@ -301,9 +382,10 @@ impl StorageErrorExt for Error {
         use tonic::Status;
 
         match self {
-            Self::ResourceUriInvalid { .. } | Self::RequestBatchTooLarge { .. } => {
-                Status::invalid_argument(self.to_string())
-            },
+            Self::ResourceUriInvalid { .. }
+            | Self::ResourceLocationMissing { .. }
+            | Self::UserMetadataValueMissing { .. }
+            | Self::RequestBatchTooLarge { .. } => Status::invalid_argument(self.to_string()),
             Self::BackendResponseTooShort { .. } | Self::BackendResponseOutcomeMissing { .. } => {
                 Status::internal("unexpected error")
             },
@@ -348,25 +430,24 @@ fn create_resource_location(uri: String) -> Result<ResourceLocation, Error> {
 }
 
 fn create_resource_address(uri: String) -> ResourceLocation {
-    ResourceLocation {
-        resource: Some(resource_location::Resource::ResourceAddress(uri)),
-    }
+    ResourceLocation::ResourceAddress(uri, None)
 }
 
 fn create_resource_identity(uri: String) -> ResourceLocation {
-    use storage_service_protos::nvidia::omniverse::storage::fileobject::v1alpha::ResourceIdentity;
-
-    ResourceLocation {
-        resource: Some(resource_location::Resource::ResourceIdentity(ResourceIdentity {
-            encoded_identity: uri,
-        })),
-    }
+    ResourceLocation::ResourceIdentity(uri)
 }
 
 fn create_folder_address(uri: String) -> ResourceLocation {
-    use storage_service_protos::nvidia::omniverse::storage::filefolder::v1alpha::FolderAddress;
+    ResourceLocation::FolderAddress(uri, None)
+}
 
-    ResourceLocation {
-        resource: Some(resource_location::Resource::FolderAddress(FolderAddress { uri })),
+fn resource_location_from_ssp(value: Option<ssp::ResourceLocation>) -> Result<ResourceLocation, Error> {
+    use ssp::resource_location::Resource;
+
+    match value.and_then(|value| value.resource) {
+        Some(Resource::ResourceAddress(uri)) => Ok(create_resource_address(uri)),
+        Some(Resource::ResourceIdentity(identity)) => Ok(create_resource_identity(identity.encoded_identity)),
+        Some(Resource::FolderAddress(folder)) => Ok(create_folder_address(folder.uri)),
+        None => error::ResourceLocationMissing.fail(),
     }
 }

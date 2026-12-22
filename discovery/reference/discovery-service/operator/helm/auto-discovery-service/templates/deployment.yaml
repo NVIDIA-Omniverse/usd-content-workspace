@@ -66,18 +66,9 @@ spec:
               value: "{{ .Values.service.ports.internal }}"
             - name: EXTERNAL_PORT
               value: "{{ .Values.service.ports.external }}"
+            # The same normalized list the chart's Roles are created for.
             - name: KUBE_NAMESPACE
-              {{- $kubeNamespace := .Values.config.kubeNamespace }}
-              {{- if kindIs "slice" $kubeNamespace }}
-              {{- $kubeNamespace = join "," $kubeNamespace }}
-              {{- end }}
-              {{- if $kubeNamespace }}
-              value: {{ $kubeNamespace | quote }}
-              {{- else }}
-              valueFrom:
-                fieldRef:
-                  fieldPath: metadata.namespace
-              {{- end }}
+              value: {{ include "discovery.watchedNamespaces" . | quote }}
             {{- if .Values.config.kubeContext }}
             - name: KUBE_CONTEXT
               value: "{{ .Values.config.kubeContext }}"
@@ -88,6 +79,8 @@ spec:
               value: "{{ .Values.config.annotations.discoveryEnabled }}"
             - name: ANNOTATION_GRPC_PORT
               value: "{{ .Values.config.annotations.grpcPort }}"
+            - name: ANNOTATION_REST_PORT
+              value: "{{ .Values.config.annotations.restPort }}"
             - name: ANNOTATION_BASE_PATH
               value: "{{ .Values.config.annotations.basePath }}"
             - name: ANNOTATION_VISIBILITY
@@ -96,6 +89,8 @@ spec:
               value: "{{ .Values.config.annotations.externalRestEndpoint }}"
             - name: ANNOTATION_EXTERNAL_GRPC_ENDPOINT
               value: "{{ .Values.config.annotations.externalGrpcEndpoint }}"
+            - name: LABEL_SERVICE_VERSION
+              value: "{{ .Values.config.labels.serviceVersion }}"
             - name: RUST_LOG
               value: "{{ .Values.observability.logging.level }}"
             - name: STRUCTURED_LOGGING
@@ -132,11 +127,16 @@ spec:
             {{- if not (hasPrefix "/" $redirectPath) }}
             {{- $redirectPath = print "/" $redirectPath }}
             {{- end }}
+            {{- if and .Values.httpProxy.rootRedirect.preservePath (regexMatch "[?#]" $redirectPath) }}
+            {{- fail "httpProxy.rootRedirect.target.path must not contain ? or # when rootRedirect.preservePath is true" }}
+            {{- end }}
             {{- $redirectScheme := ternary "https" "http" .Values.httpProxy.tls.enabled }}
             - name: ROOT_REDIRECT_URL
               value: {{ printf "%s://%s%s" $redirectScheme $redirectFqdn $redirectPath | quote }}
             - name: ROOT_REDIRECT_STATUS
               value: {{ ($redirectTarget.statusCode | default 302) | quote }}
+            - name: ROOT_REDIRECT_PRESERVE_PATH
+              value: {{ .Values.httpProxy.rootRedirect.preservePath | default false | quote }}
             {{- end }}
             {{- range $key, $value := .Values.extraVars }}
             - name: {{ $key }}

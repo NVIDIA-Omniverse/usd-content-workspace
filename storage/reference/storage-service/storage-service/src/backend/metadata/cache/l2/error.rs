@@ -64,6 +64,26 @@ pub enum Error {
 
 #[derive(Snafu, Debug)]
 #[snafu(visibility(pub), module, context(suffix(false)))]
+pub enum InitError {
+    #[snafu(display("failed to query the server for its commands"))]
+    CommandInfo {
+        source: fred::error::Error,
+        #[snafu(provide, implicit)]
+        location: Location,
+    },
+
+    #[snafu(display(
+        "the server does not expire the fields of a hash (HPEXPIRE); the metadata cache needs Valkey 9.0 or later, or \
+         Redis 8.4 or later"
+    ))]
+    HashFieldExpiryUnsupported {
+        #[snafu(provide, implicit)]
+        location: Location,
+    },
+}
+
+#[derive(Snafu, Debug)]
+#[snafu(visibility(pub), module, context(suffix(false)))]
 pub enum KeyDecodeError {
     #[snafu(display("unexpected key prefix"))]
     UnexpectedPrefix {
@@ -79,6 +99,13 @@ pub enum KeyDecodeError {
 
     #[snafu(display("buffer is not exhausted after reading"))]
     BufferNotExhausted {
+        #[snafu(provide, implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("value is not an encoded resource location"))]
+    LocationInvalid {
+        source: crate::backend::metadata::location::LocationDecodeError,
         #[snafu(provide, implicit)]
         location: Location,
     },

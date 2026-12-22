@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::cache::Caches;
+use crate::cache::{Caches, EvaluationCacheWrite};
 use crate::config::ServiceConfig;
 use clap::Args;
 use opentelemetry::metrics::{
@@ -84,6 +84,7 @@ pub struct Metrics {
     pub service_build_info: Gauge<u64>,
     evaluation_cache_hits: Counter<u64>,
     evaluation_cache_misses: Counter<u64>,
+    evaluation_cache_stale_writes: Counter<u64>,
     metadata_cache_hits: Counter<u64>,
     metadata_cache_misses: Counter<u64>,
     policy_set_cache_hits: Counter<u64>,
@@ -261,6 +262,15 @@ impl Metrics {
             .with_description("Evaluation-cache lookups that required a fresh policy evaluation")
             .with_unit("misses")
             .build();
+        let evaluation_cache_stale_writes = meter
+            .u64_counter("evaluation.cache.stale_write")
+            .with_description(
+                "Evaluated decisions that were not cached because the evaluation cache was \
+                 invalidated while they were computed. `reason` is skipped (invalidated before \
+                 the insert).",
+            )
+            .with_unit("writes")
+            .build();
         let metadata_cache_hits = meter
             .u64_counter("metadata.cache.hit")
             .with_description("Metadata-cache lookups that found cached metadata")
@@ -366,6 +376,7 @@ impl Metrics {
             service_build_info,
             evaluation_cache_hits,
             evaluation_cache_misses,
+            evaluation_cache_stale_writes,
             metadata_cache_hits,
             metadata_cache_misses,
             policy_set_cache_hits,
@@ -386,6 +397,15 @@ impl Metrics {
         }
     }
 
+    pub fn record_evaluation_cache_write(&self, write: EvaluationCacheWrite) {
+        let reason = match write {
+            EvaluationCacheWrite::Stored => return,
+            EvaluationCacheWrite::Skipped => "skipped",
+        };
+        self.evaluation_cache_stale_writes
+            .add(1, &[KeyValue::new("reason", reason)]);
+    }
+
     pub fn record_metadata_cache(&self, hit: bool) {
         if hit {
             self.metadata_cache_hits.add(1, &[]);
@@ -401,10 +421,11 @@ impl Metrics {
             self.policy_set_cache_misses.add(1, &[]);
         }
     }
-}
 
-impl Drop for Metrics {
-    fn drop(&mut self) {
-        self.meter_provider.shutdown().unwrap()
+    /// Exports the remaining metrics and stops the meter provider.
+    pub fn shutdown(&self) {
+        if let Err(err) = self.meter_provider.shutdown() {
+            tracing::warn!("Failed to shut down the meter provider: {}", err);
+        }
     }
 }

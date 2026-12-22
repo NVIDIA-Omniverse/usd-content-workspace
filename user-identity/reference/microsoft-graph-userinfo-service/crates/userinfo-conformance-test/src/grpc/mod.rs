@@ -14,7 +14,7 @@
 // limitations under the License.
 
 //! gRPC conformance tests for the `UserInfoService` defined in
-//! `protos/nvidia/omniverse/userinfo/v1alpha/user_info_service.proto`.
+//! `protos/nvidia/omniverse/userinfo/v1beta/user_info_service.proto`.
 
 pub mod groups;
 pub mod users;
@@ -28,7 +28,7 @@ use tonic::transport::{Channel, ClientTlsConfig};
 
 /// Generated UserInfoService client / message types.
 pub mod proto {
-    tonic::include_proto!("nvidia.omniverse.userinfo.v1alpha");
+    tonic::include_proto!("nvidia.omniverse.userinfo.v1beta");
 }
 
 pub use proto::user_info_service_client::UserInfoServiceClient;

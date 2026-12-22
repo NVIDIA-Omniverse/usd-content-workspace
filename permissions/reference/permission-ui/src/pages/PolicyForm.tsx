@@ -1,19 +1,18 @@
-/*
- * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
- * SPDX-License-Identifier: Apache-2.0
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+// SPDX-FileCopyrightText: Copyright 2026 NVIDIA CORPORATION & AFFILIATES
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 import { CodeHighlight } from "@mantine/code-highlight";
 import {
   Alert,
@@ -55,8 +54,19 @@ import { useConfig } from "../hooks/useConfig";
 import { useServiceActionsAutocomplete } from "../hooks/useServiceActionsAutocomplete";
 import { useServiceAutocomplete } from "../hooks/useServiceAutocomplete";
 import { useServiceResourceTypesAutocomplete } from "../hooks/useServiceResourceTypesAutocomplete";
-import { fetchServiceMeta, type ServiceMeta } from "../state/metadata";
-import { deletePolicy, type Policy, putPolicy } from "../state/policies";
+import {
+  fetchServiceMeta,
+  type ServiceMeta,
+  validateActionName,
+  validateResourceTypeName,
+  validateServiceName,
+} from "../state/metadata";
+import {
+  deletePolicy,
+  type Policy,
+  putPolicy,
+  validateResourceId,
+} from "../state/policies";
 import { encodeResourceId } from "../util/encoding";
 
 export interface PolicyFormProps {
@@ -119,32 +129,46 @@ export function PolicyForm({ initial }: PolicyFormProps) {
         }
       },
       service: (value, values) => {
-        if (value && !value.match(/^[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)*$/)) {
-          return "Service name must only contain alphanumeric characters and dashes.";
+        if (value) {
+          return validateServiceName(value);
         }
-        if (!value && values.action) {
+        if (values.action) {
           return "Service is required if action is specified.";
         }
       },
       action: (value, values) => {
-        if (value && !value.match(/^[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)*$/)) {
-          return "Action must only contain alphanumeric characters and dashes.";
+        if (value) {
+          const error = validateActionName(value);
+          if (error) {
+            return error;
+          }
+          const scope = `${values.service.trim()}:${value.trim()}`;
+          if (scope.length > ACTION_SCOPE_MAX_LENGTH) {
+            return `Service and action must be at most ${ACTION_SCOPE_MAX_LENGTH} characters together, including the colon.`;
+          }
         }
         if (!value && values.service) {
           return "Action is required if service is specified.";
         }
       },
       resourceType: (value, values) => {
-        if (value && !value.match(/^[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)*$/)) {
-          return "Resource type must only contain alphanumeric characters and dashes.";
+        if (value) {
+          return validateResourceTypeName(value);
         }
-        if (!value && values.resourceId) {
+        if (values.resourceId) {
           return "Resource type is required if resource ID is specified.";
         }
       },
       resourceId: (value, values) => {
-        if (value && value.includes('"')) {
-          return "Resource ID must not contain quotes.";
+        const error = validateResourceId(value);
+        if (error) {
+          return error;
+        }
+        if (value && values.resourceType) {
+          const scope = `${values.resourceType.trim()}::"${encodeResourceId(value.trim())}"`;
+          if (scope.length > RESOURCE_SCOPE_MAX_LENGTH) {
+            return `Resource type and URL-encoded resource ID must be at most ${RESOURCE_SCOPE_MAX_LENGTH} characters together.`;
+          }
         }
         if (!value && values.resourceType) {
           return "Resource ID is required if resource type is specified.";
@@ -339,7 +363,8 @@ export function PolicyForm({ initial }: PolicyFormProps) {
                     </>
                   ) : (
                     <>
-                      The policy will apply to all members of the selected group.
+                      The policy will apply to all members of the selected
+                      group.
                     </>
                   )
                 }
@@ -541,6 +566,10 @@ export function PolicyForm({ initial }: PolicyFormProps) {
     </Page>
   );
 }
+
+const ACTION_SCOPE_MAX_LENGTH = 255;
+
+const RESOURCE_SCOPE_MAX_LENGTH = 4096;
 
 function constructPolicy(
   values: PolicyFormValues,

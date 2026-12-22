@@ -23,9 +23,10 @@ const testAppConfig: AppConfig = {
   references: [],
   requestTimeout: 30000,
   batchSize: 25,
+  features: { archiveService: true, usdSearch: true },
 };
 
-export function createTestQueryClient() {
+export function createTestQueryClient(config: Partial<AppConfig> = {}) {
   const queryClient = new QueryClient({
     defaultOptions: {
       queries: {
@@ -36,7 +37,7 @@ export function createTestQueryClient() {
       },
     },
   });
-  queryClient.setQueryData(APP_CONFIG_QUERY_KEY, testAppConfig);
+  queryClient.setQueryData(APP_CONFIG_QUERY_KEY, { ...testAppConfig, ...config });
   return queryClient;
 }
 

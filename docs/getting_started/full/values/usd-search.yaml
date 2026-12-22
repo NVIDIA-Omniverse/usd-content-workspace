@@ -1,0 +1,49 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# USD Search 1.5.1. Replace the example addresses and tenant in your private copy.
+global:
+  ngcImagePullSecretName: ""
+  storage_backend_type: storage_api
+  storage_api:
+    # Use these in-cluster ports only on an encrypted pod network.
+    # For TLS, use the two protected host:443 endpoints and set ssl to true.
+    grpc_endpoint: storage-service.storage-apis.svc.cluster.local:8011
+    ssl: false
+    # An empty list selects every discovered root. Keep this test scoped.
+    allowed_top_level_addresses:
+      - https://workspace-demo.s3.us-west-2.amazonaws.com
+    top_level_addresses_ttl: 3600
+    full_listing_enabled: true
+    re_scan_timeout: "86400"
+    authentication:
+      enabled: true
+      type: openid
+      secret_name: storage-api-credentials
+      openid:
+        token_url: https://login.microsoftonline.com/11111111-1111-4111-8111-111111111111/oauth2/v2.0/token
+    # Step 5. Enable only after the Event Consumer is ready.
+    notification_subscription_enabled: false
+    notifications_grpc_endpoint: event-consumer-service.storage-apis.svc.cluster.local:50051
+  # Step 7. Let Auto Discovery query the gateway's REST capabilities.
+  omniverse_discovery:
+    enabled: false
+
+# The indexer has read-only access. Suppress writes beside the source assets.
+deepsearch:
+  plugins:
+    thumbnail_generation:
+      active: false
+
+api-gateway:
+  service:
+    type: ClusterIP
+
+# Step 6. Configure the host, certificate and auth extension before enabling.
+httpProxy:
+  enabled: false
+  fqdn: {host: usdsearch, domain: example.com}
+  tls: {enabled: true, secretName: usdsearch-cert}
+  authExtension:
+    enabled: true
+    extensionRef: {name: auth-extension, namespace: storage-apis}

@@ -16,6 +16,7 @@ from grpc_health.v1 import health_pb2
 
 from nvidia.omniverse.discovery.capabilities.v2alpha import capabilities_pb2
 
+from notification_common.access_log import AccessLogHooks
 from notification_common.config.common_settings import common_settings
 from notification_common.config.observability_config import CAPABILITIES_SERVICE_NAME
 from notification_common.grpc import notification_server
@@ -156,6 +157,20 @@ class TestMakeServer:
             interceptors=mock_interceptors,
             options=expected_options,
         )
+
+    @pytest.mark.asyncio
+    async def test_passes_the_class_access_log_hooks_to_the_interceptors(
+        self, grpc_port, mocker
+    ):
+        hooks = AccessLogHooks(excluded_methods={"/pkg.Service/Ping"})
+        mocker.patch.object(NotificationServer, "access_log_hooks", return_value=hooks)
+        get_interceptors = mocker.patch.object(
+            interceptors, "get_interceptors", return_value=[]
+        )
+
+        await NotificationServer._make_server(grpc_port)
+
+        get_interceptors.assert_awaited_once_with(access_log_hooks=hooks)
 
     @pytest.mark.asyncio
     async def test_returns_new_aio_server(self, grpc_port):

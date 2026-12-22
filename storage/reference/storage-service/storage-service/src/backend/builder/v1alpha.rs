@@ -128,6 +128,20 @@ mod fileobject_impl {
         ) -> BoxFuture<'b, Result<IsReadOnlyResponse>> {
             self.fileobject.is_read_only(request)
         }
+
+        fn get_optimistic_locking_support<'a: 'b, 'b>(
+            &'a self,
+            request: Request<GetOptimisticLockingSupportRequest>,
+        ) -> BoxFuture<'b, Result<GetOptimisticLockingSupportResponse>> {
+            self.fileobject.get_optimistic_locking_support(request)
+        }
+
+        fn get_native_metadata_support<'a: 'b, 'b>(
+            &'a self,
+            request: Request<GetNativeMetadataSupportRequest>,
+        ) -> BoxFuture<'b, Result<GetNativeMetadataSupportResponse>> {
+            self.fileobject.get_native_metadata_support(request)
+        }
     }
 }
 

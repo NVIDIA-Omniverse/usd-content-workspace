@@ -57,15 +57,15 @@ The **Notifications Service** = Event Aggregation Service + RabbitMQ + Event Con
 Events represent something that happened in your system. Each event has:
 
 - **event_type**: A string identifying the type of event (e.g., "storage.file.created")
-- **message**: JSON payload containing event-specific data
+- **message**: JSON payload containing event-specific data; must not be empty (`{}` is refused)
 - **occurred_at**: Timestamp when the event occurred
-- **resource**: Optional path-like identifier for filtering (e.g., "/folder/subfolder/file.txt")
+- **resource**: Optional path-like identifier for filtering (e.g., "/folder/subfolder/file.txt"); required, with a non-empty `resource_id`, for the four `omni.storage.*` types
 
 ### Event Types and Message Contracts
 
 **Important**: The Notifications Service is **event-type agnostic**. This means:
 
-- The service does not know or validate the structure of your event types or message bodies
+- The service does not interpret your event types or validate the structure of your message bodies, except that the four storage types (`omni.storage.created`, `omni.storage.deleted`, `omni.storage.dir_created`, `omni.storage.dir_deleted`) require a `resource` with a non-empty `resource_id`, and a `message` must not be empty; see [Resource](publishing-events.md#resource). It does check how an event type is spelled; see [Event Type](publishing-events.md#event-type)
 - Event types and message schemas are contracts between publishers and consumers
 - Publishers and consumers must agree on:
   - What event type strings to use
@@ -97,7 +97,7 @@ The Consumer API supports two consumption modes:
 
 Durability is therefore bounded, not unconditional. See [Bounded Redelivery and the Dead-Letter Queue](consuming-events.md#bounded-redelivery-and-the-dead-letter-queue) in the [Consuming Events](consuming-events.md) guide for the redelivery, TTL, and max-length behavior, [Durable Queue Lifetime](consuming-events.md#durable-queue-lifetime) for the idle window and how a client recovers from it, and the same guide for guidance on when to use each queue type.
 
-Dead-lettered messages are not a dead end: operators holding the appropriate permission can inspect them and replay, discard, or leave each one through a permission-gated, gRPC-only management RPC. See [Managing the Dead-Letter Queue (Operators)](consuming-events.md#managing-the-dead-letter-queue-operators) in the [Consuming Events](consuming-events.md) guide.
+Dead-lettered messages are not a dead end: operators holding the appropriate permission can inspect them and replay, discard, or leave each one through a permission-gated, gRPC-only management RPC. A message whose body cannot be decoded into an event can be discarded or left, but not replayed. See [Managing the Dead-Letter Queue (Operators)](consuming-events.md#managing-the-dead-letter-queue-operators) in the [Consuming Events](consuming-events.md) guide.
 
 ### Resource Filtering
 
@@ -121,7 +121,7 @@ Filter "/projects/" (lazy)             → No match ✗ (file is nested too deep
 Both services provide dual APIs:
 
 - **gRPC API**: High-performance, strongly-typed, ideal for service-to-service communication
-- **REST API**: HTTP/JSON-based, easier for testing and web clients, uses Server-Sent Events (SSE) for streaming
+- **REST API**: HTTP/JSON-based, easier for testing and HTTP tooling, uses Server-Sent Events (SSE) for streaming
 
 ## Documentation Structure
 

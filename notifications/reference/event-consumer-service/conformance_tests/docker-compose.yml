@@ -4,8 +4,13 @@
 # docker-compose for running conformance tests locally against the service.
 #
 # Quick start:
-#   # Build the conformance tests image first (from this directory):
-#   docker build -t event-consumer-conformance-tests:local .
+#   # Build the conformance tests image first (from the directory that
+#   # contains conformance_tests/):
+#   docker build -f conformance_tests/Dockerfile -t event-consumer-conformance-tests:local .
+#
+#   # Test reports are written to ./reports, which must be writable by UID 1000
+#   # (the container's user). If Docker creates it, it is owned by root:
+#   mkdir -p reports && chmod 777 reports
 #
 #   # Set the service image and run:
 #   SERVICE_IMAGE=nvcr.io/nvidia/omniverse/event-consumer-service:1.9.9 \
@@ -16,10 +21,16 @@
 #   CONFORMANCE_IMAGE         - conformance tests image (default: event-consumer-conformance-tests:local)
 #   CONFORMANCE_AUTH_TOKEN    - Bearer token (if the service has auth enabled)
 #   CONFORMANCE_AUTH_REQUIRED - set to "true" to run auth-error tests
+#   CONFORMANCE_MANAGEMENT_API_ENABLED - set to "true" to run the service with
+#                               its RabbitMQ management API switch on, and the
+#                               tests for that mode (default: "false")
 
 services:
   rabbitmq:
-    image: rabbitmq:4.1.3
+    # The -management variant: with CONFORMANCE_MANAGEMENT_API_ENABLED on,
+    # UpdateDurableQueue reads a queue's bindings through the management API,
+    # which the bare image ships disabled.
+    image: rabbitmq:4.1.3-management
     healthcheck:
       test: ["CMD", "rabbitmq-diagnostics", "ping"]
       interval: 5s
@@ -35,6 +46,12 @@ services:
       - "8000:8000"
     environment:
       OMNI_EVENTS_RABBITMQ_URI: amqp://guest:guest@rabbitmq:5672
+      # One knob sets the service's mode and the tests' expectation of it.
+      # The URL and credential are inert while the switch is off.
+      OMNI_EVENTS_RABBITMQ_MANAGEMENT_ENABLED: "${CONFORMANCE_MANAGEMENT_API_ENABLED:-false}"
+      OMNI_EVENTS_RABBITMQ_MANAGEMENT_URL: http://rabbitmq:15672
+      OMNI_EVENTS_RABBITMQ_MANAGEMENT_USERNAME: guest
+      OMNI_EVENTS_RABBITMQ_MANAGEMENT_PASSWORD: guest
       OMNI_EVENTS_REST_API_ENABLED: "true"
       OMNI_EVENTS_PRINCIPAL_SOURCE: "disabled"
       OMNI_EVENTS_OPENID_ENABLED: "false"
@@ -53,6 +70,7 @@ services:
       CONFORMANCE_HEALTH_ENDPOINT: http://event-consumer-service:8000/api/v1beta/health
       CONFORMANCE_AUTH_TOKEN: "${CONFORMANCE_AUTH_TOKEN:-}"
       CONFORMANCE_AUTH_REQUIRED: "${CONFORMANCE_AUTH_REQUIRED:-false}"
+      CONFORMANCE_MANAGEMENT_API_ENABLED: "${CONFORMANCE_MANAGEMENT_API_ENABLED:-false}"
     depends_on:
       - event-consumer-service
     networks:

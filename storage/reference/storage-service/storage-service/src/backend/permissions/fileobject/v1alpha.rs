@@ -13,6 +13,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// v1alpha and v1beta keep the resource identity surface, deprecated in favour of v1beta2.
+#![allow(deprecated)]
+
 use futures::TryStreamExt;
 use storage_core::traits::{fileobject::v1alpha::*, BoxFuture, BoxStream, Bytes, Request, Result, StreamingOptions};
 use storage_service_permissions::types::ResourceType;
@@ -54,6 +57,37 @@ where
     /// so there is nothing to authorize.
     async fn is_read_only(&self, request: Request<IsReadOnlyRequest>) -> Result<IsReadOnlyResponse> {
         self.next.is_read_only(request).await
+    }
+
+    /// `GetOptimisticLockingSupport` answers which mutations (write, delete, copy, move) can be made
+    /// conditional at the address.
+    async fn get_optimistic_locking_support(
+        &self,
+        request: Request<GetOptimisticLockingSupportRequest>,
+    ) -> Result<GetOptimisticLockingSupportResponse> {
+        self.validate_object_access(
+            &request.get_permission_request_metadata(&self.inner.forward_headers)?,
+            &request.get_ref().resource_address,
+            Action::GetOptimisticLockingSupport,
+        )
+        .await?;
+
+        self.next.get_optimistic_locking_support(request).await
+    }
+
+    /// `GetNativeMetadataSupport` answers whether native metadata can be written at the address.
+    async fn get_native_metadata_support(
+        &self,
+        request: Request<GetNativeMetadataSupportRequest>,
+    ) -> Result<GetNativeMetadataSupportResponse> {
+        self.validate_object_access(
+            &request.get_permission_request_metadata(&self.inner.forward_headers)?,
+            &request.get_ref().resource_address,
+            Action::GetNativeMetadataSupport,
+        )
+        .await?;
+
+        self.next.get_native_metadata_support(request).await
     }
 
     async fn read(&self, request: Request<ReadRequest>) -> Result<BoxStream<ReadResponse>> {

@@ -1,19 +1,18 @@
-/*
- * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
- * SPDX-License-Identifier: Apache-2.0
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+// SPDX-FileCopyrightText: Copyright 2026 NVIDIA CORPORATION & AFFILIATES
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
@@ -122,6 +121,7 @@ describe("PolicyList", () => {
     expect(screen.getByLabelText("Resource type")).toBeVisible();
     expect(screen.getByLabelText("Resource ID")).toBeVisible();
     expect(screen.getByLabelText("Order")).toBeVisible();
+    expect(screen.getByLabelText("Created by")).toBeVisible();
   });
 
   it("submits search form with filter values", async () => {
@@ -338,6 +338,103 @@ describe("PolicyList", () => {
     ).toBeVisible();
   });
 
+  it("rejects a resource ID with quotes before searching", async () => {
+    const capturedResources: (string | null)[] = [];
+    server.use(
+      http.get("http://localhost:8080/v1beta/policies/", ({ request }) => {
+        capturedResources.push(
+          new URL(request.url).searchParams.get("resource"),
+        );
+        return HttpResponse.json(mockPolicyPage);
+      }),
+    );
+
+    const user = userEvent.setup();
+    render({
+      initialEntries: ["/policies"],
+      children: <PolicyList />,
+    });
+
+    await waitFor(() => {
+      expect(capturedResources).toEqual([null]);
+    });
+
+    await user.click(screen.getByRole("button", { name: /search/i }));
+    await user.type(await screen.findByLabelText("Resource type"), "Document");
+    await user.type(screen.getByLabelText("Resource ID"), 'doc"123');
+    await user.click(screen.getByRole("button", { name: /find policies/i }));
+
+    expect(
+      await screen.findByText("Resource ID must not contain quotes."),
+    ).toBeVisible();
+    expect(capturedResources).toEqual([null]);
+  });
+
+  it("does not search when a direct link has a resource ID with quotes", async () => {
+    let requests = 0;
+    server.use(
+      http.get("http://localhost:8080/v1beta/policies/", () => {
+        requests += 1;
+        return HttpResponse.json(mockPolicyPage);
+      }),
+    );
+
+    const params = new URLSearchParams({
+      resourceType: "Document",
+      resourceId: 'doc"123',
+    });
+    render({
+      initialEntries: [`/policies?${params}`],
+      children: <PolicyList />,
+    });
+
+    expect(
+      await screen.findByText("Resource ID must not contain quotes."),
+    ).toBeVisible();
+    expect(requests).toBe(0);
+  });
+
+  it("does not search when a direct link has a resource ID without a resource type", async () => {
+    let requests = 0;
+    server.use(
+      http.get("http://localhost:8080/v1beta/policies/", () => {
+        requests += 1;
+        return HttpResponse.json(mockPolicyPage);
+      }),
+    );
+
+    render({
+      initialEntries: ["/policies?resourceId=doc-123"],
+      children: <PolicyList />,
+    });
+
+    expect(
+      await screen.findByText(
+        "Resource type is required if resource ID is specified.",
+      ),
+    ).toBeVisible();
+    expect(requests).toBe(0);
+  });
+
+  it("searches a direct link with a NULL resource ID and no resource type", async () => {
+    let capturedResource: string | null = null;
+    server.use(
+      http.get("http://localhost:8080/v1beta/policies/", ({ request }) => {
+        capturedResource = new URL(request.url).searchParams.get("resource");
+        return HttpResponse.json(mockPolicyPage);
+      }),
+    );
+
+    render({
+      initialEntries: ["/policies?resourceId=NULL"],
+      children: <PolicyList />,
+    });
+
+    await waitFor(() => {
+      expect(capturedResource).toBe("NULL");
+    });
+  });
+
   it("handles NULL values correctly in form", async () => {
     const user = userEvent.setup();
     render({
@@ -474,6 +571,37 @@ describe("PolicyList", () => {
     expect(await screen.findByDisplayValue("test-service")).toBeVisible();
   });
 
+  it.each([
+    ["Document", "doc-123", 'Document::"doc-123"'],
+    [
+      "Storage::Folder",
+      "https://main/docs/",
+      'Storage::Folder::"https://main/docs/"',
+    ],
+    ["Document", "", 'Document::"*"'],
+  ])(
+    "sends the %s resource filter in quoted form",
+    async (resourceType, resourceId, expected) => {
+      let capturedResource: string | null = null;
+      server.use(
+        http.get("http://localhost:8080/v1beta/policies/", ({ request }) => {
+          capturedResource = new URL(request.url).searchParams.get("resource");
+          return HttpResponse.json(mockPolicyPage);
+        }),
+      );
+
+      const params = new URLSearchParams({ resourceType, resourceId });
+      render({
+        initialEntries: [`/policies?${params}`],
+        children: <PolicyList />,
+      });
+
+      await waitFor(() => {
+        expect(capturedResource).toBe(expected);
+      });
+    },
+  );
+
   it("applies the principal filter from a direct link with an empty group param", async () => {
     let capturedPrincipal: string | null = null;
     let capturedGroup: string | null = null;
@@ -537,6 +665,102 @@ describe("PolicyList", () => {
     await waitFor(() => {
       expect(principalInput).toHaveValue("user-123");
     });
+  });
+
+  it("filters policies by the created_by value typed in the search form", async () => {
+    const user = userEvent.setup();
+    render({
+      initialEntries: ["/policies"],
+      children: <PolicyList />,
+    });
+
+    await user.click(screen.getByRole("button", { name: /search/i }));
+
+    await user.type(screen.getByLabelText("Created by"), "bob@example.com");
+    await user.click(screen.getByRole("button", { name: /find policies/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole("link", { name: "1" })).not.toBeInTheDocument();
+    });
+    expect(screen.getByRole("link", { name: "2" })).toBeVisible();
+  });
+
+  it.each([
+    ["Unscoped", "NULL"],
+    ["System", "SYSTEM"],
+  ])(
+    "sends the %s created_by option as %s to the API",
+    async (optionName, expected) => {
+      let capturedCreatedBy: string | null = null;
+      server.use(
+        http.get("http://localhost:8080/v1beta/policies/", ({ request }) => {
+          capturedCreatedBy = new URL(request.url).searchParams.get(
+            "created_by",
+          );
+          return HttpResponse.json(mockPolicyPage);
+        }),
+      );
+
+      const user = userEvent.setup();
+      render({
+        initialEntries: ["/policies"],
+        config: mockConfigWithUserService,
+        children: <PolicyList />,
+      });
+
+      await user.click(screen.getByRole("button", { name: /search/i }));
+
+      await user.click(screen.getByLabelText("Created by"));
+      await user.click(await screen.findByRole("option", { name: optionName }));
+      await user.click(screen.getByRole("button", { name: /find policies/i }));
+
+      await waitFor(() => {
+        expect(capturedCreatedBy).toBe(expected);
+      });
+    },
+  );
+
+  it("applies the createdBy filter from the URL", async () => {
+    let capturedCreatedBy: string | null = null;
+    server.use(
+      http.get("http://localhost:8080/v1beta/policies/", ({ request }) => {
+        capturedCreatedBy = new URL(request.url).searchParams.get("created_by");
+        return HttpResponse.json(mockPolicyPage);
+      }),
+    );
+
+    render({
+      initialEntries: ["/policies?createdBy=alice@example.com"],
+      children: <PolicyList />,
+    });
+
+    await waitFor(() => {
+      expect(capturedCreatedBy).toBe("alice@example.com");
+    });
+
+    await userEvent
+      .setup()
+      .click(screen.getByRole("button", { name: /search/i }));
+
+    expect(await screen.findByDisplayValue("alice@example.com")).toBeVisible();
+  });
+
+  it("rejects created_by values longer than 255 characters", async () => {
+    const user = userEvent.setup();
+    render({
+      initialEntries: ["/policies"],
+      children: <PolicyList />,
+    });
+
+    await user.click(screen.getByRole("button", { name: /search/i }));
+
+    await user.click(screen.getByLabelText("Created by"));
+    await user.paste("a".repeat(256));
+    await user.click(screen.getByRole("button", { name: /find policies/i }));
+
+    expect(
+      await screen.findByText("Created by must be at most 255 characters."),
+    ).toBeVisible();
   });
 
   it("renders a selection checkbox per row and a select-all checkbox", async () => {
@@ -638,7 +862,6 @@ describe("PolicyList", () => {
     ).toBeEnabled();
   });
 
-
   it("shows a confirmation dialog with policy text for each selected policy", async () => {
     const user = userEvent.setup();
     render({
@@ -648,10 +871,10 @@ describe("PolicyList", () => {
 
     await screen.findByRole("table");
 
-    await user.click(screen.getByRole("checkbox", { name: "Select all policies" }));
     await user.click(
-      screen.getByRole("button", { name: /delete selected/i }),
+      screen.getByRole("checkbox", { name: "Select all policies" }),
     );
+    await user.click(screen.getByRole("button", { name: /delete selected/i }));
 
     const dialog = await screen.findByRole("dialog");
 
@@ -680,9 +903,7 @@ describe("PolicyList", () => {
     await screen.findByRole("table");
 
     await user.click(screen.getByRole("checkbox", { name: "Select policy 1" }));
-    await user.click(
-      screen.getByRole("button", { name: /delete selected/i }),
-    );
+    await user.click(screen.getByRole("button", { name: /delete selected/i }));
 
     const dialog = await screen.findByRole("dialog");
     expect(
@@ -699,13 +920,15 @@ describe("PolicyList", () => {
 
     await screen.findByRole("table");
 
-    await user.click(screen.getByRole("checkbox", { name: "Select all policies" }));
     await user.click(
-      screen.getByRole("button", { name: /delete selected/i }),
+      screen.getByRole("checkbox", { name: "Select all policies" }),
     );
+    await user.click(screen.getByRole("button", { name: /delete selected/i }));
 
     const dialog = await screen.findByRole("dialog");
-    const confirmButton = within(dialog).getByRole("button", { name: "Delete" });
+    const confirmButton = within(dialog).getByRole("button", {
+      name: "Delete",
+    });
     await user.click(confirmButton);
 
     await waitFor(() => {
@@ -730,16 +953,16 @@ describe("PolicyList", () => {
     await screen.findByRole("table");
 
     await user.click(screen.getByRole("checkbox", { name: "Select policy 1" }));
-    await user.click(
-      screen.getByRole("button", { name: /delete selected/i }),
-    );
+    await user.click(screen.getByRole("button", { name: /delete selected/i }));
 
     const dialog = await screen.findByRole("dialog");
     await user.click(within(dialog).getByRole("button", { name: "Delete" }));
 
     await waitFor(
       () => {
-        expect(screen.getByText(/Failed to delete 1 policy/)).toBeInTheDocument();
+        expect(
+          screen.getByText(/Failed to delete 1 policy/),
+        ).toBeInTheDocument();
       },
       { timeout: 3000 },
     );
@@ -764,10 +987,10 @@ describe("PolicyList", () => {
 
     await screen.findByRole("table");
 
-    await user.click(screen.getByRole("checkbox", { name: "Select all policies" }));
     await user.click(
-      screen.getByRole("button", { name: /delete selected/i }),
+      screen.getByRole("checkbox", { name: "Select all policies" }),
     );
+    await user.click(screen.getByRole("button", { name: /delete selected/i }));
 
     const dialog = await screen.findByRole("dialog");
     await user.click(within(dialog).getByRole("button", { name: "Delete" }));
@@ -807,10 +1030,10 @@ describe("PolicyList", () => {
 
     await screen.findByRole("table");
 
-    await user.click(screen.getByRole("checkbox", { name: "Select all policies" }));
     await user.click(
-      screen.getByRole("button", { name: /delete selected/i }),
+      screen.getByRole("checkbox", { name: "Select all policies" }),
     );
+    await user.click(screen.getByRole("button", { name: /delete selected/i }));
 
     const dialog = await screen.findByRole("dialog");
     await user.click(within(dialog).getByRole("button", { name: "Delete" }));
@@ -922,6 +1145,44 @@ describe("PolicyList", () => {
 
     const policy1Row = screen.getByRole("link", { name: "1" }).closest("tr")!;
     expect(await within(policy1Row).findByText("Bob Smith")).toBeVisible();
+  });
+
+  it("renders a SYSTEM created_by value as a badge", async () => {
+    const userLookup = vi.fn();
+    server.use(
+      http.get("http://localhost:8080/v1beta/policies/", () => {
+        return HttpResponse.json({
+          ...mockPolicyPage,
+          items: [{ ...mockPermitPolicy, created_by: "SYSTEM" }],
+        });
+      }),
+      http.get(
+        "http://localhost:9090/api/v1alpha/users/:userId",
+        ({ params }) => {
+          userLookup(params.userId);
+          return new HttpResponse(null, { status: 404 });
+        },
+      ),
+    );
+
+    const user = userEvent.setup();
+    render({
+      initialEntries: ["/policies"],
+      config: mockConfigWithUserService,
+      children: <PolicyList />,
+    });
+
+    await screen.findByRole("table");
+
+    await user.click(screen.getByRole("button", { name: /columns/i }));
+    await user.click(
+      await screen.findByRole("checkbox", { name: "Created by" }),
+    );
+
+    const policy1Row = screen.getByRole("link", { name: "1" }).closest("tr")!;
+    expect(within(policy1Row).getByText("System")).toBeVisible();
+    expect(within(policy1Row).queryByText("SYSTEM")).not.toBeInTheDocument();
+    expect(userLookup).not.toHaveBeenCalledWith("SYSTEM");
   });
 
   it("hides a default column after disabling it in the picker", async () => {

@@ -1,8 +1,13 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+// v1alpha keeps serving the resource identity surface, deprecated in favour of v1beta2.
+#[allow(deprecated)]
 pub mod v1alpha;
+// v1beta keeps serving the resource identity surface, deprecated in favour of v1beta2.
+#[allow(deprecated)]
 pub mod v1beta;
+pub mod v1beta2;
 
 use bytes::Bytes;
 use reqwest::Client;
@@ -29,10 +34,28 @@ impl FileFolderRestClient {
     }
 
     pub async fn list(&mut self, path: &str, continuation_handle: Option<&str>) -> Result<Bytes, Status> {
-        let mut url = format!("http://localhost:{}/{}", self.port, path);
+        self.list_page(path, None, continuation_handle).await
+    }
 
+    /// Fetches one page of the List at `path`: at most `max_page_size` entries, continuing from
+    /// `continuation_handle`. The service picks the page size when `max_page_size` is `None`.
+    pub async fn list_page(
+        &mut self,
+        path: &str,
+        max_page_size: Option<u32>,
+        continuation_handle: Option<&str>,
+    ) -> Result<Bytes, Status> {
+        let mut query = Vec::new();
+        if let Some(max_page_size) = max_page_size {
+            query.push(format!("max_page_size={max_page_size}"));
+        }
         if let Some(continuation_handle) = continuation_handle {
-            url.push_str(&format!("?continuation_handle={}", encode(continuation_handle)));
+            query.push(format!("continuation_handle={}", encode(continuation_handle)));
+        }
+        let mut url = format!("http://localhost:{}/{}", self.port, path);
+        if !query.is_empty() {
+            url.push('?');
+            url.push_str(&query.join("&"));
         }
 
         let response = request_with_retries(|| {

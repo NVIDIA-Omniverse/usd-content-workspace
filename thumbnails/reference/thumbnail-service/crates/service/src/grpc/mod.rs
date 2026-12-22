@@ -13,16 +13,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::access_log::AccessLog;
 use std::sync::Arc;
 
 use discovery_proto::nvidia::omniverse::discovery::capabilities::v2alpha::FILE_DESCRIPTOR_SET as DISCOVERY_FILE_DESCRIPTOR_SET;
 use thumbnail_proto::nvidia::omniverse::thumbnail::v1alpha as proto;
 
+use thumbnail_common::access_log_config::redact_address_for_log;
 use thumbnail_common::{
-    create_thumbnails, disassociate_thumbnail, store_association, AssociationError,
-    AssociationFailure, AssociationRequest, AssociationResource, AssociationSpec,
-    AssociationTargetKind, CreateThumbnailsError, DisassociateRequest, FailedSubmission,
-    OutboundClients,
+    disassociate_thumbnail, store_association, AssociationError, AssociationFailure,
+    AssociationRequest, AssociationResource, AssociationSpec, AssociationTargetKind,
+    CreateThumbnailsError, DisassociateRequest, FailedSubmission, OutboundClients,
 };
 use thumbnail_proto::nvidia::omniverse::thumbnail::v1alpha::{
     thumbnail_service_server::ThumbnailService, AssociateThumbnailRequest,
@@ -37,11 +38,15 @@ use tracing::{error, info, warn};
 pub struct ThumbnailServiceImpl {
     /// Shared outbound-auth + gRPC plumbing constructed at startup.
     pub outbound: Arc<OutboundClients>,
+    pub generation: Option<Arc<crate::generation::InlineGeneration>>,
 }
 
 impl ThumbnailServiceImpl {
     pub fn new(outbound: Arc<OutboundClients>) -> Self {
-        Self { outbound }
+        Self {
+            outbound,
+            generation: None,
+        }
     }
 }
 
@@ -55,12 +60,15 @@ mod tests;
 /// so both reflection protocol versions describe the same server.
 ///
 /// `build_v1` and `build_v1alpha` each consume the builder, so a caller takes a
-/// fresh one per protocol version. Building either fails when a registered set
-/// is missing a transitive dependency, which is why both are built explicitly
-/// and covered by a test rather than assumed to work.
+/// fresh one per protocol version. Every file imported by a registered set must
+/// also be registered. Construction only indexes files and symbols; the protocol
+/// tests resolve all transitive imports to verify that both versions can serve them.
 pub fn reflection_builder() -> tonic_reflection::server::Builder<'static> {
     tonic_reflection::server::Builder::configure()
         .register_encoded_file_descriptor_set(proto::FILE_DESCRIPTOR_SET)
+        .register_encoded_file_descriptor_set(
+            thumbnail_proto::google::protobuf::FILE_DESCRIPTOR_SET,
+        )
         .register_encoded_file_descriptor_set(DISCOVERY_FILE_DESCRIPTOR_SET)
         // The health service is registered on the server as well, so reflection
         // should be able to describe it too.
@@ -77,6 +85,12 @@ fn associate_error_message(error: &AssociationError) -> Result<String, Status> {
         AssociationFailure::Unauthenticated => Err(Status::unauthenticated(error.to_string())),
         AssociationFailure::Internal => Ok(error.to_string()),
     }
+}
+
+fn missing_authentication() -> Status {
+    let message = "authentication token is required";
+    AccessLog::fail(message);
+    Status::unauthenticated(message)
 }
 
 // gRPC auth arrives in request metadata rather than an HTTP header map.
@@ -353,8 +367,7 @@ fn get_thumbnails_error_to_status(error: thumbnail_common::ThumbnailQueryError) 
         ThumbnailQueryError::Unauthenticated => {
             Status::unauthenticated("authentication token was rejected by storage")
         }
-        // The token was accepted and the authorization decision failed, so
-        // UNAUTHENTICATED would invite a refresh that cannot help.
+        // Storage accepted the token and denied access to this resource.
         ThumbnailQueryError::PermissionDenied => {
             Status::permission_denied("access to the requested resource was denied")
         }
@@ -533,20 +546,25 @@ impl ThumbnailService for ThumbnailServiceImpl {
         &self,
         request: Request<AssociateThumbnailRequest>,
     ) -> Result<Response<AssociateThumbnailResponse>, Status> {
-        let auth_token = extract_auth_token(&request)
-            .ok_or_else(|| Status::unauthenticated("authentication token is required"))?;
+        let auth_token = extract_auth_token(&request).ok_or_else(missing_authentication)?;
 
+        let raw = request.get_ref();
+        AccessLog::params(serde_json::json!({
+            "thumbnail": raw.thumbnail.as_ref().map(|v| serde_json::json!({"resource_address": v.resource_address})),
+            "association_target": raw.association_target.as_ref().map(|v| serde_json::json!({"resource_address": v.resource_address})),
+        }));
         let assoc_req =
             association_request_from_proto(request.get_ref()).map_err(Status::invalid_argument)?;
 
+        AccessLog::association_params(&assoc_req);
         assoc_req
             .validate()
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
 
         info!(
             "associate_thumbnail: association_target={} thumbnail={} target_kind={:?}",
-            assoc_req.association_target.resource_address,
-            assoc_req.thumbnail.resource_address,
+            redact_address_for_log(&assoc_req.association_target.resource_address),
+            redact_address_for_log(&assoc_req.thumbnail.resource_address),
             assoc_req.target_kind
         );
 
@@ -554,13 +572,16 @@ impl ThumbnailService for ThumbnailServiceImpl {
         // ever echoed the request back, and no caller read them. The fields remain in
         // the proto so existing clients keep parsing, but nothing populates them.
         match store_association(&assoc_req, &auth_token, self.outbound.clone()).await {
-            Ok(()) => Ok(Response::new(AssociateThumbnailResponse {
-                success: true,
-                error_message: None,
-                ..Default::default()
-            })),
+            Ok(_prune_report) => {
+                AccessLog::detail(serde_json::json!({"success": true}));
+                Ok(Response::new(AssociateThumbnailResponse {
+                    success: true,
+                    error_message: None,
+                    ..Default::default()
+                }))
+            }
             Err(e) => {
-                error!("Failed to associate thumbnail: {}", e);
+                error!(failure = ?e.failure(), retryable = e.is_retryable(), "Failed to associate thumbnail");
                 // Classified so a caller deciding acknowledgements does not have
                 // to match on the prose in error_message. task-worker withheld
                 // its acknowledgement for every in-band rejection because it
@@ -572,9 +593,13 @@ impl ThumbnailService for ThumbnailServiceImpl {
                 } else {
                     proto::AssociationFailureKind::Permanent
                 };
+                let message = associate_error_message(&e)?;
+                AccessLog::detail(
+                    serde_json::json!({"success": false, "failure_kind": failure_kind.as_str_name().strip_prefix("ASSOCIATION_FAILURE_KIND_").unwrap_or(failure_kind.as_str_name()), "message": message}),
+                );
                 Ok(Response::new(AssociateThumbnailResponse {
                     success: false,
-                    error_message: Some(associate_error_message(&e)?),
+                    error_message: Some(message),
                     failure_kind: Some(failure_kind as i32),
                     ..Default::default()
                 }))
@@ -586,13 +611,18 @@ impl ThumbnailService for ThumbnailServiceImpl {
         &self,
         request: Request<DisassociateThumbnailRequest>,
     ) -> Result<Response<DisassociateThumbnailResponse>, Status> {
-        let auth_token = extract_auth_token(&request)
-            .ok_or_else(|| Status::unauthenticated("authentication token is required"))?;
+        let auth_token = extract_auth_token(&request).ok_or_else(missing_authentication)?;
         // At full parity with HTTP: same canonical request, same validate(), same
         // address-only rule for every target_type.
+        let raw = request.get_ref();
+        AccessLog::params(serde_json::json!({
+            "thumbnail": raw.thumbnail.as_ref().map(|v| serde_json::json!({"resource_address": v.resource_address})),
+            "association_target": raw.association_target.as_ref().map(|v| serde_json::json!({"resource_address": v.resource_address})),
+        }));
         let disassoc_req =
             disassociate_request_from_proto(request.get_ref()).map_err(Status::invalid_argument)?;
 
+        AccessLog::disassociate_params(&disassoc_req);
         disassoc_req
             .validate()
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
@@ -606,6 +636,8 @@ impl ThumbnailService for ThumbnailServiceImpl {
 
         let outcome =
             disassociate_thumbnail(&disassoc_req, &auth_token, self.outbound.clone()).await;
+
+        AccessLog::disassociate_outcome(&outcome);
 
         // Failing to enumerate the target is the only outcome with no targeted result
         // to report, so it surfaces as an error Status. This also disambiguates it from
@@ -659,11 +691,21 @@ impl ThumbnailService for ThumbnailServiceImpl {
         &self,
         request: Request<CreateThumbnailsRequest>,
     ) -> Result<Response<CreateThumbnailsResponse>, Status> {
-        let auth_token = extract_auth_token(&request)
-            .ok_or_else(|| Status::unauthenticated("authentication token is required"))?;
+        let auth_token = extract_auth_token(&request).ok_or_else(missing_authentication)?;
 
         let req = request.get_ref();
 
+        AccessLog::create_params(
+            &req.resource_address,
+            if req.specifications.len() <= 1000 {
+                req.specifications
+                    .iter()
+                    .map(AccessLog::proto_specification)
+                    .collect()
+            } else {
+                Vec::new()
+            },
+        );
         // Validate resource_address.
         if req.resource_address.trim().is_empty() {
             return Err(Status::invalid_argument(
@@ -690,21 +732,28 @@ impl ThumbnailService for ThumbnailServiceImpl {
             .map_err(Status::invalid_argument)?;
 
         info!(
-            resource_address = %req.resource_address,
+            resource_address = %redact_address_for_log(&req.resource_address),
             spec_count = specs.len(),
             "grpc create_thumbnails: initiating thumbnail generation"
         );
 
-        match create_thumbnails(
+        match thumbnail_common::generation::create_thumbnails_with_executor(
             &req.resource_address,
             &specs,
             &auth_token,
             self.outbound.clone(),
-            thumbnail_common::current_runtime_config(),
+            self.generation
+                .as_ref()
+                .map(|g| &g.runtime)
+                .unwrap_or_else(|| thumbnail_common::current_runtime_config()),
+            self.generation
+                .as_deref()
+                .map(|g| g as &dyn thumbnail_common::work_events::GenerationExecutor),
         )
         .await
         {
             Ok(outcome) => {
+                AccessLog::create_outcome(&outcome, req.specifications.is_empty());
                 let failed = outcome
                     .failed
                     .iter()
@@ -723,13 +772,16 @@ impl ThumbnailService for ThumbnailServiceImpl {
         // Before validation, as on every other RPC: an unauthenticated caller
         // sending a bad filter should be told about the token, not handed the
         // shape of a request it has not earned the right to make.
-        let auth_token = extract_auth_token(&request)
-            .ok_or_else(|| Status::unauthenticated("authentication token is required"))?;
+        let auth_token = extract_auth_token(&request).ok_or_else(missing_authentication)?;
 
         // Same canonical request and same validate() as the HTTP route, so the
         // two transports cannot reach different decisions about the same filters.
+        AccessLog::params(
+            serde_json::json!({"association_target_resource_address": request.get_ref().association_target_resource_address}),
+        );
         let params = get_thumbnails_request_from_proto(request.get_ref())
             .map_err(Status::invalid_argument)?;
+        AccessLog::read_params(&params);
         params
             .validate()
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
@@ -738,8 +790,8 @@ impl ThumbnailService for ThumbnailServiceImpl {
 
         let filters = thumbnail_common::ThumbnailFilters::from(&params);
 
-        // Associations are written keyed on the target's resource_address
-        // (ADR 0002 §4), so reads use the same key for FILE and FOLDER targets
+        // Associations are written keyed on the target's resource_address,
+        // so reads use the same key for FILE and FOLDER targets
         // alike — no identity resolution.
         let matches = match thumbnail_common::get_thumbnails_for_resource_with_details(
             &params.association_target_resource_address,
@@ -754,9 +806,10 @@ impl ThumbnailService for ThumbnailServiceImpl {
             // read of nothing, and reporting it as missing sends the caller
             // looking for a resource that is there.
             Err(thumbnail_common::ThumbnailQueryError::NotFound) => {
+                AccessLog::detail(serde_json::json!({"item_count": 0}));
                 return Ok(Response::new(proto::GetThumbnailsResponse {
                     thumbnails: vec![],
-                }))
+                }));
             }
             Err(error) => {
                 let status = get_thumbnails_error_to_status(error);
@@ -767,7 +820,7 @@ impl ThumbnailService for ThumbnailServiceImpl {
 
         // The skip rule, the sort key and the 1000-entry cap come from the one
         // implementation the HTTP route uses.
-        let thumbnails = crate::http::thumbnail_entries_from_matches(
+        let thumbnails: Vec<_> = crate::http::thumbnail_entries_from_matches(
             &params.association_target_resource_address,
             matches,
         )
@@ -775,6 +828,7 @@ impl ThumbnailService for ThumbnailServiceImpl {
         .map(get_thumbnails_entry_to_proto)
         .collect();
 
+        AccessLog::detail(serde_json::json!({"item_count": thumbnails.len()}));
         Ok(Response::new(proto::GetThumbnailsResponse { thumbnails }))
     }
 }

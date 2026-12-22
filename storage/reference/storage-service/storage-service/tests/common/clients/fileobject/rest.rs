@@ -13,6 +13,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// v1alpha and v1beta keep the resource identity surface, deprecated in favour of v1beta2.
+#![allow(deprecated)]
+
 pub mod v1alpha {
     use crate::common::clients::{
         fileobject::types::v1alpha::*,
@@ -446,6 +449,44 @@ pub mod v1alpha {
             }
         }
 
+        #[derive(Serialize, Deserialize, Debug)]
+        pub struct GetOptimisticLockingSupportResponse {
+            pub supports_write: bool,
+            pub supports_delete: bool,
+            pub supports_copy: bool,
+            pub supports_move: bool,
+            pub supports_write_fail_if_exists: bool,
+            pub supports_copy_fail_if_exists: bool,
+            pub supports_move_fail_if_exists: bool,
+        }
+
+        impl From<GetOptimisticLockingSupportResponse> for v1alpha::GetOptimisticLockingSupportResponse {
+            fn from(value: GetOptimisticLockingSupportResponse) -> Self {
+                Self {
+                    supports_write: value.supports_write,
+                    supports_delete: value.supports_delete,
+                    supports_copy: value.supports_copy,
+                    supports_move: value.supports_move,
+                    supports_write_fail_if_exists: value.supports_write_fail_if_exists,
+                    supports_copy_fail_if_exists: value.supports_copy_fail_if_exists,
+                    supports_move_fail_if_exists: value.supports_move_fail_if_exists,
+                }
+            }
+        }
+
+        #[derive(Serialize, Deserialize, Debug)]
+        pub struct GetNativeMetadataSupportResponse {
+            pub supports_native_metadata: bool,
+        }
+
+        impl From<GetNativeMetadataSupportResponse> for v1alpha::GetNativeMetadataSupportResponse {
+            fn from(value: GetNativeMetadataSupportResponse) -> Self {
+                Self {
+                    supports_native_metadata: value.supports_native_metadata,
+                }
+            }
+        }
+
         #[track_caller]
         pub fn get_download_preference_string(preference: i32) -> &'static str {
             use v1alpha::DownloadPreference;
@@ -547,6 +588,58 @@ pub mod v1alpha {
             Ok(response.into())
         }
 
+        pub async fn get_optimistic_locking_support(
+            &self,
+            request: Request<GetOptimisticLockingSupportRequest>,
+        ) -> Result<GetOptimisticLockingSupportResponse, Status> {
+            let (request, headers) = request.into_parts();
+            let response = self
+                .client
+                .get(format!(
+                    "{}/v1alpha/fileobject/optimistic-locking-support/{}",
+                    self.base_url,
+                    encode_path_segment(&request.resource_address)
+                ))
+                .headers(headers)
+                .send_with_retry()
+                .await
+                .expect("optimistic-locking-support request failed");
+            if response.status() != StatusCode::OK {
+                return Err(response.to_tonic_status());
+            }
+
+            let response: models::GetOptimisticLockingSupportResponse =
+                response.json().await.expect("response body read failed");
+
+            Ok(response.into())
+        }
+
+        pub async fn get_native_metadata_support(
+            &self,
+            request: Request<GetNativeMetadataSupportRequest>,
+        ) -> Result<GetNativeMetadataSupportResponse, Status> {
+            let (request, headers) = request.into_parts();
+            let response = self
+                .client
+                .get(format!(
+                    "{}/v1alpha/fileobject/native-metadata-support/{}",
+                    self.base_url,
+                    encode_path_segment(&request.resource_address)
+                ))
+                .headers(headers)
+                .send_with_retry()
+                .await
+                .expect("native-metadata-support request failed");
+            if response.status() != StatusCode::OK {
+                return Err(response.to_tonic_status());
+            }
+
+            let response: models::GetNativeMetadataSupportResponse =
+                response.json().await.expect("response body read failed");
+
+            Ok(response.into())
+        }
+
         pub async fn read(&self, request: ReadRequest) -> Result<ReadResponse, Status> {
             let mut query_params = Vec::new();
             if let Some(preference) = request.download_preference {
@@ -633,7 +726,12 @@ pub mod v1alpha {
             }
         }
 
-        pub async fn write(&self, params: WriteParameters, content: Bytes) -> Result<WriteResponse, Status> {
+        pub async fn write(
+            &self,
+            params: impl Into<Request<WriteParameters>>,
+            content: Bytes,
+        ) -> Result<WriteResponse, Status> {
+            let (params, headers) = params.into().with_default_headers().into_parts();
             let mut query_params = vec![format!("data_object_size={}", params.data_object_size)];
             if let Some(preference) = params.upload_preference {
                 query_params.push(format!(
@@ -654,7 +752,7 @@ pub mod v1alpha {
                     encode_path_segment(&params.destination_resource_address),
                     encode_query_params(&query_params),
                 ))
-                .headers(get_headers())
+                .headers(headers)
                 .body(content)
                 .send_with_retry()
                 .await
@@ -677,7 +775,11 @@ pub mod v1alpha {
             }
         }
 
-        pub async fn upload_part(&self, request: UploadPartRequest) -> Result<UploadPartResponse, Status> {
+        pub async fn upload_part(
+            &self,
+            request: impl Into<Request<UploadPartRequest>>,
+        ) -> Result<UploadPartResponse, Status> {
+            let (request, headers) = request.into().with_default_headers().into_parts();
             let response = self
                 .client
                 .post(format!(
@@ -685,7 +787,7 @@ pub mod v1alpha {
                     self.base_url,
                     encode_path_segment(&request.destination_resource_address)
                 ))
-                .headers(get_headers())
+                .headers(headers)
                 .json(&models::UploadPartRequest::from(request))
                 .send_with_retry()
                 .await
@@ -702,8 +804,9 @@ pub mod v1alpha {
 
         pub async fn complete_redirect_upload(
             &self,
-            request: CompleteRedirectUploadRequest,
+            request: impl Into<Request<CompleteRedirectUploadRequest>>,
         ) -> Result<CompleteRedirectUploadResponse, Status> {
+            let (request, headers) = request.into().with_default_headers().into_parts();
             let response = self
                 .client
                 .post(format!(
@@ -711,7 +814,7 @@ pub mod v1alpha {
                     self.base_url,
                     encode_path_segment(&request.destination_resource_address)
                 ))
-                .headers(get_headers())
+                .headers(headers)
                 .json(&models::CompleteUploadRequest::from(request))
                 .send_with_retry()
                 .await
@@ -728,8 +831,9 @@ pub mod v1alpha {
 
         pub async fn complete_multipart_upload(
             &self,
-            request: CompleteMultipartUploadRequest,
+            request: impl Into<Request<CompleteMultipartUploadRequest>>,
         ) -> Result<CompleteMultipartUploadResponse, Status> {
+            let (request, headers) = request.into().with_default_headers().into_parts();
             let response = self
                 .client
                 .post(format!(
@@ -737,7 +841,7 @@ pub mod v1alpha {
                     self.base_url,
                     encode_path_segment(&request.destination_resource_address)
                 ))
-                .headers(get_headers())
+                .headers(headers)
                 .json(&models::CompleteMultipartUploadRequest::from(request))
                 .send_with_retry()
                 .await
@@ -776,7 +880,8 @@ pub mod v1alpha {
             Ok(Default::default())
         }
 
-        pub async fn delete(&self, request: DeleteRequest) -> Result<DeleteResponse, Status> {
+        pub async fn delete(&self, request: impl Into<Request<DeleteRequest>>) -> Result<DeleteResponse, Status> {
+            let (request, headers) = request.into().with_default_headers().into_parts();
             let mut query_params = Vec::new();
             if let Some(previous_version) = request.previous_version {
                 query_params.push(format!("previous_version={}", previous_version.encoded_identity));
@@ -790,7 +895,7 @@ pub mod v1alpha {
                     encode_path_segment(&request.resource_address),
                     encode_query_params(&query_params)
                 ))
-                .headers(get_headers())
+                .headers(headers)
                 .send_with_retry()
                 .await
                 .expect("delete request failed");
@@ -827,7 +932,8 @@ pub mod v1alpha {
             Ok(response.into())
         }
 
-        pub async fn copy(&self, request: CopyRequest) -> Result<CopyResponse, Status> {
+        pub async fn copy(&self, request: impl Into<Request<CopyRequest>>) -> Result<CopyResponse, Status> {
+            let (request, headers) = request.into().with_default_headers().into_parts();
             let response = self
                 .client
                 .post(format!(
@@ -843,7 +949,7 @@ pub mod v1alpha {
                     )
                 ))
                 .json(&models::CopyRequest::from(request))
-                .headers(get_headers())
+                .headers(headers)
                 .send_with_retry()
                 .await
                 .expect("copy request failed");
@@ -856,7 +962,8 @@ pub mod v1alpha {
             Ok(response)
         }
 
-        pub async fn move_object(&self, request: MoveRequest) -> Result<MoveResponse, Status> {
+        pub async fn move_object(&self, request: impl Into<Request<MoveRequest>>) -> Result<MoveResponse, Status> {
+            let (request, headers) = request.into().with_default_headers().into_parts();
             let response = self
                 .client
                 .post(format!(
@@ -865,7 +972,7 @@ pub mod v1alpha {
                     encode_path_segment(&request.source_resource_address)
                 ))
                 .json(&models::MoveRequest::from(request))
-                .headers(get_headers())
+                .headers(headers)
                 .send_with_retry()
                 .await
                 .expect("move object request failed");
@@ -1382,7 +1489,7 @@ pub mod v1beta {
             let response = self
                 .client
                 .head(format!(
-                    "{}/v1alpha/fileobject/by-address/{}",
+                    "{}/v1beta/fileobject/by-address/{}",
                     self.base_url,
                     encode_path_segment(&request.resource_address)
                 ))
@@ -1411,7 +1518,7 @@ pub mod v1beta {
             let response = self
                 .client
                 .get(format!(
-                    "{}/v1alpha/fileobject/by-identity/{}{}",
+                    "{}/v1beta/fileobject/by-identity/{}{}",
                     self.base_url,
                     encode_path_segment(
                         request
@@ -1459,7 +1566,7 @@ pub mod v1beta {
             let response = self
                 .client
                 .get(format!(
-                    "{}/v1alpha/fileobject/by-address/{}{}",
+                    "{}/v1beta/fileobject/by-address/{}{}",
                     self.base_url,
                     encode_path_segment(&request.resource_address),
                     encode_query_params(&query_params),
@@ -1485,7 +1592,12 @@ pub mod v1beta {
             }
         }
 
-        pub async fn write(&self, params: WriteParameters, content: Bytes) -> Result<WriteResponse, Status> {
+        pub async fn write(
+            &self,
+            params: impl Into<Request<WriteParameters>>,
+            content: Bytes,
+        ) -> Result<WriteResponse, Status> {
+            let (params, headers) = params.into().with_default_headers().into_parts();
             let mut query_params = vec![format!("data_object_size={}", params.data_object_size)];
             if let Some(preference) = params.upload_preference {
                 query_params.push(format!(
@@ -1501,12 +1613,12 @@ pub mod v1beta {
             let response = self
                 .client
                 .put(format!(
-                    "{}/v1alpha/fileobject/by-address/{}{}",
+                    "{}/v1beta/fileobject/by-address/{}{}",
                     self.base_url,
                     encode_path_segment(&params.destination_resource_address),
                     encode_query_params(&query_params),
                 ))
-                .headers(get_headers())
+                .headers(headers)
                 .body(content)
                 .send_with_retry()
                 .await
@@ -1529,15 +1641,19 @@ pub mod v1beta {
             }
         }
 
-        pub async fn upload_part(&self, request: UploadPartRequest) -> Result<UploadPartResponse, Status> {
+        pub async fn upload_part(
+            &self,
+            request: impl Into<Request<UploadPartRequest>>,
+        ) -> Result<UploadPartResponse, Status> {
+            let (request, headers) = request.into().with_default_headers().into_parts();
             let response = self
                 .client
                 .post(format!(
-                    "{}/v1alpha/fileobject/by-address/{}/multipart/prepare",
+                    "{}/v1beta/fileobject/by-address/{}/multipart/prepare",
                     self.base_url,
                     encode_path_segment(&request.destination_resource_address)
                 ))
-                .headers(get_headers())
+                .headers(headers)
                 .json(&models::UploadPartRequest::from(request))
                 .send_with_retry()
                 .await
@@ -1554,16 +1670,17 @@ pub mod v1beta {
 
         pub async fn complete_redirect_upload(
             &self,
-            request: CompleteRedirectUploadRequest,
+            request: impl Into<Request<CompleteRedirectUploadRequest>>,
         ) -> Result<CompleteRedirectUploadResponse, Status> {
+            let (request, headers) = request.into().with_default_headers().into_parts();
             let response = self
                 .client
                 .post(format!(
-                    "{}/v1alpha/fileobject/by-address/{}/redirect/complete",
+                    "{}/v1beta/fileobject/by-address/{}/redirect/complete",
                     self.base_url,
                     encode_path_segment(&request.destination_resource_address)
                 ))
-                .headers(get_headers())
+                .headers(headers)
                 .json(&models::CompleteUploadRequest::from(request))
                 .send_with_retry()
                 .await
@@ -1580,16 +1697,17 @@ pub mod v1beta {
 
         pub async fn complete_multipart_upload(
             &self,
-            request: CompleteMultipartUploadRequest,
+            request: impl Into<Request<CompleteMultipartUploadRequest>>,
         ) -> Result<CompleteMultipartUploadResponse, Status> {
+            let (request, headers) = request.into().with_default_headers().into_parts();
             let response = self
                 .client
                 .post(format!(
-                    "{}/v1alpha/fileobject/by-address/{}/multipart/complete",
+                    "{}/v1beta/fileobject/by-address/{}/multipart/complete",
                     self.base_url,
                     encode_path_segment(&request.destination_resource_address)
                 ))
-                .headers(get_headers())
+                .headers(headers)
                 .json(&models::CompleteMultipartUploadRequest::from(request))
                 .send_with_retry()
                 .await
@@ -1611,7 +1729,7 @@ pub mod v1beta {
             let response = self
                 .client
                 .post(format!(
-                    "{}/v1alpha/fileobject/by-address/{}/multipart/abort",
+                    "{}/v1beta/fileobject/by-address/{}/multipart/abort",
                     self.base_url,
                     encode_path_segment(&request.destination_resource_address)
                 ))
@@ -1628,7 +1746,8 @@ pub mod v1beta {
             Ok(Default::default())
         }
 
-        pub async fn delete(&self, request: DeleteRequest) -> Result<DeleteResponse, Status> {
+        pub async fn delete(&self, request: impl Into<Request<DeleteRequest>>) -> Result<DeleteResponse, Status> {
+            let (request, headers) = request.into().with_default_headers().into_parts();
             let mut query_params = Vec::new();
             if let Some(previous_version) = request.previous_version {
                 query_params.push(format!("previous_version={}", previous_version.encoded_identity));
@@ -1637,12 +1756,12 @@ pub mod v1beta {
             let response = self
                 .client
                 .delete(format!(
-                    "{}/v1alpha/fileobject/by-address/{}{}",
+                    "{}/v1beta/fileobject/by-address/{}{}",
                     self.base_url,
                     encode_path_segment(&request.resource_address),
                     encode_query_params(&query_params)
                 ))
-                .headers(get_headers())
+                .headers(headers)
                 .send_with_retry()
                 .await
                 .expect("delete request failed");
@@ -1661,7 +1780,7 @@ pub mod v1beta {
             let response = self
                 .client
                 .get(format!(
-                    "{}/v1alpha/fileobject/upload-options/by-address/{}",
+                    "{}/v1beta/fileobject/upload-options/by-address/{}",
                     self.base_url,
                     encode_path_segment(&request.destination_resource_address)
                 ))

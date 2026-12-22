@@ -52,8 +52,18 @@ Defensive decoding
 A message with a missing or empty ``x-death``, a missing ``x-delivery-count``,
 or a malformed timestamp must not crash the stream: such cases are logged at
 debug level and fall back to sensible defaults. This function never raises for
-a header-shape problem. A malformed JSON *body* may still raise, matching the
-existing parse behavior in ``RabbitMQBase._parse_and_authorize``.
+a header-shape problem.
+
+Nor does it raise for a *body* it cannot decode into an event. The body is
+parsed by ``EventMessage.from_body``, the same parser the consume loops use,
+and this function catches exactly that parser's ``UNPARSEABLE_BODY_EXC``. It
+returns a placeholder record instead: the header-derived fields as usual, the
+body's size, and the proto ``UndecodableBody.Problem`` enum *name* saying why
+the body could not be decoded, with the body-derived fields left empty. The
+browse consumer tracks the placeholder like any other record, so it can be
+discarded or left, and its REPLAY is refused. The body is never kept on the
+record, and the parse exception, whose message and attributes can quote the
+body, is never kept, chained, logged, or re-raised: only its class is read.
 """
 
 import datetime
@@ -62,7 +72,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import Optional
 
-from app.lib.models.event_message import EventMessage
+from app.lib.models.event_message import UNPARSEABLE_BODY_EXC, EventMessage
 
 logger = logging.getLogger(__name__)
 
@@ -89,6 +99,26 @@ AMQP_REASON_TO_PROTO_REASON = {
 # survives lint and parses on 3.13.
 _DECODE_TIME_EXC = (ValueError, OverflowError, OSError)
 
+# The proto UndecodableBody.Problem enum default, used for a member of
+# UNPARSEABLE_BODY_EXC that no entry below names.
+PROBLEM_UNSPECIFIED = "PROBLEM_UNSPECIFIED"
+
+# Maps the class of an exception `EventMessage.from_body` raised to the proto
+# DeadLetteredEvent.UndecodableBody.Problem enum name, by issubclass, first
+# match wins. The subclasses of ValueError come first: UnicodeDecodeError,
+# UnicodeEncodeError, and JSONDecodeError all subclass ValueError. A plain
+# ValueError is matched separately, by exact class, because it is what an
+# integer past the interpreter's digit limit raises; a ValueError subclass that
+# none of these entries names maps to PROBLEM_UNSPECIFIED instead.
+_PARSE_ERROR_TO_PROBLEM = (
+    (UnicodeDecodeError, "PROBLEM_NOT_UTF8"),
+    (UnicodeEncodeError, "PROBLEM_INVALID_STRING"),
+    (json.JSONDecodeError, "PROBLEM_NOT_JSON"),
+    (TypeError, "PROBLEM_NOT_AN_OBJECT"),
+    (RecursionError, "PROBLEM_PARSER_LIMIT"),
+)
+_PLAIN_VALUE_ERROR_PROBLEM = "PROBLEM_PARSER_LIMIT"
+
 
 @dataclass
 class DecodedDeadLetter:
@@ -111,17 +141,36 @@ class DecodedDeadLetter:
     :param original_routing_keys: The original routing keys from
         ``x-death[0]['routing-keys']``; an empty list when unavailable.
 
-    Body-derived fields (decoded from the JSON body via :class:`EventMessage`):
+    Body-derived fields (decoded from the JSON body via :class:`EventMessage`).
+    When the body could not be decoded (``undecodable_problem`` is set), the
+    record is a placeholder and these are all empty: ``event_type`` and
+    ``resource_id`` and ``principal_identity`` are ``""``, and ``message`` is
+    ``{}``.
 
-    :param event_type: The event type from the body, or ``"unknown"``.
+    :param event_type: The event type from the body, or ``"unknown"`` when a
+        decoded body has none.
     :param resource_id: The resource id from the body, or ``""``.
     :param principal_identity: The principal identity from the body, or ``""``.
     :param message: The full decoded JSON body (the event payload).
+
+    Fields that describe the body itself rather than its content:
+
+    :param body_size_bytes: The size of the raw message body, in bytes. Set
+        for every record, decodable or not.
+    :param undecodable_problem: ``None`` when the body decoded into an event.
+        Otherwise the proto ``DeadLetteredEvent.UndecodableBody.Problem`` enum
+        *name* (e.g. ``"PROBLEM_NOT_UTF8"``) saying why it could not be
+        decoded. A string rather than the enum, like ``reason``, so this module
+        stays free of a protobuf import. No field of such a placeholder holds
+        the body or the parse exception.
+
+    Set after decoding:
+
     :param delivery_tag: The session-scoped delivery tag assigned by the browse
         consumer's :class:`AckTracker` (the handle the servicer uses for
         REPLAY / DISCARD / LEAVE). The pure decode helper does not know the tag,
         so it defaults to ``None`` and is set post-construction by
-        ``DeadLetterConsumer._browse_with_client_acks``.
+        ``DeadLetterConsumer._decode_and_track``.
     """
 
     reason: str
@@ -132,6 +181,8 @@ class DecodedDeadLetter:
     event_type: str
     resource_id: str
     principal_identity: str
+    body_size_bytes: int
+    undecodable_problem: Optional[str]
     message: dict = field(default_factory=dict)
     delivery_tag: Optional[int] = None
 
@@ -216,17 +267,39 @@ def _decode_routing_keys(x_death_entry: dict) -> list[str]:
     return [str(key) for key in keys]
 
 
+def _problem_for(exc_class: type) -> str:
+    """
+    Map the class of a ``from_body`` parse error to a ``Problem`` enum name.
+
+    Takes the class, not the exception, so no caller needs to hand the
+    exception object, which can quote the body, any further than its own
+    ``except`` clause.
+    """
+    for parse_error_class, problem in _PARSE_ERROR_TO_PROBLEM:
+        if issubclass(exc_class, parse_error_class):
+            return problem
+    if exc_class is ValueError:
+        return _PLAIN_VALUE_ERROR_PROBLEM
+    return PROBLEM_UNSPECIFIED
+
+
 def decode_dead_lettered_message(message) -> DecodedDeadLetter:
     """
     Decode triage metadata and body fields from a dead-lettered message.
 
+    A body that ``EventMessage.from_body`` cannot parse does not raise. The
+    function returns a placeholder record for it instead: the header-derived fields as
+    usual, ``body_size_bytes``, and ``undecodable_problem`` naming why the
+    body could not be decoded, with the body-derived fields empty. See the
+    module docstring's "Defensive decoding" section.
+
     :param message: An aio-pika incoming message (anything exposing
         ``.headers`` and ``.body``).
     :returns: A :class:`DecodedDeadLetter` with header- and body-derived
-        fields.
-    :raises: Only the JSON decode of a malformed body may raise (matching
-        ``RabbitMQBase._parse_and_authorize``); header-shape problems never
-        raise and instead fall back to defaults.
+        fields, or a placeholder for a body that could not be decoded.
+    :raises: Nothing for a header-shape problem, which falls back to
+        defaults, and nothing for a body that ``EventMessage.from_body``
+        rejects with a member of ``UNPARSEABLE_BODY_EXC``.
     """
     headers = message.headers if isinstance(message.headers, dict) else {}
 
@@ -237,10 +310,31 @@ def decode_dead_lettered_message(message) -> DecodedDeadLetter:
     dead_lettered_at = _decode_dead_lettered_at(x_death_entry)
     original_routing_keys = _decode_routing_keys(x_death_entry)
 
-    # Reuse the existing JSON-body parse path rather than duplicating it. A
-    # malformed body raises here, matching _parse_and_authorize.
-    event_message = EventMessage(json.loads(message.body.decode("utf-8")))
-    body = event_message.message
+    # Reuse the consume loops' body parser rather than duplicating it, and
+    # catch exactly the tuple their parse guard catches. Only the problem name
+    # derived from the exception's class leaves the except block: the
+    # exception's message and attributes (a JSONDecodeError's .doc, a
+    # UnicodeError's .object) can quote the body, so it is never kept,
+    # chained, logged, or re-raised. The record is built after the block, so
+    # nothing raised while building it can chain the parse error either.
+    try:
+        event_message = EventMessage.from_body(message.body)
+    except UNPARSEABLE_BODY_EXC as exc:
+        undecodable_problem = _problem_for(type(exc))
+        event_message = None
+    else:
+        undecodable_problem = None
+
+    if event_message is None:
+        event_type = ""
+        resource_id = ""
+        principal_identity = ""
+        body = {}
+    else:
+        body = event_message.message
+        event_type = event_message.event_type
+        resource_id = body.get("resource_id") or ""
+        principal_identity = body.get("principal_identity") or ""
 
     return DecodedDeadLetter(
         reason=reason,
@@ -248,8 +342,10 @@ def decode_dead_lettered_message(message) -> DecodedDeadLetter:
         delivery_count=delivery_count,
         dead_lettered_at=dead_lettered_at,
         original_routing_keys=original_routing_keys,
-        event_type=event_message.event_type,
-        resource_id=body.get("resource_id") or "",
-        principal_identity=body.get("principal_identity") or "",
+        event_type=event_type,
+        resource_id=resource_id,
+        principal_identity=principal_identity,
+        body_size_bytes=len(message.body),
+        undecodable_problem=undecodable_problem,
         message=body,
     )
