@@ -61,7 +61,7 @@ jobs:
       event-consumer-service: ${{ steps.detect.outputs.event-consumer-service }}
       event-aggregation-service: ${{ steps.detect.outputs.event-aggregation-service }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           # pull_request checks out the test merge commit, whose first parent is
           # the base branch head: HEAD^1..HEAD is exactly what the PR changes.
