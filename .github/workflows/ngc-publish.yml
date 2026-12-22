@@ -102,7 +102,7 @@ jobs:
     steps:
       # Only the catalog is needed here, and it is read from the commit the
       # workflow runs on, not from the commit being built.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           sparse-checkout: .github/ngc-publish.json
           sparse-checkout-cone-mode: false
@@ -232,7 +232,7 @@ jobs:
           sudo docker image prune --all --force >/dev/null 2>&1 || true
           df -h / | tail -1
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.plan.outputs.sha }}
 
@@ -314,7 +314,7 @@ jobs:
           echo "$image (push: $push)"
 
       - name: Set up Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       # See docker-image.yml: the published Cargo.lock needs its first-party
       # path crates re-resolved before a --locked build.
@@ -325,7 +325,7 @@ jobs:
         run: cargo metadata --format-version 1 --manifest-path "$MANIFEST_DIR/Cargo.toml" > /dev/null
 
       - name: Build and push
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: ${{ matrix.image.context }}
           file: ${{ matrix.image.dockerfile }}
@@ -363,11 +363,11 @@ jobs:
       DRY_RUN: ${{ needs.plan.outputs.dry-run }}
       CHART: ${{ matrix.chart.path }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.plan.outputs.sha }}
 
-      - uses: azure/setup-helm@v4
+      - uses: azure/setup-helm@v5
 
       - name: Credentials
         id: creds
@@ -446,7 +446,7 @@ jobs:
             || echo "::notice::helm template with default values does not render $name; the chart needs deployment values (not an error)."
 
       - name: Upload chart package
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: chart-${{ steps.package.outputs.name }}-${{ needs.plan.outputs.version }}
           path: ${{ steps.package.outputs.tgz }}
@@ -528,7 +528,7 @@ jobs:
       VERSION: ${{ needs.plan.outputs.version }}
     steps:
       # Only the grype configuration is needed.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           sparse-checkout: .github/grype.yaml
           sparse-checkout-cone-mode: false
@@ -628,7 +628,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           echo "critical=$critical" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always() && steps.ref.outputs.scan == 'true'
         with:
           name: image-sbom-${{ steps.ref.outputs.base }}

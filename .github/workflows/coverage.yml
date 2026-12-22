@@ -159,10 +159,10 @@ jobs:
             sync: uv sync --locked
             test: uv run test
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v4
+        uses: astral-sh/setup-uv@v7
 
       - name: Pick the interpreter
         env:
@@ -205,7 +205,7 @@ jobs:
 
       - name: Upload coverage
         if: always() && steps.coverage.outcome != 'skipped'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: coverage-${{ matrix.name }}
           path: ${{ runner.temp }}/coverage/
@@ -240,9 +240,9 @@ jobs:
             pre: ''
             vitest: vitest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: '22'
 
@@ -292,7 +292,7 @@ jobs:
 
       - name: Upload coverage
         if: always() && steps.coverage.outcome != 'skipped'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: coverage-${{ matrix.name }}
           path: ${{ runner.temp }}/coverage/
@@ -306,7 +306,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: coverage-*
           path: coverage
@@ -326,7 +326,7 @@ jobs:
           find coverage -name totals.json -print0 | xargs -0 -r jq -s 'sort_by(.language, .name)' > out/coverage-summary.json
 
       - name: Upload summary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: coverage-summary
           path: out/
